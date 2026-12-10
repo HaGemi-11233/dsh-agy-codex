@@ -1,0 +1,7 @@
+node_modules/
+.agents/
+.dsh-context/
+.dsh-ops/
+*.log
+.DS_Store
+tmp/

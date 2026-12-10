@@ -1,0 +1,14 @@
+{
+  "name": "dsh-agy-codex",
+  "version": "0.1.0",
+  "description": "Zero-dependency unified DSH x Antigravity x Codex hub with 3-scope secrets, zero-hop peer consult/review, handoff/v2 CAS, and UnifiedLedger.",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "test": "node --test tests/p1a-policy-exec-ledger.test.mjs tests/p1b-store-host-chunks.test.mjs tests/p1c-dual-drivers.test.mjs tests/p1d-server-zerohop-security.test.mjs",
+    "doctor": "node scripts/doctor.mjs"
+  }
+}

@@ -1,0 +1,91 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://dsh.local/contracts/handoff-envelope.schema.json",
+  "title": "HandoffEnvelopeV2",
+  "description": "Frozen handoff/v2 envelope contract. Hard size budget: the serialized JSON, measured as UTF-8 BYTE length (not character count), MUST be <= 4096 bytes. Producers must truncate summary/openItems/touchedFiles (setting truncated=true and, when the full payload is spilled elsewhere, artifactId + sha256) until the budget holds. `version` is the CAS monotonic revision of the envelope: a writer may commit only with expectedVersion === storedVersion - 1, and any mismatch must fail closed instead of overwriting. No local absolute paths are permitted in this schema or in the values it validates.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "sessionKey",
+    "version",
+    "provider",
+    "workspaceRoot",
+    "updatedAt",
+    "summary",
+    "openItems",
+    "touchedFiles"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "type": "string",
+      "const": "handoff/v2",
+      "description": "Contract discriminator. Exactly \"handoff/v2\"."
+    },
+    "sessionKey": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Stable per-session key used to index the envelope. Never a filesystem path."
+    },
+    "version": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Compare-and-swap monotonic revision, starting at 1 and incremented by exactly 1 per committed write."
+    },
+    "provider": {
+      "type": "string",
+      "enum": ["agy", "codex", "dsh"],
+      "description": "Owner that produced this envelope revision."
+    },
+    "workspaceRoot": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Workspace-relative root key or a path supplied by the host at runtime. Stored verbatim; never hardcoded inside the package."
+    },
+    "threadOrConvId": {
+      "type": "string",
+      "description": "Provider-side thread id (codex) or conversation id (agy) this envelope belongs to."
+    },
+    "turnCount": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Number of completed turns folded into this revision."
+    },
+    "updatedAt": {
+      "type": "string",
+      "minLength": 1,
+      "description": "ISO-8601 timestamp of the commit that produced this revision."
+    },
+    "summary": {
+      "type": "string",
+      "description": "Compressed state of the session. Truncated first when the byte budget is exceeded."
+    },
+    "openItems": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Unfinished work items the successor must pick up."
+    },
+    "touchedFiles": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Workspace-relative posix paths modified or read by this session."
+    },
+    "artifactId": {
+      "type": "string",
+      "description": "Optional reference to the spilled full artifact, used when the envelope body was truncated."
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$",
+      "description": "Optional lowercase hex SHA-256 of the canonical serialized payload, used to detect tampering."
+    },
+    "truncated": {
+      "type": "boolean",
+      "description": "True when content was dropped to satisfy the 4096 UTF-8 byte budget."
+    }
+  }
+}

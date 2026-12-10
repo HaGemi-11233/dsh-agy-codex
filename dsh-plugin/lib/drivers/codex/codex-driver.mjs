@@ -1,0 +1,1549 @@
+/**
+ * `codex-driver.mjs` — fused Codex peer driver (P1-C).
+ *
+ * This module owns three fused contracts:
+ *
+ *   A. `handoff/v2` envelopes. A `HandoffCasPool` commits one envelope per
+ *      session under a compare-and-swap version guard; the serialized JSON is
+ *      hard-capped at 4096 UTF-8 BYTES (not characters), so multi-byte CJK
+ *      payloads are truncated on code-point boundaries until the envelope fits
+ *      and still parses as complete JSON. A truncated envelope carries the
+ *      SHA-256 of the pre-truncation payload.
+ *
+ *   B. Non-git umbrella workspaces. Codex refuses to cold-start outside a git
+ *      repository unless `--skip-git-repo-check` is passed. That flag is only
+ *      safe for a read-only, cold turn inside an explicitly registered
+ *      workspace root; write modes / native review / resume on a non-git root
+ *      are rejected BEFORE any child process is spawned.
+ *
+ *   C. Zero-hop hardening. Peer consult/review hard-lock `read-only` +
+ *      `approval-onAsk=never`, strip both vendors' credentials and every
+ *      `*BRIDGE*` variable from the child environment, isolate user MCP config
+ *      with `--ignore-user-config`, stream JSONL through a `StringDecoder`,
+ *      emit a sparse heartbeat and attribute usage to the UnifiedLedger with
+ *      `provider: 'codex'`.
+ *
+ * Zero external dependencies; Node.js >= 22 built-in ESM only.
+ */
+import { spawn as nodeSpawn } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
+import { createHash } from 'node:crypto';
+import path from 'node:path';
+
+import { sanitizePeerSpawnEnv, detectGitWorktree, isSensitiveCredentialPath } from '../../core/security-policy.mjs';
+import { normaliseUsage, normaliseRateLimits } from '../../core/unified-ledger.mjs';
+
+import { resolveCodexBinary, probeCodexCli } from './codex-bin.mjs';
+import {
+  RATE_LIMITED,
+  UPSTREAM_ERROR,
+  classifyCodexUpstreamError,
+  shouldRetryCodexTurn,
+} from './upstream-errors.mjs';
+
+const HANDOFF_SCHEMA = 'handoff/v2';
+const DEFAULT_HANDOFF_MAX_BYTES = 4096;
+const DEFAULT_HEARTBEAT_MS = 15_000;
+const DEFAULT_TIMEOUT_SEC = 240;
+const MAX_CAPTURED_CHARS = 4_000_000;
+const MAX_LINE_CHARS = 1_000_000;
+const MAX_STDERR_CHARS = 64_000;
+const MAX_ATTEMPTS = 2;
+const PROBE_CACHE_MS = 30_000;
+
+const HANDOFF_PROVIDERS = new Set(['agy', 'codex', 'dsh']);
+const SENSITIVE_SEGMENTS = new Set(['.dsh', '.codex', '.ssh', '.aws', '.gnupg']);
+
+// ---------------------------------------------------------------------------
+// Small pure helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * @param {string} text
+ * @returns {number}
+ */
+function utf8ByteLength(text) {
+  return Buffer.byteLength(String(text), 'utf8');
+}
+
+/**
+ * Truncate a string on a UTF-8 code-point boundary.
+ *
+ * @param {string} text
+ * @param {number} maxBytes
+ * @returns {string}
+ */
+function truncateUtf8Bytes(text, maxBytes) {
+  const source = String(text ?? '');
+  const budget = Number.isFinite(Number(maxBytes)) && Number(maxBytes) > 0 ? Math.floor(Number(maxBytes)) : 0;
+  if (budget === 0) return '';
+  if (utf8ByteLength(source) <= budget) return source;
+
+  let out = '';
+  let used = 0;
+  for (const char of source) {
+    const bytes = utf8ByteLength(char);
+    if (used + bytes > budget) break;
+    out += char;
+    used += bytes;
+  }
+  return out;
+}
+
+/**
+ * @param {string} text
+ * @returns {string} 64 lowercase hex characters
+ */
+function sha256Hex(text) {
+  return createHash('sha256').update(String(text), 'utf8').digest('hex');
+}
+
+/**
+ * @param {unknown} value
+ * @returns {string[]}
+ */
+function toStringArray(value) {
+  if (!Array.isArray(value)) return [];
+  const out = [];
+  for (const item of value) {
+    if (item === null || item === undefined) continue;
+    out.push(String(item));
+  }
+  return out;
+}
+
+/**
+ * @param {unknown} value
+ * @returns {'agy'|'codex'|'dsh'}
+ */
+function normalizeProvider(value) {
+  const text = String(value ?? '').trim().toLowerCase();
+  return HANDOFF_PROVIDERS.has(text) ? /** @type {'agy'|'codex'|'dsh'} */ (text) : 'codex';
+}
+
+/**
+ * @param {unknown} value
+ * @returns {number}
+ */
+function numberOrZero(value) {
+  const numeric = Number(value);
+  return Number.isFinite(numeric) && numeric > 0 ? Math.trunc(numeric) : 0;
+}
+
+/**
+ * Normalise a raw Codex usage object through the frozen core contract, with a
+ * defensive local fallback so a driver never crashes on an unexpected shape.
+ *
+ * @param {unknown} raw
+ * @returns {{ inputTokens: number, cachedInputTokens: number, uncachedInputTokens: number, reasoningOutputTokens: number, outputTokens: number }}
+ */
+function normalizeUsageSafe(raw) {
+  if (raw && typeof raw === 'object') {
+    try {
+      const normalized = normaliseUsage(raw);
+      if (normalized && typeof normalized === 'object' && Number.isFinite(Number(normalized.inputTokens))) {
+        const inputTokens = numberOrZero(normalized.inputTokens);
+        const cachedInputTokens = Math.min(inputTokens, numberOrZero(normalized.cachedInputTokens));
+        return {
+          inputTokens,
+          cachedInputTokens,
+          uncachedInputTokens: Math.max(0, inputTokens - cachedInputTokens),
+          reasoningOutputTokens: numberOrZero(normalized.reasoningOutputTokens),
+          outputTokens: numberOrZero(normalized.outputTokens),
+        };
+      }
+    } catch {
+      /* fall through to the local normaliser */
+    }
+  }
+
+  const record = raw && typeof raw === 'object' ? /** @type {Record<string, unknown>} */ (raw) : {};
+  const inputTokens = numberOrZero(record.input_tokens ?? record.inputTokens ?? record.prompt_tokens);
+  const cachedInputTokens = Math.min(
+    inputTokens,
+    numberOrZero(record.cached_input_tokens ?? record.cachedInputTokens ?? record.cache_read_input_tokens),
+  );
+  const outputTokens = numberOrZero(record.output_tokens ?? record.outputTokens ?? record.completion_tokens);
+  const reasoningOutputTokens = numberOrZero(record.reasoning_output_tokens ?? record.reasoningOutputTokens);
+  return {
+    inputTokens,
+    cachedInputTokens,
+    uncachedInputTokens: Math.max(0, inputTokens - cachedInputTokens),
+    reasoningOutputTokens,
+    outputTokens,
+  };
+}
+
+/**
+ * @param {unknown} raw
+ * @returns {object|null}
+ */
+function normalizeRateLimitsSafe(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  try {
+    const normalized = normaliseRateLimits(raw);
+    if (normalized && typeof normalized === 'object') return normalized;
+  } catch {
+    /* fall through to the raw snapshot */
+  }
+  return /** @type {object} */ (raw);
+}
+
+/**
+ * Boundary-aware containment check for workspace roots.
+ *
+ * @param {string} target
+ * @param {string} root
+ * @returns {boolean}
+ */
+function isWithinPath(target, root) {
+  const normalize = (value) => {
+    const resolved = path.resolve(String(value ?? ''));
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  };
+  const targetKey = normalize(target);
+  const rootKey = normalize(root);
+  if (targetKey === rootKey) return true;
+  const prefix = rootKey.endsWith(path.sep) ? rootKey : `${rootKey}${path.sep}`;
+  return targetKey.startsWith(prefix);
+}
+
+/**
+ * Stable per-session key (never a filesystem path).
+ *
+ * @param {{ mode?: string, taskId?: string, cwd?: string, model?: string, sandboxMode?: string, schemaPath?: string }} input
+ * @returns {string}
+ */
+export function computeCodexSessionKey(input = {}) {
+  const material = [
+    input.mode || '',
+    input.taskId || '',
+    input.cwd || '',
+    input.model || '',
+    input.sandboxMode || '',
+    input.schemaPath || '',
+  ]
+    .map((value) => String(value))
+    .join('\u0000');
+  return `cx_${sha256Hex(material).slice(0, 24)}`;
+}
+
+/**
+ * @param {{ code: string, error: string }} gate
+ * @returns {Error & { code: string, result: object }}
+ */
+function gateError(gate) {
+  const error = new Error(`${gate.code}: ${gate.error}`);
+  error.code = gate.code;
+  error.result = gate;
+  return /** @type {Error & { code: string, result: object }} */ (error);
+}
+
+// ---------------------------------------------------------------------------
+// handoff/v2 — strict UTF-8 byte budget with CAS
+// ---------------------------------------------------------------------------
+
+/**
+ * @param {object} envelope
+ * @returns {number}
+ */
+function serializedByteLength(envelope) {
+  return utf8ByteLength(JSON.stringify(envelope));
+}
+
+/**
+ * Give `summary` the largest UTF-8-safe prefix that still fits the budget with
+ * every other field held constant. Leaves the summary empty when nothing fits.
+ *
+ * @param {Record<string, unknown>} envelope
+ * @param {string} fullSummary
+ * @param {number} budget
+ */
+function fitSummaryPrefix(envelope, fullSummary, budget) {
+  envelope.summary = '';
+  if (serializedByteLength(envelope) > budget) return;
+
+  let low = 0;
+  let high = utf8ByteLength(fullSummary);
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    envelope.summary = truncateUtf8Bytes(fullSummary, mid);
+    if (serializedByteLength(envelope) <= budget) low = mid;
+    else high = mid - 1;
+  }
+  envelope.summary = truncateUtf8Bytes(fullSummary, low);
+}
+
+/**
+ * Shrink the last array item on a UTF-8 boundary (then drop it) until the
+ * envelope fits or the array is empty.
+ *
+ * @param {Record<string, unknown>} envelope
+ * @param {'openItems'|'touchedFiles'} field
+ * @param {number} budget
+ */
+function shrinkArrayTail(envelope, field, budget) {
+  const items = envelope[field];
+  if (!Array.isArray(items)) return;
+  while (serializedByteLength(envelope) > budget && items.length > 0) {
+    const last = items[items.length - 1];
+    if (typeof last !== 'string' || last === '') {
+      items.pop();
+      continue;
+    }
+    const next = truncateUtf8Bytes(last, Math.max(0, Math.floor(utf8ByteLength(last) / 2)));
+    if (next === '') items.pop();
+    else items[items.length - 1] = next;
+  }
+}
+
+/**
+ * Build a schema-shaped `handoff/v2` envelope whose serialized JSON is at most
+ * `maxBytes` UTF-8 bytes and always remains valid, complete JSON.
+ *
+ * Truncation order (frozen): `summary` first, then `touchedFiles`, then
+ * `openItems`, then optional metadata. When anything is dropped the envelope
+ * sets `truncated: true` and carries the lowercase hex SHA-256 of the original
+ * `{ summary, openItems, touchedFiles }` payload.
+ *
+ * @param {{
+ *   sessionKey?: string,
+ *   version?: number,
+ *   provider?: 'agy'|'codex'|'dsh',
+ *   workspaceRoot?: string,
+ *   threadOrConvId?: string,
+ *   turnCount?: number,
+ *   updatedAt?: string,
+ *   summary?: string,
+ *   openItems?: string[],
+ *   touchedFiles?: string[],
+ *   artifactId?: string,
+ * }} [input]
+ * @param {{ maxBytes?: number }} [options]
+ * @returns {Record<string, unknown>}
+ */
+export function buildHandoffV2Envelope(input = {}, { maxBytes = DEFAULT_HANDOFF_MAX_BYTES } = {}) {
+  const source = input && typeof input === 'object' ? input : {};
+  const budget =
+    Number.isFinite(Number(maxBytes)) && Number(maxBytes) > 0
+      ? Math.floor(Number(maxBytes))
+      : DEFAULT_HANDOFF_MAX_BYTES;
+
+  const summary = String(source.summary ?? '');
+  const openItems = toStringArray(source.openItems);
+  const touchedFiles = toStringArray(source.touchedFiles).map((item) => item.replace(/\\/g, '/'));
+  const version =
+    Number.isInteger(Number(source.version)) && Number(source.version) >= 1 ? Number(source.version) : 1;
+  const sessionKey = String(source.sessionKey ?? '').trim() || 'session';
+  const workspaceRoot = String(source.workspaceRoot ?? '').trim() || '.';
+  const updatedAt =
+    typeof source.updatedAt === 'string' && source.updatedAt.trim() !== ''
+      ? source.updatedAt
+      : new Date().toISOString();
+
+  const fullEnvelope = {
+    schemaVersion: HANDOFF_SCHEMA,
+    sessionKey,
+    version,
+    provider: normalizeProvider(source.provider),
+    workspaceRoot,
+    ...(source.threadOrConvId ? { threadOrConvId: String(source.threadOrConvId) } : {}),
+    ...(Number.isFinite(Number(source.turnCount))
+      ? { turnCount: Math.max(0, Math.trunc(Number(source.turnCount))) }
+      : {}),
+    updatedAt,
+    summary,
+    openItems,
+    touchedFiles,
+    ...(source.artifactId ? { artifactId: String(source.artifactId) } : {}),
+  };
+
+  if (serializedByteLength(fullEnvelope) <= budget) return fullEnvelope;
+
+  const digest = sha256Hex(JSON.stringify({ summary, openItems, touchedFiles }));
+  const envelope = {
+    schemaVersion: HANDOFF_SCHEMA,
+    sessionKey,
+    version,
+    provider: fullEnvelope.provider,
+    workspaceRoot,
+    ...(fullEnvelope.threadOrConvId ? { threadOrConvId: fullEnvelope.threadOrConvId } : {}),
+    ...(fullEnvelope.turnCount !== undefined ? { turnCount: fullEnvelope.turnCount } : {}),
+    updatedAt,
+    summary: '',
+    openItems: [...openItems],
+    touchedFiles: [...touchedFiles],
+    ...(fullEnvelope.artifactId ? { artifactId: fullEnvelope.artifactId } : {}),
+    sha256: digest,
+    truncated: true,
+  };
+
+  // 1) The summary yields first, while the arrays stay intact.
+  fitSummaryPrefix(envelope, summary, budget);
+
+  if (serializedByteLength(envelope) > budget) {
+    // 2) Touched files are the least critical state; open items come next.
+    shrinkArrayTail(envelope, 'touchedFiles', budget);
+    shrinkArrayTail(envelope, 'openItems', budget);
+    // Arrays may have freed room for a longer summary after all.
+    fitSummaryPrefix(envelope, summary, budget);
+  }
+
+  // 3) Optional metadata yields before identifying fields.
+  for (const key of ['artifactId', 'threadOrConvId', 'turnCount']) {
+    if (serializedByteLength(envelope) <= budget) break;
+    delete envelope[key];
+  }
+
+  // 4) Pathological budgets: shrink identifying strings at code-point boundaries.
+  for (const key of ['workspaceRoot', 'sessionKey']) {
+    while (
+      serializedByteLength(envelope) > budget &&
+      typeof envelope[key] === 'string' &&
+      envelope[key].length > 1
+    ) {
+      const current = /** @type {string} */ (envelope[key]);
+      envelope[key] = truncateUtf8Bytes(current, Math.max(1, Math.floor(utf8ByteLength(current) / 2)));
+    }
+  }
+
+  // 5) Last resort: drop remaining textual metadata, never emit invalid JSON.
+  if (serializedByteLength(envelope) > budget) {
+    envelope.summary = '';
+    if (serializedByteLength(envelope) > budget) envelope.updatedAt = '';
+  }
+
+  return envelope;
+}
+
+/**
+ * @template T
+ * @param {T} value
+ * @returns {T}
+ */
+function cloneJson(value) {
+  return JSON.parse(JSON.stringify(value));
+}
+
+/**
+ * In-memory `handoff/v2` store with compare-and-swap version commits.
+ *
+ * `putCas(sessionKey, draft, expectedVersion)` creates a new entry only when
+ * `expectedVersion === 0` (new entry gets `version = 1`) and advances an
+ * existing entry only when `expectedVersion === current.version`. Any mismatch
+ * fails closed with `HANDOFF_CAS_CONFLICT` and leaves the stored entry byte-for
+ * -byte untouched.
+ */
+export class HandoffCasPool {
+  /**
+   * @param {{ maxBytes?: number }} [options]
+   */
+  constructor({ maxBytes = DEFAULT_HANDOFF_MAX_BYTES } = {}) {
+    this.maxBytes =
+      Number.isFinite(Number(maxBytes)) && Number(maxBytes) > 0
+        ? Math.floor(Number(maxBytes))
+        : DEFAULT_HANDOFF_MAX_BYTES;
+    /** @type {Map<string, Record<string, unknown>>} */
+    this._entries = new Map();
+  }
+
+  /** @returns {number} */
+  get size() {
+    return this._entries.size;
+  }
+
+  /**
+   * Read a defensive copy of the stored envelope.
+   *
+   * @param {string} sessionKey
+   * @returns {Record<string, unknown>|null}
+   */
+  get(sessionKey) {
+    const key = String(sessionKey ?? '').trim();
+    if (key === '') return null;
+    const entry = this._entries.get(key);
+    return entry ? cloneJson(entry) : null;
+  }
+
+  /**
+   * @param {string} sessionKey
+   * @returns {boolean}
+   */
+  has(sessionKey) {
+    return this._entries.has(String(sessionKey ?? '').trim());
+  }
+
+  /**
+   * Commit a new envelope revision under the CAS guard.
+   *
+   * @param {string} sessionKey
+   * @param {object} draft Handoff body (`summary`, `openItems`, `touchedFiles`, ...).
+   * @param {number} expectedVersion 0 for the first write, else the current version.
+   * @returns {{ ok: true, current: Record<string, unknown> } | { ok: false, code: string, current: Record<string, unknown>|null }}
+   */
+  putCas(sessionKey, draft = {}, expectedVersion = 0) {
+    const key = String(sessionKey ?? '').trim();
+    if (key === '') return { ok: false, code: 'HANDOFF_INVALID_SESSION_KEY', current: null };
+
+    const expected = Number(expectedVersion);
+    if (!Number.isInteger(expected) || expected < 0) {
+      return { ok: false, code: 'HANDOFF_INVALID_VERSION', current: null };
+    }
+
+    const current = this._entries.get(key) || null;
+    if (!current && expected !== 0) {
+      return { ok: false, code: 'HANDOFF_CAS_CONFLICT', current: null };
+    }
+    if (current && expected !== current.version) {
+      return { ok: false, code: 'HANDOFF_CAS_CONFLICT', current: cloneJson(current) };
+    }
+
+    const source = draft && typeof draft === 'object' ? draft : {};
+    const envelope = buildHandoffV2Envelope(
+      {
+        ...source,
+        sessionKey: key,
+        version: current ? Number(current.version) + 1 : 1,
+        provider: source.provider || 'codex',
+        workspaceRoot: source.workspaceRoot || '.',
+        updatedAt: source.updatedAt || new Date().toISOString(),
+      },
+      { maxBytes: this.maxBytes },
+    );
+
+    this._entries.set(key, envelope);
+    return { ok: true, current: cloneJson(envelope) };
+  }
+
+  /**
+   * @returns {Array<Record<string, unknown>>}
+   */
+  entries() {
+    return [...this._entries.values()].map(cloneJson);
+  }
+
+  clear() {
+    this._entries.clear();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// CodexDriver
+// ---------------------------------------------------------------------------
+
+/**
+ * Peer Codex driver.
+ *
+ * Constructor options:
+ *   - `probeFn` / `binPath` / `binaryResolver`: binary availability injection
+ *     for unit tests and single-subscription degradation.
+ *   - `spawnFn(binPath, args, spawnOptions)`: child-process injection.
+ *   - `ledger`: UnifiedLedger-compatible `{ record, recordQuota }`.
+ *   - `handoffPool`: a `HandoffCasPool` (or any compatible `{ get, putCas }`).
+ *   - `allowedWorkspaces` / `isRegisteredWorkspace`: explicit workspace registry.
+ */
+export class CodexDriver {
+  /**
+   * @param {{
+   *   binPath?: string,
+   *   probeFn?: Function,
+   *   binaryResolver?: Function,
+   *   spawnFn?: Function,
+   *   ledger?: object,
+   *   handoffPool?: object,
+   *   allowedWorkspaces?: string[],
+   *   isRegisteredWorkspace?: boolean|Function,
+   *   env?: Record<string,string|undefined>|Function,
+   *   hotWindowSec?: number,
+   *   maxTurnsPerThread?: number,
+   *   handoffMaxBytes?: number,
+   *   heartbeatIntervalMs?: number,
+   *   onProgress?: Function|null,
+   *   ignoreUserConfig?: boolean,
+   *   timeoutSec?: number,
+   * }} [options]
+   */
+  constructor({
+    binPath = '',
+    probeFn,
+    binaryResolver,
+    spawnFn,
+    ledger,
+    handoffPool,
+    allowedWorkspaces = [],
+    isRegisteredWorkspace,
+    env,
+    hotWindowSec = 300,
+    maxTurnsPerThread = 4,
+    handoffMaxBytes = DEFAULT_HANDOFF_MAX_BYTES,
+    heartbeatIntervalMs = DEFAULT_HEARTBEAT_MS,
+    onProgress = null,
+    ignoreUserConfig = true,
+    timeoutSec = DEFAULT_TIMEOUT_SEC,
+  } = {}) {
+    this.binPath = typeof binPath === 'string' ? binPath.trim() : '';
+    this.probeFn = typeof probeFn === 'function' ? probeFn : null;
+    this.binaryResolver = typeof binaryResolver === 'function' ? binaryResolver : null;
+    this.spawnFn = typeof spawnFn === 'function' ? spawnFn : null;
+    this.ledger = ledger && typeof ledger === 'object' ? ledger : null;
+    this.handoffPool = handoffPool && typeof handoffPool === 'object' ? handoffPool : null;
+    this.allowedWorkspaces = Array.isArray(allowedWorkspaces)
+      ? allowedWorkspaces.map((root) => String(root || '').trim()).filter(Boolean)
+      : [];
+    this.isRegisteredWorkspace =
+      typeof isRegisteredWorkspace === 'function' || isRegisteredWorkspace === true
+        ? isRegisteredWorkspace
+        : undefined;
+    this.env = env;
+    this.hotWindowSec = Number.isFinite(Number(hotWindowSec)) && Number(hotWindowSec) >= 0 ? Number(hotWindowSec) : 300;
+    this.maxTurnsPerThread =
+      Number.isFinite(Number(maxTurnsPerThread)) && Number(maxTurnsPerThread) > 0
+        ? Math.floor(Number(maxTurnsPerThread))
+        : 4;
+    this.handoffMaxBytes =
+      Number.isFinite(Number(handoffMaxBytes)) && Number(handoffMaxBytes) > 0
+        ? Math.floor(Number(handoffMaxBytes))
+        : DEFAULT_HANDOFF_MAX_BYTES;
+    this.heartbeatIntervalMs =
+      Number.isFinite(Number(heartbeatIntervalMs)) && Number(heartbeatIntervalMs) >= 0
+        ? Math.floor(Number(heartbeatIntervalMs))
+        : DEFAULT_HEARTBEAT_MS;
+    this.onProgress = typeof onProgress === 'function' ? onProgress : null;
+    this.ignoreUserConfig = ignoreUserConfig !== false;
+    this.timeoutSec =
+      Number.isFinite(Number(timeoutSec)) && Number(timeoutSec) > 0 ? Number(timeoutSec) : DEFAULT_TIMEOUT_SEC;
+
+    /** sessionKey -> { threadId, turnCount, updatedAtMs } */
+    this._sessions = new Map();
+    this._probeCache = null;
+  }
+
+  // -------------------------------------------------------------------------
+  // Probing
+  // -------------------------------------------------------------------------
+
+  /**
+   * @returns {Promise<{ available: boolean, provider: 'codex', binPath: string, version: string, reason?: string }>}
+   */
+  async probe() {
+    if (this._probeCache && Date.now() - this._probeCache.at < PROBE_CACHE_MS) {
+      return { ...this._probeCache.result };
+    }
+
+    let result;
+    if (this.probeFn) {
+      result = await probeCodexCli({ binPath: this.binPath, probeFn: this.probeFn });
+    } else if (this.binaryResolver) {
+      try {
+        let resolved = this.binaryResolver({ env: process.env, provider: 'codex' });
+        if (resolved && typeof resolved.then === 'function') resolved = await resolved;
+        if (typeof resolved === 'string' && resolved.trim() !== '') {
+          resolved = { ok: true, binaryPath: resolved.trim() };
+        }
+        if (resolved && resolved.ok === true && resolved.binaryPath) {
+          result = { available: true, provider: 'codex', binPath: String(resolved.binaryPath), version: '' };
+        } else {
+          result = { available: false, provider: 'codex', binPath: '', version: '', reason: 'CODEX_BINARY_NOT_FOUND' };
+        }
+      } catch (error) {
+        result = {
+          available: false,
+          provider: 'codex',
+          binPath: '',
+          version: '',
+          reason: `CODEX_PROBE_FAILED: ${error && error.message ? error.message : String(error)}`,
+        };
+      }
+    } else {
+      result = await probeCodexCli({ binPath: this.binPath });
+    }
+
+    const normalized = result && typeof result === 'object' ? result : {};
+    const probeResult = {
+      available: normalized.available === true,
+      provider: /** @type {'codex'} */ ('codex'),
+      binPath: String(normalized.binPath || ''),
+      version: String(normalized.version || ''),
+      ...(normalized.reason ? { reason: String(normalized.reason) } : {}),
+    };
+    if (probeResult.available) this._probeCache = { at: Date.now(), result: { ...probeResult } };
+    return probeResult;
+  }
+
+  // -------------------------------------------------------------------------
+  // Public peer entry points
+  // -------------------------------------------------------------------------
+
+  /**
+   * Read-only peer consult. Hard-locks `read-only` + `approval_policy=never`.
+   *
+   * @param {object} [opts]
+   * @returns {Promise<object>}
+   */
+  async consult(opts = {}) {
+    return this._runPeerTurn(opts, 'consult');
+  }
+
+  /**
+   * Native Codex review. Hard-locks `read-only` + `approval_policy=never`;
+   * rejects non-git workspaces before spawning.
+   *
+   * @param {object} [opts]
+   * @returns {Promise<object>}
+   */
+  async review(opts = {}) {
+    return this._runPeerTurn(opts, 'review');
+  }
+
+  /**
+   * @param {object} opts
+   * @param {'consult'|'review'} kind
+   * @returns {Promise<object>}
+   */
+  async _runPeerTurn(opts, kind) {
+    const options = opts && typeof opts === 'object' ? opts : {};
+    const cwd = String(options.cwd || '').trim();
+    const review = kind === 'review' || options.review === true;
+    const prompt =
+      kind === 'review'
+        ? String(options.prompt || 'Review the workspace for concrete defects and return a structured report.')
+        : String(options.prompt ?? options.task ?? '');
+    if (prompt === '') {
+      return { ok: false, code: 'PROMPT_REQUIRED', provider: 'codex', error: 'prompt is required' };
+    }
+
+    // Fail closed on a non-git native review before probing/spawning.
+    const gate = this._evaluateWorkspaceGate({
+      cwd,
+      sandboxMode: 'read-only',
+      mode: review ? 'native_review' : options.mode || 'codex_consult',
+      review,
+    });
+    if (!gate.ok) return { ok: false, code: gate.code, provider: 'codex', error: gate.error };
+
+    const probe = await this.probe();
+    if (!probe || probe.available !== true) {
+      return {
+        ok: false,
+        code: 'PEER_UNAVAILABLE',
+        provider: 'codex',
+        error: `codex CLI is not available${probe && probe.reason ? ` (${probe.reason})` : ''}`,
+      };
+    }
+
+    return this.runTurn({
+      ...options,
+      cwd,
+      prompt,
+      sandboxMode: 'read-only',
+      approvalPolicy: 'never',
+      headlessDenyOnAsk: true,
+      mode: review ? 'native_review' : options.mode || 'codex_consult',
+      review,
+      ignoreUserConfig: options.ignoreUserConfig === false ? false : true,
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Turn execution
+  // -------------------------------------------------------------------------
+
+  /**
+   * Execute one Codex turn. `consult` / `review` hard-lock the security flags;
+   * host callers may use `runTurn` directly for explicit runs.
+   *
+   * @param {object} [opts]
+   * @returns {Promise<object>}
+   */
+  async runTurn(opts = {}) {
+    const options = opts && typeof opts === 'object' ? opts : {};
+    const cwd = String(options.cwd || '').trim();
+    if (cwd === '') {
+      return { ok: false, code: 'WORKSPACE_REQUIRED', provider: 'codex', error: 'cwd is required' };
+    }
+
+    const sandboxMode = this._normalizeSandboxMode(options.sandboxMode);
+    const approvalPolicy = options.approvalPolicy === undefined ? 'never' : String(options.approvalPolicy);
+    const mode = String(options.mode || (options.review ? 'native_review' : 'codex_run'));
+    const review = options.review === true || mode === 'native_review' || mode === 'codex_review';
+    const prompt = String(options.prompt ?? options.task ?? '');
+
+    const gate = this._evaluateWorkspaceGate({ cwd, sandboxMode, mode, review });
+    if (!gate.ok) return { ok: false, code: gate.code, provider: 'codex', error: gate.error };
+    if (prompt === '' && !review) {
+      return { ok: false, code: 'PROMPT_REQUIRED', provider: 'codex', error: 'prompt is required' };
+    }
+
+    const probe = await this.probe();
+    if (!probe || probe.available !== true) {
+      return {
+        ok: false,
+        code: 'PEER_UNAVAILABLE',
+        provider: 'codex',
+        error: `codex CLI is not available${probe && probe.reason ? ` (${probe.reason})` : ''}`,
+      };
+    }
+
+    const turnOpts = {
+      cwd,
+      prompt,
+      sandboxMode,
+      approvalPolicy,
+      mode,
+      review,
+      model: String(options.model || '').trim(),
+      requestedModel: String(options.requestedModel || options.model || '').trim(),
+      taskId: String(options.taskId || '').trim(),
+      threadId: String(options.threadId || '').trim(),
+      schemaPath: String(options.schemaPath || '').trim(),
+      ephemeral: options.ephemeral === true,
+      ignoreUserConfig: options.ignoreUserConfig === false ? false : this.ignoreUserConfig,
+      timeoutSec:
+        Number.isFinite(Number(options.timeoutSec)) && Number(options.timeoutSec) > 0
+          ? Number(options.timeoutSec)
+          : this.timeoutSec,
+      commitSha: String(options.commitSha || '').trim(),
+      baseBranch: String(options.baseBranch || '').trim(),
+      uncommitted: options.uncommitted === true,
+      openItems: toStringArray(options.openItems),
+      touchedFiles: toStringArray(options.touchedFiles),
+      sessionKey: String(options.sessionKey || '').trim(),
+      _gate: gate,
+    };
+    const sessionKey = turnOpts.sessionKey || computeCodexSessionKey(turnOpts);
+    turnOpts.sessionKey = sessionKey;
+
+    let phase = 'cold';
+    let args;
+    let prevThreadId = '';
+    let prevTurnCount = 0;
+    const entry = turnOpts.ephemeral ? null : this._liveSession(sessionKey);
+
+    if (review) {
+      phase = 'native_review';
+      args = this._buildReviewArgs(turnOpts);
+    } else if (turnOpts.threadId) {
+      phase = 'resume';
+      prevThreadId = turnOpts.threadId;
+      args = this._buildResumeArgs(turnOpts, turnOpts.threadId);
+    } else if (entry && entry.turnCount < this.maxTurnsPerThread) {
+      phase = 'resume';
+      prevThreadId = entry.threadId;
+      prevTurnCount = entry.turnCount;
+      args = this._buildResumeArgs(turnOpts, entry.threadId);
+    } else {
+      phase = 'cold';
+      args = this._buildColdArgs(turnOpts);
+    }
+
+    if (phase === 'resume' && !gate.isGitRepo) {
+      return {
+        ok: false,
+        code: 'WORKSPACE_NOT_GIT_REPO',
+        provider: 'codex',
+        error: `codex exec resume requires a git repository: ${cwd}`,
+      };
+    }
+
+    const startedAt = Date.now();
+    let last = null;
+    let classified = '';
+    let attempts = 0;
+
+    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
+      attempts = attempt + 1;
+      last = await this._spawnOnce(probe.binPath, args, turnOpts, attempt);
+      const produced = last.state.text.trim().length > 0;
+      classified = last.spawnError
+        ? ''
+        : classifyCodexUpstreamError([last.stderr, last.rawStdout, last.state.text].filter(Boolean).join('\n'));
+      const succeeded = !last.spawnError && !last.timedOut && last.exitCode === 0;
+      if (succeeded) break;
+      const retry = shouldRetryCodexTurn({ errorCode: classified, hasOutput: produced, attempt });
+      if (!retry) break;
+    }
+
+    const elapsedMs = Date.now() - startedAt;
+    const state = last.state;
+    const succeeded = !last.spawnError && !last.timedOut && last.exitCode === 0;
+    const outputText =
+      state.text.trim() ||
+      (succeeded && !last.spawnError && !last.timedOut ? String(last.rawStdout || '').trim() : '');
+
+    let code = 'OK';
+    if (!succeeded) {
+      if (last.spawnError) code = 'EXEC_FAILED';
+      else if (last.timedOut) code = 'TIMEOUT';
+      else if (classified === RATE_LIMITED) code = RATE_LIMITED;
+      else if (outputText.length > 0) code = 'STREAM_INTERRUPTED';
+      else if (classified === UPSTREAM_ERROR) code = UPSTREAM_ERROR;
+      else code = 'EXEC_FAILED';
+    } else if (classified === RATE_LIMITED) {
+      code = RATE_LIMITED;
+    }
+
+    const threadId = String(state.threadId || prevThreadId || turnOpts.threadId || '');
+    const usage = normalizeUsageSafe(state.usage || {});
+    const rateLimits = normalizeRateLimitsSafe(state.rateLimits);
+    const turnCount = succeeded && threadId ? prevTurnCount + 1 : prevTurnCount;
+    const result = {
+      ok: succeeded && code === 'OK',
+      code,
+      provider: 'codex',
+      engine: 'codex_exec',
+      text: outputText,
+      threadId,
+      turnId: String(state.turnId || ''),
+      model: String(state.model || turnOpts.model || ''),
+      requestedModel: turnOpts.requestedModel,
+      tokenCountEventCount: state.tokenCountEventCount > 0 ? state.tokenCountEventCount : null,
+      usage,
+      rateLimits,
+      elapsedMs,
+      phase,
+      attempts,
+      sessionKey,
+      mode,
+      cwd,
+      sandboxMode,
+      approvalPolicy,
+      ...(succeeded
+        ? {}
+        : { error: this._failureDetail(last) }),
+    };
+
+    if (succeeded && threadId) {
+      this._sessions.set(sessionKey, {
+        threadId,
+        turnCount,
+        updatedAtMs: Date.now(),
+        lastText: outputText,
+      });
+    }
+
+    const handoff = this._updateHandoff(turnOpts, result);
+    if (handoff) result.handoff = handoff;
+
+    this._recordLedger(turnOpts, result);
+    return result;
+  }
+
+  // -------------------------------------------------------------------------
+  // Workspace gate / arg builders
+  // -------------------------------------------------------------------------
+
+  /**
+   * @param {unknown} sandboxMode
+   * @returns {'read-only'|'workspace-write'|'danger-full-access'}
+   */
+  _normalizeSandboxMode(sandboxMode) {
+    const text = String(sandboxMode ?? '').trim().toLowerCase();
+    if (text === 'workspace-write' || text === 'danger-full-access') return /** @type {'workspace-write'|'danger-full-access'} */ (text);
+    return 'read-only';
+  }
+
+  /**
+   * Registration check. With an empty registry and no explicit flag the driver
+   * behaves in ambient mode (trusted by the host), otherwise the cwd must be a
+   * registered root or inside one.
+   *
+   * @param {string} target
+   * @returns {boolean}
+   */
+  _isRegisteredWorkspace(target) {
+    if (typeof this.isRegisteredWorkspace === 'function') {
+      try {
+        return Boolean(this.isRegisteredWorkspace(target));
+      } catch {
+        return false;
+      }
+    }
+    if (this.isRegisteredWorkspace === true) return true;
+    if (this.allowedWorkspaces.length > 0) {
+      return this.allowedWorkspaces.some((root) => isWithinPath(target, root));
+    }
+    return true;
+  }
+
+  /**
+   * @param {string} target
+   * @returns {string} Denial reason, or '' when the path is safe.
+   */
+  _sensitivePathReason(target) {
+    try {
+      if (typeof isSensitiveCredentialPath === 'function' && isSensitiveCredentialPath(target)) {
+        return 'path matches the credential blacklist';
+      }
+    } catch {
+      /* fall through to the segment scan */
+    }
+    const segments = String(target)
+      .replace(/\\/g, '/')
+      .split('/')
+      .filter(Boolean)
+      .map((segment) => segment.toLowerCase());
+    if (segments.some((segment) => SENSITIVE_SEGMENTS.has(segment))) {
+      return 'path contains a credential-sensitive directory';
+    }
+    return '';
+  }
+
+  /**
+   * Decide whether a Codex turn may run in `cwd`, and whether the cold-start
+   * args need `--skip-git-repo-check`.
+   *
+   * @param {{ cwd?: string, sandboxMode?: string, mode?: string, review?: boolean, resume?: boolean }} [input]
+   * @returns {{ ok: boolean, code?: string, error?: string, isGitRepo?: boolean, skipGitRepoCheck?: boolean }}
+   */
+  _evaluateWorkspaceGate({ cwd = '', sandboxMode = 'read-only', mode = '', review = false, resume = false } = {}) {
+    const target = String(cwd || '').trim();
+    if (target === '') return { ok: false, code: 'WORKSPACE_REQUIRED', error: 'cwd is required' };
+
+    const sensitiveReason = this._sensitivePathReason(target);
+    if (sensitiveReason) {
+      return { ok: false, code: 'SENSITIVE_PATH_DENIED', error: `${sensitiveReason}: ${target}` };
+    }
+
+    const registered = this._isRegisteredWorkspace(target);
+
+    let detection = null;
+    try {
+      detection = detectGitWorktree(target);
+    } catch {
+      detection = null;
+    }
+    const isGitRepo = Boolean(detection && detection.isGitRepo === true);
+    if (isGitRepo) {
+      if (!registered) {
+        return { ok: false, code: 'WORKSPACE_OUT_OF_SCOPE', error: `workspace is not registered: ${target}` };
+      }
+      return { ok: true, isGitRepo: true, skipGitRepoCheck: false };
+    }
+    if (!registered) {
+      return {
+        ok: false,
+        code: 'WORKSPACE_NOT_GIT_REPO',
+        error: `workspace is not registered and is not a git repository: ${target}`,
+      };
+    }
+
+    const nativeReview = review === true || mode === 'native_review' || mode === 'codex_review';
+    if (nativeReview) {
+      return {
+        ok: false,
+        code: 'WORKSPACE_NOT_GIT_REPO',
+        error: `native review requires a git repository: ${target}`,
+      };
+    }
+    if (sandboxMode !== 'read-only') {
+      return {
+        ok: false,
+        code: 'WORKSPACE_NOT_GIT_REPO',
+        error: `Codex sandboxMode=${sandboxMode} requires a git repository: ${target}`,
+      };
+    }
+    if (resume) {
+      return {
+        ok: false,
+        code: 'WORKSPACE_NOT_GIT_REPO',
+        error: `codex exec resume requires a git repository: ${target}`,
+      };
+    }
+
+    // Read-only cold start inside a registered umbrella (non-git) workspace.
+    return { ok: true, isGitRepo: false, skipGitRepoCheck: true };
+  }
+
+  /**
+   * @param {object} options
+   * @returns {string[]}
+   */
+  _buildColdArgs(options = {}) {
+    const gate =
+      options._gate ||
+      this._evaluateWorkspaceGate({
+        cwd: options.cwd,
+        sandboxMode: options.sandboxMode,
+        mode: options.mode,
+        review: options.review,
+      });
+    if (!gate.ok) throw gateError(gate);
+
+    const args = ['exec', '--json'];
+    if (options.ignoreUserConfig !== false) args.push('--ignore-user-config');
+    if (options.sandboxMode) args.push('-s', options.sandboxMode);
+    if (options.approvalPolicy) args.push('-c', `approval_policy=${options.approvalPolicy}`);
+    if (process.platform === 'win32' && options.ignoreUserConfig !== false && options.sandboxMode !== 'danger-full-access') {
+      args.push('-c', 'windows.sandbox=elevated');
+    }
+    if (gate.skipGitRepoCheck) args.push('--skip-git-repo-check');
+    if (options.cwd) args.push('-C', options.cwd);
+    if (options.model) args.push('--model', options.model);
+    if (options.schemaPath) args.push('--output-schema', options.schemaPath);
+    if (options.ephemeral) args.push('--ephemeral');
+    args.push('-');
+    return args;
+  }
+
+  /**
+   * @param {object} options
+   * @param {string} threadId
+   * @returns {string[]}
+   */
+  _buildResumeArgs(options = {}, threadId = '') {
+    const gate =
+      options._gate ||
+      this._evaluateWorkspaceGate({
+        cwd: options.cwd,
+        sandboxMode: options.sandboxMode,
+        mode: options.mode,
+        resume: true,
+      });
+    if (!gate.ok) throw gateError(gate);
+
+    const args = ['exec', 'resume', String(threadId), '--json'];
+    if (options.ignoreUserConfig !== false) args.push('--ignore-user-config');
+    if (options.approvalPolicy) args.push('-c', `approval_policy=${options.approvalPolicy}`);
+    if (process.platform === 'win32' && options.ignoreUserConfig !== false) {
+      args.push('-c', 'windows.sandbox=elevated');
+    }
+    if (options.model) args.push('--model', options.model);
+    if (options.schemaPath) args.push('--output-schema', options.schemaPath);
+    args.push('-');
+    return args;
+  }
+
+  /**
+   * @param {object} options
+   * @returns {string[]}
+   */
+  _buildReviewArgs(options = {}) {
+    const gate =
+      options._gate ||
+      this._evaluateWorkspaceGate({
+        cwd: options.cwd,
+        sandboxMode: 'read-only',
+        mode: 'native_review',
+        review: true,
+      });
+    if (!gate.ok) throw gateError(gate);
+
+    const args = ['exec', 'review', '--json'];
+    if (options.ignoreUserConfig !== false) args.push('--ignore-user-config');
+    if (options.commitSha) args.push('--commit', options.commitSha);
+    else if (options.baseBranch) args.push('--base', options.baseBranch);
+    else if (options.uncommitted) args.push('--uncommitted');
+    if (options.model) args.push('--model', options.model);
+    args.push('-');
+    return args;
+  }
+
+  // -------------------------------------------------------------------------
+  // Spawn + streaming JSONL
+  // -------------------------------------------------------------------------
+
+  /**
+   * @param {string} sessionKey
+   * @returns {{ threadId: string, turnCount: number, updatedAtMs: number }|null}
+   */
+  _liveSession(sessionKey) {
+    const entry = this._sessions.get(sessionKey);
+    if (!entry) return null;
+    if (Date.now() - entry.updatedAtMs > this.hotWindowSec * 1000) {
+      this._sessions.delete(sessionKey);
+      return null;
+    }
+    return entry;
+  }
+
+  /**
+   * @returns {Record<string, string|undefined>}
+   */
+  _baseEnv() {
+    const extra = typeof this.env === 'function' ? this.env() : this.env;
+    if (extra && typeof extra === 'object') return { ...process.env, ...extra };
+    return process.env;
+  }
+
+  /**
+   * @param {string} binPath
+   * @param {string[]} args
+   * @param {object} opts
+   * @param {number} attempt
+   * @returns {Promise<object>}
+   */
+  _spawnOnce(binPath, args, opts, attempt) {
+    const spawnFn = this.spawnFn || nodeSpawn;
+    const spawnOptions = {
+      cwd: opts.cwd || process.cwd(),
+      env: sanitizePeerSpawnEnv(this._baseEnv()),
+      windowsHide: true,
+      shell: false,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    };
+
+    const state = {
+      text: '',
+      threadId: '',
+      turnId: '',
+      model: '',
+      usage: null,
+      tokenCountEventCount: 0,
+      rateLimits: null,
+      eventCount: 0,
+    };
+    const stdoutDecoder = new StringDecoder('utf8');
+    const stderrDecoder = new StringDecoder('utf8');
+
+    return new Promise((resolve) => {
+      const startedAt = Date.now();
+      let child;
+      try {
+        child = spawnFn(binPath, args, spawnOptions);
+      } catch (error) {
+        resolve({
+          spawnError: error instanceof Error ? error : new Error(String(error)),
+          timedOut: false,
+          exitCode: null,
+          signal: null,
+          stderr: '',
+          rawStdout: '',
+          state,
+          elapsedMs: 0,
+        });
+        return;
+      }
+
+      // Minimal fake-child support for injected runners that return text only.
+      if (!child || typeof child.on !== 'function') {
+        const raw =
+          child && typeof child === 'object'
+            ? String(/** @type {any} */ (child).stdout ?? /** @type {any} */ (child).text ?? '')
+            : '';
+        this._ingestText(state, raw);
+        resolve({
+          spawnError: child ? null : new Error('spawnFn returned no child process'),
+          timedOut: false,
+          exitCode: child && Number.isFinite(Number(/** @type {any} */ (child).exitCode)) ? Number(/** @type {any} */ (child).exitCode) : 0,
+          signal: null,
+          stderr: '',
+          rawStdout: raw,
+          state,
+          elapsedMs: Date.now() - startedAt,
+        });
+        return;
+      }
+
+      let stdout = '';
+      let stderr = '';
+      let lineBuffer = '';
+      let discarding = false;
+      let settled = false;
+      let timedOut = false;
+      let spawnError = null;
+      let stdoutTruncated = false;
+      let timer = null;
+      let heartbeat = null;
+
+      const finish = (exitCode, signal, error) => {
+        if (settled) return;
+        settled = true;
+        try {
+          lineBuffer += stdoutDecoder.end();
+        } catch {
+          /* ignore decoder teardown errors */
+        }
+        if (lineBuffer.trim() !== '') this._ingestLine(state, lineBuffer);
+        if (error) spawnError = error;
+        if (timer) clearTimeout(timer);
+        if (heartbeat) clearInterval(heartbeat);
+        resolve({
+          spawnError,
+          timedOut,
+          exitCode: Number.isFinite(Number(exitCode)) ? Number(exitCode) : null,
+          signal: signal || null,
+          stderr,
+          rawStdout: stdout,
+          state,
+          elapsedMs: Date.now() - startedAt,
+          stdoutTruncated,
+        });
+      };
+
+      const onStdout = (chunk) => {
+        const text = typeof chunk === 'string' ? chunk : stdoutDecoder.write(chunk);
+        if (!text) return;
+        if (stdout.length < MAX_CAPTURED_CHARS) {
+          const remaining = MAX_CAPTURED_CHARS - stdout.length;
+          stdout += text.slice(0, remaining);
+          if (text.length > remaining) stdoutTruncated = true;
+        } else {
+          stdoutTruncated = true;
+        }
+
+        let working = text;
+        let index = working.indexOf('\n');
+        while (index >= 0) {
+          const rawLine = lineBuffer + working.slice(0, index);
+          lineBuffer = '';
+          working = working.slice(index + 1);
+          if (discarding) discarding = false;
+          else if (rawLine.length <= MAX_LINE_CHARS) this._ingestLine(state, rawLine.replace(/\r$/, ''));
+          index = working.indexOf('\n');
+        }
+        lineBuffer += working;
+        if (lineBuffer.length > MAX_LINE_CHARS) {
+          lineBuffer = '';
+          discarding = true;
+        }
+      };
+
+      const onStderr = (chunk) => {
+        const text = typeof chunk === 'string' ? chunk : stderrDecoder.write(chunk);
+        if (!text) return;
+        if (stderr.length >= MAX_STDERR_CHARS) return;
+        stderr += text.slice(0, MAX_STDERR_CHARS - stderr.length);
+      };
+
+      child.stdout?.on('data', onStdout);
+      child.stderr?.on('data', onStderr);
+      child.stdin?.on('error', () => {});
+      child.on('error', (error) => finish(null, null, error instanceof Error ? error : new Error(String(error))));
+      child.on('close', (exitCode, signal) => finish(exitCode, signal, null));
+
+      try {
+        if (child.stdin && typeof child.stdin.write === 'function') {
+          if (opts.prompt) child.stdin.write(opts.prompt);
+          child.stdin.end();
+        }
+      } catch {
+        /* stdin may already be gone; the close handler settles the turn */
+      }
+
+      const timeoutMs = Math.max(1, Number(opts.timeoutSec) || DEFAULT_TIMEOUT_SEC) * 1000;
+      timer = setTimeout(() => {
+        timedOut = true;
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          /* ignore */
+        }
+        const force = setTimeout(() => {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            /* ignore */
+          }
+        }, 1_500);
+        force.unref?.();
+      }, timeoutMs);
+      timer.unref?.();
+
+      if (this.heartbeatIntervalMs > 0 && this.onProgress) {
+        heartbeat = setInterval(() => {
+          try {
+            this.onProgress({
+              elapsedMs: Date.now() - startedAt,
+              stage: 'streaming',
+              eventCount: state.eventCount,
+              attempt,
+            });
+          } catch {
+            /* progress callbacks must never break the turn */
+          }
+        }, this.heartbeatIntervalMs);
+        heartbeat.unref?.();
+      }
+    });
+  }
+
+  /**
+   * @param {object} state
+   * @param {string} text
+   */
+  _ingestText(state, text) {
+    if (!text) return;
+    for (const line of String(text).split(/\r?\n/)) {
+      if (line.trim() !== '') this._ingestLine(state, line);
+    }
+  }
+
+  /**
+   * @param {object} state
+   * @param {string} line
+   */
+  _ingestLine(state, line) {
+    const trimmed = String(line || '').trim();
+    if (trimmed === '') return;
+    let event;
+    try {
+      event = JSON.parse(trimmed);
+    } catch {
+      return;
+    }
+    this._ingestEvent(state, event);
+  }
+
+  /**
+   * Fold one Codex JSONL event into the streaming state.
+   *
+   * @param {object} state
+   * @param {unknown} event
+   */
+  _ingestEvent(state, event) {
+    if (!event || typeof event !== 'object') return;
+    const record = /** @type {Record<string, any>} */ (event);
+    state.eventCount += 1;
+
+    const threadId = record.thread_id || record.threadId || record.session_id;
+    if (!state.threadId && typeof threadId === 'string' && threadId !== '') state.threadId = threadId;
+    if (record.type === 'thread.started' && typeof record.thread_id === 'string' && record.thread_id !== '') {
+      state.threadId = record.thread_id;
+    }
+    if (typeof record.turn_id === 'string' && record.turn_id !== '') state.turnId = record.turn_id;
+    if (typeof record.model === 'string' && record.model !== '') state.model = record.model;
+
+    const item = record.item;
+    if (item && item.type === 'agent_message' && typeof item.text === 'string') {
+      state.text += `${state.text ? '\n' : ''}${item.text}`;
+    }
+
+    const payload = record.payload && typeof record.payload === 'object' ? record.payload : null;
+    if (payload) {
+      if (typeof payload.model === 'string' && payload.model !== '') state.model = payload.model;
+      if (payload.type === 'agent_message' && typeof payload.message === 'string') {
+        state.text += `${state.text ? '\n' : ''}${payload.message}`;
+      }
+      if (payload.type === 'token_count') {
+        const rawUsage = payload.info?.total_token_usage || payload.info?.last_token_usage || payload.usage;
+        if (rawUsage && typeof rawUsage === 'object') {
+          state.usage = normalizeUsageSafe(rawUsage);
+          state.tokenCountEventCount += 1;
+        }
+      }
+      if (payload.rate_limits && typeof payload.rate_limits === 'object') {
+        state.rateLimits = payload.rate_limits;
+      }
+    }
+
+    const usage = record.usage || record.info?.total_token_usage || (record.type === 'token_count' ? record.usage : null);
+    if (usage && typeof usage === 'object') {
+      state.usage = normalizeUsageSafe(usage);
+      state.tokenCountEventCount += 1;
+    }
+
+    const rateLimits = record.rate_limits || record.rateLimits || record.quota;
+    if (rateLimits && typeof rateLimits === 'object') state.rateLimits = rateLimits;
+  }
+
+  /**
+   * @param {object} last
+   * @returns {string}
+   */
+  _failureDetail(last) {
+    const stderr = String(last && last.stderr ? last.stderr : '').trim();
+    if (stderr !== '') return stderr.slice(-1_000);
+    if (last && last.spawnError) return String(last.spawnError.message || last.spawnError);
+    if (last && last.timedOut) return 'codex turn timed out';
+    return `codex exited with code ${last && last.exitCode !== null ? last.exitCode : 'unknown'}`;
+  }
+
+  // -------------------------------------------------------------------------
+  // Ledger + handoff commit
+  // -------------------------------------------------------------------------
+
+  /**
+   * @param {object} opts
+   * @param {object} result
+   */
+  _recordLedger(opts, result) {
+    const ledger = this.ledger;
+    if (!ledger) return;
+
+    const usage = result.usage || normalizeUsageSafe({});
+    const event = {
+      eventType: 'usage',
+      provider: 'codex',
+      timestamp: new Date().toISOString(),
+      threadId: result.threadId || null,
+      turnId: result.turnId || null,
+      taskId: opts.taskId || null,
+      workspaceRoot: opts.cwd || null,
+      mode: opts.mode || 'codex_run',
+      phase: result.phase || null,
+      model: result.model || null,
+      requestedModel: result.requestedModel || null,
+      tokenCountEventCount: Number.isInteger(result.tokenCountEventCount) ? result.tokenCountEventCount : null,
+      inputTokens: usage.inputTokens,
+      cachedInputTokens: usage.cachedInputTokens,
+      uncachedInputTokens: usage.uncachedInputTokens,
+      reasoningOutputTokens: usage.reasoningOutputTokens,
+      outputTokens: usage.outputTokens,
+      elapsedMs: Math.max(0, Math.trunc(Number(result.elapsedMs) || 0)),
+      rateLimits: result.rateLimits || null,
+    };
+
+    try {
+      if (typeof ledger.record === 'function') {
+        const pending = ledger.record(event);
+        if (pending && typeof pending.then === 'function') pending.catch(() => {});
+      }
+    } catch {
+      /* ledger failures must never break a turn */
+    }
+
+    if (event.rateLimits && typeof ledger.recordQuota === 'function') {
+      try {
+        const pending = ledger.recordQuota({
+          ...event.rateLimits,
+          provider: 'codex',
+          timestamp: event.timestamp,
+        });
+        if (pending && typeof pending.then === 'function') pending.catch(() => {});
+      } catch {
+        /* quota observation failures are non-fatal */
+      }
+    }
+  }
+
+  /**
+   * @param {object} opts
+   * @param {object} result
+   * @returns {object|null}
+   */
+  _updateHandoff(opts, result) {
+    const pool = this.handoffPool;
+    if (!pool || typeof pool.putCas !== 'function') return null;
+    const sessionKey = String(result.sessionKey || opts.sessionKey || '').trim();
+    if (sessionKey === '') return null;
+
+    let current = null;
+    try {
+      current = typeof pool.get === 'function' ? pool.get(sessionKey) : null;
+    } catch {
+      current = null;
+    }
+    const expectedVersion = current && Number.isInteger(current.version) ? current.version : 0;
+
+    try {
+      const outcome = pool.putCas(
+        sessionKey,
+        {
+          provider: 'codex',
+          workspaceRoot: opts.cwd || '.',
+          summary: String(result.text || ''),
+          openItems: Array.isArray(opts.openItems) ? opts.openItems : [],
+          touchedFiles: Array.isArray(opts.touchedFiles) ? opts.touchedFiles : [],
+          ...(result.threadId ? { threadOrConvId: result.threadId } : {}),
+          turnCount:
+            current && Number.isFinite(Number(current.turnCount)) ? Math.trunc(Number(current.turnCount)) + 1 : 1,
+          updatedAt: new Date().toISOString(),
+        },
+        expectedVersion,
+      );
+      return outcome && outcome.ok ? outcome.current : null;
+    } catch {
+      return null;
+    }
+  }
+}

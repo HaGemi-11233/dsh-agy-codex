@@ -1,0 +1,215 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://dsh.local/contracts/ledger-event.schema.json",
+  "title": "UnifiedLedgerEvent",
+  "description": "Frozen UnifiedLedger JSONL contract: exactly one event object per line. A line is either a UsageEvent (eventType=\"usage\") or a QuotaObservation (eventType=\"quota\"); the two shapes are mutually exclusive and both are closed (additionalProperties=false). Every event carries provider and timestamp so the ledger stays attributable across agy / codex / dsh. No local absolute paths are permitted in this schema.",
+  "oneOf": [
+    {
+      "$ref": "#/definitions/usageEvent"
+    },
+    {
+      "$ref": "#/definitions/quotaObservation"
+    }
+  ],
+  "definitions": {
+    "usageEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "eventType",
+        "provider",
+        "timestamp",
+        "threadId",
+        "turnId",
+        "taskId",
+        "workspaceRoot",
+        "mode",
+        "phase",
+        "model",
+        "requestedModel",
+        "tokenCountEventCount",
+        "inputTokens",
+        "cachedInputTokens",
+        "uncachedInputTokens",
+        "reasoningOutputTokens",
+        "outputTokens",
+        "elapsedMs",
+        "rateLimits"
+      ],
+      "properties": {
+        "eventType": {
+          "type": "string",
+          "const": "usage",
+          "description": "Discriminator for a usage observation."
+        },
+        "provider": {
+          "type": "string",
+          "enum": ["agy", "codex", "dsh"],
+          "description": "Provider that consumed the tokens."
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time",
+          "minLength": 1,
+          "description": "ISO-8601 instant when the usage was observed."
+        },
+        "threadId": {
+          "type": ["string", "null"],
+          "description": "Codex thread id; null when not applicable or unresolved."
+        },
+        "turnId": {
+          "type": ["string", "null"],
+          "description": "Provider turn id; null when not applicable or unresolved."
+        },
+        "taskId": {
+          "type": ["string", "null"],
+          "description": "Bridge task id used for attribution; null when unattributed."
+        },
+        "workspaceRoot": {
+          "type": ["string", "null"],
+          "description": "Workspace root key at observation time; null when the caller could not resolve one. Values are runtime data, never compiled-in paths."
+        },
+        "mode": {
+          "type": ["string", "null"],
+          "description": "Invocation mode, e.g. codex_run / schema_audit / native_review / agy_acp; null when unknown."
+        },
+        "phase": {
+          "type": ["string", "null"],
+          "description": "Workflow phase label; null when unknown."
+        },
+        "model": {
+          "type": ["string", "null"],
+          "description": "Model that actually served the request; null when unknown."
+        },
+        "requestedModel": {
+          "type": ["string", "null"],
+          "description": "Model requested by the caller before any fallback; null when unknown."
+        },
+        "tokenCountEventCount": {
+          "type": ["integer", "null"],
+          "description": "Number of token_count events folded into the totals; null when the provider emits no such events."
+        },
+        "inputTokens": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Total input tokens."
+        },
+        "cachedInputTokens": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Input tokens served from cache."
+        },
+        "uncachedInputTokens": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Input tokens not served from cache (inputTokens minus cachedInputTokens, floored at 0)."
+        },
+        "reasoningOutputTokens": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Output tokens spent on hidden reasoning."
+        },
+        "outputTokens": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Total output tokens."
+        },
+        "elapsedMs": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Wall-clock duration of the observed call in milliseconds."
+        },
+        "rateLimits": {
+          "type": ["object", "null"],
+          "description": "Raw provider rate-limit snapshot attached to this usage event; null when not reported."
+        }
+      }
+    },
+    "quotaObservation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "eventType",
+        "provider",
+        "timestamp",
+        "planType",
+        "source",
+        "window5h",
+        "window7d"
+      ],
+      "properties": {
+        "eventType": {
+          "type": "string",
+          "const": "quota",
+          "description": "Discriminator for a quota snapshot."
+        },
+        "provider": {
+          "type": "string",
+          "enum": ["agy", "codex"],
+          "description": "Provider whose quota window was observed. dsh itself has no subscription quota window."
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time",
+          "minLength": 1,
+          "description": "ISO-8601 instant when the snapshot was taken."
+        },
+        "planType": {
+          "type": ["string", "null"],
+          "description": "Reported plan tier; null when the provider hides it."
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Where the snapshot came from, e.g. usage-ledger, rate_limit_event, cli-status."
+        },
+        "window5h": {
+          "type": ["object", "null"],
+          "description": "Rolling 5 hour window; null when not reported.",
+          "properties": {
+            "usedPercent": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 100,
+              "description": "Percent of the window consumed."
+            },
+            "remainingPercent": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 100,
+              "description": "Percent of the window still available."
+            },
+            "resetsAt": {
+              "type": "string",
+              "minLength": 1,
+              "description": "ISO-8601 instant when the window resets."
+            }
+          }
+        },
+        "window7d": {
+          "type": ["object", "null"],
+          "description": "Rolling 7 day window; null when not reported.",
+          "properties": {
+            "usedPercent": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 100,
+              "description": "Percent of the window consumed."
+            },
+            "remainingPercent": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 100,
+              "description": "Percent of the window still available."
+            },
+            "resetsAt": {
+              "type": "string",
+              "minLength": 1,
+              "description": "ISO-8601 instant when the window resets."
+            }
+          }
+        }
+      }
+    }
+  }
+}

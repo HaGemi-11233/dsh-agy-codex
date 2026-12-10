@@ -1,0 +1,567 @@
+/**
+ * P1-C dual-driver test suite (Wave 2 / P1-C-drivers).
+ *
+ * Covers the fused contracts that are unique to this chunk:
+ *   - non-git umbrella workspace gating (`--skip-git-repo-check` only for a
+ *     read-only cold start in a registered root, hard rejection otherwise);
+ *   - `handoff/v2` UTF-8 byte truncation and CAS conflicts;
+ *   - `headlessDenyOnAsk` permission callbacks (AGY policy + ACP callback);
+ *   - child-process environment isolation (`*BRIDGE*`, both vendor keys);
+ *   - single-subscription graceful degradation (Codex vs AGY).
+ *
+ * Fake CLI processes are plain Node scripts under os.tmpdir(); no real codex or
+ * agy binary and no network access is required.
+ */
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+
+import {
+  CodexDriver,
+  HandoffCasPool,
+  buildHandoffV2Envelope,
+} from '../dsh-plugin/lib/drivers/codex/codex-driver.mjs';
+import { probeCodexCli } from '../dsh-plugin/lib/drivers/codex/codex-bin.mjs';
+import { classifyCodexUpstreamError, shouldRetryCodexTurn } from '../dsh-plugin/lib/drivers/codex/upstream-errors.mjs';
+import { evaluateAgyPermissionRequest } from '../dsh-plugin/lib/drivers/agy/permission-policy.mjs';
+import { probeAgyCli, normalizeAgyQuotaSnapshot } from '../dsh-plugin/lib/drivers/agy/usage-probe.mjs';
+import { AcpClient } from '../dsh-plugin/lib/drivers/agy/acp-driver.mjs';
+import { AgyDriver, closeAllAgySessions } from '../dsh-plugin/lib/drivers/agy/agy-driver.mjs';
+
+const sandboxRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'p1c-drivers-'));
+
+after(async () => {
+  try {
+    await closeAllAgySessions();
+  } catch {
+    /* best effort */
+  }
+  fs.rmSync(sandboxRoot, { recursive: true, force: true });
+});
+
+/** Non-git umbrella directory. */
+const nonGitRoot = path.join(sandboxRoot, 'umbrella');
+fs.mkdirSync(nonGitRoot, { recursive: true });
+
+/** A real git repository (`.git` directory). */
+const gitDirRoot = path.join(sandboxRoot, 'git-dir');
+fs.mkdirSync(gitDirRoot, { recursive: true });
+fs.mkdirSync(path.join(gitDirRoot, '.git'), { recursive: true });
+fs.writeFileSync(path.join(gitDirRoot, '.git', 'HEAD'), 'ref: refs/heads/main\n', 'utf8');
+
+/** A linked worktree (`.git` file carrying `gitdir:`). */
+const worktreeRoot = path.join(sandboxRoot, 'worktree');
+const worktreeGitDir = path.join(gitDirRoot, '.git', 'worktrees', 'wt');
+fs.mkdirSync(worktreeGitDir, { recursive: true });
+fs.mkdirSync(worktreeRoot, { recursive: true });
+fs.writeFileSync(path.join(worktreeRoot, '.git'), `gitdir: ${worktreeGitDir}\n`, 'utf8');
+
+/** Fake Codex CLI: emits one agent message plus a usage event. */
+const fakeCodex = path.join(sandboxRoot, 'fake-codex.mjs');
+fs.writeFileSync(
+  fakeCodex,
+  String.raw`
+const payload = JSON.stringify({ argv: process.argv.slice(2), env: process.env });
+process.stdout.write(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: payload } }) + '\n');
+process.stdout.write(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 12, cached_input_tokens: 5, output_tokens: 3, reasoning_output_tokens: 0 } }) + '\n');
+`,
+  'utf8',
+);
+
+/** Fake AGY CLI: echoes argv + environment as plain text. */
+const fakeAgy = path.join(sandboxRoot, 'fake-agy.mjs');
+fs.writeFileSync(
+  fakeAgy,
+  String.raw`
+const payload = JSON.stringify({ argv: process.argv.slice(2), env: process.env });
+process.stdout.write(payload + '\n');
+`,
+  'utf8',
+);
+
+function spawnFake(scriptPath, args, options) {
+  return spawn(process.execPath, [scriptPath, ...args], options);
+}
+
+/**
+ * Codex driver wired to the fake CLI.
+ *
+ * @param {{ allowedWorkspaces?: string[], onSpawn?: Function, probeFn?: Function }} [options]
+ * @returns {CodexDriver}
+ */
+function makeCodexDriver({ allowedWorkspaces = [nonGitRoot], onSpawn = null, probeFn = null } = {}) {
+  return new CodexDriver({
+    allowedWorkspaces,
+    probeFn:
+      probeFn ||
+      (() => ({
+        available: true,
+        provider: 'codex',
+        binPath: fakeCodex,
+        version: 'test',
+      })),
+    spawnFn: (binPath, args, spawnOptions) => {
+      if (typeof onSpawn === 'function') onSpawn({ binPath, args, spawnOptions });
+      return spawnFake(fakeCodex, args, spawnOptions);
+    },
+  });
+}
+
+/**
+ * AGY runner that really spawns the fake CLI with the env/args it receives.
+ *
+ * @returns {Function}
+ */
+function makeFakeAgyRunner() {
+  return ({ binPath, args, cwd, env }) =>
+    new Promise((resolve) => {
+      let child;
+      try {
+        child = spawn(process.execPath, [fakeAgy, ...args], {
+          cwd,
+          env,
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+      } catch (error) {
+        resolve({ stdout: '', stderr: String(error && error.message), exitCode: 1 });
+        return;
+      }
+      let stdout = '';
+      let stderr = '';
+      child.stdout?.setEncoding('utf8');
+      child.stderr?.setEncoding('utf8');
+      child.stdout?.on('data', (chunk) => {
+        stdout += String(chunk);
+      });
+      child.stderr?.on('data', (chunk) => {
+        stderr += String(chunk);
+      });
+      child.on('error', (error) => resolve({ stdout, stderr: `${stderr}${error && error.message}`, exitCode: 1 }));
+      child.on('close', (code) => resolve({ stdout, stderr, exitCode: Number.isFinite(Number(code)) ? Number(code) : 0 }));
+      void binPath;
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Non-git umbrella workspace gating
+// ---------------------------------------------------------------------------
+
+test('non-git umbrella root: read-only cold start attaches --skip-git-repo-check', async () => {
+  const spawns = [];
+  const driver = makeCodexDriver({ onSpawn: (call) => spawns.push(call) });
+
+  const result = await driver.consult({ cwd: nonGitRoot, prompt: 'ping', taskId: 'umbrella-cold' });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.code, 'OK');
+  assert.equal(spawns.length, 1);
+  assert.ok(spawns[0].args.includes('--skip-git-repo-check'), 'cold start must opt out of the git check');
+  assert.ok(spawns[0].args.includes('--ignore-user-config'), 'user MCP config must be isolated');
+  assert.ok(spawns[0].args.includes('read-only'), 'peer consult must hard-lock read-only');
+  assert.ok(
+    spawns[0].args.some((arg) => arg === 'approval_policy=never'),
+    'peer consult must hard-lock approval_policy=never',
+  );
+});
+
+test('non-git umbrella root: workspace-write is rejected before any spawn', async () => {
+  let spawnCount = 0;
+  const driver = makeCodexDriver({
+    onSpawn: () => {
+      spawnCount += 1;
+    },
+  });
+
+  const result = await driver.runTurn({ cwd: nonGitRoot, sandboxMode: 'workspace-write', prompt: 'write' });
+
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'WORKSPACE_NOT_GIT_REPO');
+  assert.equal(spawnCount, 0, 'no child process may be spawned for a rejected workspace');
+
+  assert.throws(
+    () => driver._buildColdArgs({ cwd: nonGitRoot, sandboxMode: 'workspace-write' }),
+    /WORKSPACE_NOT_GIT_REPO/,
+  );
+});
+
+test('non-git umbrella root: native review is rejected before any spawn', async () => {
+  let spawnCount = 0;
+  const driver = makeCodexDriver({
+    onSpawn: () => {
+      spawnCount += 1;
+    },
+  });
+
+  const result = await driver.review({ cwd: nonGitRoot, prompt: 'review' });
+
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'WORKSPACE_NOT_GIT_REPO');
+  assert.equal(spawnCount, 0);
+});
+
+test('real git repository (.git directory) never receives --skip-git-repo-check', async () => {
+  const spawns = [];
+  const driver = makeCodexDriver({
+    allowedWorkspaces: [gitDirRoot],
+    onSpawn: (call) => spawns.push(call),
+  });
+
+  const result = await driver.consult({ cwd: gitDirRoot, prompt: 'ping', taskId: 'git-dir' });
+
+  assert.equal(result.ok, true);
+  assert.equal(spawns.length, 1);
+  assert.equal(spawns[0].args.includes('--skip-git-repo-check'), false);
+});
+
+test('linked worktree (.git file with gitdir:) is recognised as a real repo', async () => {
+  const spawns = [];
+  const driver = makeCodexDriver({
+    allowedWorkspaces: [worktreeRoot],
+    onSpawn: (call) => spawns.push(call),
+  });
+
+  const result = await driver.consult({ cwd: worktreeRoot, prompt: 'ping', taskId: 'worktree' });
+
+  assert.equal(result.ok, true);
+  assert.equal(spawns.length, 1);
+  assert.equal(spawns[0].args.includes('--skip-git-repo-check'), false);
+});
+
+// ---------------------------------------------------------------------------
+// handoff/v2 — byte budget + CAS
+// ---------------------------------------------------------------------------
+
+test('handoff/v2 truncates multi-byte CJK payload to <= 4096 UTF-8 bytes with sha256', () => {
+  const summary = '超长中文内容'.repeat(1_200); // 21 600 UTF-8 bytes
+  const envelope = buildHandoffV2Envelope({
+    sessionKey: 'session-中文-key',
+    version: 2,
+    provider: 'codex',
+    workspaceRoot: 'workspaces/demo',
+    threadOrConvId: 'thread-abc',
+    turnCount: 3,
+    summary,
+    openItems: Array.from({ length: 40 }, (_, index) => `未完成事项 ${index} 中文内容`),
+    touchedFiles: Array.from({ length: 40 }, (_, index) => `src/中文文件-${index}.mjs`),
+  });
+
+  const serialized = JSON.stringify(envelope);
+  const bytes = Buffer.byteLength(serialized, 'utf8');
+  assert.ok(bytes <= 4096, `serialized envelope must be <= 4096 bytes, got ${bytes}`);
+
+  const parsed = JSON.parse(serialized);
+  assert.deepEqual(parsed, envelope);
+  assert.equal(parsed.schemaVersion, 'handoff/v2');
+  assert.equal(parsed.truncated, true);
+  assert.match(parsed.sha256, /^[a-f0-9]{64}$/);
+  assert.equal(parsed.provider, 'codex');
+  assert.equal(parsed.sessionKey, 'session-中文-key');
+  assert.ok(Array.isArray(parsed.openItems));
+  assert.ok(Array.isArray(parsed.touchedFiles));
+  assert.ok(parsed.summary.length < summary.length);
+});
+
+test('handoff/v2 keeps a small envelope untouched and untruncated', () => {
+  const envelope = buildHandoffV2Envelope({
+    sessionKey: 'small',
+    version: 1,
+    provider: 'agy',
+    workspaceRoot: 'workspaces/small',
+    summary: 'done',
+    openItems: ['next'],
+    touchedFiles: ['src/a.mjs'],
+  });
+
+  assert.equal(envelope.truncated, undefined);
+  assert.equal(envelope.sha256, undefined);
+  assert.equal(Buffer.byteLength(JSON.stringify(envelope), 'utf8') <= 4096, true);
+});
+
+test('HandoffCasPool rejects a stale expectedVersion and preserves the stored entry', () => {
+  const pool = new HandoffCasPool();
+
+  const first = pool.putCas('session-1', { provider: 'codex', workspaceRoot: 'ws', summary: 'v1' }, 0);
+  assert.equal(first.ok, true);
+  assert.equal(first.current.version, 1);
+
+  const second = pool.putCas('session-1', { summary: 'v2' }, 1);
+  assert.equal(second.ok, true);
+  assert.equal(second.current.version, 2);
+  assert.equal(second.current.summary, 'v2');
+
+  const stale = pool.putCas('session-1', { summary: 'v3' }, 1);
+  assert.equal(stale.ok, false);
+  assert.equal(stale.code, 'HANDOFF_CAS_CONFLICT');
+  assert.equal(stale.current.version, 2);
+  assert.equal(stale.current.summary, 'v2');
+
+  const stored = pool.get('session-1');
+  assert.equal(stored.version, 2);
+  assert.equal(stored.summary, 'v2');
+  assert.equal(pool.size, 1);
+
+  const missing = pool.putCas('never-written', { summary: 'x' }, 3);
+  assert.equal(missing.ok, false);
+  assert.equal(missing.code, 'HANDOFF_CAS_CONFLICT');
+  assert.equal(missing.current, null);
+});
+
+// ---------------------------------------------------------------------------
+// headless permission policy
+// ---------------------------------------------------------------------------
+
+test('AGY permission policy denies writes/commands instantly under headless mode', () => {
+  const target = path.join(nonGitRoot, 'notes.txt');
+
+  const write = evaluateAgyPermissionRequest(
+    { toolName: 'write_file', targetPaths: [target] },
+    { sandboxMode: 'read-only', headlessDenyOnAsk: true, allowedWorkspaces: [nonGitRoot] },
+  );
+  assert.equal(write.decision, 'deny');
+  assert.equal(write.code, 'HEADLESS_DENY_ON_ASK');
+
+  const command = evaluateAgyPermissionRequest(
+    { toolName: 'run_command', command: 'npm test', targetPaths: [nonGitRoot] },
+    { sandboxMode: 'read-only', headlessDenyOnAsk: true, allowedWorkspaces: [nonGitRoot] },
+  );
+  assert.equal(command.decision, 'deny');
+  assert.equal(command.code, 'HEADLESS_DENY_ON_ASK');
+
+  const outOfScopeRead = evaluateAgyPermissionRequest(
+    { toolName: 'read_file', targetPaths: [path.join(sandboxRoot, 'elsewhere', 'x.mjs')] },
+    { sandboxMode: 'read-only', headlessDenyOnAsk: true, allowedWorkspaces: [nonGitRoot] },
+  );
+  assert.equal(outOfScopeRead.decision, 'deny');
+  assert.equal(outOfScopeRead.code, 'HEADLESS_DENY_ON_ASK');
+
+  const inScopeRead = evaluateAgyPermissionRequest(
+    { toolName: 'read_file', targetPaths: [path.join(nonGitRoot, 'src', 'a.mjs')] },
+    { sandboxMode: 'read-only', headlessDenyOnAsk: true, allowedWorkspaces: [nonGitRoot] },
+  );
+  assert.equal(inScopeRead.decision, 'allow');
+});
+
+test('credential paths are fail-closed even in full mode', () => {
+  const sensitive = evaluateAgyPermissionRequest(
+    { toolName: 'read_file', targetPaths: [path.join(sandboxRoot, '.dsh', 'credentials.yaml')] },
+    { sandboxMode: 'danger-full-access', headlessDenyOnAsk: false, allowedWorkspaces: [sandboxRoot] },
+  );
+  assert.equal(sensitive.decision, 'deny');
+  assert.equal(sensitive.code, 'SENSITIVE_PATH_DENIED');
+});
+
+test('ACP permission callback denies synchronously without blocking', async () => {
+  const client = new AcpClient({
+    sandboxMode: 'read-only',
+    headlessDenyOnAsk: true,
+    allowedWorkspaces: [nonGitRoot],
+  });
+
+  const startedAt = Date.now();
+  const writeDecision = client.evaluatePermission({
+    toolCall: { title: 'Write file', rawInput: { path: path.join(nonGitRoot, 'x.txt') } },
+  });
+  const commandDecision = client.evaluatePermission({
+    toolCall: { title: 'Run command', rawInput: { command: 'echo hi' } },
+  });
+  const elapsedMs = Date.now() - startedAt;
+
+  assert.equal(writeDecision.decision, 'deny');
+  assert.equal(writeDecision.code, 'HEADLESS_DENY_ON_ASK');
+  assert.equal(commandDecision.decision, 'deny');
+  assert.equal(commandDecision.code, 'HEADLESS_DENY_ON_ASK');
+  assert.ok(elapsedMs < 1_000, `permission decisions must be immediate, took ${elapsedMs}ms`);
+
+  await client.close();
+});
+
+// ---------------------------------------------------------------------------
+// child-process environment isolation
+// ---------------------------------------------------------------------------
+
+const SENTINEL_ENV = {
+  OPENAI_API_KEY: 'sk-test-openai-secret',
+  GEMINI_API_KEY: 'test-gemini-secret',
+  DSH_BRIDGE_SECRET: 'test-bridge-secret',
+  AGY_BRIDGE_PORT: '43210',
+};
+
+function withSentinelEnv(fn) {
+  const previous = new Map();
+  for (const [key, value] of Object.entries(SENTINEL_ENV)) {
+    previous.set(key, process.env[key]);
+    process.env[key] = value;
+  }
+  return Promise.resolve()
+    .then(fn)
+    .finally(() => {
+      for (const [key, value] of previous) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    });
+}
+
+test('Codex child process strips vendor keys and every *BRIDGE* variable', async () => {
+  await withSentinelEnv(async () => {
+    const driver = makeCodexDriver();
+    const result = await driver.consult({ cwd: nonGitRoot, prompt: 'env', taskId: 'codex-env' });
+
+    assert.equal(result.ok, true);
+    const payload = JSON.parse(result.text);
+    assert.ok(Array.isArray(payload.argv));
+    assert.ok(payload.argv.includes('--ignore-user-config'));
+
+    for (const key of Object.keys(SENTINEL_ENV)) {
+      assert.equal(payload.env[key], undefined, `${key} must be stripped from the Codex child env`);
+    }
+    for (const key of Object.keys(payload.env)) {
+      assert.equal(/BRIDGE/i.test(key), false, `${key} must be stripped from the Codex child env`);
+    }
+  });
+});
+
+test('AGY child process strips vendor keys and every *BRIDGE* variable', async () => {
+  await withSentinelEnv(async () => {
+    const driver = new AgyDriver({
+      allowedWorkspaces: [nonGitRoot],
+      probeFn: () => ({ available: true, provider: 'agy', binPath: fakeAgy, version: 'test' }),
+      runnerFn: makeFakeAgyRunner(),
+    });
+
+    const result = await driver.consult({ cwd: nonGitRoot, prompt: 'env', taskId: 'agy-env' });
+
+    assert.equal(result.ok, true);
+    const payload = JSON.parse(result.text);
+    assert.ok(Array.isArray(payload.argv));
+    assert.ok(payload.argv.includes('--ignore-user-config'));
+
+    for (const key of Object.keys(SENTINEL_ENV)) {
+      assert.equal(payload.env[key], undefined, `${key} must be stripped from the AGY child env`);
+    }
+    for (const key of Object.keys(payload.env)) {
+      assert.equal(/BRIDGE/i.test(key), false, `${key} must be stripped from the AGY child env`);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// single-subscription graceful degradation
+// ---------------------------------------------------------------------------
+
+test('Codex missing: CodexDriver degrades while AgyDriver still works', async () => {
+  const codexDown = new CodexDriver({
+    probeFn: () => ({ available: false, provider: 'codex', reason: 'CODEX_BINARY_NOT_FOUND' }),
+  });
+  const codexResult = await codexDown.consult({ cwd: nonGitRoot, prompt: 'ping' });
+  assert.equal(codexResult.ok, false);
+  assert.equal(codexResult.code, 'PEER_UNAVAILABLE');
+  assert.equal(codexResult.provider, 'codex');
+
+  const agyUp = new AgyDriver({
+    allowedWorkspaces: [nonGitRoot],
+    probeFn: () => ({ available: true, provider: 'agy', binPath: fakeAgy, version: 'test' }),
+    runnerFn: makeFakeAgyRunner(),
+  });
+  const agyResult = await agyUp.consult({ cwd: nonGitRoot, prompt: 'ping', taskId: 'agy-up' });
+  assert.equal(agyResult.ok, true);
+  assert.equal(agyResult.provider, 'agy');
+});
+
+test('AGY missing: AgyDriver degrades while CodexDriver still works', async () => {
+  const agyDown = new AgyDriver({
+    probeFn: () => ({ available: false, provider: 'agy', reason: 'AGY_BINARY_NOT_FOUND' }),
+  });
+  const agyResult = await agyDown.consult({ cwd: nonGitRoot, prompt: 'ping' });
+  assert.equal(agyResult.ok, false);
+  assert.equal(agyResult.code, 'PEER_UNAVAILABLE');
+  assert.equal(agyResult.provider, 'agy');
+
+  const codexUp = makeCodexDriver();
+  const codexResult = await codexUp.consult({ cwd: nonGitRoot, prompt: 'ping', taskId: 'codex-up' });
+  assert.equal(codexResult.ok, true);
+  assert.equal(codexResult.provider, 'codex');
+});
+
+test('probe helpers degrade gracefully for missing binaries', async () => {
+  const codexProbe = await probeCodexCli({ probeFn: () => ({ available: false, reason: 'CODEX_BINARY_NOT_FOUND' }) });
+  assert.equal(codexProbe.available, false);
+  assert.equal(codexProbe.provider, 'codex');
+
+  const agyProbe = await probeAgyCli({ probeFn: () => ({ available: false, reason: 'AGY_BINARY_NOT_FOUND' }) });
+  assert.equal(agyProbe.available, false);
+  assert.equal(agyProbe.provider, 'agy');
+  assert.equal(agyProbe.reason, 'AGY_BINARY_NOT_FOUND');
+
+  const missingPath = path.join(sandboxRoot, 'does-not-exist', 'agy');
+  const missing = await probeAgyCli({ binPath: missingPath });
+  assert.equal(missing.available, false);
+  assert.equal(missing.reason, 'AGY_BINARY_NOT_FOUND');
+});
+
+// ---------------------------------------------------------------------------
+// upstream classification + retry matrix
+// ---------------------------------------------------------------------------
+
+test('upstream error classification and retry policy follow the frozen matrix', () => {
+  assert.equal(classifyCodexUpstreamError('HTTP 429: Too Many Requests'), 'RATE_LIMITED');
+  assert.equal(classifyCodexUpstreamError({ statusCode: 503, message: 'Service Unavailable' }), 'UPSTREAM_ERROR');
+  assert.equal(classifyCodexUpstreamError({ statusCode: 502, message: 'Bad Gateway' }), 'UPSTREAM_ERROR');
+  assert.equal(classifyCodexUpstreamError({ statusCode: 401, message: 'Unauthorized' }), '');
+
+  assert.equal(shouldRetryCodexTurn({ errorCode: 'UPSTREAM_ERROR', hasOutput: false, attempt: 0 }), true);
+  assert.equal(shouldRetryCodexTurn({ errorCode: 'UPSTREAM_ERROR', hasOutput: true, attempt: 0 }), false);
+  assert.equal(shouldRetryCodexTurn({ errorCode: 'UPSTREAM_ERROR', hasOutput: false, attempt: 1 }), false);
+  assert.equal(shouldRetryCodexTurn({ errorCode: 'RATE_LIMITED', hasOutput: false, attempt: 0 }), false);
+});
+
+// ---------------------------------------------------------------------------
+// AGY quota snapshot normalisation
+// ---------------------------------------------------------------------------
+
+test('normalizeAgyQuotaSnapshot parses TSV and never throws on empty input', () => {
+  const snapshot = normalizeAgyQuotaSnapshot(
+    ['Gemini Models\tWeekly Limit Remaining\t76%\t2026-12-08T09:57:51Z', 'Gemini Models\tFive Hour Limit Remaining\t41%\t'].join(
+      '\n',
+    ),
+  );
+  assert.equal(snapshot.provider, 'agy');
+  assert.equal(snapshot.ok, true);
+  assert.equal(snapshot.weeklyRemainingPct, 76);
+  assert.equal(snapshot.fiveHourRemainingPct, 41);
+
+  const empty = normalizeAgyQuotaSnapshot(null);
+  assert.equal(empty.provider, 'agy');
+  assert.equal(empty.ok, false);
+  assert.equal(empty.lowestRemainingPct, null);
+});
+
+// ---------------------------------------------------------------------------
+// handoff integration through the driver
+// ---------------------------------------------------------------------------
+
+test('AgyDriver commits a handoff/v2 envelope through HandoffCasPool', async () => {
+  const pool = new HandoffCasPool();
+  const driver = new AgyDriver({
+    allowedWorkspaces: [nonGitRoot],
+    handoffPool: pool,
+    probeFn: () => ({ available: true, provider: 'agy', binPath: fakeAgy, version: 'test' }),
+    runnerFn: makeFakeAgyRunner(),
+  });
+
+  const result = await driver.consult({ cwd: nonGitRoot, prompt: 'handoff', taskId: 'agy-handoff' });
+  assert.equal(result.ok, true);
+  assert.equal(pool.size, 1);
+
+  const [envelope] = pool.entries();
+  assert.equal(envelope.schemaVersion, 'handoff/v2');
+  assert.equal(envelope.provider, 'agy');
+  assert.equal(envelope.version, 1);
+  assert.ok(Buffer.byteLength(JSON.stringify(envelope), 'utf8') <= 4096);
+
+  await driver.dispose();
+});

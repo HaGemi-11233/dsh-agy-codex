@@ -1,0 +1,109 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://dsh.local/contracts/adversarial-finding.schema.json",
+  "title": "AdversarialFindingReport",
+  "description": "Strict structured-output schema for the Codex / AGY adversarial reviewer, v2. Compatible with `codex exec --output-schema`: every object sets additionalProperties=false and lists every property in required. reproSpec is hardened into a two-mode shape so a model-authored finding can never smuggle an arbitrary command through the judge: mode \"test_argv\" is only valid for a frozen repo test script under tests/** executed with a fixed argv (no shell, no interpreter flags), and mode \"structured_verdict\" performs no process execution at all and is judged purely on the supplied structured verdict fields.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["summary", "findings"],
+  "properties": {
+    "summary": {
+      "type": "string",
+      "description": "One-paragraph verdict covering contract compliance, security posture and the highest-impact defect."
+    },
+    "findings": {
+      "type": "array",
+      "description": "Every concrete defect. Empty array means no defect found.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "severity",
+          "category",
+          "file",
+          "lines",
+          "title",
+          "failureScenario",
+          "reproSpec"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Stable identifier, e.g. P0-1 or F-007."
+          },
+          "severity": {
+            "type": "string",
+            "enum": ["P0", "P1"],
+            "description": "P0 = data loss / security breach / contract break; P1 = correctness or robustness defect."
+          },
+          "category": {
+            "type": "string",
+            "description": "Short defect class, e.g. path-escape, race, schema, resource-leak."
+          },
+          "file": {
+            "type": "string",
+            "description": "Workspace-relative posix path of the defective file."
+          },
+          "lines": {
+            "type": "array",
+            "description": "Inclusive 1-based line range [startLine, endLine].",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "title": {
+            "type": "string",
+            "description": "One-line defect headline."
+          },
+          "failureScenario": {
+            "type": "string",
+            "description": "Concrete input sequence that turns the defect into observable damage."
+          },
+          "reproSpec": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "mode",
+              "targetFile",
+              "commandArgs",
+              "expectedAssertion",
+              "coverageMarker"
+            ],
+            "properties": {
+              "mode": {
+                "type": "string",
+                "enum": ["test_argv", "structured_verdict"],
+                "description": "test_argv: the judge may exec targetFile with commandArgs, and the target must be a frozen repository test script under tests/** (no interpreter flags, no shell). structured_verdict: the judge executes nothing and decides from targetFile + expectedAssertion + coverageMarker alone."
+              },
+              "targetFile": {
+                "type": "string",
+                "pattern": "^(?![/\\\\])(?!.*\\.\\.)[A-Za-z0-9._/-]+$",
+                "description": "Workspace-relative posix path. Absolute paths, UNC prefixes, drive letters, backslashes and any '..' traversal are rejected by pattern."
+              },
+              "commandArgs": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^(?!--eval$)(?!-e$)(?!--import$)(?!-r$)[A-Za-z0-9._=/:-]+$"
+                },
+                "description": "Arguments appended verbatim after targetFile, never a shell string. Interpreter flags -e/--eval/--import/-r are rejected, and the character class physically excludes every shell metacharacter (space, quotes, ;, |, &, $, backtick, <, >, ( ), newline), so a finding cannot inject a second command."
+              },
+              "expectedAssertion": {
+                "type": "string",
+                "description": "Non-empty needle that must appear in the failure output before a non-zero exit counts as confirmed."
+              },
+              "coverageMarker": {
+                "type": "string",
+                "description": "Non-empty marker the script prints only when it actually exercised the defective path; required before a zero exit counts as refuted."
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

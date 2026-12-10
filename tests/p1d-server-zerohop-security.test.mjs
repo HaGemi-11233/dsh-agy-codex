@@ -1,0 +1,949 @@
+/**
+ * P1-D: unified bridge server — zero-hop, three-scope, tiered-ticket security gates.
+ *
+ * Handoff §4.1 coverage:
+ *   1. Two discovery files, six independent 64-hex secrets, no cross-client bleed.
+ *   2. Three-scope ladder: read ⊄ consult ⊄ exec, plus loopback-only Host/Origin.
+ *   3. Tier A direct exec (still workspace-scoped) vs tier B one-shot tickets.
+ *   4. Zero-hop hard denial and the server-side read-only hard lock.
+ *   5. Status handshake, cross-workspace quote refusal, chunk wave planning.
+ *   6. Single-subscription graceful degradation in both directions.
+ *   7. Cordis plugin `apply` / idempotent `dispose` closed loop.
+ *
+ * Every server binds `port: 0` under `os.tmpdir()`; nothing touches `~/.dsh`.
+ */
+
+import test, { after } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { startUnifiedBridgeServer } from '../dsh-plugin/lib/core/bridge-server.mjs';
+import { BridgeStore } from '../dsh-plugin/lib/core/bridge-store.mjs';
+import { ExecTicketManager } from '../dsh-plugin/lib/core/security-policy.mjs';
+import { apply } from '../dsh-plugin/index.js';
+
+const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'dsh-plugin');
+const SECRET_RE = /^[0-9a-f]{64}$/;
+
+/* ------------------------------------------------------------------ *
+ * Helpers
+ * ------------------------------------------------------------------ */
+
+/**
+ * @param {string} url
+ * @param {{method?: string, headers?: Record<string,string>, body?: unknown}} [options]
+ * @returns {Promise<{status: number, json: any, text: string}>}
+ */
+function requestJson(url, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const method = String(opts.method || 'GET').toUpperCase();
+  const target = new URL(url);
+  const payload = opts.body === undefined ? null : Buffer.from(JSON.stringify(opts.body), 'utf8');
+  const headers = {
+    accept: 'application/json',
+    ...(payload ? { 'content-type': 'application/json', 'content-length': String(payload.length) } : {}),
+    ...(opts.headers || {}),
+  };
+
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      { host: target.hostname, port: target.port, path: `${target.pathname}${target.search}`, method, headers },
+      (res) => {
+        const chunks = [];
+        res.on('data', (chunk) => chunks.push(chunk));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          let json = null;
+          try {
+            json = JSON.parse(text);
+          } catch {
+            json = null;
+          }
+          resolve({ status: res.statusCode || 0, json, text });
+        });
+      },
+    );
+    req.on('error', reject);
+    req.setTimeout(15000, () => req.destroy(new Error('request timed out')));
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+
+/** @param {string} secret */
+function auth(secret) {
+  return { authorization: `Bearer ${secret}` };
+}
+
+/** @param {string} file */
+function readJson(file) {
+  return JSON.parse(fs.readFileSync(file, 'utf8'));
+}
+
+/**
+ * Peer driver stub that records exactly what the server forwarded.
+ *
+ * @param {'codex'|'agy'} provider
+ * @param {object[]} sink
+ */
+function recordingDriver(provider, sink) {
+  return {
+    async probe() {
+      return { available: true, provider, binPath: `/fake/${provider}`, version: '9.9.9' };
+    },
+    async consult(options) {
+      sink.push({ action: 'consult', provider, options });
+      return { ok: true, provider, action: 'consult', text: `${provider} consulted` };
+    },
+    async review(options) {
+      sink.push({ action: 'review', provider, options });
+      return { ok: true, provider, action: 'review', text: `${provider} reviewed` };
+    },
+  };
+}
+
+/** A driver that always degrades to PEER_UNAVAILABLE. */
+function unavailableDriver(provider) {
+  return {
+    async probe() {
+      return { available: false, provider, binPath: '', version: '', reason: 'SIMULATED_MISSING' };
+    },
+    async consult() {
+      return { ok: false, code: 'PEER_UNAVAILABLE', provider, error: 'simulated missing CLI' };
+    },
+    async review() {
+      return { ok: false, code: 'PEER_UNAVAILABLE', provider, error: 'simulated missing CLI' };
+    },
+  };
+}
+
+/** Minimal Cordis stand-in: tool registry, service registry, effect stack. */
+function createMockCordis(cwd) {
+  const registered = [];
+  const provided = new Map();
+  const effects = [];
+  const services = {
+    sessionController: {
+      async create() {
+        return { sessionId: 'host-session-1' };
+      },
+      async prompt() {
+        return { ok: true };
+      },
+      async cancelTurn() {
+        return { ok: true };
+      },
+      inject() {
+        throw new Error('agent.inject must never be called');
+      },
+    },
+    workspaceRegistry: {
+      resolveByPath(target) {
+        return { workspaceId: 'ws-1', path: target };
+      },
+      list() {
+        return [{ workspaceId: 'ws-1', path: cwd }];
+      },
+      async create() {
+        return { workspaceId: 'ws-1' };
+      },
+    },
+    sessionQuery: {
+      async listSessions() {
+        return [];
+      },
+      async readSession(args) {
+        return { sessionId: args.sessionId, cwd, messages: [] };
+      },
+    },
+    agents: { get: () => null },
+  };
+
+  const ctx = {
+    cwd,
+    services,
+    get(name) {
+      return services[name] || null;
+    },
+    on() {
+      return () => {};
+    },
+    tools: {
+      register(definition) {
+        registered.push(definition);
+        return true;
+      },
+    },
+    provide(serviceName, service) {
+      provided.set(serviceName, service);
+      return service;
+    },
+    effect(fn) {
+      effects.push(fn);
+      return () => {};
+    },
+  };
+  return { ctx, registered, provided, effects };
+}
+
+/* ------------------------------------------------------------------ *
+ * Shared harness: two servers (tier A / tier B) under one temp sandbox
+ * ------------------------------------------------------------------ */
+
+/** @type {null | object} */
+let H = null;
+
+async function harness() {
+  if (H) return H;
+
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-agy-codex-p1d-'));
+  const wsA = path.join(sandbox, 'alpha');
+  const wsB = path.join(sandbox, 'beta');
+  fs.mkdirSync(wsA, { recursive: true });
+  fs.mkdirSync(wsB, { recursive: true });
+
+  const store = new BridgeStore({ allowedWorkspaces: [wsA, wsB] });
+  const captured = { codex: [], agy: [] };
+  const codexDriver = recordingDriver('codex', captured.codex);
+  const agyDriver = recordingDriver('agy', captured.agy);
+
+  const tierA = await startUnifiedBridgeServer({
+    pluginRoot: PLUGIN_ROOT,
+    port: 0,
+    discoveryDir: path.join(sandbox, 'discovery-a'),
+    allowedWorkspaces: [wsA, wsB],
+    store,
+    codexDriver,
+    agyDriver,
+  });
+
+  const tierB = await startUnifiedBridgeServer({
+    pluginRoot: PLUGIN_ROOT,
+    port: 0,
+    discoveryDir: path.join(sandbox, 'discovery-b'),
+    allowedWorkspaces: [wsA, wsB],
+    requireServerTicket: true,
+  });
+
+  const agyFile = readJson(path.join(sandbox, 'discovery-a', 'dsh-agy-client.json'));
+  const codexFile = readJson(path.join(sandbox, 'discovery-a', 'dsh-codex-client.json'));
+  const tierAgyFile = readJson(path.join(sandbox, 'discovery-b', 'dsh-agy-client.json'));
+  const tierCodexFile = readJson(path.join(sandbox, 'discovery-b', 'dsh-codex-client.json'));
+
+  H = {
+    sandbox,
+    wsA,
+    wsB,
+    store,
+    captured,
+    tierA,
+    tierB,
+    agyFile,
+    codexFile,
+    tierAgyFile,
+    tierCodexFile,
+  };
+  return H;
+}
+
+after(async () => {
+  if (!H) return;
+  await H.tierA.close();
+  await H.tierB.close();
+  H.store.dispose();
+  fs.rmSync(H.sandbox, { recursive: true, force: true });
+  H = null;
+});
+
+/* ------------------------------------------------------------------ *
+ * 1. Discovery: two files, six independent secrets, client isolation
+ * ------------------------------------------------------------------ */
+
+test('discovery files issue six independent 64-hex secrets per boot', async () => {
+  const h = await harness();
+
+  assert.equal(h.agyFile.clientId, 'agy');
+  assert.equal(h.codexFile.clientId, 'codex');
+  assert.equal(h.agyFile.bootId, h.tierA.bootId);
+  assert.equal(h.codexFile.bootId, h.tierA.bootId);
+  assert.equal(h.agyFile.port, h.tierA.port);
+  assert.equal(h.agyFile.url, h.tierA.url);
+  assert.equal(h.agyFile.requireServerTicket, false);
+  assert.equal(h.tierAgyFile.requireServerTicket, true);
+
+  const secrets = [
+    h.agyFile.readSecret,
+    h.agyFile.consultSecret,
+    h.agyFile.execSecret,
+    h.codexFile.readSecret,
+    h.codexFile.consultSecret,
+    h.codexFile.execSecret,
+  ];
+  for (const secret of secrets) {
+    assert.match(secret, SECRET_RE, 'every secret must be 64 lowercase hex characters');
+  }
+  assert.equal(new Set(secrets).size, 6, 'no secret may be reused across client or scope');
+
+  // Per-client keys resolve to their own tenant, never to the sibling's.
+  const asAgy = await requestJson(`${h.tierA.url}/bridge/status`, { headers: auth(h.agyFile.readSecret) });
+  assert.equal(asAgy.status, 200);
+  assert.equal(asAgy.json.clientId, 'agy');
+
+  const asCodex = await requestJson(`${h.tierA.url}/bridge/status`, { headers: auth(h.codexFile.readSecret) });
+  assert.equal(asCodex.status, 200);
+  assert.equal(asCodex.json.clientId, 'codex');
+
+  const asAgyViaHeader = await requestJson(`${h.tierA.url}/bridge/status`, {
+    headers: { 'x-bridge-secret': h.agyFile.execSecret },
+  });
+  assert.equal(asAgyViaHeader.status, 200, 'X-Bridge-Secret must be accepted as an alternate credential carrier');
+  assert.equal(asAgyViaHeader.json.clientId, 'agy');
+});
+
+test('a session bound to one clientId never resolves for the other', async () => {
+  const h = await harness();
+
+  const session = h.store.createSession({
+    workspaceRoot: h.wsA,
+    clientId: 'agy',
+    threadOrConvId: 'conc-1',
+  });
+  assert.equal(session.ok, true, 'session creation must succeed');
+  const sessionId = session.sessionId;
+
+  // Composite-key binding: the agy key resolves, the codex key does not exist.
+  const agyBinding = h.store.resolveBoundSession({
+    workspaceRoot: h.wsA,
+    clientId: 'agy',
+    threadOrConvId: 'conc-1',
+  });
+  assert.ok(agyBinding, 'the agy composite key must resolve');
+  const codexBinding = h.store.resolveBoundSession({
+    workspaceRoot: h.wsA,
+    clientId: 'codex',
+    threadOrConvId: 'conc-1',
+  });
+  assert.equal(codexBinding, null, 'the codex composite key must not inherit the agy session');
+
+  // Same session id plus the wrong tenant is a hard mismatch over HTTP too.
+  const mismatch = await requestJson(`${h.tierA.url}/bridge/context`, {
+    method: 'POST',
+    headers: auth(h.codexFile.readSecret),
+    body: { sessionId, clientId: 'codex' },
+  });
+  assert.equal(mismatch.status, 400);
+  assert.equal(mismatch.json.code, 'SESSION_CLIENT_MISMATCH');
+
+  const ownTenant = await requestJson(`${h.tierA.url}/bridge/context`, {
+    method: 'POST',
+    headers: auth(h.agyFile.readSecret),
+    body: { sessionId },
+  });
+  assert.equal(ownTenant.status, 200);
+  assert.equal(ownTenant.json.sessionId, sessionId);
+  assert.equal(ownTenant.json.clientId, 'agy');
+
+  const otherTenantDefaults = await requestJson(`${h.tierA.url}/bridge/context`, {
+    method: 'POST',
+    headers: auth(h.codexFile.readSecret),
+    body: { sessionId },
+  });
+  assert.equal(otherTenantDefaults.status, 400, 'the caller tenant is applied when the body omits clientId');
+  assert.equal(otherTenantDefaults.json.code, 'SESSION_CLIENT_MISMATCH');
+});
+
+/* ------------------------------------------------------------------ *
+ * 2. Three-scope ladder
+ * ------------------------------------------------------------------ */
+
+test('readSecret cannot reach peer, plan-chunks or exec routes', async () => {
+  const h = await harness();
+  const readSecret = h.agyFile.readSecret;
+
+  for (const peerPath of [
+    '/bridge/peer/codex/consult',
+    '/bridge/peer/codex/review',
+    '/bridge/peer/agy/consult',
+    '/bridge/peer/agy/review',
+  ]) {
+    const response = await requestJson(`${h.tierA.url}${peerPath}`, {
+      method: 'POST',
+      headers: auth(readSecret),
+      body: { cwd: h.wsA, prompt: 'read secret must not peer', hopDepth: 0 },
+    });
+    assert.equal(response.status, 403, `${peerPath} must reject readSecret`);
+    assert.equal(response.json.ok, false);
+    assert.equal(response.json.code, 'INSUFFICIENT_SCOPE');
+  }
+
+  const plan = await requestJson(`${h.tierA.url}/bridge/plan-chunks`, {
+    method: 'POST',
+    headers: auth(readSecret),
+    body: { chunks: [] },
+  });
+  assert.equal(plan.status, 403);
+  assert.equal(plan.json.code, 'INSUFFICIENT_SCOPE');
+
+  for (const execPath of ['/bridge/exec', '/bridge/session/create', '/bridge/session/send', '/bridge/session/cancel']) {
+    const response = await requestJson(`${h.tierA.url}${execPath}`, {
+      method: 'POST',
+      headers: auth(readSecret),
+      body: { command: process.execPath, args: ['--version'], cwd: h.wsA },
+    });
+    assert.equal(response.status, 403, `${execPath} must reject readSecret`);
+    assert.equal(response.json.code, 'INSUFFICIENT_SCOPE');
+  }
+
+  // The drivers were never touched by any of the denials above.
+  assert.equal(h.captured.codex.length, 0, 'readSecret must not reach the codex driver');
+  assert.equal(h.captured.agy.length, 0, 'readSecret must not reach the agy driver');
+});
+
+test('consultSecret can peer-consult but cannot execute', async () => {
+  const h = await harness();
+
+  const consult = await requestJson(`${h.tierA.url}/bridge/peer/codex/consult`, {
+    method: 'POST',
+    headers: auth(h.agyFile.consultSecret),
+    body: { cwd: h.wsA, prompt: 'please consult', hopDepth: 0 },
+  });
+  assert.equal(consult.status, 200);
+  assert.equal(consult.json.ok, true);
+
+  for (const execPath of ['/bridge/exec', '/bridge/session/create']) {
+    const response = await requestJson(`${h.tierA.url}${execPath}`, {
+      method: 'POST',
+      headers: auth(h.agyFile.consultSecret),
+      body: { command: process.execPath, args: ['--version'], cwd: h.wsA },
+    });
+    assert.equal(response.status, 403, `${execPath} must reject consultSecret`);
+    assert.equal(response.json.code, 'INSUFFICIENT_SCOPE');
+  }
+
+  // execSecret covers every lower scope too.
+  const execStatus = await requestJson(`${h.tierA.url}/bridge/status`, { headers: auth(h.agyFile.execSecret) });
+  assert.equal(execStatus.status, 200);
+});
+
+test('non-loopback Host and Origin are refused before authentication', async () => {
+  const h = await harness();
+
+  const badHost = await requestJson(`${h.tierA.url}/bridge/status`, {
+    headers: { ...auth(h.agyFile.readSecret), host: 'attacker.example.com' },
+  });
+  assert.equal(badHost.status, 403);
+  assert.equal(badHost.json.code, 'INVALID_HOST');
+
+  const badOrigin = await requestJson(`${h.tierA.url}/bridge/status`, {
+    headers: { ...auth(h.agyFile.readSecret), origin: 'http://attacker.example.com' },
+  });
+  assert.equal(badOrigin.status, 403);
+  assert.equal(badOrigin.json.code, 'FORBIDDEN_ORIGIN');
+
+  const goodOrigin = await requestJson(`${h.tierA.url}/bridge/status`, {
+    headers: { ...auth(h.agyFile.readSecret), origin: 'http://127.0.0.1' },
+  });
+  assert.equal(goodOrigin.status, 200, 'a loopback Origin must be accepted');
+
+  const noAuth = await requestJson(`${h.tierA.url}/bridge/status`);
+  assert.equal(noAuth.status, 401);
+  assert.equal(noAuth.json.code, 'UNAUTHORIZED');
+
+  const unknownSecret = await requestJson(`${h.tierA.url}/bridge/status`, { headers: auth('f'.repeat(64)) });
+  assert.equal(unknownSecret.status, 401, 'an unknown secret must not be upgraded to any scope');
+});
+
+/* ------------------------------------------------------------------ *
+ * 3. Tier A direct exec vs tier B ticketed exec
+ * ------------------------------------------------------------------ */
+
+test('tier A runs an exec secret directly but keeps the workspace boundary', async () => {
+  const h = await harness();
+
+  const direct = await requestJson(`${h.tierA.url}/bridge/exec`, {
+    method: 'POST',
+    headers: auth(h.agyFile.execSecret),
+    body: { command: process.execPath, args: ['--version'], cwd: h.wsA },
+  });
+  assert.equal(direct.status, 200, JSON.stringify(direct.json));
+  assert.equal(direct.json.ok, true);
+  assert.equal(direct.json.exitCode, 0);
+
+  // Credential directory: refused even though the binary is fine.
+  const dartDir = await requestJson(`${h.tierA.url}/bridge/exec`, {
+    method: 'POST',
+    headers: auth(h.agyFile.execSecret),
+    body: { command: process.execPath, args: ['--version'], cwd: path.join(os.homedir(), '.dsh') },
+  });
+  assert.equal(dartDir.status, 400);
+  assert.equal(dartDir.json.ok, false);
+  assert.ok(
+    ['CREDENTIAL_PATH_DENIED', 'PATH_OUTSIDE_WORKSPACE', 'UNC_PATH_DENIED'].includes(dartDir.json.code),
+    `unexpected denial code: ${dartDir.json.code}`,
+  );
+
+  // Outside every registered root.
+  const outside = await requestJson(`${h.tierA.url}/bridge/exec`, {
+    method: 'POST',
+    headers: auth(h.agyFile.execSecret),
+    body: { command: process.execPath, args: ['--version'], cwd: path.dirname(h.sandbox) },
+  });
+  assert.equal(outside.status, 400);
+  assert.equal(outside.json.ok, false);
+  assert.notEqual(outside.json.exitCode, 0, 'an out-of-workspace exec must never run');
+
+  // Credential path smuggled through argv.
+  const argvSmuggle = await requestJson(`${h.tierA.url}/bridge/exec`, {
+    method: 'POST',
+    headers: auth(h.agyFile.execSecret),
+    body: { command: process.execPath, args: ['--version', path.join(os.homedir(), '.codex', 'auth.json')], cwd: h.wsA },
+  });
+  assert.equal(argvSmuggle.status, 400);
+  assert.equal(argvSmuggle.json.ok, false);
+});
+
+test('tier B requires a one-shot boot-bound ticket', async () => {
+  const h = await harness();
+  const execSecret = h.tierCodexFile.execSecret;
+
+  // 1) No ticket at all.
+  const missing = await requestJson(`${h.tierB.url}/bridge/exec`, {
+    method: 'POST',
+    headers: auth(execSecret),
+    body: { command: process.execPath, args: ['--version'], cwd: h.wsA },
+  });
+  assert.equal(missing.status, 403);
+  assert.equal(missing.json.ok, false);
+  assert.equal(missing.json.code, 'EXEC_TICKET_REQUIRED');
+
+  // 2) A tampered signature.
+  const genuine = h.tierB.issueExecTicket({ scope: 'exec' });
+  const tampered = `${genuine.ticket.slice(0, -1)}${genuine.ticket.endsWith('A') ? 'B' : 'A'}`;
+  const tamperedResponse = await requestJson(`${h.tierB.url}/bridge/exec`, {
+    method: 'POST',
+    headers: { ...auth(execSecret), 'x-exec-ticket': tampered },
+    body: { command: process.execPath, args: ['--version'], cwd: h.wsA },
+  });
+  assert.equal(tamperedResponse.status, 403);
+  assert.equal(tamperedResponse.json.code, 'EXEC_TICKET_REQUIRED');
+
+  // 3) A ticket signed by a foreign secret for this same boot.
+  const foreignSecretManager = new ExecTicketManager({ bootId: h.tierB.bootId, secret: 'not-the-server-secret' });
+  const foreignSecret = await requestJson(`${h.tierB.url}/bridge/exec`, {
+    method: 'POST',
+    headers: { ...auth(execSecret), 'x-exec-ticket': foreignSecretManager.issueTicket({ scope: 'exec' }).ticket },
+    body: { command: process.execPath, args: ['--version'], cwd: h.wsA },
+  });
+  assert.equal(foreignSecret.status, 403);
+  assert.equal(foreignSecret.json.code, 'EXEC_TICKET_REQUIRED');
+
+  // 4) A ticket from another boot.
+  const crossBoot = new ExecTicketManager({ bootId: 'other-boot', secret: 'other-secret' });
+  const crossBootResponse = await requestJson(`${h.tierB.url}/bridge/exec`, {
+    method: 'POST',
+    headers: { ...auth(execSecret), 'x-exec-ticket': crossBoot.issueTicket({ scope: 'exec' }).ticket },
+    body: { command: process.execPath, args: ['--version'], cwd: h.wsA },
+  });
+  assert.equal(crossBootResponse.status, 403);
+  assert.equal(crossBootResponse.json.code, 'EXEC_TICKET_REQUIRED');
+
+  // 5) A genuine ticket runs exactly once.
+  assert.match(genuine.ticket, /^t1\./, 'tickets must use the t1 envelope');
+  const accepted = await requestJson(`${h.tierB.url}/bridge/exec`, {
+    method: 'POST',
+    headers: { ...auth(execSecret), 'x-exec-ticket': genuine.ticket },
+    body: { command: process.execPath, args: ['--version'], cwd: h.wsA },
+  });
+  assert.equal(accepted.status, 200, JSON.stringify(accepted.json));
+  assert.equal(accepted.json.ok, true);
+
+  // 6) The same ticket again is a replay.
+  const replay = await requestJson(`${h.tierB.url}/bridge/exec`, {
+    method: 'POST',
+    headers: { ...auth(execSecret), 'x-exec-ticket': genuine.ticket },
+    body: { command: process.execPath, args: ['--version'], cwd: h.wsA },
+  });
+  assert.equal(replay.status, 403);
+  assert.equal(replay.json.code, 'EXEC_TICKET_REQUIRED');
+
+  // 7) The body carrier is equally supported, and equally single-use.
+  const viaBody = h.tierB.issueExecTicket({ scope: 'exec' });
+  const bodyTicket = await requestJson(`${h.tierB.url}/bridge/exec`, {
+    method: 'POST',
+    headers: auth(execSecret),
+    body: { command: process.execPath, args: ['--version'], cwd: h.wsA, execTicket: viaBody.ticket },
+  });
+  assert.equal(bodyTicket.status, 200);
+  const bodyReplay = await requestJson(`${h.tierB.url}/bridge/exec`, {
+    method: 'POST',
+    headers: auth(execSecret),
+    body: { command: process.execPath, args: ['--version'], cwd: h.wsA, execTicket: viaBody.ticket },
+  });
+  assert.equal(bodyReplay.status, 403);
+  assert.equal(bodyReplay.json.code, 'EXEC_TICKET_REQUIRED');
+});
+
+/* ------------------------------------------------------------------ *
+ * 4. Zero-hop hard denial + read-only hard lock
+ * ------------------------------------------------------------------ */
+
+test('hopDepth >= 1 is denied on both carriers without touching a driver', async () => {
+  const h = await harness();
+  const before = h.captured.codex.length + h.captured.agy.length;
+
+  for (const peerPath of ['/bridge/peer/codex/consult', '/bridge/peer/codex/review', '/bridge/peer/agy/consult']) {
+    const viaBody = await requestJson(`${h.tierA.url}${peerPath}`, {
+      method: 'POST',
+      headers: auth(h.agyFile.consultSecret),
+      body: { cwd: h.wsA, prompt: 'recursive attempt', hopDepth: 1 },
+    });
+    assert.equal(viaBody.status, 403, `${peerPath} must deny body hopDepth=1`);
+    assert.equal(viaBody.json.ok, false);
+    assert.equal(viaBody.json.code, 'RECURSIVE_CONSULT_DENIED');
+  }
+
+  const viaHeader = await requestJson(`${h.tierA.url}/bridge/peer/codex/consult`, {
+    method: 'POST',
+    headers: { ...auth(h.agyFile.consultSecret), 'x-bridge-hop-depth': '2' },
+    body: { cwd: h.wsA, prompt: 'recursive attempt via header', hopDepth: 0 },
+  });
+  assert.equal(viaHeader.status, 403);
+  assert.equal(viaHeader.json.code, 'RECURSIVE_CONSULT_DENIED');
+
+  const viaHeaderOnly = await requestJson(`${h.tierA.url}/bridge/peer/codex/consult`, {
+    method: 'POST',
+    headers: { ...auth(h.agyFile.consultSecret), 'x-bridge-hop-depth': '1' },
+    body: { cwd: h.wsA, prompt: 'recursive attempt header only' },
+  });
+  assert.equal(viaHeaderOnly.status, 403);
+  assert.equal(viaHeaderOnly.json.code, 'RECURSIVE_CONSULT_DENIED');
+
+  const after = h.captured.codex.length + h.captured.agy.length;
+  assert.equal(after, before, 'a denied recursive consult must never invoke a driver');
+});
+
+test('a hopDepth 0 peer request is hard-locked to read-only by the server', async () => {
+  const h = await harness();
+  const codexSink = h.captured.codex;
+  const agySink = h.captured.agy;
+  codexSink.length = 0;
+  agySink.length = 0;
+
+  const codexResponse = await requestJson(`${h.tierA.url}/bridge/peer/codex/consult`, {
+    method: 'POST',
+    headers: auth(h.agyFile.consultSecret),
+    // The caller tries to widen the sandbox and to self-approve.
+    body: {
+      cwd: h.wsA,
+      prompt: 'consult me',
+      hopDepth: 0,
+      sandboxMode: 'workspace-write',
+      approvalPolicy: 'on-request',
+      headlessDenyOnAsk: false,
+    },
+  });
+  assert.equal(codexResponse.status, 200);
+  assert.equal(codexSink.length, 1, 'exactly one driver call is expected');
+  const forwarded = codexSink[0].options;
+  assert.equal(forwarded.sandboxMode, 'read-only', 'the server must force read-only');
+  assert.equal(forwarded.approvalPolicy, 'never', 'the server must force approvalPolicy=never');
+  assert.equal(forwarded.headlessDenyOnAsk, true, 'the server must force headless deny-on-ask');
+  assert.equal(forwarded.hopDepth, undefined, 'the hop counter must never reach the driver');
+  assert.equal(forwarded.prompt, 'consult me');
+
+  const agyReview = await requestJson(`${h.tierA.url}/bridge/peer/agy/review`, {
+    method: 'POST',
+    headers: auth(h.codexFile.consultSecret),
+    body: { cwd: h.wsA, prompt: 'review me', hopDepth: 0, sandboxMode: 'danger-full-access' },
+  });
+  assert.equal(agyReview.status, 200);
+  assert.equal(agySink.length, 1);
+  assert.equal(agySink[0].action, 'review');
+  assert.equal(agySink[0].options.sandboxMode, 'read-only');
+  assert.equal(agySink[0].options.headlessDenyOnAsk, true);
+});
+
+/* ------------------------------------------------------------------ *
+ * 5. Status, cross-workspace quote, chunk planning
+ * ------------------------------------------------------------------ */
+
+test('status reports freshness and both drivers', async () => {
+  const h = await harness();
+  const response = await requestJson(`${h.tierA.url}/bridge/status`, { headers: auth(h.agyFile.readSecret) });
+
+  assert.equal(response.status, 200);
+  assert.equal(response.json.ok, true);
+  assert.equal(response.json.bootId, h.tierA.bootId);
+  assert.equal(typeof response.json.buildId, 'string');
+  assert.equal(typeof response.json.stale, 'boolean');
+  assert.equal(response.json.requireServerTicket, false);
+
+  assert.equal(typeof response.json.drivers, 'object');
+  assert.equal(response.json.drivers.agy.available, true);
+  assert.equal(response.json.drivers.codex.available, true);
+  assert.equal(response.json.drivers.codex.provider, 'codex');
+
+  assert.ok(Array.isArray(response.json.workspaces));
+  assert.ok(response.json.workspaces.length >= 2, 'both registered workspaces must be reported');
+  assert.equal(typeof response.json.counts, 'object');
+});
+
+test('quote refuses a cross-workspace session', async () => {
+  const h = await harness();
+
+  const session = h.store.createSession({ workspaceRoot: h.wsA, clientId: 'agy', threadOrConvId: 'quote-1' });
+  assert.equal(session.ok, true);
+
+  const crossWorkspace = await requestJson(`${h.tierA.url}/bridge/quote`, {
+    method: 'POST',
+    headers: auth(h.agyFile.readSecret),
+    body: { sessionId: session.sessionId, workspaceRoot: h.wsB },
+  });
+  assert.equal(crossWorkspace.status, 400);
+  assert.equal(crossWorkspace.json.ok, false);
+  assert.equal(crossWorkspace.json.code, 'SESSION_WORKSPACE_MISMATCH');
+
+  const sameWorkspace = await requestJson(`${h.tierA.url}/bridge/quote`, {
+    method: 'POST',
+    headers: auth(h.agyFile.readSecret),
+    body: { sessionId: session.sessionId, workspaceRoot: h.wsA },
+  });
+  assert.equal(sameWorkspace.status, 200);
+  assert.equal(sameWorkspace.json.ok, true);
+});
+
+test('plan-chunks lays a valid contract into parallel waves', async () => {
+  const h = await harness();
+
+  const response = await requestJson(`${h.tierA.url}/bridge/plan-chunks`, {
+    method: 'POST',
+    headers: auth(h.agyFile.consultSecret),
+    body: {
+      maxConcurrency: 3,
+      chunks: [
+        {
+          chunkId: 'alpha',
+          ownedFiles: ['dsh-plugin/lib/core/alpha.mjs'],
+          readOnlyRefs: [],
+          verifyCmd: 'node --check dsh-plugin/lib/core/alpha.mjs',
+          dependsOn: [],
+        },
+        {
+          chunkId: 'beta',
+          ownedFiles: ['dsh-plugin/lib/core/beta.mjs'],
+          readOnlyRefs: [],
+          verifyCmd: 'node --check dsh-plugin/lib/core/beta.mjs',
+          dependsOn: [],
+        },
+      ],
+    },
+  });
+
+  assert.equal(response.status, 200);
+  assert.equal(response.json.ok, true, JSON.stringify(response.json.errors || []));
+  assert.ok(Array.isArray(response.json.waves));
+  assert.equal(response.json.waves.length, 1, 'two independent chunks fit one wave');
+  assert.deepEqual([...response.json.waves[0]].sort(), ['alpha', 'beta']);
+
+  // An exclusive-ownership conflict must be reported, not silently planned.
+  const conflict = await requestJson(`${h.tierA.url}/bridge/plan-chunks`, {
+    method: 'POST',
+    headers: auth(h.agyFile.consultSecret),
+    body: {
+      chunks: [
+        { chunkId: 'one', ownedFiles: ['shared.mjs'], readOnlyRefs: [], verifyCmd: 'node --check shared.mjs' },
+        { chunkId: 'two', ownedFiles: ['shared.mjs'], readOnlyRefs: [], verifyCmd: 'node --check shared.mjs' },
+      ],
+    },
+  });
+  assert.equal(conflict.status, 200);
+  assert.equal(conflict.json.ok, false, 'overlapping ownership must fail the contract');
+  assert.ok(Array.isArray(conflict.json.errors) && conflict.json.errors.length > 0);
+});
+
+/* ------------------------------------------------------------------ *
+ * 6. Single-subscription graceful degradation (both directions)
+ * ------------------------------------------------------------------ */
+
+test('a missing agy degrades alone; codex and status stay healthy', async () => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-agy-codex-p1d-agy-'));
+  const workspace = path.join(sandbox, 'ws');
+  fs.mkdirSync(workspace, { recursive: true });
+
+  const server = await startUnifiedBridgeServer({
+    pluginRoot: PLUGIN_ROOT,
+    port: 0,
+    discoveryDir: path.join(sandbox, 'discovery'),
+    allowedWorkspaces: [workspace],
+    codexDriver: recordingDriver('codex', []),
+    agyDriver: unavailableDriver('agy'),
+  });
+
+  try {
+    const discovery = readJson(path.join(sandbox, 'discovery', 'dsh-codex-client.json'));
+
+    const status = await requestJson(`${server.url}/bridge/status`, { headers: auth(discovery.readSecret) });
+    assert.equal(status.status, 200);
+    assert.equal(status.json.ok, true);
+    assert.equal(status.json.drivers.agy.available, false);
+    assert.equal(status.json.drivers.codex.available, true);
+
+    const agyPeer = await requestJson(`${server.url}/bridge/peer/agy/consult`, {
+      method: 'POST',
+      headers: auth(discovery.consultSecret),
+      body: { cwd: workspace, prompt: 'agy consult', hopDepth: 0 },
+    });
+    assert.equal(agyPeer.status, 503);
+    assert.equal(agyPeer.json.ok, false);
+    assert.equal(agyPeer.json.code, 'PEER_UNAVAILABLE');
+    assert.equal(agyPeer.json.provider, 'agy');
+
+    const codexPeer = await requestJson(`${server.url}/bridge/peer/codex/consult`, {
+      method: 'POST',
+      headers: auth(discovery.consultSecret),
+      body: { cwd: workspace, prompt: 'codex consult', hopDepth: 0 },
+    });
+    assert.equal(codexPeer.status, 200, 'the healthy peer must keep working');
+    assert.equal(codexPeer.json.ok, true);
+  } finally {
+    await server.close();
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+});
+
+test('a missing codex degrades alone; agy and status stay healthy', async () => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-agy-codex-p1d-codex-'));
+  const workspace = path.join(sandbox, 'ws');
+  fs.mkdirSync(workspace, { recursive: true });
+
+  const server = await startUnifiedBridgeServer({
+    pluginRoot: PLUGIN_ROOT,
+    port: 0,
+    discoveryDir: path.join(sandbox, 'discovery'),
+    allowedWorkspaces: [workspace],
+    codexDriver: unavailableDriver('codex'),
+    agyDriver: recordingDriver('agy', []),
+  });
+
+  try {
+    const discovery = readJson(path.join(sandbox, 'discovery', 'dsh-agy-client.json'));
+
+    const codexPeer = await requestJson(`${server.url}/bridge/peer/codex/review`, {
+      method: 'POST',
+      headers: auth(discovery.consultSecret),
+      body: { cwd: workspace, prompt: 'codex review', hopDepth: 0 },
+    });
+    assert.equal(codexPeer.status, 503);
+    assert.equal(codexPeer.json.code, 'PEER_UNAVAILABLE');
+    assert.equal(codexPeer.json.provider, 'codex');
+
+    const agyPeer = await requestJson(`${server.url}/bridge/peer/agy/review`, {
+      method: 'POST',
+      headers: auth(discovery.consultSecret),
+      body: { cwd: workspace, prompt: 'agy review', hopDepth: 0 },
+    });
+    assert.equal(agyPeer.status, 200);
+    assert.equal(agyPeer.json.ok, true);
+
+    const status = await requestJson(`${server.url}/bridge/status`, { headers: auth(discovery.readSecret) });
+    assert.equal(status.status, 200);
+    assert.equal(status.json.drivers.codex.available, false);
+    assert.equal(status.json.drivers.agy.available, true);
+  } finally {
+    await server.close();
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+});
+
+/* ------------------------------------------------------------------ *
+ * 7. Cordis plugin lifecycle
+ * ------------------------------------------------------------------ */
+
+test('apply mounts tools, exposes the service and disposes idempotently', async () => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-agy-codex-p1d-plugin-'));
+  const workspace = path.join(sandbox, 'ws');
+  const discoveryDir = path.join(sandbox, 'discovery');
+  fs.mkdirSync(workspace, { recursive: true });
+
+  const { ctx, registered, provided, effects } = createMockCordis(workspace);
+
+  let service = null;
+  try {
+    service = await apply(ctx, {
+      port: 0,
+      discoveryDir,
+      allowedWorkspaces: [workspace],
+      peerTools: false,
+    });
+
+    const names = registered.map((definition) => definition.name);
+    for (const required of ['bridge_status', 'bridge_plan_chunks', 'bridge_usage_report', 'bridge_inbox_reply']) {
+      assert.ok(names.includes(required), `tool ${required} must be registered`);
+    }
+    for (const definition of registered) {
+      assert.equal(typeof definition.handler, 'function', `${definition.name} must expose a handler`);
+    }
+
+    assert.equal(provided.get('dshAgyCodexBridge'), service, 'the service must be provided under dshAgyCodexBridge');
+    assert.equal(effects.length, 1, 'exactly one teardown effect must be registered');
+
+    assert.ok(service.port > 0);
+    assert.match(service.url, /^http:\/\/127\.0\.0\.1:\d+$/);
+    assert.equal(fs.existsSync(path.join(discoveryDir, 'dsh-agy-client.json')), true);
+    assert.equal(fs.existsSync(path.join(discoveryDir, 'dsh-codex-client.json')), true);
+
+    // The plugin's own tools are live against the running bridge.
+    const statusTool = registered.find((definition) => definition.name === 'bridge_status');
+    const status = await statusTool.handler({});
+    assert.equal(status.ok, true);
+    assert.equal(status.bootId, service.bootId);
+
+    const planTool = registered.find((definition) => definition.name === 'bridge_plan_chunks');
+    const plan = await planTool.handler({
+      chunks: [{ chunkId: 'solo', ownedFiles: ['solo.mjs'], readOnlyRefs: [], verifyCmd: 'node --check solo.mjs' }],
+    });
+    assert.equal(plan.ok, true);
+
+    // The bridge answers HTTP while the plugin owns it.
+    const discovery = readJson(path.join(discoveryDir, 'dsh-agy-client.json'));
+    const httpStatus = await requestJson(`${service.url}/bridge/status`, { headers: auth(discovery.readSecret) });
+    assert.equal(httpStatus.status, 200);
+    assert.equal(httpStatus.json.bootId, service.bootId);
+
+    const first = await service.dispose();
+    assert.equal(first.ok, true, `dispose reported errors: ${(first.errors || []).join('; ')}`);
+    assert.equal(service.disposed, true);
+    assert.equal(fs.existsSync(path.join(discoveryDir, 'dsh-agy-client.json')), false, 'discovery files must be removed');
+
+    const second = await service.dispose();
+    assert.equal(second.alreadyDisposed, true, 'dispose must be idempotent');
+  } finally {
+    if (service && !service.disposed) await service.dispose();
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+});
+
+test('a failed ticket manager injection is refused at construction', async () => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-agy-codex-p1d-boot-'));
+  try {
+    const foreignManager = new ExecTicketManager({ bootId: 'not-this-boot', secret: 'x' });
+    await assert.rejects(
+      () =>
+        startUnifiedBridgeServer({
+          pluginRoot: PLUGIN_ROOT,
+          port: 0,
+          discoveryDir: path.join(sandbox, 'discovery'),
+          requireServerTicket: true,
+          execTicketManager: foreignManager,
+        }),
+      /bootId must equal/,
+      'a ticket manager bound to another boot must be rejected',
+    );
+  } finally {
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+});
