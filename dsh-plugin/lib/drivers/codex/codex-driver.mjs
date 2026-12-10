@@ -26,6 +26,7 @@
  * Zero external dependencies; Node.js >= 22 built-in ESM only.
  */
 import { spawn as nodeSpawn } from 'node:child_process';
+import fs from 'node:fs';
 import { StringDecoder } from 'node:string_decoder';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
@@ -43,6 +44,7 @@ import {
 
 const HANDOFF_SCHEMA = 'handoff/v2';
 const DEFAULT_HANDOFF_MAX_BYTES = 4096;
+const PEER_READONLY_GATE = Symbol('codexPeerReadOnlyGate');
 const DEFAULT_HEARTBEAT_MS = 15_000;
 const DEFAULT_TIMEOUT_SEC = 240;
 const MAX_CAPTURED_CHARS = 4_000_000;
@@ -572,6 +574,7 @@ export class CodexDriver {
     handoffPool,
     allowedWorkspaces = [],
     isRegisteredWorkspace,
+    allowColdReadOnlyConsult = false,
     env,
     hotWindowSec = 300,
     maxTurnsPerThread = 4,
@@ -594,6 +597,10 @@ export class CodexDriver {
       typeof isRegisteredWorkspace === 'function' || isRegisteredWorkspace === true
         ? isRegisteredWorkspace
         : undefined;
+    this.allowColdReadOnlyConsult =
+      typeof allowColdReadOnlyConsult === 'function' || allowColdReadOnlyConsult === true
+        ? allowColdReadOnlyConsult
+        : false;
     this.env = env;
     this.hotWindowSec = Number.isFinite(Number(hotWindowSec)) && Number(hotWindowSec) >= 0 ? Number(hotWindowSec) : 300;
     this.maxTurnsPerThread =
@@ -713,11 +720,14 @@ export class CodexDriver {
     }
 
     // Fail closed on a non-git native review before probing/spawning.
+    const hasThreadId = Boolean(String(options.threadId || '').trim());
     const gate = this._evaluateWorkspaceGate({
       cwd,
       sandboxMode: 'read-only',
       mode: review ? 'native_review' : options.mode || 'codex_consult',
       review,
+      hasThreadId,
+      peerReadOnlyGate: true,
     });
     if (!gate.ok) return { ok: false, code: gate.code, provider: 'codex', error: gate.error };
 
@@ -741,6 +751,7 @@ export class CodexDriver {
       mode: review ? 'native_review' : options.mode || 'codex_consult',
       review,
       ignoreUserConfig: options.ignoreUserConfig === false ? false : true,
+      [PEER_READONLY_GATE]: true,
     });
   }
 
@@ -768,7 +779,9 @@ export class CodexDriver {
     const review = options.review === true || mode === 'native_review' || mode === 'codex_review';
     const prompt = String(options.prompt ?? options.task ?? '');
 
-    const gate = this._evaluateWorkspaceGate({ cwd, sandboxMode, mode, review });
+    const peerReadOnlyGate = options[PEER_READONLY_GATE] === true;
+    const hasThreadId = Boolean(String(options.threadId || '').trim());
+    const gate = this._evaluateWorkspaceGate({ cwd, sandboxMode, mode, review, hasThreadId, peerReadOnlyGate });
     if (!gate.ok) return { ok: false, code: gate.code, provider: 'codex', error: gate.error };
     if (prompt === '' && !review) {
       return { ok: false, code: 'PROMPT_REQUIRED', provider: 'codex', error: 'prompt is required' };
@@ -965,25 +978,45 @@ export class CodexDriver {
     return true;
   }
 
+  _allowColdReadOnlyConsult() {
+    if (typeof this.allowColdReadOnlyConsult === 'function') {
+      try {
+        return Boolean(this.allowColdReadOnlyConsult());
+      } catch {
+        return false;
+      }
+    }
+    return this.allowColdReadOnlyConsult === true;
+  }
+
   /**
    * @param {string} target
    * @returns {string} Denial reason, or '' when the path is safe.
    */
   _sensitivePathReason(target) {
+    const candidates = [String(target || '')];
     try {
-      if (typeof isSensitiveCredentialPath === 'function' && isSensitiveCredentialPath(target)) {
-        return 'path matches the credential blacklist';
-      }
+      const real = fs.realpathSync(target);
+      if (real && real !== target) candidates.push(real);
     } catch {
-      /* fall through to the segment scan */
+      /* path may not exist on disk yet; still check the raw path */
     }
-    const segments = String(target)
-      .replace(/\\/g, '/')
-      .split('/')
-      .filter(Boolean)
-      .map((segment) => segment.toLowerCase());
-    if (segments.some((segment) => SENSITIVE_SEGMENTS.has(segment))) {
-      return 'path contains a credential-sensitive directory';
+    for (const candidate of candidates) {
+      try {
+        if (typeof isSensitiveCredentialPath === 'function' && isSensitiveCredentialPath(candidate)) {
+          return 'path matches the credential blacklist';
+        }
+      } catch {
+        /* fall through to the segment scan */
+      }
+      const segments = String(candidate)
+        .replace(/\\/g, '/')
+        .split('/')
+        .filter(Boolean)
+        .map((segment) => segment.toLowerCase());
+      if (segments.some((segment) => SENSITIVE_SEGMENTS.has(segment))) {
+        return 'path contains a credential-sensitive directory';
+      }
     }
     return '';
   }
@@ -992,10 +1025,18 @@ export class CodexDriver {
    * Decide whether a Codex turn may run in `cwd`, and whether the cold-start
    * args need `--skip-git-repo-check`.
    *
-   * @param {{ cwd?: string, sandboxMode?: string, mode?: string, review?: boolean, resume?: boolean }} [input]
+   * @param {{ cwd?: string, sandboxMode?: string, mode?: string, review?: boolean, resume?: boolean, hasThreadId?: boolean, peerReadOnlyGate?: boolean }} [input]
    * @returns {{ ok: boolean, code?: string, error?: string, isGitRepo?: boolean, skipGitRepoCheck?: boolean }}
    */
-  _evaluateWorkspaceGate({ cwd = '', sandboxMode = 'read-only', mode = '', review = false, resume = false } = {}) {
+  _evaluateWorkspaceGate({
+    cwd = '',
+    sandboxMode = 'read-only',
+    mode = '',
+    review = false,
+    resume = false,
+    hasThreadId = false,
+    peerReadOnlyGate = false,
+  } = {}) {
     const target = String(cwd || '').trim();
     if (target === '') return { ok: false, code: 'WORKSPACE_REQUIRED', error: 'cwd is required' };
 
@@ -1015,6 +1056,15 @@ export class CodexDriver {
     const isGitRepo = Boolean(detection && detection.isGitRepo === true);
     if (isGitRepo) {
       if (!registered) {
+        const coldReadOnlyAllowed =
+          peerReadOnlyGate === true &&
+          sandboxMode === 'read-only' &&
+          !resume &&
+          !hasThreadId &&
+          this._allowColdReadOnlyConsult();
+        if (coldReadOnlyAllowed) {
+          return { ok: true, isGitRepo: true, skipGitRepoCheck: false };
+        }
         return { ok: false, code: 'WORKSPACE_OUT_OF_SCOPE', error: `workspace is not registered: ${target}` };
       }
       return { ok: true, isGitRepo: true, skipGitRepoCheck: false };

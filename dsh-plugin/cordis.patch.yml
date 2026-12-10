@@ -1,0 +1,7 @@
+- insert:
+    - id: dsh-agy-codex
+      name: "@local/dsh-agy-codex"
+      config:
+        port: 47821
+        injectPromptContext: true
+        peerTools: true

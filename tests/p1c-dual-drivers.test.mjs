@@ -565,3 +565,50 @@ test('AgyDriver commits a handoff/v2 envelope through HandoffCasPool', async () 
 
   await driver.dispose();
 });
+
+// ---------------------------------------------------------------------------
+// tightened cold-start read-only consult gate (Policy B)
+// ---------------------------------------------------------------------------
+
+test('CodexDriver Policy B: cold read-only consult allows git repo only when allowlist & registry are empty', async () => {
+  const registeredRoots = new Set();
+  const driver = new CodexDriver({
+    allowedWorkspaces: [],
+    isRegisteredWorkspace: (root) => registeredRoots.has(path.resolve(root)),
+    allowColdReadOnlyConsult: () => registeredRoots.size === 0,
+    probeFn: () => ({ available: true, provider: 'codex', binPath: fakeCodex, version: 'test' }),
+    spawnFn: (binPath, args, spawnOptions) => spawnFake(fakeCodex, args, spawnOptions),
+  });
+
+  // 1. Empty allowlist & empty registry: real git repo consult succeeds.
+  const coldOk = await driver.consult({ cwd: gitDirRoot, prompt: 'cold consult' });
+  assert.equal(coldOk.ok, true);
+
+  // 2. Non-git directory is still refused with WORKSPACE_NOT_GIT_REPO.
+  const nonGit = await driver.consult({ cwd: nonGitRoot, prompt: 'non git' });
+  assert.equal(nonGit.ok, false);
+  assert.equal(nonGit.code, 'WORKSPACE_NOT_GIT_REPO');
+
+  // 3. Credential path is still denied before cold-start exception.
+  const sensitiveDir = path.join(sandboxRoot, '.ssh', 'repo');
+  fs.mkdirSync(path.join(sensitiveDir, '.git'), { recursive: true });
+  const sensitive = await driver.consult({ cwd: sensitiveDir, prompt: 'secret' });
+  assert.equal(sensitive.ok, false);
+  assert.equal(sensitive.code, 'SENSITIVE_PATH_DENIED');
+
+  // 4. Caller-supplied threadId does not get the cold-start exception.
+  const withThread = await driver.consult({ cwd: gitDirRoot, prompt: 'resume', threadId: 'thr_external' });
+  assert.equal(withThread.ok, false);
+  assert.equal(withThread.code, 'WORKSPACE_OUT_OF_SCOPE');
+
+  // 5. Direct runTurn does not get the cold-start exception.
+  const direct = await driver.runTurn({ cwd: gitDirRoot, prompt: 'direct', sandboxMode: 'read-only' });
+  assert.equal(direct.ok, false);
+  assert.equal(direct.code, 'WORKSPACE_OUT_OF_SCOPE');
+
+  // 6. Once any workspace A is registered, unregistered git repo B is rejected.
+  registeredRoots.add(path.resolve(worktreeRoot));
+  const afterRegister = await driver.consult({ cwd: gitDirRoot, prompt: 'other repo' });
+  assert.equal(afterRegister.ok, false);
+  assert.equal(afterRegister.code, 'WORKSPACE_OUT_OF_SCOPE');
+});

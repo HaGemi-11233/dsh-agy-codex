@@ -947,3 +947,62 @@ test('a failed ticket manager injection is refused at construction', async () =>
     fs.rmSync(sandbox, { recursive: true, force: true });
   }
 });
+
+test('/bridge/peer/codex/consult normalizes question alias while preserving prompt priority', async () => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-agy-codex-p1d-question-'));
+  const workspace = path.join(sandbox, 'ws');
+  fs.mkdirSync(workspace, { recursive: true });
+  const received = [];
+
+  const server = await startUnifiedBridgeServer({
+    pluginRoot: PLUGIN_ROOT,
+    port: 0,
+    discoveryDir: path.join(sandbox, 'discovery'),
+    allowedWorkspaces: [workspace],
+    codexDriver: {
+      probe: async () => ({ available: true, provider: 'codex' }),
+      consult: async (opts) => {
+        received.push(opts);
+        if (!opts.prompt) {
+          return { ok: false, code: 'PROMPT_REQUIRED', provider: 'codex', error: 'prompt is required' };
+        }
+        return { ok: true, provider: 'codex', text: opts.prompt };
+      },
+      review: async () => ({ ok: true, provider: 'codex' }),
+    },
+    agyDriver: recordingDriver('agy', []),
+  });
+
+  try {
+    const discovery = readJson(path.join(sandbox, 'discovery', 'dsh-agy-client.json'));
+
+    const qOnly = await requestJson(`${server.url}/bridge/peer/codex/consult`, {
+      method: 'POST',
+      headers: auth(discovery.consultSecret),
+      body: { cwd: workspace, question: 'from-question', hopDepth: 0 },
+    });
+    assert.equal(qOnly.status, 200);
+    assert.equal(qOnly.json.ok, true);
+    assert.equal(qOnly.json.text, 'from-question');
+
+    const both = await requestJson(`${server.url}/bridge/peer/codex/consult`, {
+      method: 'POST',
+      headers: auth(discovery.consultSecret),
+      body: { cwd: workspace, prompt: 'from-prompt', question: 'from-question', hopDepth: 0 },
+    });
+    assert.equal(both.status, 200);
+    assert.equal(both.json.text, 'from-prompt');
+
+    const emptyPrompt = await requestJson(`${server.url}/bridge/peer/codex/consult`, {
+      method: 'POST',
+      headers: auth(discovery.consultSecret),
+      body: { cwd: workspace, prompt: '', question: 'fallback-ignored', hopDepth: 0 },
+    });
+    assert.equal(emptyPrompt.status, 200);
+    assert.equal(emptyPrompt.json.ok, false);
+    assert.equal(emptyPrompt.json.code, 'PROMPT_REQUIRED');
+  } finally {
+    await server.close();
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+});

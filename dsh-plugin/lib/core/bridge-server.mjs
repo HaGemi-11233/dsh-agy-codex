@@ -626,6 +626,13 @@ export async function startUnifiedBridgeServer(options = {}) {
     // Server-side hard lock: the caller cannot widen the sandbox, cannot approve,
     // and cannot forward a hop counter into the driver.
     const forwarded = { ...ctx.body, sandboxMode: 'read-only', approvalPolicy: 'never', headlessDenyOnAsk: true };
+    if (
+      action === 'consult' &&
+      (forwarded.prompt === undefined || forwarded.prompt === null) &&
+      typeof forwarded.question === 'string'
+    ) {
+      forwarded.prompt = forwarded.question;
+    }
     delete forwarded.hopDepth;
     delete forwarded.execTicket;
 

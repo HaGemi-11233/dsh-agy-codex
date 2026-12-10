@@ -447,7 +447,7 @@ function replaceLegacyNames(list, changes, label) {
 }
 
 function ensureNameListed(list, changes, label) {
-  const present = list.some((item) => (typeof item === 'string' ? item : isPlainObject(item) ? item.name === DEP_NAME : false));
+  const present = list.some((item) => (typeof item === 'string' ? item === DEP_NAME : isPlainObject(item) ? item.name === DEP_NAME : false));
   if (!present) {
     list.push(DEP_NAME);
     changes.push(`${label} += ${DEP_NAME}`);

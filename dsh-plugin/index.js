@@ -51,6 +51,28 @@ function asObject(raw) {
   return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
 }
 
+/**
+ * Read a value off the Cordis context without tripping the inject guard.
+ *
+ * Service properties such as `cwd`, `prompts` and `systemPrompt` are guarded
+ * getters on a live host: reading one whose service is not in this fiber's
+ * `inject` list throws `cannot get property "<name>" without inject`. Those
+ * surfaces are optional facilities for this bridge, so a guarded read must
+ * degrade to `undefined` instead of aborting `apply` and failing the fiber.
+ *
+ * @param {object|null} ctx
+ * @param {string} key
+ * @returns {unknown}
+ */
+function hostContextValue(ctx, key) {
+  if (!ctx || typeof ctx !== 'object') return undefined;
+  try {
+    return ctx[key];
+  } catch {
+    return undefined;
+  }
+}
+
 /** @param {object|null} ctx @param {string} message */
 function warn(ctx, message) {
   try {
@@ -122,7 +144,10 @@ function normalizeConfig(rawConfig, ctx = null) {
   if (Array.isArray(cfg.allowedWorkspaces)) for (const root of cfg.allowedWorkspaces) pushRoot(root);
   if (Array.isArray(cfg.workspaces)) for (const root of cfg.workspaces) pushRoot(root);
   if (asText(cfg.workspaceRoot).trim() !== '') pushRoot(cfg.workspaceRoot);
-  if (workspaces.length === 0 && asText(ctx && ctx.cwd).trim() !== '') pushRoot(ctx.cwd);
+  if (workspaces.length === 0) {
+    const hostCwd = asText(hostContextValue(ctx, 'cwd')).trim();
+    if (hostCwd !== '') pushRoot(hostCwd);
+  }
 
   return {
     port,
@@ -155,7 +180,12 @@ function mountSystemPrompt(ctx, store) {
 
   const candidates = [];
   if (ctx && typeof ctx === 'object') {
-    candidates.push(ctx.systemPrompt, ctx.prompts && ctx.prompts.system, ctx.system);
+    const prompts = asObject(hostContextValue(ctx, 'prompts'));
+    candidates.push(
+      hostContextValue(ctx, 'systemPrompt'),
+      prompts.system,
+      hostContextValue(ctx, 'system'),
+    );
   }
   for (const candidate of candidates) {
     if (!candidate) continue;
@@ -370,6 +400,8 @@ async function bootPlugin(ctx, config) {
     handoffPool,
     allowedWorkspaces: config.allowedWorkspaces,
     isRegisteredWorkspace: (root) => store.hasWorkspace(root),
+    allowColdReadOnlyConsult: () =>
+      config.allowedWorkspaces.length === 0 && store.listWorkspaces().length === 0,
   });
   const agyDriver = new AgyDriver({
     ledger,
@@ -523,6 +555,10 @@ async function bootPlugin(ctx, config) {
 export function apply(ctx, rawConfig = {}) {
   const config = normalizeConfig(rawConfig, ctx);
   const bootPromise = bootPlugin(ctx, config);
+  bootPromise.catch((error) => {
+    const msg = asText(error && error.stack) || asText(error && error.message) || String(error);
+    warn(ctx, `dsh-agy-codex: boot failed: ${msg}`);
+  });
 
   let teardownPromise = null;
 

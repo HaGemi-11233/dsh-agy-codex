@@ -256,6 +256,31 @@ function createLiveCordis(cwd) {
 }
 
 /**
+ * Cordis' Service access guard, as a live host enforces it.
+ *
+ * On a real context every service property is a guarded getter: reading one the
+ * fiber did not declare in `inject` throws
+ * `cannot get property "<name>" without inject` and the fiber ends up
+ * `failed`. `createLiveCordis` is a plain object, so it can never catch that
+ * class of bug — this bridge ships `inject: []`, so the guarded reading path
+ * needs to be exercised explicitly.
+ *
+ * @param {{ctx: object}} live
+ * @returns {object} the same context, with guarded service properties
+ */
+function withInjectGuard(live) {
+  const guarded = new Set(['cwd', 'systemPrompt', 'prompts', 'system', 'tools', 'workingDirectory']);
+  return new Proxy(live.ctx, {
+    get(target, key, receiver) {
+      if (typeof key === 'string' && guarded.has(key)) {
+        throw new Error(`cannot get property "${key}" without inject`);
+      }
+      return Reflect.get(target, key, receiver);
+    },
+  });
+}
+
+/**
  * Minimal driver stub: `probe` reports availability, every entry point records
  * the payload it received.
  *
@@ -397,6 +422,33 @@ test('a host without ctx.inject still mounts tools synchronously', async () => {
     for (const required of [TOOL_NAMES.status, TOOL_NAMES.planChunks, TOOL_NAMES.usageReport, TOOL_NAMES.inboxReply]) {
       assert.ok(names.includes(required), `${required} must be mounted without ctx.inject`);
     }
+  } finally {
+    if (service && !service.disposed) await service.dispose();
+  }
+});
+
+/* ------------------------------------------------------------------ *
+ * 1b. Inject guard: `inject` is [] so no service property may be read bare
+ * ------------------------------------------------------------------ */
+
+test('an inject-guarded host boots when allowedWorkspaces is not configured', async () => {
+  const { sandbox, workspace } = tempWorkspace('p2a-guard-');
+  const live = createLiveCordis(workspace);
+
+  let service = null;
+  try {
+    // No allowedWorkspaces: config normalization falls back to the host cwd,
+    // which on a live fiber is an inject-guarded getter. v0.2.0 read it bare
+    // and the whole entry died with `cannot get property "cwd" without inject`.
+    service = await apply(withInjectGuard(live), {
+      port: 0,
+      discoveryDir: path.join(sandbox, 'discovery'),
+      peerTools: false,
+    });
+
+    assert.ok(Number.isInteger(service.port) && service.port > 0, 'the gateway must bind a real port');
+    assert.equal(service.toolsMode, 'inject');
+    assert.equal(live.provided.get('dshAgyCodexBridge'), service);
   } finally {
     if (service && !service.disposed) await service.dispose();
   }
