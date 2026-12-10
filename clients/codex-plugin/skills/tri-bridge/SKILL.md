@@ -1,0 +1,84 @@
+---
+name: tri-bridge
+description: Codex 侧使用三方统一桥（DSH x Antigravity x Codex）的规范：只读问诊 agy_consult / agy_review（零跳）、分块契约校验 bridge_plan_chunks、以及 dsh_exec 等 4 个特权工具的逐次审批边界。适用于通过 tri_bridge MCP 服务器与 DSH / AGY 协作的 Codex 26.12 会话。
+---
+
+# 三方统一桥（tri_bridge）使用规范
+
+你在 Codex 侧负责读与判断；DSH 在宿主侧执行与落盘，AGY 是本机对等模型。桥把三者串成一个本地回环 HTTP 服务，`tri-codex-mcp.mjs` 是只做转发的薄 stdio 客户端。
+
+## 1. 三域分级：密钥决定你能做什么
+
+| 域 | 工具 | 密钥 | 是否需要审批 |
+| --- | --- | --- | --- |
+| read | `tri_status`、`dsh_context`、`dsh_quote_session`、`dsh_wait`、`dsh_notify`、`dsh_ask`、`dsh_approve` | `readSecret` | 否 |
+| consult | `agy_consult`、`agy_review`、`bridge_plan_chunks` | `consultSecret` | 否 |
+| exec | `dsh_exec`、`dsh_create_session`、`dsh_send_message`、`dsh_cancel_turn` | `execSecret` | **每次调用都弹审批** |
+
+特权工具在 `.mcp.json` 里显式配置了 `"approval_mode": "prompt"`，其余工具走 `"default_tools_approval_mode": "approve"` 免弹窗。**不要为了减少弹窗把多次执行合并成一次**：一次审批对应一件事。
+
+## 2. 只读问诊：`agy_consult` / `agy_review`
+
+这两个工具是 **零跳直连**：客户端只带 `consultSecret`，服务端强制 `sandboxMode: 'read-only'`、`approvalPolicy: 'never'`，并删掉任何 `hopDepth`。
+
+- 常规问诊：`agy_consult({ prompt, title?, files? })`。
+- 对抗式评审：`agy_review({ diffText?, requirementText?, prompt?, files? })`。
+- **零跳铁律**：`hopDepth` 只能是 `0` 或干脆不传。传 `1`、`"1"` 或任何非零值会被服务端直接拒绝（`403 RECURSIVE_CONSULT_DENIED`），这不是故障，是防递归设计。被拒后不要换写法重试。
+- 返回里的 `provider` 是 `agy`；`403 INSUFFICIENT_SCOPE` 说明你拿的是 read 密钥，去查发现文件是否被篡改。
+
+## 3. 分块契约：`bridge_plan_chunks`
+
+多文件并行改动前先校验契约，避免两个块同时写同一个文件：
+
+```
+bridge_plan_chunks({
+  chunks: [{ chunkId, ownedFiles: [...], readOnlyRefs: [...], verifyCmd, dependsOn: [...] }],
+  maxConcurrency: 3
+})
+```
+
+服务端返回 `ok`、`waves`（并行波次）、`layers` 与 `errors`。**`ok: false` 时不要开跑**：先按 `errors[].code` 修契约（文件独占冲突、依赖缺失、依赖成环）。它也接受 `{ contract: { chunks, maxConcurrency } }` 包装形式。
+
+## 4. 特权执行规范
+
+### `dsh_exec`
+
+- `file` 用工作区相对路径；`args` 是字符串数组，**不要拼 shell 字符串**。
+- `cwd` 必须落在已注册工作区内，否则 `PATH_OUTSIDE_WORKSPACE` / `WORKSPACE_NOT_ALLOWED`。
+- 返回 `EXEC_TIMEOUT`、`EXEC_SPAWN_ERROR`、`EXEC_INTERPRETER_MISSING`、`EXEC_POLICY_DENIED` 时结论只能是 **inconclusive**：既证明不了缺陷存在，也证明不了不存在。
+- 若桥运行在 tier B（`requireServerTicket: true`），先取一次性 `execTicket` 并放进 `dsh_exec({ execTicket })`；缺票据会被 `403 EXEC_TICKET_REQUIRED` 拒绝，票据一次性、用完即废。
+
+### 会话三件套
+
+```
+dsh_create_session({ workspaceRoot, title? })   → 建一个绑定工作区的会话
+dsh_send_message({ sessionId, text })           → 派活，要求产出 diff / 报告
+dsh_cancel_turn({ sessionId, reason? })         → 只取消本桥拥有的在飞回合
+```
+
+## 5. 等待与回执
+
+- 单目标：`dsh_wait({ sessionId | askId | approvalId, sinceSeq?, timeoutMs? })`。
+- 多目标：`dsh_wait({ targets: [{ sessionId }], maxConcurrency? })`；客户端会自动改走 `/bridge/wait-batch`，不要自己猜路由。
+- 提问用 `dsh_ask({ question, options? })` 拿 `askId`，再用 `dsh_wait({ askId })` 等回答；回答已有问题用 `dsh_ask({ askId, reply })`。
+
+## 6. 发现文件与密钥边界
+
+解析优先级：
+
+1. `DSH_CODEX_CLIENT_FILE`
+2. `$DSH_BRIDGE_DSH_HOME/dsh-codex-client.json`
+3. `~/.dsh/dsh-codex-client.json`
+
+文件里是 `{ clientId, bootId, buildId, host, port, url, pid, startedAt, requireServerTicket, readSecret, consultSecret, execSecret }`。
+
+- **不要打印、转发或写入任何 `*Secret`**；客户端只把它们放进 HTTP 头，不会出现在工具结果里。
+- 只连 `127.0.0.1` / `localhost` / `::1`；发现文件里出现别的 host 会被客户端直接拒绝（`NON_LOOPBACK_DISCOVERY`）。
+- 文件缺失或 JSON 损坏时返回 `BRIDGE_DISCOVERY_MISSING` / `BRIDGE_DISCOVERY_INVALID`：先确认 DSH 侧桥已启动，不要手搓密钥。
+- 不要按进程名批量杀进程；不要读写 `~/.codex/auth.json`、`~/.dsh`、`~/.ssh` 等凭据目录。
+
+## 7. Codex 接入要点（26.12）
+
+- MCP 客户端需要**本机回环网络权限**（`network_access` / 允许 127.0.0.1）；被沙箱禁掉时表现为连接被拒，不是桥没起来。
+- 服务器名是 `tri_bridge`，命令 `node ./bin/tri-codex-mcp.mjs`，启动超时 10s、单工具超时 300s。
+- 遇到 `401 UNAUTHORIZED` 先重启 DSH 侧桥再重连客户端（旧发现文件里的密钥已失效），不要在旧文件上重试。

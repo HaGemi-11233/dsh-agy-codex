@@ -13,12 +13,13 @@
  * Zero external dependencies; Node >= 22.
  */
 
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import assert from 'node:assert/strict';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { startUnifiedBridgeServer } from '../dsh-plugin/lib/core/bridge-server.mjs';
 import { checkPluginCodeFreshness } from '../dsh-plugin/lib/core/code-freshness.mjs';
@@ -35,7 +36,11 @@ import { probeAgyCli } from '../dsh-plugin/lib/drivers/agy/usage-probe.mjs';
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PLUGIN_ROOT = path.join(REPO_ROOT, 'dsh-plugin');
 const CONTRACTS_DIR = path.join(REPO_ROOT, 'contracts');
-const DOCTOR_VERSION = '0.1.0';
+const CLIENTS_DIR = path.join(REPO_ROOT, 'clients');
+const AGY_CLIENT_DIR = path.join(CLIENTS_DIR, 'agy-plugin');
+const CODEX_CLIENT_DIR = path.join(CLIENTS_DIR, 'codex-plugin');
+const DOCTOR_VERSION = '0.2.0';
+const BRIDGE_VERSION = '0.2.0';
 const SECRET_RE = /^[0-9a-f]{64}$/;
 
 /* ------------------------------------------------------------------ *
@@ -542,6 +547,333 @@ async function checkLoopbackZeroHop() {
 }
 
 /* ------------------------------------------------------------------ *
+ * Phase 2 checks: client manifests, lifecycle contract, stdio end-to-end
+ * ------------------------------------------------------------------ */
+
+/** 8. The AGY thin client ships a complete, parseable manifest set at 0.2.0. */
+async function checkAgyClientManifest() {
+  const pluginFile = path.join(AGY_CLIENT_DIR, 'plugin.json');
+  const plugin = readJsonFile(pluginFile);
+  assert.equal(plugin.name, 'dsh-bridge', 'AGY plugin.json name must be dsh-bridge');
+  assert.equal(plugin.version, BRIDGE_VERSION, `AGY plugin.json version must be ${BRIDGE_VERSION}`);
+
+  const mcpFile = path.join(AGY_CLIENT_DIR, 'mcp_config.json');
+  const mcp = readJsonFile(mcpFile);
+  const server = mcp && mcp.mcpServers ? mcp.mcpServers.dsh : null;
+  assert.ok(server, 'mcp_config.json must declare mcpServers.dsh');
+  assert.equal(server.command, 'node', 'the dsh MCP server must run on node');
+  assert.ok(
+    Array.isArray(server.args) && server.args.some((arg) => typeof arg === 'string' && arg.endsWith('tri-agy-mcp.mjs')),
+    'mcp_config.json must invoke bin/tri-agy-mcp.mjs',
+  );
+
+  const hooksFile = path.join(AGY_CLIENT_DIR, 'hooks.json');
+  const hooks = readJsonFile(hooksFile);
+  const groups = Object.values(hooks || {}).filter((group) => group && typeof group === 'object');
+  assert.ok(
+    groups.some((group) => Array.isArray(group.PreToolUse) && group.PreToolUse.length > 0),
+    'hooks.json must register PreToolUse',
+  );
+  assert.ok(
+    groups.some((group) => Array.isArray(group.PreInvocation) && group.PreInvocation.length > 0),
+    'hooks.json must register PreInvocation',
+  );
+
+  const htmlFile = path.join(AGY_CLIENT_DIR, 'ui', 'cli-sessions.html');
+  const html = fs.readFileSync(htmlFile, 'utf8');
+  assert.ok(html.length > 1000, 'ui/cli-sessions.html must not be a stub');
+  assert.match(html, /<html/i, 'ui/cli-sessions.html must be an HTML document');
+
+  const binFile = path.join(AGY_CLIENT_DIR, 'bin', 'tri-agy-mcp.mjs');
+  assert.equal(fs.statSync(binFile).isFile(), true, 'bin/tri-agy-mcp.mjs must exist');
+
+  return {
+    detail: 'plugin.json (dsh-bridge 0.2.0), mcp_config, hooks (PreToolUse + PreInvocation) and the CLI sessions UI all validate',
+    evidence: `${path.join(AGY_CLIENT_DIR, 'plugin.json')}; ${path.join(AGY_CLIENT_DIR, 'hooks.json')}; ${path.join(AGY_CLIENT_DIR, 'ui', 'cli-sessions.html')}`,
+  };
+}
+
+/** 9. The Codex client manifest, marketplace entry and exec approval prompts. */
+async function checkCodexClientManifest() {
+  const marketplaceFile = path.join(REPO_ROOT, '.agents', 'plugins', 'marketplace.json');
+  const marketplace = readJsonFile(marketplaceFile);
+  const entries = Array.isArray(marketplace.plugins) ? marketplace.plugins : [];
+  const entry = entries.find((item) => item && item.name === 'dsh-agy-codex');
+  assert.ok(entry, 'marketplace.json must list dsh-agy-codex');
+  const sourcePath = entry.source && typeof entry.source.path === 'string' ? entry.source.path.replace(/\\/g, '/') : '';
+  assert.equal(sourcePath, './clients/codex-plugin', 'marketplace source.path must be ./clients/codex-plugin');
+
+  const pluginFile = path.join(CODEX_CLIENT_DIR, '.codex-plugin', 'plugin.json');
+  const plugin = readJsonFile(pluginFile);
+  assert.equal(plugin.version, BRIDGE_VERSION, `Codex plugin.json version must be ${BRIDGE_VERSION}`);
+
+  const mcpFile = path.join(CODEX_CLIENT_DIR, '.mcp.json');
+  const mcp = readJsonFile(mcpFile);
+  const server = mcp && mcp.mcpServers ? mcp.mcpServers.tri_bridge : null;
+  assert.ok(server, '.mcp.json must declare mcpServers.tri_bridge');
+  assert.equal(server.default_tools_approval_mode, 'approve', 'default_tools_approval_mode must be approve');
+
+  const execTools = ['dsh_exec', 'dsh_create_session', 'dsh_send_message', 'dsh_cancel_turn'];
+  const tools = server.tools && typeof server.tools === 'object' ? server.tools : {};
+  for (const name of execTools) {
+    assert.ok(tools[name], `.mcp.json must declare ${name}`);
+    assert.equal(tools[name].approval_mode, 'prompt', `${name} must keep approval_mode=prompt`);
+  }
+
+  return {
+    detail: 'marketplace → ./clients/codex-plugin; plugin 0.2.0; default approve with four exec tools explicitly prompt',
+    evidence: `${marketplaceFile}; ${mcpFile}`,
+  };
+}
+
+/** 10. Cordis lifecycle: double-arrow static shape plus a live apply/dispose cycle. */
+async function checkCordisLifecycleContract() {
+  const indexFile = path.join(PLUGIN_ROOT, 'index.js');
+  const rawSource = fs.readFileSync(indexFile, 'utf8');
+  const source = rawSource.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1');
+  assert.equal(
+    source.includes('ctx.effect(() => () =>'),
+    true,
+    'index.js must register the lifecycle with the double-arrow ctx.effect(() => () => teardown())',
+  );
+  assert.equal(
+    /ctx\.effect\(\s*(?:async\s*)?\(\s*\)\s*=>\s*teardown\s*\(/.test(source),
+    false,
+    'ctx.effect(() => teardown()) would run teardown as soon as boot resolves',
+  );
+  assert.equal(/ctx\.effect\(\s*teardown\b/.test(source), false, 'ctx.effect(teardown) would dispose immediately');
+
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-agy-codex-doctor-lifecycle-'));
+  const workspace = path.join(base, 'workspace');
+  const discovery = path.join(base, 'discovery');
+  fs.mkdirSync(workspace, { recursive: true });
+
+  const effectState = { label: '', returned: null, disposer: null };
+  const mockCtx = {
+    cwd: workspace,
+    tools: { register() {} },
+    on() {
+      return () => {};
+    },
+    provide() {},
+    effect(setup, label) {
+      effectState.label = typeof label === 'string' ? label : '';
+      const returned = setup();
+      effectState.returned = returned;
+      effectState.disposer = typeof returned === 'function' ? returned : null;
+      return returned;
+    },
+  };
+
+  const mod = await import(pathToFileURL(indexFile).href);
+  let service = null;
+  try {
+    service = await mod.apply(mockCtx, {
+      port: 0,
+      discoveryDir: discovery,
+      allowedWorkspaces: [workspace],
+      peerTools: false,
+      injectPromptContext: false,
+    });
+    assert.equal(effectState.label, 'dsh-agy-codex:lifecycle', 'the lifecycle effect must keep its label');
+    assert.equal(typeof effectState.returned, 'function', 'the effect setup must return a disposer function');
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    assert.equal(service.disposed, false, 'the bridge must stay alive after apply resolves');
+    assert.equal(fs.existsSync(path.join(discovery, 'dsh-agy-client.json')), true, 'discovery file must exist while alive');
+    await effectState.disposer();
+    const deadline = Date.now() + 5000;
+    while (service.disposed !== true && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(service.disposed, true, 'the disposer must tear the bridge down exactly on host shutdown');
+  } finally {
+    if (service && !service.disposed) {
+      try {
+        await service.dispose();
+      } catch {
+        /* already gone */
+      }
+    }
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+
+  return {
+    detail: 'static double-arrow shape + live apply keeps the bridge alive and the disposer closes it',
+    evidence: 'ctx.effect(() => () => teardown()) at dsh-plugin/index.js; port 0; tmp discovery',
+  };
+}
+
+/** Minimal NDJSON JSON-RPC client used to exercise a thin client over stdio. */
+function startMcpChild({ binPath, env }) {
+  const child = spawn(process.execPath, [binPath], {
+    cwd: REPO_ROOT,
+    env,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  let buffer = '';
+  let stderr = '';
+  let nextId = 1;
+  const pending = new Map();
+
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => {
+    buffer += chunk;
+    let newline = buffer.indexOf('\n');
+    while (newline >= 0) {
+      const raw = buffer.slice(0, newline).trim();
+      buffer = buffer.slice(newline + 1);
+      newline = buffer.indexOf('\n');
+      if (!raw) continue;
+      let message = null;
+      try {
+        message = JSON.parse(raw);
+      } catch {
+        continue;
+      }
+      if (message && Object.prototype.hasOwnProperty.call(message, 'id') && pending.has(message.id)) {
+        const waiter = pending.get(message.id);
+        pending.delete(message.id);
+        clearTimeout(waiter.timer);
+        waiter.resolve(message);
+      }
+    }
+  });
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (chunk) => {
+    stderr += chunk;
+  });
+
+  const request = (method, params) =>
+    new Promise((resolve, reject) => {
+      const id = nextId;
+      nextId += 1;
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`MCP ${method} timed out; stderr=${stderr.slice(-400)}`));
+      }, 30000);
+      timer.unref?.();
+      pending.set(id, { resolve, timer });
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    });
+
+  const notify = (method, params) => {
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method, params })}\n`);
+  };
+
+  const close = async () => {
+    try {
+      child.stdin.end();
+    } catch {
+      /* already closed */
+    }
+    await new Promise((resolve) => {
+      if (child.exitCode !== null) {
+        resolve();
+        return;
+      }
+      const timer = setTimeout(() => {
+        try {
+          child.kill();
+        } catch {
+          /* already gone */
+        }
+        resolve();
+      }, 3000);
+      timer.unref?.();
+      child.once('exit', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  };
+
+  return { request, notify, close, stderr: () => stderr };
+}
+
+/** Pull the `clientId` payload out of either thin client's tri_status result. */
+function extractStatusPayload(result) {
+  if (result && result.structuredContent && typeof result.structuredContent === 'object') return result.structuredContent;
+  const text = Array.isArray(result && result.content)
+    ? result.content.map((entry) => (entry && typeof entry.text === 'string' ? entry.text : '')).join('\n')
+    : '';
+  const body = text.includes('\n') ? text.slice(text.indexOf('\n') + 1) : text;
+  try {
+    return JSON.parse(body);
+  } catch {
+    return null;
+  }
+}
+
+/** 11. Both thin clients complete initialize + tri_status over real stdio. */
+async function checkStdioE2EHandshake() {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-agy-codex-doctor-stdio-'));
+  const workspace = path.join(base, 'workspace');
+  const discovery = path.join(base, 'discovery');
+  fs.mkdirSync(workspace, { recursive: true });
+
+  const server = await startUnifiedBridgeServer({
+    pluginRoot: PLUGIN_ROOT,
+    port: 0,
+    discoveryDir: discovery,
+    allowedWorkspaces: [workspace],
+  });
+
+  const evidence = [];
+  try {
+    const clients = [
+      {
+        id: 'agy',
+        bin: path.join(AGY_CLIENT_DIR, 'bin', 'tri-agy-mcp.mjs'),
+        envKey: 'DSH_AGY_CLIENT_FILE',
+        discoveryFile: path.join(discovery, 'dsh-agy-client.json'),
+      },
+      {
+        id: 'codex',
+        bin: path.join(CODEX_CLIENT_DIR, 'bin', 'tri-codex-mcp.mjs'),
+        envKey: 'DSH_CODEX_CLIENT_FILE',
+        discoveryFile: path.join(discovery, 'dsh-codex-client.json'),
+      },
+    ];
+
+    for (const client of clients) {
+      const child = startMcpChild({
+        binPath: client.bin,
+        env: { ...process.env, DSH_BRIDGE_DSH_HOME: base, [client.envKey]: client.discoveryFile },
+      });
+      try {
+        const init = await child.request('initialize', {
+          protocolVersion: '2025-06-18',
+          capabilities: {},
+          clientInfo: { name: `doctor-${client.id}`, version: BRIDGE_VERSION },
+        });
+        assert.ok(init.result, `${client.id} initialize must return a result: ${JSON.stringify(init).slice(0, 400)}`);
+        assert.ok(
+          init.result.serverInfo && typeof init.result.serverInfo.name === 'string',
+          `${client.id} initialize must identify its server`,
+        );
+        child.notify('notifications/initialized');
+        const status = await child.request('tools/call', { name: 'tri_status', arguments: {} });
+        assert.ok(status.result, `${client.id} tri_status must return a result: ${JSON.stringify(status).slice(0, 400)}`);
+        const payload = extractStatusPayload(status.result);
+        assert.ok(payload && typeof payload === 'object', `${client.id} tri_status must return JSON`);
+        assert.equal(payload.clientId, client.id, `${client.id} tri_status must authenticate as clientId=${client.id}`);
+        assert.equal(typeof payload.bootId, 'string', `${client.id} tri_status must echo the server bootId`);
+        evidence.push(`${client.id}=clientId ok (boot ${String(payload.bootId).slice(0, 8)}…)`);
+      } finally {
+        await child.close();
+      }
+    }
+  } finally {
+    await server.close();
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+
+  return {
+    detail: 'both thin clients initialize and authenticate tri_status end-to-end over stdio',
+    evidence: evidence.join('; '),
+  };
+}
+
+/* ------------------------------------------------------------------ *
  * Runner
  * ------------------------------------------------------------------ */
 
@@ -553,6 +885,10 @@ const CHECKS = [
   ['code-freshness', 'Plugin code freshness scanner', checkCodeFreshness],
   ['drivers-degradation', 'Single-subscription graceful degradation', checkDriversDegradation],
   ['loopback-3scope-zerohop', 'Loopback gateway: 3 scopes, 6 secrets, zero hop, tier A/B', checkLoopbackZeroHop],
+  ['agy-client-manifest', 'AGY thin client manifest (0.2.0, MCP config, hooks, UI)', checkAgyClientManifest],
+  ['codex-client-manifest', 'Codex thin client manifest (marketplace, 0.2.0, exec prompts)', checkCodexClientManifest],
+  ['cordis-lifecycle-contract', 'Cordis ctx.effect double-arrow lifecycle contract', checkCordisLifecycleContract],
+  ['stdio-e2e-handshake', 'stdio end-to-end handshake for both thin clients', checkStdioE2EHandshake],
 ];
 
 /**

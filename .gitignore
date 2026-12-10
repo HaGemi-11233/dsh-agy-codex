@@ -1,5 +1,7 @@
 node_modules/
-.agents/
+.agents/*
+!.agents/plugins/
+!.agents/plugins/marketplace.json
 .dsh-context/
 .dsh-ops/
 *.log

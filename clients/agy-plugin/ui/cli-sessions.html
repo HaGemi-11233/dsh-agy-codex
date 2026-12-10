@@ -1,0 +1,667 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="dsh-app" content="cli-sessions" />
+    <meta name="dsh-version" content="0.2.0" />
+    <title>CLI 会话 (DSH)</title>
+    <!--
+      单文件零构建依赖面板：内联 CSS + JS，不引用任何 CDN / 字体 / 图片。
+      与宿主的唯一通道是 MCP App 的 postMessage JSON-RPC（tools/call），
+      因此面板本身可以在任意沙箱里渲染，联网与否只影响数据新旧。
+    -->
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #0d1117;
+        --bg-raised: #161b22;
+        --bg-soft: #1c2128;
+        --border: #30363d;
+        --text: #e6edf3;
+        --text-dim: #8b949e;
+        --text-faint: #6e7681;
+        --accent: #4493f8;
+        --accent-soft: rgba(68, 147, 248, 0.14);
+        --ok: #3fb950;
+        --warn: #d29922;
+        --bad: #f85149;
+        --agy: #a371f7;
+        --codex: #39c5cf;
+        --radius: 10px;
+        --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+      }
+
+      * { box-sizing: border-box; }
+
+      body {
+        margin: 0;
+        padding: 18px 18px 28px;
+        background: var(--bg);
+        color: var(--text);
+        font: 14px/1.55 system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      h1, h2, h3 { margin: 0; font-weight: 600; letter-spacing: 0.01em; }
+      h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--text-dim); }
+
+      .app { max-width: 1080px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+
+      header.top {
+        display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+        padding-bottom: 14px; border-bottom: 1px solid var(--border);
+      }
+      header.top h1 { font-size: 16px; }
+      .spacer { flex: 1 1 auto; }
+
+      .pill {
+        display: inline-flex; align-items: center; gap: 6px;
+        padding: 3px 9px; border-radius: 999px;
+        border: 1px solid var(--border); background: var(--bg-raised);
+        font-size: 12px; color: var(--text-dim); white-space: nowrap;
+      }
+      .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--text-faint); }
+      .dot.ok { background: var(--ok); box-shadow: 0 0 6px rgba(63, 185, 80, 0.6); }
+      .dot.warn { background: var(--warn); }
+      .dot.bad { background: var(--bad); }
+
+      button {
+        font: inherit; font-size: 12px; cursor: pointer;
+        padding: 5px 11px; border-radius: 7px;
+        border: 1px solid var(--border); background: var(--bg-soft); color: var(--text);
+        transition: background 0.12s ease, border-color 0.12s ease, opacity 0.12s ease;
+      }
+      button:hover:not(:disabled) { background: #262c34; border-color: #484f58; }
+      button:disabled { opacity: 0.45; cursor: not-allowed; }
+      button.primary { background: var(--accent-soft); border-color: rgba(68, 147, 248, 0.5); color: #9ecbff; }
+      button.primary:hover:not(:disabled) { background: rgba(68, 147, 248, 0.24); }
+
+      section.card {
+        background: var(--bg-raised);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        padding: 14px 16px;
+      }
+      section.card > h2 { margin-bottom: 12px; }
+
+      /* ---- quota ---- */
+      .quota-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+      .quota-card {
+        border: 1px solid var(--border); border-radius: var(--radius);
+        background: var(--bg-soft); padding: 12px 14px;
+        display: flex; flex-direction: column; gap: 10px;
+      }
+      .quota-card .who { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; }
+      .swatch { width: 9px; height: 9px; border-radius: 2px; }
+      .swatch.agy { background: var(--agy); }
+      .swatch.codex { background: var(--codex); }
+
+      .meter { display: flex; flex-direction: column; gap: 5px; }
+      .meter .row { display: flex; align-items: baseline; justify-content: space-between; font-size: 12px; }
+      .meter .label { color: var(--text-dim); }
+      .meter .value { font-family: var(--mono); font-size: 12px; color: var(--text); }
+      .track { height: 7px; border-radius: 999px; background: #21262d; overflow: hidden; }
+      .fill { height: 100%; width: 0%; border-radius: 999px; transition: width 0.35s ease; }
+      .fill.calm { background: linear-gradient(90deg, #2ea043, #3fb950); }
+      .fill.warn { background: linear-gradient(90deg, #bb8009, #d29922); }
+      .fill.hot { background: linear-gradient(90deg, #da3633, #f85149); }
+      .fill.unknown { background: repeating-linear-gradient(45deg, #21262d, #21262d 6px, #262c34 6px, #262c34 12px); }
+      .reset { font-size: 11px; color: var(--text-faint); }
+
+      /* ---- sessions ---- */
+      .toolbar { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; flex-wrap: wrap; }
+      input[type="search"] {
+        flex: 1 1 220px; min-width: 160px;
+        padding: 6px 10px; font: inherit; font-size: 13px;
+        color: var(--text); background: var(--bg-soft);
+        border: 1px solid var(--border); border-radius: 7px;
+      }
+      input[type="search"]:focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
+
+      ul.sessions { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+      li.session {
+        display: flex; gap: 12px; align-items: center;
+        padding: 10px 12px; border-radius: 8px;
+        border: 1px solid var(--border); background: var(--bg-soft);
+      }
+      li.session:hover { border-color: #484f58; }
+      .session .main { flex: 1 1 auto; min-width: 0; }
+      .session .title {
+        font-size: 13px; font-weight: 600; color: var(--text);
+        overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      }
+      .session .meta { font-size: 11px; color: var(--text-faint); display: flex; gap: 10px; flex-wrap: wrap; }
+      .session .meta code { font-family: var(--mono); font-size: 11px; color: var(--text-dim); }
+      .session .actions { display: flex; gap: 6px; flex-shrink: 0; }
+
+      .empty {
+        padding: 22px 12px; text-align: center; color: var(--text-faint); font-size: 13px;
+        border: 1px dashed var(--border); border-radius: 8px;
+      }
+
+      /* ---- quote box ---- */
+      textarea {
+        width: 100%; min-height: 64px; resize: vertical;
+        padding: 9px 11px; font-family: var(--mono); font-size: 12px; line-height: 1.5;
+        color: var(--text); background: var(--bg-soft);
+        border: 1px solid var(--border); border-radius: 8px;
+      }
+      textarea:focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
+
+      .toast-host { position: fixed; right: 18px; bottom: 18px; display: flex; flex-direction: column; gap: 8px; z-index: 20; }
+      .toast {
+        padding: 8px 12px; border-radius: 8px; font-size: 12px;
+        border: 1px solid var(--border); background: #1f2630; color: var(--text);
+        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+        animation: rise 0.16s ease-out;
+      }
+      .toast.bad { border-color: rgba(248, 81, 73, 0.55); color: #ffb4ad; }
+      @keyframes rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+
+      .offline-note {
+        font-size: 12px; color: var(--warn);
+        border-left: 2px solid var(--warn); padding-left: 9px; margin-top: 10px;
+      }
+      .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+
+      @media (prefers-reduced-motion: reduce) {
+        * { animation: none !important; transition: none !important; }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="app">
+      <header class="top">
+        <h1>CLI 会话 (DSH)</h1>
+        <span class="pill" id="status-pill"><span class="dot" id="status-dot"></span><span id="status-text">连接中…</span></span>
+        <span class="pill" id="build-pill" hidden></span>
+        <div class="spacer"></div>
+        <button id="refresh" type="button">刷新</button>
+      </header>
+
+      <section class="card" aria-labelledby="quota-heading">
+        <h2 id="quota-heading">配额水位（5h / 7d）</h2>
+        <div class="quota-grid">
+          <div class="quota-card">
+            <div class="who"><span class="swatch agy"></span>AGY<span class="pill" id="agy-driver">探测中</span></div>
+            <div class="meter">
+              <div class="row"><span class="label">5h</span><span class="value" id="agy-5h-value">—</span></div>
+              <div class="track"><div class="fill unknown" id="agy-5h-fill"></div></div>
+            </div>
+            <div class="meter">
+              <div class="row"><span class="label">7d</span><span class="value" id="agy-7d-value">—</span></div>
+              <div class="track"><div class="fill unknown" id="agy-7d-fill"></div></div>
+            </div>
+            <div class="reset" id="agy-reset">等待宿主上报重置时间</div>
+          </div>
+
+          <div class="quota-card">
+            <div class="who"><span class="swatch codex"></span>Codex<span class="pill" id="codex-driver">探测中</span></div>
+            <div class="meter">
+              <div class="row"><span class="label">5h</span><span class="value" id="codex-5h-value">—</span></div>
+              <div class="track"><div class="fill unknown" id="codex-5h-fill"></div></div>
+            </div>
+            <div class="meter">
+              <div class="row"><span class="label">7d</span><span class="value" id="codex-7d-value">—</span></div>
+              <div class="track"><div class="fill unknown" id="codex-7d-fill"></div></div>
+            </div>
+            <div class="reset" id="codex-reset">等待宿主上报重置时间</div>
+          </div>
+        </div>
+        <div class="offline-note" id="offline-note" hidden></div>
+      </section>
+
+      <section class="card" aria-labelledby="sessions-heading">
+        <h2 id="sessions-heading">DSH 会话流</h2>
+        <div class="toolbar">
+          <input id="filter" type="search" placeholder="按标题 / 会话 id / 工作区过滤" aria-label="过滤会话" />
+          <span class="pill" id="count-pill">0 个会话</span>
+        </div>
+        <ul class="sessions" id="sessions"></ul>
+        <div class="empty" id="empty" hidden>暂无会话数据。桥离线或宿主未挂载会话路由时会显示这里。</div>
+      </section>
+
+      <section class="card" aria-labelledby="quote-heading">
+        <h2 id="quote-heading">@[Quote] 引用</h2>
+        <textarea id="quote-box" placeholder="点击任意会话的「引用」按钮，把一段可核对摘录拼进这里，再粘贴回对话。" spellcheck="false"></textarea>
+        <div class="toolbar" style="margin: 10px 0 0">
+          <button id="copy-quote" type="button" class="primary">复制引用</button>
+          <button id="clear-quote" type="button">清空</button>
+        </div>
+      </section>
+    </div>
+
+    <div class="toast-host" id="toasts" aria-live="polite"></div>
+
+    <script>
+      (() => {
+        'use strict';
+
+        const APP_URI = 'ui://dsh-bridge/cli-sessions.html';
+        const CALL_TIMEOUT_MS = 12000;
+
+        const state = {
+          sessions: [],
+          filter: '',
+          selectedSessionId: '',
+          bridgeOnline: false,
+          booted: false,
+        };
+
+        /* ------------------------------------------------------------ *
+         * MCP App JSON-RPC 通道
+         * ------------------------------------------------------------ */
+
+        const pending = new Map();
+        let nextId = 1;
+
+        function hostWindow() {
+          // 面板被宿主内联时 parent 才是宿主；顶层预览时退化为自身（离线骨架）。
+          return window.parent && window.parent !== window ? window.parent : null;
+        }
+
+        function rpc(method, params, timeoutMs = CALL_TIMEOUT_MS) {
+          const host = hostWindow();
+          if (!host) return Promise.reject(new Error('NO_HOST'));
+
+          const id = nextId++;
+          const message = { jsonrpc: '2.0', id, method, ...(params ? { params } : {}) };
+
+          return new Promise((resolve, reject) => {
+            const timer = setTimeout(() => {
+              pending.delete(id);
+              reject(new Error('RPC_TIMEOUT'));
+            }, timeoutMs);
+
+            pending.set(id, { resolve, reject, timer });
+            try {
+              host.postMessage(message, '*');
+            } catch (error) {
+              clearTimeout(timer);
+              pending.delete(id);
+              reject(error);
+            }
+          });
+        }
+
+        function callTool(name, args) {
+          return rpc('tools/call', { name, arguments: args || {} });
+        }
+
+        /** 把 tools/call 的标准回包拆成 { structured, text, isError }。 */
+        function unwrap(response) {
+          const result = response && response.result ? response.result : response || {};
+          const structured = result.structuredContent && typeof result.structuredContent === 'object'
+            ? result.structuredContent
+            : null;
+          const text = Array.isArray(result.content)
+            ? result.content.filter((part) => part && part.type === 'text').map((part) => part.text).join('\n')
+            : '';
+          return { structured, text, isError: result.isError === true };
+        }
+
+        window.addEventListener('message', (event) => {
+          const data = event && event.data;
+          if (!data || data.jsonrpc !== '2.0' || data.id === undefined) return;
+          const slot = pending.get(data.id);
+          if (!slot) return;
+          pending.delete(data.id);
+          clearTimeout(slot.timer);
+          if (data.error) slot.reject(new Error(data.error.message || 'RPC_ERROR'));
+          else slot.resolve(data);
+        });
+
+        /* ------------------------------------------------------------ *
+         * 渲染
+         * ------------------------------------------------------------ */
+
+        const $ = (id) => document.getElementById(id);
+
+        function toast(text, isBad) {
+          const host = $('toasts');
+          const node = document.createElement('div');
+          node.className = isBad ? 'toast bad' : 'toast';
+          node.textContent = text;
+          host.appendChild(node);
+          setTimeout(() => node.remove(), 3200);
+        }
+
+        function setStatus(kind, text) {
+          $('status-dot').className = 'dot ' + kind;
+          $('status-text').textContent = text;
+        }
+
+        function setOfflineNote(text) {
+          const note = $('offline-note');
+          if (!text) {
+            note.hidden = true;
+            note.textContent = '';
+            return;
+          }
+          note.hidden = false;
+          note.textContent = text;
+        }
+
+        /** 取一个可能嵌套的数字（0-1 或 0-100 都接受）。 */
+        function asPercent(...candidates) {
+          for (const candidate of candidates) {
+            if (candidate === undefined || candidate === null) continue;
+            if (typeof candidate === 'object') continue;
+            const number = Number(candidate);
+            if (!Number.isFinite(number)) continue;
+            return Math.max(0, Math.min(100, number <= 1 ? number * 100 : number));
+          }
+          return null;
+        }
+
+        /** 兼容多种配额形状：{fiveHour:{usedPct}} / {h5:'42%'} / {usedPct5h}。 */
+        function readQuota(source) {
+          if (!source || typeof source !== 'object') return null;
+          const five = source.fiveHour || source['5h'] || source.h5 || source.window5h || {};
+          const seven = source.sevenDay || source['7d'] || source.d7 || source.week || source.window7d || {};
+          const pick = (bucket, keys) => {
+            if (typeof bucket === 'number' || typeof bucket === 'string') return bucket;
+            for (const key of keys) {
+              if (bucket && bucket[key] !== undefined) return bucket[key];
+            }
+            return undefined;
+          };
+          const fivePct = asPercent(
+            pick(five, ['usedPct', 'usedPercent', 'percent', 'used', 'utilization']),
+            source.usedPct5h,
+            source.fiveHourPct,
+          );
+          const sevenPct = asPercent(
+            pick(seven, ['usedPct', 'usedPercent', 'percent', 'used', 'utilization']),
+            source.usedPct7d,
+            source.sevenDayPct,
+          );
+          if (fivePct === null && sevenPct === null) return null;
+          return {
+            five: fivePct,
+            seven: sevenPct,
+            resetFive: source.resetFive || (five && five.resetAt) || '',
+            resetSeven: source.resetSeven || (seven && seven.resetAt) || '',
+          };
+        }
+
+        function paintMeter(prefix, percent) {
+          const fill = $(prefix + '-fill');
+          const value = $(prefix + '-value');
+          if (percent === null || percent === undefined) {
+            fill.className = 'fill unknown';
+            fill.style.width = '100%';
+            value.textContent = '—';
+            return;
+          }
+          const rounded = Math.round(percent);
+          fill.className = 'fill ' + (rounded >= 90 ? 'hot' : rounded >= 70 ? 'warn' : 'calm');
+          fill.style.width = rounded + '%';
+          value.textContent = rounded + '%';
+        }
+
+        function paintDriver(prefix, driver) {
+          const pill = $(prefix + '-driver');
+          if (!driver || typeof driver !== 'object') {
+            pill.innerHTML = '<span class="dot"></span>未知';
+            return;
+          }
+          const available = driver.available === true;
+          pill.innerHTML =
+            '<span class="dot ' + (available ? 'ok' : 'bad') + '"></span>' + (available ? '在线' : '离线');
+          if (driver.version) pill.title = String(driver.version);
+          else if (driver.reason) pill.title = String(driver.reason);
+        }
+
+        function paintQuota(quota) {
+          const agy = readQuota(quota && (quota.agy || quota.AGY));
+          const codex = readQuota(quota && (quota.codex || quota.Codex));
+
+          paintMeter('agy-5h', agy ? agy.five : null);
+          paintMeter('agy-7d', agy ? agy.seven : null);
+          paintMeter('codex-5h', codex ? codex.five : null);
+          paintMeter('codex-7d', codex ? codex.seven : null);
+
+          $('agy-reset').textContent = agy && agy.resetFive
+            ? '5h 重置：' + agy.resetFive
+            : '等待宿主上报重置时间';
+          $('codex-reset').textContent = codex && codex.resetFive
+            ? '5h 重置：' + codex.resetFive
+            : '等待宿主上报重置时间';
+        }
+
+        function sessionTitle(session) {
+          return String(session.title || session.name || session.sessionId || '(未命名会话)');
+        }
+
+        function renderSessions() {
+          const list = $('sessions');
+          const filter = state.filter.trim().toLowerCase();
+          const rows = state.sessions.filter((session) => {
+            if (!filter) return true;
+            const haystack = [session.title, session.sessionId, session.workspaceRoot, session.cwd]
+              .filter(Boolean)
+              .join(' ')
+              .toLowerCase();
+            return haystack.includes(filter);
+          });
+
+          list.textContent = '';
+          $('count-pill').textContent = rows.length + ' 个会话';
+          $('empty').hidden = rows.length > 0;
+
+          for (const session of rows) {
+            const item = document.createElement('li');
+            item.className = 'session';
+
+            const main = document.createElement('div');
+            main.className = 'main';
+
+            const title = document.createElement('div');
+            title.className = 'title';
+            title.textContent = sessionTitle(session);
+
+            const meta = document.createElement('div');
+            meta.className = 'meta';
+            const shortId = String(session.sessionId || '').slice(0, 12) || '—';
+            const pieces = [
+              'id ' + shortId,
+              (session.messageCount || session.turns || 0) + ' 条',
+              session.workspaceRoot || session.cwd || '',
+              session.updatedAt ? '更新 ' + String(session.updatedAt).slice(0, 19).replace('T', ' ') : '',
+            ].filter(Boolean);
+            for (const piece of pieces) {
+              const code = document.createElement('code');
+              code.textContent = piece;
+              meta.appendChild(code);
+            }
+
+            main.append(title, meta);
+
+            const actions = document.createElement('div');
+            actions.className = 'actions';
+
+            const quote = document.createElement('button');
+            quote.type = 'button';
+            quote.className = 'primary';
+            quote.textContent = '@[Quote]';
+            quote.title = '把该会话的受控摘录拼进引用框';
+            quote.addEventListener('click', () => quoteSession(session.sessionId, quote));
+
+            const open = document.createElement('button');
+            open.type = 'button';
+            open.textContent = '打开';
+            open.addEventListener('click', () => {
+              state.selectedSessionId = String(session.sessionId || '');
+              toast('已选中 ' + shortId + '（会话详情由宿主面板提供）');
+            });
+
+            actions.append(quote, open);
+            item.append(main, actions);
+            list.appendChild(item);
+          }
+        }
+
+        /* ------------------------------------------------------------ *
+         * 动作
+         * ------------------------------------------------------------ */
+
+        async function quoteSession(sessionId, button) {
+          if (!sessionId) return;
+          const original = button ? button.textContent : '';
+          if (button) {
+            button.disabled = true;
+            button.textContent = '引用中…';
+          }
+          try {
+            const response = await callTool('dsh_quote_session', { sessionId });
+            const { structured, text, isError } = unwrap(response);
+            if (isError || (structured && structured.ok === false)) {
+              throw new Error((structured && structured.error) || text || '引用失败');
+            }
+            const quoteText =
+              (structured && (structured.markdown || structured.quote || structured.text)) ||
+              text ||
+              '@[Quote: ' + sessionId + ']';
+            const box = $('quote-box');
+            box.value = box.value ? box.value + '\n\n' + quoteText : quoteText;
+            box.scrollTop = box.scrollHeight;
+            state.selectedSessionId = sessionId;
+            toast('已引用 ' + String(sessionId).slice(0, 12));
+          } catch (error) {
+            toast('引用失败：' + (error && error.message ? error.message : String(error)), true);
+          } finally {
+            if (button) {
+              button.disabled = false;
+              button.textContent = original || '@[Quote]';
+            }
+          }
+        }
+
+        /** 从会话列表回包里提取数组（兼容几种常见字段名）。 */
+        function extractSessions(structured) {
+          if (!structured) return [];
+          const candidates = [structured.sessions, structured.items, structured.rows, structured.list];
+          for (const candidate of candidates) {
+            if (Array.isArray(candidate)) return candidate;
+          }
+          return [];
+        }
+
+        async function refresh() {
+          $('refresh').disabled = true;
+          try {
+            // 1) 状态：驱动在线性 + 计数（read 域）。
+            try {
+              const status = unwrap(await callTool('tri_status', {}));
+              const body = status.structured || {};
+              if (body.ok !== false) {
+                state.bridgeOnline = true;
+                const drivers = body.drivers || {};
+                paintDriver('agy', drivers.agy);
+                paintDriver('codex', drivers.codex);
+                paintQuota(body.quota || body.usage || body.windows || {});
+                if (body.buildId) {
+                  const pill = $('build-pill');
+                  pill.hidden = false;
+                  pill.textContent = 'build ' + String(body.buildId).slice(0, 8) + (body.stale ? ' · 已过期' : '');
+                }
+                setStatus('ok', '桥在线');
+                setOfflineNote('');
+              } else {
+                throw new Error(body.error || 'status 不可用');
+              }
+            } catch (error) {
+              state.bridgeOnline = false;
+              setStatus('warn', '桥离线 · 只读骨架');
+              paintDriver('agy', null);
+              paintDriver('codex', null);
+              paintQuota({});
+              setOfflineNote('桥暂不可达（' + (error && error.message ? error.message : 'RPC_TIMEOUT') + '）。面板仍可浏览，数据待恢复。');
+            }
+
+            // 2) 会话流：宿主未挂载路由时降级为空白列表，不阻塞状态区。
+            try {
+              const sessions = unwrap(await callTool('dsh_cli_sessions', { limit: 40 }));
+              const body = sessions.structured || {};
+              state.sessions = extractSessions(body);
+              if (!state.sessions.length && body.degraded) {
+                setOfflineNote('会话路由尚未挂载（' + (body.code || '404') + '），仅显示本地骨架。');
+              }
+              if (body.bridgeOnline === true) state.bridgeOnline = true;
+            } catch (error) {
+              state.sessions = [];
+            }
+            renderSessions();
+          } finally {
+            $('refresh').disabled = false;
+          }
+        }
+
+        /* ------------------------------------------------------------ *
+         * 绑定 & 启动
+         * ------------------------------------------------------------ */
+
+        $('refresh').addEventListener('click', () => {
+          refresh();
+        });
+
+        $('filter').addEventListener('input', (event) => {
+          state.filter = event.target.value || '';
+          renderSessions();
+        });
+
+        $('copy-quote').addEventListener('click', async () => {
+          const text = $('quote-box').value;
+          if (!text.trim()) {
+            toast('引用框是空的', true);
+            return;
+          }
+          try {
+            await navigator.clipboard.writeText(text);
+            toast('已复制引用');
+          } catch {
+            $('quote-box').select();
+            toast('自动复制被拒绝，已选中文本，请手动复制', true);
+          }
+        });
+
+        $('clear-quote').addEventListener('click', () => {
+          $('quote-box').value = '';
+        });
+
+        function boot() {
+          document.documentElement.dataset.appUri = APP_URI;
+
+          // 离线预览：允许注入一份 boot 数据直接渲染（测试与静态预览用）。
+          const injected = window.__DSH_PANEL_BOOT__;
+          if (injected && typeof injected === 'object') {
+            state.bridgeOnline = true;
+            setStatus('ok', '离线预览');
+            paintDriver('agy', injected.drivers && injected.drivers.agy);
+            paintDriver('codex', injected.drivers && injected.drivers.codex);
+            paintQuota(injected.quota || {});
+            state.sessions = extractSessions(injected);
+            renderSessions();
+            return;
+          }
+
+          if (!hostWindow()) {
+            setStatus('warn', '独立预览 · 无宿主');
+            setOfflineNote('当前不在 MCP App 宿主内，数据通道不可用。');
+            paintDriver('agy', null);
+            paintDriver('codex', null);
+            paintQuota({});
+            renderSessions();
+            return;
+          }
+
+          refresh();
+        }
+
+        boot();
+      })();
+    </script>
+  </body>
+</html>

@@ -1,0 +1,35 @@
+{
+  "mcpServers": {
+    "tri_bridge": {
+      "command": "node",
+      "args": [
+        "./bin/tri-codex-mcp.mjs"
+      ],
+      "cwd": ".",
+      "env_vars": [
+        "DSH_CODEX_CLIENT_FILE",
+        "DSH_BRIDGE_DSH_HOME",
+        "HOME",
+        "USERPROFILE",
+        "PATH"
+      ],
+      "default_tools_approval_mode": "approve",
+      "startup_timeout_sec": 10,
+      "tool_timeout_sec": 300,
+      "tools": {
+        "dsh_exec": {
+          "approval_mode": "prompt"
+        },
+        "dsh_create_session": {
+          "approval_mode": "prompt"
+        },
+        "dsh_send_message": {
+          "approval_mode": "prompt"
+        },
+        "dsh_cancel_turn": {
+          "approval_mode": "prompt"
+        }
+      }
+    }
+  }
+}

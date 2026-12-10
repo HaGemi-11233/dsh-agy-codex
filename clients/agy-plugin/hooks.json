@@ -1,0 +1,25 @@
+{
+  "dsh-bridge-permissions": {
+    "PreToolUse": [
+      {
+        "matcher": "call_mcp_tool|mcp_+(?:(?:dsh-bridge|dsh-agy-bridge)_dsh|dsh)[_:].*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./bin/hook-pre-tool-use.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+  "dsh-bridge-steer": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./bin/hook-pre-invocation.mjs",
+        "timeout": 5
+      }
+    ]
+  }
+}

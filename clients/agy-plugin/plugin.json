@@ -1,0 +1,28 @@
+{
+  "name": "dsh-bridge",
+  "displayName": "dsh-bridge",
+  "version": "0.2.0",
+  "description": "Zero-dependency thin client for the unified DSH x Antigravity x Codex bridge: three-scope auto-routed MCP tools, PreInvocation steering, and the CLI Sessions MCP App panel.",
+  "author": {
+    "name": "HaGemi-11233",
+    "url": "https://github.com/HaGemi-11233"
+  },
+  "homepage": "https://github.com/HaGemi-11233/dsh-agy-codex",
+  "repository": "https://github.com/HaGemi-11233/dsh-agy-codex",
+  "license": "MIT",
+  "keywords": [
+    "antigravity",
+    "deepseek",
+    "codex",
+    "dsh",
+    "mcp",
+    "bridge",
+    "orchestration",
+    "quota"
+  ],
+  "suggestedPrompts": [
+    "Ask DSH for the current workspace context with dsh_context, then hand the work over via dsh_send_message",
+    "Consult Codex for a read-only algorithm review with codex_consult (no DSH LLM hop)",
+    "Open the CLI Sessions (DSH) panel and quote a session into this chat"
+  ]
+}

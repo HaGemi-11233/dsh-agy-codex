@@ -31,7 +31,7 @@ import { BridgeStore } from './bridge-store.mjs';
 import { planChunks } from '../orchestration/chunk-planner.mjs';
 
 export const SERVICE_NAME = '@local/dsh-agy-codex';
-export const DEFAULT_BRIDGE_PORT = 47820;
+export const DEFAULT_BRIDGE_PORT = 47821;
 export const DEFAULT_BRIDGE_HOST = '127.0.0.1';
 export const DEFAULT_DISCOVERY_DIR_NAME = 'dsh-agy-codex-discovery';
 
@@ -129,12 +129,27 @@ function isLoopbackHostname(hostname) {
   return /^127(?:\.\d{1,3}){3}$/.test(hostname);
 }
 
-/** @param {unknown} value */
-function resolveDiscoveryDir(value) {
+/**
+ * Where the two 0600 discovery files land.
+ *
+ *   - `false`          -> discovery disabled (no files at all)
+ *   - explicit string  -> that directory (resolved)
+ *   - omitted / empty  -> `$DSH_BRIDGE_DSH_HOME` when set, else `~/.dsh`
+ *
+ * The default is the live host's own service directory, which is where a real
+ * DSH installation looks for client descriptors; unit tests always pass an
+ * explicit temp directory so nothing is ever written to the real home.
+ *
+ * @param {unknown} value
+ * @returns {string} resolved directory, or `''` when discovery is disabled
+ */
+export function resolveDiscoveryDir(value) {
   if (value === false) return '';
   const raw = asText(value).trim();
   if (raw !== '') return path.resolve(raw);
-  return path.join(os.tmpdir(), DEFAULT_DISCOVERY_DIR_NAME);
+  const fromEnv = asText(process.env.DSH_BRIDGE_DSH_HOME).trim();
+  if (fromEnv !== '') return path.resolve(fromEnv);
+  return path.join(os.homedir(), '.dsh');
 }
 
 /**
@@ -457,6 +472,118 @@ export async function startUnifiedBridgeServer(options = {}) {
     return { status: 200, body: result };
   }
 
+  /**
+   * Latest dual-vendor quota snapshot: AGY 5h/7d + Codex 5h/7d.
+   *
+   * `UnifiedLedger.summarize()` keeps only the newest quota observation per
+   * provider, which is exactly the snapshot shape a control surface wants. A
+   * bridge without a ledger degrades to an explicit `available: false` instead of
+   * pretending zero usage.
+   *
+   * @returns {{ available: boolean, agy: object|null, codex: object|null, latestRateLimits: object|null }}
+   */
+  function readQuotaSnapshot() {
+    const empty = { available: false, agy: null, codex: null, latestRateLimits: null };
+    if (!ledger || typeof ledger.summarize !== 'function') return empty;
+    try {
+      const summary = ledger.summarize({});
+      const latest = summary && typeof summary.latestQuotas === 'object' && summary.latestQuotas
+        ? summary.latestQuotas
+        : {};
+      const pick = (provider) => {
+        const entry = latest[provider];
+        if (!entry || typeof entry !== 'object') return null;
+        return {
+          provider,
+          timestamp: asText(entry.timestamp),
+          planType: asText(entry.planType),
+          source: asText(entry.source),
+          window5h: entry.window5h && typeof entry.window5h === 'object' ? entry.window5h : null,
+          window7d: entry.window7d && typeof entry.window7d === 'object' ? entry.window7d : null,
+        };
+      };
+      return {
+        available: true,
+        agy: pick('agy'),
+        codex: pick('codex'),
+        latestRateLimits: summary.latestRateLimits && typeof summary.latestRateLimits === 'object'
+          ? summary.latestRateLimits
+          : null,
+      };
+    } catch {
+      return empty;
+    }
+  }
+
+  /**
+   * DSH session list, optional message-slice replay, dual-vendor quota snapshot and
+   * per-driver online state. Read scope: it never mutates a session.
+   */
+  async function handleCliSessions(ctx) {
+    const raw = ctx.method === 'GET' ? ctx.query : ctx.body;
+    const source = raw && typeof raw === 'object' ? raw : {};
+    const sessionId = asText(source.sessionId).trim();
+    const workspaceRoot = asText(source.workspaceRoot).trim();
+    const clientId = asText(source.clientId).trim() || ctx.clientId;
+    const sinceRaw = Number(source.sinceSeq);
+    const sinceSeq = Number.isFinite(sinceRaw) ? Math.max(0, Math.floor(sinceRaw)) : 0;
+    const limitRaw = Number(source.limit);
+    const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(200, Math.floor(limitRaw)) : 20;
+
+    let listed = { sessions: [], totalSessions: 0 };
+    try {
+      const value = store.listSessions({ workspaceRoot, clientId, limit, compact: true });
+      if (Array.isArray(value)) listed = { sessions: value, totalSessions: value.length };
+      else if (value && typeof value === 'object') {
+        listed = {
+          sessions: Array.isArray(value.sessions) ? value.sessions : [],
+          totalSessions: Number.isFinite(Number(value.totalSessions))
+            ? Number(value.totalSessions)
+            : Array.isArray(value.sessions)
+              ? value.sessions.length
+              : 0,
+        };
+      }
+    } catch {
+      listed = { sessions: [], totalSessions: 0 };
+    }
+
+    let replay = null;
+    if (sessionId !== '') {
+      const replayOptions = { sessionId, workspaceRoot, sinceSeq, clientId, compact: false };
+      try {
+        replay =
+          hostAdapter && typeof hostAdapter.getContext === 'function'
+            ? await hostAdapter.getContext(replayOptions)
+            : store.getContext(replayOptions);
+      } catch (error) {
+        replay = {
+          ok: false,
+          code: 'SESSION_REPLAY_FAILED',
+          error: error && error.message ? String(error.message) : String(error),
+        };
+      }
+    }
+
+    const [agy, codex] = await Promise.all([
+      probeDriver(agyDriver, 'agy'),
+      probeDriver(codexDriver, 'codex'),
+    ]);
+
+    return {
+      status: replay && replay.ok === false ? 400 : 200,
+      body: {
+        ok: replay ? replay.ok !== false : true,
+        sessions: listed.sessions,
+        totalSessions: listed.totalSessions,
+        replay,
+        hostSessions: replay && Array.isArray(replay.hostSessions) ? replay.hostSessions : null,
+        quotas: readQuotaSnapshot(),
+        drivers: { agy, codex },
+      },
+    };
+  }
+
   /** Zero-hop guard: any non-zero depth, including a malformed value, is refused. */
   function hasNonZeroHopDepth(headers, body) {
     const raw = [headers['x-bridge-hop-depth'], body && body.hopDepth];
@@ -653,6 +780,8 @@ export async function startUnifiedBridgeServer(options = {}) {
   define('POST', '/bridge/ask', 'read', handleAsk);
   define('POST', '/bridge/approve', 'read', handleApprove);
   define('GET', '/bridge/usage', 'read', handleUsage);
+  define('GET', '/bridge/cli-sessions', 'read', handleCliSessions);
+  define('POST', '/bridge/cli-sessions', 'read', handleCliSessions);
 
   define('POST', '/bridge/plan-chunks', 'consult', handlePlanChunks);
 

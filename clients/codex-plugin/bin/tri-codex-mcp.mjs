@@ -1,0 +1,824 @@
+#!/usr/bin/env node
+/**
+ * tri-codex-mcp.mjs -- zero-dependency stdio MCP client for @local/dsh-agy-codex.
+ *
+ * This file is the Codex-side thin client. It deliberately imports nothing from
+ * the DSH plugin tree: only Node.js built-ins (node:fs, node:http, node:os,
+ * node:path), so the client keeps working after it is copied out of this repo.
+ *
+ * Transport:
+ *   - Bridge talks: plain HTTP on loopback, authenticated with `x-bridge-secret`.
+ *   - Codex talks: JSON-RPC 2.0 over stdio. BOTH `Content-Length: N\r\n\r\n<body>`
+ *     frames and newline-delimited JSON (NDJSON) are accepted, and every response
+ *     is written back in the framing its request arrived in.
+ *
+ * Scope routing (read < consult < exec):
+ *   - readSecret    -> dsh_context, dsh_quote_session, dsh_wait, dsh_notify,
+ *                      dsh_ask, dsh_approve, tri_status
+ *   - consultSecret -> agy_consult, agy_review, bridge_plan_chunks (zero hop)
+ *   - execSecret    -> dsh_exec, dsh_create_session, dsh_send_message,
+ *                      dsh_cancel_turn
+ *
+ * Secrets never reach stdout, stderr or any tool result: only HTTP status codes
+ * and the bridge's JSON body are surfaced. The four exec tools are additionally
+ * marked `"approval_mode": "prompt"` in .mcp.json, so the user sees a prompt on
+ * the Codex side before any of them runs.
+ */
+
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+
+const SERVER_NAME = 'tri-codex-bridge';
+const SERVER_VERSION = '0.2.0';
+const DEFAULT_PROTOCOL_VERSION = '2025-06-18';
+
+const BRIDGE_CLIENT_HEADER = `${SERVER_NAME}/${SERVER_VERSION}`;
+const DISCOVERY_FILENAME = 'dsh-codex-client.json';
+
+const READ_TIMEOUT_MS = 30_000;
+const EXEC_TIMEOUT_MS = 300_000;
+const MAX_RESULT_CHARS = 24_000;
+
+const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '::1', '0:0:0:0:0:0:0:1']);
+
+/* ------------------------------------------------------------------ *
+ * Tool catalogue
+ *
+ * `scope` selects the discovery secret and is the only routing input.
+ * `route` may be a fixed string or a function of the arguments (dsh_wait
+ * switches to /bridge/wait-batch when `targets` is a non-empty array).
+ * ------------------------------------------------------------------ */
+
+const TOOLS = [
+  {
+    name: 'dsh_context',
+    scope: 'read',
+    method: 'POST',
+    route: '/bridge/context',
+    timeoutMs: READ_TIMEOUT_MS,
+    title: 'DSH workspace context',
+    description:
+      'Read the registered DSH workspace context: roots, sessions, bridge health and optionally a transcript excerpt. Read-only, no approval prompt.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        workspaceRoot: { type: 'string', description: 'Workspace root to describe. Defaults to the registered root.' },
+        includeTranscript: { type: 'boolean', description: 'Include the newest transcript excerpt.' },
+        sessionId: { type: 'string', description: 'Read this specific host session transcript instead of the newest one.' },
+        sinceSeq: { type: 'number', description: 'Only include transcript messages with a sequence number greater than this.' },
+        limit: { type: 'number', description: 'Maximum transcript messages to return (default 20).' },
+      },
+    },
+  },
+  {
+    name: 'dsh_quote_session',
+    scope: 'read',
+    method: 'POST',
+    route: '/bridge/quote',
+    timeoutMs: READ_TIMEOUT_MS,
+    title: 'Quote a DSH session transcript',
+    description:
+      'Return verbatim lines from a DSH session transcript with stable sequence numbers. Read-only; use it instead of guessing what DSH said.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['sessionId'],
+      properties: {
+        sessionId: { type: 'string', description: 'DSH session id to quote.' },
+        workspaceRoot: { type: 'string', description: 'Workspace that owns the session (cross-workspace quotes are refused).' },
+        startSeq: { type: 'number', description: 'First sequence number to include (1-based).' },
+        endSeq: { type: 'number', description: 'Last sequence number to include.' },
+        maxBytes: { type: 'number', description: 'Byte budget for the quoted text (server caps at 16384).' },
+      },
+    },
+  },
+  {
+    name: 'dsh_wait',
+    scope: 'read',
+    method: 'POST',
+    route: (args) => (Array.isArray(args.targets) && args.targets.length > 0 ? '/bridge/wait-batch' : '/bridge/wait'),
+    timeoutMs: READ_TIMEOUT_MS,
+    title: 'Wait for DSH inbox activity',
+    description:
+      'Long-poll the bridge inbox for answers, approvals or new notifications. With a non-empty `targets` array it uses the batch route, otherwise the single-target route.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        sessionId: { type: 'string', description: 'Wait on this session.' },
+        askId: { type: 'string', description: 'Wait for a reply to this question id.' },
+        approvalId: { type: 'string', description: 'Wait for this approval id to be decided.' },
+        sinceSeq: { type: 'number', description: 'Return only items after this sequence number.' },
+        timeoutMs: { type: 'number', description: 'Server-side wait budget in milliseconds.' },
+        stallTimeoutMs: { type: 'number', description: 'Treat the wait as stalled after this many milliseconds.' },
+        targets: {
+          type: 'array',
+          items: { type: 'object' },
+          description: 'Batch targets ({ sessionId, askId, approvalId, sinceSeq }). Non-empty switches to /bridge/wait-batch.',
+        },
+        maxConcurrency: { type: 'number', description: 'Batch concurrency cap.' },
+      },
+    },
+  },
+  {
+    name: 'dsh_notify',
+    scope: 'read',
+    method: 'POST',
+    route: '/bridge/notify',
+    timeoutMs: READ_TIMEOUT_MS,
+    title: 'Notify the DSH user',
+    description: 'Post a short notification into the DSH inbox. Read-scope: it never changes workspace files.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['text'],
+      properties: {
+        text: { type: 'string', description: 'Notification body.' },
+        title: { type: 'string', description: 'Optional short title.' },
+        level: { type: 'string', enum: ['info', 'warn', 'error'], description: 'Severity (default info).' },
+        taskId: { type: 'string', description: 'Bridge task id this notification belongs to.' },
+      },
+    },
+  },
+  {
+    name: 'dsh_ask',
+    scope: 'read',
+    method: 'POST',
+    route: '/bridge/ask',
+    timeoutMs: READ_TIMEOUT_MS,
+    title: 'Ask the DSH user a question',
+    description:
+      'Post a question to the DSH inbox and receive a question id; poll it with dsh_wait. Passing askId + reply answers an existing question instead.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        question: { type: 'string', description: 'Question text (creates a new question).' },
+        options: { type: 'array', items: { type: 'string' }, description: 'Optional answer choices.' },
+        askId: { type: 'string', description: 'Existing question id to answer.' },
+        reply: { type: 'string', description: 'Answer text for an existing question id.' },
+        taskId: { type: 'string', description: 'Bridge task id this question belongs to.' },
+      },
+    },
+  },
+  {
+    name: 'dsh_approve',
+    scope: 'read',
+    method: 'POST',
+    route: '/bridge/approve',
+    timeoutMs: READ_TIMEOUT_MS,
+    title: 'Answer a DSH approval request',
+    description: 'Record an allow/deny decision for a pending bridge approval request id.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['approvalId', 'decision'],
+      properties: {
+        approvalId: { type: 'string', description: 'Approval request id (apr_*).' },
+        decision: { type: 'string', enum: ['allow', 'deny'], description: 'Decision to record.' },
+        reason: { type: 'string', description: 'Optional reason shown to the DSH user.' },
+      },
+    },
+  },
+  {
+    name: 'tri_status',
+    scope: 'read',
+    method: 'GET',
+    route: '/bridge/status',
+    timeoutMs: READ_TIMEOUT_MS,
+    title: 'Unified bridge status',
+    description:
+      'Handshake with the unified bridge: service id, boot/build ids, code freshness, driver availability and the authenticated clientId. Read-only.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {},
+    },
+  },
+  {
+    name: 'agy_consult',
+    scope: 'consult',
+    method: 'POST',
+    route: '/bridge/peer/agy/consult',
+    timeoutMs: EXEC_TIMEOUT_MS,
+    title: 'Zero-hop consult with Antigravity',
+    description:
+      'Ask the local Antigravity (AGY) peer directly through the bridge. The server forces a read-only sandbox and never forwards a hop counter; `hopDepth` must stay 0, and any other value is refused with 403 RECURSIVE_CONSULT_DENIED. No approval prompt.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: true,
+      properties: {
+        prompt: { type: 'string', description: 'Task or question handed to AGY.' },
+        title: { type: 'string', description: 'Optional AGY conversation title.' },
+        files: { type: 'array', items: { type: 'string' }, description: 'Files to attach for AGY.' },
+        hopDepth: { type: 'number', description: 'Hop counter, passed through verbatim. Only 0 is accepted.' },
+      },
+    },
+  },
+  {
+    name: 'agy_review',
+    scope: 'consult',
+    method: 'POST',
+    route: '/bridge/peer/agy/review',
+    timeoutMs: EXEC_TIMEOUT_MS,
+    title: 'Zero-hop adversarial review with Antigravity',
+    description:
+      'Run an adversarial review on the AGY peer through the bridge. Same zero-hop rule as agy_consult: a non-zero hopDepth is refused with 403 RECURSIVE_CONSULT_DENIED.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: true,
+      properties: {
+        diffText: { type: 'string', description: 'Unified diff under review.' },
+        requirementText: { type: 'string', description: 'Requirement the diff must satisfy.' },
+        prompt: { type: 'string', description: 'Extra reviewer instruction.' },
+        files: { type: 'array', items: { type: 'string' }, description: 'Files under review.' },
+        hopDepth: { type: 'number', description: 'Hop counter, passed through verbatim. Only 0 is accepted.' },
+      },
+    },
+  },
+  {
+    name: 'bridge_plan_chunks',
+    scope: 'consult',
+    method: 'POST',
+    route: '/bridge/plan-chunks',
+    timeoutMs: READ_TIMEOUT_MS,
+    title: 'Validate a multi-file chunk contract',
+    description:
+      'Validate a parallel chunk contract (owned files, read-only refs, dependencies, cycles) and return the dependency-ordered waves. Consult-scope, no writes.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        chunks: {
+          type: 'array',
+          description: 'Chunk list: { chunkId, ownedFiles[], readOnlyRefs[], verifyCmd, dependsOn[] }.',
+          items: { type: 'object' },
+        },
+        contract: {
+          type: 'object',
+          description: 'Alternative wrapper: { chunks, maxConcurrency }.',
+          properties: {
+            chunks: { type: 'array', items: { type: 'object' } },
+            maxConcurrency: { type: 'number' },
+          },
+        },
+        maxConcurrency: { type: 'number', description: 'Maximum chunks per wave (default 3).' },
+      },
+    },
+  },
+  {
+    name: 'dsh_exec',
+    scope: 'exec',
+    method: 'POST',
+    route: '/bridge/exec',
+    timeoutMs: EXEC_TIMEOUT_MS,
+    title: 'Run a workspace-scoped command in DSH',
+    description:
+      'Execute one file or command inside the registered workspace with the host environment sanitized. Requires the exec secret and an explicit user approval prompt on the Codex side.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        file: { type: 'string', description: 'Workspace-relative script to run (.mjs/.js/.cjs/.ps1/.py or a binary).' },
+        args: { type: 'array', items: { type: 'string' }, description: 'Arguments passed as argv, never a shell string.' },
+        cwd: { type: 'string', description: 'Working directory inside the workspace (defaults to the workspace root).' },
+        command: { type: 'string', description: 'Shell/binary command to run instead of `file`.' },
+        interpreter: { type: 'string', description: 'auto | node | powershell | python (default auto).' },
+        timeoutSec: { type: 'number', description: 'Hard timeout in seconds (default 60).' },
+        maxOutputChars: { type: 'number', description: 'stdout/stderr capture cap (default 20000).' },
+        taskId: { type: 'string', description: 'Bridge task id this execution belongs to.' },
+        execTicket: { type: 'string', description: 'One-shot exec ticket for tier-B bridges (requireServerTicket).' },
+      },
+    },
+  },
+  {
+    name: 'dsh_create_session',
+    scope: 'exec',
+    method: 'POST',
+    route: '/bridge/session/create',
+    timeoutMs: EXEC_TIMEOUT_MS,
+    title: 'Create a DSH session',
+    description:
+      'Create a new DSH session bound to a workspace so bulk re-encoding or scripted delegation can run there. Requires the exec secret and user approval.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['workspaceRoot'],
+      properties: {
+        workspaceRoot: { type: 'string', description: 'Workspace the new session must be scoped to.' },
+        title: { type: 'string', description: 'Optional session title.' },
+        preset: { type: 'string', description: 'Optional agent preset id.' },
+        prompt: { type: 'string', description: 'Optional first prompt for the new session.' },
+      },
+    },
+  },
+  {
+    name: 'dsh_send_message',
+    scope: 'exec',
+    method: 'POST',
+    route: '/bridge/session/send',
+    timeoutMs: EXEC_TIMEOUT_MS,
+    title: 'Send a message to a DSH session',
+    description:
+      'Deliver a task message to an existing DSH session and get a turn handle back. Requires the exec secret and user approval.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['sessionId', 'text'],
+      properties: {
+        sessionId: { type: 'string', description: 'Target DSH session id.' },
+        text: { type: 'string', description: 'Message body to deliver.' },
+      },
+    },
+  },
+  {
+    name: 'dsh_cancel_turn',
+    scope: 'exec',
+    method: 'POST',
+    route: '/bridge/session/cancel',
+    timeoutMs: EXEC_TIMEOUT_MS,
+    title: 'Cancel a DSH turn',
+    description:
+      'Cancel an in-flight DSH turn owned by this bridge. Requires the exec secret and user approval; never cancels unrelated sessions.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['sessionId'],
+      properties: {
+        sessionId: { type: 'string', description: 'DSH session id owning the turn.' },
+        turnId: { type: 'string', description: 'Optional specific turn id.' },
+        reason: { type: 'string', description: 'Optional cancellation reason.' },
+      },
+    },
+  },
+];
+
+const TOOL_BY_NAME = new Map(TOOLS.map((tool) => [tool.name, tool]));
+
+/* ------------------------------------------------------------------ *
+ * Discovery file
+ * ------------------------------------------------------------------ */
+
+/**
+ * Resolution order (highest first):
+ *   1. DSH_CODEX_CLIENT_FILE
+ *   2. $DSH_BRIDGE_DSH_HOME/dsh-codex-client.json
+ *   3. ~/.dsh/dsh-codex-client.json
+ */
+function discoveryFilePath() {
+  const explicit = process.env.DSH_CODEX_CLIENT_FILE;
+  if (typeof explicit === 'string' && explicit.trim() !== '') return path.resolve(explicit.trim());
+
+  const homeOverride = process.env.DSH_BRIDGE_DSH_HOME;
+  if (typeof homeOverride === 'string' && homeOverride.trim() !== '') {
+    return path.join(path.resolve(homeOverride.trim()), DISCOVERY_FILENAME);
+  }
+
+  return path.join(os.homedir(), '.dsh', DISCOVERY_FILENAME);
+}
+
+/** @param {unknown} host */
+function normalizeLoopback(host) {
+  const normalized = String(host ?? '')
+    .trim()
+    .replace(/^\[|\]$/g, '')
+    .toLowerCase();
+  if (!LOOPBACK_HOSTNAMES.has(normalized)) {
+    throw new Error(`NON_LOOPBACK_DISCOVERY: refusing to talk to ${normalized || String(host)}`);
+  }
+  return normalized;
+}
+
+function loadDiscovery() {
+  const file = discoveryFilePath();
+  let raw;
+  try {
+    raw = fs.readFileSync(file, 'utf8');
+  } catch (error) {
+    throw new Error(`BRIDGE_DISCOVERY_MISSING: ${file} (${error && error.code ? error.code : 'read error'})`);
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error(`BRIDGE_DISCOVERY_INVALID: ${file} is not valid JSON`);
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new Error('BRIDGE_DISCOVERY_INVALID: discovery payload is not an object');
+  }
+
+  let baseUrl;
+  if (typeof parsed.url === 'string' && parsed.url.trim() !== '') {
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(parsed.url.trim());
+    } catch {
+      throw new Error('BRIDGE_DISCOVERY_INVALID: discovery.url is not a URL');
+    }
+    if (parsedUrl.protocol !== 'http:') throw new Error('BRIDGE_DISCOVERY_INVALID: discovery.url must be http://');
+    const host = normalizeLoopback(parsedUrl.hostname);
+    baseUrl = `http://${host}:${parsedUrl.port || 80}`;
+  } else {
+    const port = Number(parsed.port);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error('BRIDGE_DISCOVERY_INVALID: discovery.port must be an integer 1..65535');
+    }
+    const host = normalizeLoopback(parsed.host || '127.0.0.1');
+    baseUrl = `http://${host}:${port}`;
+  }
+
+  const readSecret = typeof parsed.readSecret === 'string' ? parsed.readSecret : '';
+  const consultSecret = typeof parsed.consultSecret === 'string' ? parsed.consultSecret : '';
+  const execSecret = typeof parsed.execSecret === 'string' ? parsed.execSecret : '';
+
+  return {
+    file,
+    baseUrl,
+    clientId: typeof parsed.clientId === 'string' ? parsed.clientId : '',
+    requireServerTicket: parsed.requireServerTicket === true,
+    readSecret,
+    consultSecret,
+    execSecret,
+  };
+}
+
+/**
+ * Exact scope -> secret. There is deliberately NO cross-scope fallback: a
+ * discovery file missing `consultSecret` must fail closed instead of silently
+ * borrowing the read key (which the server then rejects with 403).
+ *
+ * @param {ReturnType<typeof loadDiscovery>} discovery
+ * @param {'read'|'consult'|'exec'} scope
+ */
+function secretForScope(discovery, scope) {
+  const key = scope === 'exec' ? 'execSecret' : scope === 'consult' ? 'consultSecret' : 'readSecret';
+  const secret = discovery[key];
+  if (typeof secret !== 'string' || secret.trim() === '') {
+    throw new Error(`BRIDGE_SECRET_MISSING: discovery file has no ${key}`);
+  }
+  return secret;
+}
+
+/* ------------------------------------------------------------------ *
+ * Loopback HTTP transport
+ * ------------------------------------------------------------------ */
+
+/**
+ * @param {string} baseUrl
+ * @param {'GET'|'POST'} method
+ * @param {string} routePath
+ * @param {string} secret
+ * @param {Record<string, unknown>} payload
+ * @param {number} timeoutMs
+ * @returns {Promise<{status: number, text: string}>}
+ */
+function requestBridge(baseUrl, method, routePath, secret, payload, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let target;
+    try {
+      target = new URL(routePath, baseUrl);
+    } catch {
+      reject(new Error(`BRIDGE_URL_INVALID: ${routePath} against ${baseUrl}`));
+      return;
+    }
+
+    const body = method === 'GET' ? null : Buffer.from(JSON.stringify(payload ?? {}), 'utf8');
+    const request = http.request(
+      {
+        hostname: target.hostname.replace(/^\[|\]$/g, ''),
+        port: target.port || 80,
+        path: `${target.pathname}${target.search}`,
+        method,
+        agent: false,
+        headers: {
+          accept: 'application/json',
+          'x-bridge-secret': secret,
+          'x-dsh-bridge-client': BRIDGE_CLIENT_HEADER,
+          ...(body ? { 'content-type': 'application/json', 'content-length': body.length } : {}),
+        },
+      },
+      (response) => {
+        const chunks = [];
+        response.on('data', (chunk) => chunks.push(chunk));
+        response.on('end', () => {
+          resolve({ status: response.statusCode || 0, text: Buffer.concat(chunks).toString('utf8') });
+        });
+        response.on('error', reject);
+      },
+    );
+
+    const timer = setTimeout(() => {
+      request.destroy(new Error('BRIDGE_TIMEOUT: bridge did not answer in time'));
+    }, Math.max(1000, Number(timeoutMs) || READ_TIMEOUT_MS));
+    timer.unref?.();
+
+    request.on('error', (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    request.on('close', () => clearTimeout(timer));
+    request.end(body ?? undefined);
+  });
+}
+
+/** @param {unknown} text */
+function truncateForOutput(text) {
+  const source = String(text ?? '');
+  if (source.length <= MAX_RESULT_CHARS) return source;
+  return `${source.slice(0, MAX_RESULT_CHARS)}\n[...truncated: ${source.length - MAX_RESULT_CHARS} more chars]`;
+}
+
+/** @param {unknown} text @param {boolean} [isError] */
+function textResult(text, isError = false) {
+  return { content: [{ type: 'text', text: truncateForOutput(text) }], isError };
+}
+
+/**
+ * Run one bridge tool call. Every failure is converted into an MCP tool result
+ * with `isError: true`; secrets are never echoed into that text.
+ *
+ * @param {string} name
+ * @param {Record<string, unknown>} args
+ */
+async function callTool(name, args) {
+  const spec = TOOL_BY_NAME.get(name);
+  if (!spec) {
+    return textResult(`UNKNOWN_TOOL: ${name}. Available: ${TOOLS.map((tool) => tool.name).join(', ')}`, true);
+  }
+
+  let discovery;
+  try {
+    discovery = loadDiscovery();
+  } catch (error) {
+    return textResult(error && error.message ? error.message : String(error), true);
+  }
+
+  let secret;
+  try {
+    secret = secretForScope(discovery, spec.scope);
+  } catch (error) {
+    return textResult(error && error.message ? error.message : String(error), true);
+  }
+
+  const routePath = typeof spec.route === 'function' ? spec.route(args) : spec.route;
+
+  let response;
+  try {
+    response = await requestBridge(discovery.baseUrl, spec.method, routePath, secret, args, spec.timeoutMs);
+  } catch (error) {
+    return textResult(`BRIDGE_UNREACHABLE: ${error && error.message ? error.message : String(error)}`, true);
+  }
+
+  let pretty = response.text;
+  let bodyOk = true;
+  try {
+    const parsed = JSON.parse(response.text);
+    pretty = JSON.stringify(parsed);
+    if (parsed && typeof parsed === 'object' && parsed.ok === false) bodyOk = false;
+  } catch {
+    /* non-JSON body: surface the raw text */
+  }
+
+  const isError = response.status !== 200 || !bodyOk;
+  return textResult(`HTTP ${response.status}\n${pretty}`, isError);
+}
+
+/* ------------------------------------------------------------------ *
+ * JSON-RPC framing
+ * ------------------------------------------------------------------ */
+
+/** @param {Buffer} buffer */
+function findHeaderTerminator(buffer) {
+  const crlf = buffer.indexOf('\r\n\r\n');
+  const lf = buffer.indexOf('\n\n');
+  if (crlf !== -1 && (lf === -1 || crlf <= lf)) return { index: crlf, separatorLength: 4 };
+  if (lf !== -1) return { index: lf, separatorLength: 2 };
+  return null;
+}
+
+/** @param {Buffer} buffer */
+function looksLikeHeaders(buffer) {
+  const preview = buffer.subarray(0, Math.min(buffer.length, 32)).toString('latin1').toLowerCase();
+  return preview.startsWith('content-length:') || preview.startsWith('content-type:');
+}
+
+/** @param {unknown} payload @param {'header'|'line'} framing */
+function writeFrame(payload, framing) {
+  const text = JSON.stringify(payload);
+  if (framing === 'header') {
+    const body = Buffer.from(text, 'utf8');
+    process.stdout.write(Buffer.concat([Buffer.from(`Content-Length: ${body.length}\r\n\r\n`, 'latin1'), body]));
+  } else {
+    process.stdout.write(Buffer.from(`${text}\n`, 'utf8'));
+  }
+}
+
+function rpcError(id, code, message, framing, data) {
+  const error = { code, message };
+  if (data !== undefined) error.data = data;
+  writeFrame({ jsonrpc: '2.0', id: id === undefined ? null : id, error }, framing);
+}
+
+function rpcResult(id, result, framing) {
+  writeFrame({ jsonrpc: '2.0', id, result }, framing);
+}
+
+/** @param {object} tool */
+function publicTool(tool) {
+  return {
+    name: tool.name,
+    title: tool.title,
+    description: tool.description,
+    inputSchema: tool.inputSchema,
+  };
+}
+
+function handleInitialize(params) {
+  const requested = params && typeof params.protocolVersion === 'string' ? params.protocolVersion.trim() : '';
+  return {
+    protocolVersion: requested || DEFAULT_PROTOCOL_VERSION,
+    capabilities: { tools: { listChanged: false }, logging: {} },
+    serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
+    instructions:
+      'Unified DSH x Antigravity x Codex bridge client. Read tools (dsh_context, dsh_quote_session, dsh_wait, dsh_notify, dsh_ask, dsh_approve, tri_status) use the read secret and never prompt. ' +
+      'agy_consult, agy_review and bridge_plan_chunks use the consult secret and are zero-hop: hopDepth must be 0. ' +
+      'dsh_exec, dsh_create_session, dsh_send_message and dsh_cancel_turn use the exec secret and prompt for approval on every call.',
+  };
+}
+
+async function dispatch(message, framing) {
+  const hasId = Object.prototype.hasOwnProperty.call(message, 'id') && message.id !== null && message.id !== undefined;
+  const id = hasId ? message.id : null;
+  const method = typeof message.method === 'string' ? message.method : '';
+
+  if (!method) {
+    if (hasId) rpcError(id, -32600, 'Invalid Request: missing method', framing);
+    return;
+  }
+
+  if (message.jsonrpc !== undefined && message.jsonrpc !== '2.0') {
+    if (hasId) rpcError(id, -32600, 'Invalid Request: jsonrpc must be "2.0"', framing);
+    return;
+  }
+
+  // Notifications are never answered.
+  if (!hasId) return;
+
+  try {
+    switch (method) {
+      case 'initialize':
+        rpcResult(id, handleInitialize(message.params), framing);
+        return;
+      case 'ping':
+        rpcResult(id, {}, framing);
+        return;
+      case 'tools/list':
+        rpcResult(id, { tools: TOOLS.map(publicTool) }, framing);
+        return;
+      case 'tools/call': {
+        const params = message.params && typeof message.params === 'object' ? message.params : {};
+        const name = typeof params.name === 'string' ? params.name : '';
+        const args = params.arguments && typeof params.arguments === 'object' ? params.arguments : {};
+        if (!name) {
+          rpcError(id, -32602, 'Invalid params: tools/call requires a tool name', framing);
+          return;
+        }
+        rpcResult(id, await callTool(name, args), framing);
+        return;
+      }
+      case 'shutdown':
+        rpcResult(id, {}, framing);
+        return;
+      case 'resources/list':
+        rpcResult(id, { resources: [] }, framing);
+        return;
+      case 'prompts/list':
+        rpcResult(id, { prompts: [] }, framing);
+        return;
+      default:
+        rpcError(id, -32601, `Method not found: ${method}`, framing);
+    }
+  } catch (error) {
+    if (hasId) {
+      const messageText = error && error.message ? error.message : String(error);
+      rpcError(id, -32603, `Internal error: ${messageText}`, framing);
+    } else {
+      process.stderr.write(
+        `[${SERVER_NAME}] notification handler failed: ${error && error.message ? error.message : String(error)}\n`,
+      );
+    }
+  }
+}
+
+/* ------------------------------------------------------------------ *
+ * stdin parser: both framings, incremental
+ * ------------------------------------------------------------------ */
+
+function start() {
+  let buffer = Buffer.alloc(0);
+
+  const emit = (text, framing) => {
+    if (!text.trim()) return;
+    let message;
+    try {
+      message = JSON.parse(text);
+    } catch {
+      rpcError(null, -32700, 'Parse error: frame body is not valid JSON', framing);
+      return;
+    }
+    if (typeof message !== 'object' || message === null || Array.isArray(message)) {
+      rpcError(null, -32600, 'Invalid Request: expected a JSON-RPC 2.0 object', framing);
+      return;
+    }
+    void dispatch(message, framing);
+  };
+
+  const pump = () => {
+    for (;;) {
+      let offset = 0;
+      while (offset < buffer.length && (buffer[offset] === 0x0a || buffer[offset] === 0x0d)) offset += 1;
+      if (offset > 0) buffer = buffer.subarray(offset);
+      if (buffer.length === 0) return;
+
+      if (looksLikeHeaders(buffer)) {
+        const terminator = findHeaderTerminator(buffer);
+        if (!terminator) return; // need more bytes
+        const headerText = buffer.subarray(0, terminator.index).toString('latin1');
+        const lengthMatch = /content-length:\s*(\d+)/i.exec(headerText);
+        const bodyStart = terminator.index + terminator.separatorLength;
+        if (!lengthMatch) {
+          buffer = buffer.subarray(bodyStart);
+          continue;
+        }
+        const bodyLength = Number(lengthMatch[1]);
+        if (!Number.isFinite(bodyLength) || bodyLength < 0) {
+          buffer = buffer.subarray(bodyStart);
+          continue;
+        }
+        if (buffer.length < bodyStart + bodyLength) return; // need more bytes
+        const body = buffer.subarray(bodyStart, bodyStart + bodyLength).toString('utf8');
+        buffer = buffer.subarray(bodyStart + bodyLength);
+        emit(body, 'header');
+        continue;
+      }
+
+      const newline = buffer.indexOf(0x0a);
+      if (newline === -1) return;
+      const line = buffer.subarray(0, newline).toString('utf8');
+      buffer = buffer.subarray(newline + 1);
+      emit(line, 'line');
+    }
+  };
+
+  process.stdin.on('data', (chunk) => {
+    buffer = Buffer.concat([buffer, chunk]);
+    try {
+      pump();
+    } catch (error) {
+      process.stderr.write(
+        `[${SERVER_NAME}] framing error: ${error && error.message ? error.message : String(error)}\n`,
+      );
+      buffer = Buffer.alloc(0);
+    }
+  });
+
+  process.stdin.on('end', () => {
+    try {
+      const tail = buffer.toString('utf8').trim();
+      if (tail && !looksLikeHeaders(buffer)) emit(tail, 'line');
+    } catch {
+      /* ignore a malformed trailing frame */
+    }
+    buffer = Buffer.alloc(0);
+  });
+
+  process.stdin.on('error', () => {
+    process.exitCode = 0;
+  });
+
+  process.stdout.on('error', () => {
+    // The Codex side hung up: stop writing and let the process drain.
+    process.exitCode = 0;
+  });
+
+  process.on('uncaughtException', (error) => {
+    process.stderr.write(
+      `[${SERVER_NAME}] uncaught: ${error && error.stack ? error.stack : String(error)}\n`,
+    );
+  });
+  process.on('unhandledRejection', (error) => {
+    process.stderr.write(
+      `[${SERVER_NAME}] unhandled rejection: ${error && error.stack ? error.stack : String(error)}\n`,
+    );
+  });
+
+  process.stderr.write(
+    `[${SERVER_NAME}] v${SERVER_VERSION} ready (stdio, dual framing, ${TOOLS.length} tools)\n`,
+  );
+}
+
+start();

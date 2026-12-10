@@ -6,6 +6,14 @@
  * loopback gateway. `apply` returns the bridge service so callers and tests can
  * await readiness and then dispose it idempotently.
  *
+ * Live-Cordis wiring:
+ *   - `ctx.effect(setupFn, label)` receives a *setup* function that returns the
+ *     disposer. Registering `ctx.effect(() => teardown())` would run teardown as
+ *     soon as the boot resolved; the double arrow keeps teardown on the disposer.
+ *   - Tools mount through `ctx.inject(['tools'], ...)` and the inbox digest through
+ *     `ctx.inject(['systemPrompt'], ...)`; hosts without `ctx.inject` (the p1d mock
+ *     and similar harnesses) fall back to a synchronous mount.
+ *
  * Zero external dependencies; Node >= 22.
  */
 
@@ -17,7 +25,7 @@ import { UnifiedLedger } from './lib/core/unified-ledger.mjs';
 import { ExecEngine } from './lib/core/exec-engine.mjs';
 import { createHostAdapter } from './lib/core/dsh-host-adapter.mjs';
 import { startUnifiedBridgeServer, SERVICE_NAME } from './lib/core/bridge-server.mjs';
-import { registerUnifiedDshTools } from './lib/tools/dsh-tools.mjs';
+import { probeDrivers, registerUnifiedDshTools } from './lib/tools/dsh-tools.mjs';
 import { CodexDriver, HandoffCasPool } from './lib/drivers/codex/codex-driver.mjs';
 import { AgyDriver, closeAllAgySessions } from './lib/drivers/agy/agy-driver.mjs';
 import { closeAllAcpSessions } from './lib/drivers/agy/acp-driver.mjs';
@@ -26,6 +34,9 @@ export const name = SERVICE_NAME;
 export const inject = [];
 
 const PLUGIN_ROOT = path.dirname(fileURLToPath(import.meta.url));
+
+/** Default order of the injected inbox digest (matches the AGY bridge). */
+const PROMPT_CONTEXT_ORDER = 640;
 
 /** @param {unknown} value */
 function asText(value) {
@@ -40,6 +51,42 @@ function asObject(raw) {
   return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
 }
 
+/** @param {object|null} ctx @param {string} message */
+function warn(ctx, message) {
+  try {
+    const logger = ctx && typeof ctx === 'object' ? ctx.logger : null;
+    if (logger && typeof logger.warn === 'function') {
+      logger.warn(message);
+      return;
+    }
+  } catch {
+    /* a broken logger must never break the plugin */
+  }
+  try {
+    if (typeof console !== 'undefined' && typeof console.warn === 'function') console.warn(message);
+  } catch {
+    /* no console available */
+  }
+}
+
+/**
+ * Extract the session id from a `systemPrompt.context` callback argument.
+ *
+ * @param {unknown} context
+ * @returns {string}
+ */
+function sessionIdOf(context) {
+  if (typeof context !== 'object' || context === null) return '';
+  const holder = /** @type {any} */ (context);
+  for (const candidate of [holder.agent, holder.scope]) {
+    if (typeof candidate !== 'object' || candidate === null) continue;
+    const id = candidate.session?.id ?? candidate.id;
+    if (typeof id === 'string' && id !== '') return id;
+  }
+  const direct = holder.sessionId ?? holder.session?.id;
+  return typeof direct === 'string' ? direct : '';
+}
+
 /**
  * @param {unknown} rawConfig
  * @param {object|null} [ctx]
@@ -47,6 +94,7 @@ function asObject(raw) {
  *   port?: number, discoveryDir?: string|false, requireServerTicket: boolean,
  *   allowedWorkspaces: string[], ledgerPath?: string,
  *   peerTools: boolean, exposeUnavailablePeerTools: boolean,
+ *   injectPromptContext: boolean,
  * }}
  */
 function normalizeConfig(rawConfig, ctx = null) {
@@ -84,12 +132,13 @@ function normalizeConfig(rawConfig, ctx = null) {
     ledgerPath: asText(cfg.ledgerPath).trim() || undefined,
     peerTools: cfg.peerTools !== false,
     exposeUnavailablePeerTools: cfg.exposeUnavailablePeerTools === true,
+    injectPromptContext: cfg.injectPromptContext !== false,
   };
 }
 
 /**
- * Mount the inbox context into whatever system-prompt API this host exposes.
- * Every variant is best-effort: a host without one still gets the bridge.
+ * Legacy mount for hosts without `ctx.inject`: try every plausible system-prompt
+ * surface. Best-effort — a host without one still gets a working bridge.
  *
  * @param {object|null} ctx
  * @param {object} store
@@ -134,6 +183,174 @@ function mountSystemPrompt(ctx, store) {
 }
 
 /**
+ * Mirror the host's agent status and turn events into the store's activity map,
+ * which is what the inbox digest and `/bridge/cli-sessions` read.
+ *
+ * @param {object|null} ctx
+ * @param {object} store
+ */
+function attachSessionActivityListeners(ctx, store) {
+  if (!ctx || typeof ctx.on !== 'function') return;
+
+  const note = (sessionId, running) => {
+    const id = asText(sessionId).trim();
+    if (id === '') return;
+    try {
+      store.noteSessionActivity(id, running);
+    } catch {
+      /* activity telemetry must never break a turn */
+    }
+  };
+
+  try {
+    ctx.on(
+      'agent/status',
+      (payload) => {
+        const source = asObject(payload);
+        const id = asText(source.agent?.session?.id ?? source.agent?.id ?? source.sessionId);
+        note(id, source.status === 'running');
+      },
+      { global: true },
+    );
+  } catch {
+    /* optional host event */
+  }
+
+  try {
+    ctx.on(
+      'session/event',
+      (session, event) => {
+        const source = asObject(session);
+        const outcome = asObject(event);
+        const id = asText(source.id ?? outcome.sessionId);
+        const running =
+          outcome.type === 'turn/start' ? true : outcome.type === 'turn/end' ? false : undefined;
+        note(id, running);
+      },
+      { global: true },
+    );
+  } catch {
+    /* optional host event */
+  }
+}
+
+/**
+ * Mount the tool surface on a live host.
+ *
+ * With `probes` precomputed the registration inside the inject callback is fully
+ * synchronous, so the tools exist as soon as Cordis resolves the `tools` service.
+ *
+ * @param {object|null} ctx
+ * @param {object} deps
+ * @param {{ onHandle: (handle: object|null) => void }} hooks
+ * @returns {{ mode: 'inject'|'direct', injectDisposer: Function|null, ready: Promise<object|null> }}
+ */
+function mountTools(ctx, deps, hooks) {
+  const state = { mode: /** @type {'inject'|'direct'} */ ('direct'), injectDisposer: null, ready: /** @type {Promise<object|null>} */ (Promise.resolve(null)) };
+
+  if (ctx && typeof ctx.inject === 'function') {
+    try {
+      const disposer = ctx.inject(['tools'], (scopedCtx) => {
+        const target =
+          scopedCtx && typeof scopedCtx === 'object' && scopedCtx.tools && typeof scopedCtx.tools.register === 'function'
+            ? scopedCtx
+            : ctx;
+        let disposed = false;
+        let pending;
+        try {
+          // Synchronous when `probes` are supplied — the tools land in this tick.
+          pending = registerUnifiedDshTools(target, deps);
+        } catch (error) {
+          warn(ctx, `dsh-agy-codex: tool registration failed: ${asText(error && error.message) || String(error)}`);
+          return () => {};
+        }
+        state.ready = pending
+          .then((handle) => {
+            if (disposed) {
+              try {
+                handle.dispose();
+              } catch {
+                /* nothing to release */
+              }
+              return null;
+            }
+            hooks.onHandle(handle);
+            return handle;
+          })
+          .catch((error) => {
+            warn(ctx, `dsh-agy-codex: tool registration failed: ${asText(error && error.message) || String(error)}`);
+            return null;
+          });
+        return () => {
+          disposed = true;
+          state.ready
+            .then((handle) => {
+              if (handle) handle.dispose();
+            })
+            .catch(() => {});
+        };
+      });
+      state.mode = 'inject';
+      state.injectDisposer = typeof disposer === 'function' ? disposer : null;
+      return state;
+    } catch (error) {
+      warn(ctx, `dsh-agy-codex: ctx.inject failed, falling back to ctx: ${asText(error && error.message)}`);
+    }
+  }
+
+  // Hosts without inject (unit-test mocks) mount straight onto the root context.
+  const pending = registerUnifiedDshTools(ctx, deps)
+    .then((handle) => {
+      hooks.onHandle(handle);
+      return handle;
+    })
+    .catch((error) => {
+      warn(ctx, `dsh-agy-codex: tool registration failed: ${asText(error && error.message) || String(error)}`);
+      return null;
+    });
+  state.ready = pending;
+  return state;
+}
+
+/**
+ * Inject the inbox digest through the live system-prompt surface.
+ *
+ * @param {object|null} ctx
+ * @param {object} store
+ * @returns {boolean} true when the injection was registered
+ */
+function injectPromptContext(ctx, store) {
+  if (!ctx || typeof ctx.inject !== 'function') return false;
+  try {
+    ctx.inject(['systemPrompt'], (scoped) => {
+      const target = scoped && typeof scoped === 'object' ? scoped : ctx;
+      const effect = typeof target.effect === 'function' ? target.effect.bind(target) : null;
+      if (!effect) return;
+      effect(
+        () =>
+          target.systemPrompt.context({
+            name: 'dsh-agy-codex:inbox',
+            order: PROMPT_CONTEXT_ORDER,
+            interpolate: false,
+            text(context) {
+              try {
+                return store.renderPromptContext(sessionIdOf(context));
+              } catch {
+                return '';
+              }
+            },
+          }),
+        'dsh-agy-codex:inbox',
+      );
+    });
+    return true;
+  } catch (error) {
+    warn(ctx, `dsh-agy-codex: systemPrompt injection failed: ${asText(error && error.message)}`);
+    return false;
+  }
+}
+
+/**
  * Bring the whole bridge up: one store, one ledger, one engine, one handoff pool,
  * one host adapter, one driver per peer, one server.
  *
@@ -174,17 +391,34 @@ async function bootPlugin(ctx, config) {
     agyDriver,
   });
 
-  const toolsHandle = await registerUnifiedDshTools(ctx, {
-    serverHandle,
-    store,
-    ledger,
-    codexDriver,
-    agyDriver,
-    peerTools: config.peerTools,
-    exposeUnavailablePeerTools: config.exposeUnavailablePeerTools,
-  });
+  // Probes are computed once so the inject callback can mount synchronously.
+  const probes = config.peerTools ? await probeDrivers({ codexDriver, agyDriver }) : {};
 
-  const systemPromptHook = mountSystemPrompt(ctx, store);
+  /** @type {{ handle: object|null }} */
+  const toolsHolder = { handle: null };
+  const toolMount = mountTools(
+    ctx,
+    {
+      serverHandle,
+      store,
+      ledger,
+      codexDriver,
+      agyDriver,
+      probes,
+      peerTools: config.peerTools,
+      exposeUnavailablePeerTools: config.exposeUnavailablePeerTools,
+    },
+    {
+      onHandle(handle) {
+        toolsHolder.handle = handle;
+      },
+    },
+  );
+
+  attachSessionActivityListeners(ctx, store);
+
+  const promptInjected = config.injectPromptContext ? injectPromptContext(ctx, store) : false;
+  const systemPromptHook = promptInjected ? 'inject:systemPrompt' : mountSystemPrompt(ctx, store);
 
   let disposed = false;
   let disposePromise = null;
@@ -203,7 +437,14 @@ async function bootPlugin(ctx, config) {
             errors.push(`${label}: ${error && error.message ? error.message : String(error)}`);
           }
         };
-        await attempt('tools', () => toolsHandle.dispose());
+        await attempt('tools', async () => {
+          // The inject callback (or the direct mount) may still be settling when a
+          // caller disposes immediately after boot; wait for the handle once.
+          const pending = toolsHolder.handle || (await toolMount.ready.catch(() => null));
+          toolsHolder.handle = null;
+          if (pending && typeof pending.dispose === 'function') pending.dispose();
+          if (typeof toolMount.injectDisposer === 'function') toolMount.injectDisposer();
+        });
         await attempt('server', () => serverHandle.close());
         await attempt('agy-sessions', () => closeAllAgySessions());
         await attempt('acp-sessions', () => closeAllAcpSessions());
@@ -230,6 +471,9 @@ async function bootPlugin(ctx, config) {
     discoveryDir: serverHandle.discoveryDir,
     discoveryFiles: serverHandle.discoveryFiles,
     systemPromptHook,
+    toolsMode: toolMount.mode,
+    toolsReady: toolMount.ready,
+    probes,
     store,
     ledger,
     engine,
@@ -238,7 +482,18 @@ async function bootPlugin(ctx, config) {
     codexDriver,
     agyDriver,
     server: serverHandle,
-    tools: toolsHandle,
+    get tools() {
+      return (
+        toolsHolder.handle || {
+          ok: true,
+          registered: [],
+          skipped: [],
+          probes,
+          tools: new Map(),
+          dispose() {},
+        }
+      );
+    },
     /** @param {{scope?: string, ttlMs?: number, nonce?: string}} [ticketOptions] */
     issueExecTicket(ticketOptions = {}) {
       return serverHandle.issueExecTicket(ticketOptions);
@@ -269,19 +524,33 @@ export function apply(ctx, rawConfig = {}) {
   const config = normalizeConfig(rawConfig, ctx);
   const bootPromise = bootPlugin(ctx, config);
 
+  let teardownPromise = null;
+
+  /**
+   * Idempotent teardown. The boot may still be in flight (and may have failed
+   * halfway), so this always funnels through `bootPromise`.
+   */
+  const teardown = () => {
+    if (teardownPromise) return teardownPromise;
+    teardownPromise = bootPromise
+      .then((service) => service.dispose())
+      .catch(() => {
+        /* a failed boot has nothing left to release */
+      });
+    return teardownPromise;
+  };
+
   // Register teardown immediately, so a boot that fails halfway still releases
   // whatever it managed to claim (discovery files, listening socket, sessions).
+  //
+  // The double arrow is load-bearing: Cordis calls the *setup* function during
+  // `apply` and keeps only the returned disposer. Returning the teardown promise
+  // directly (the old shape) disposes the bridge as soon as boot resolves.
   if (ctx && typeof ctx.effect === 'function') {
     try {
-      ctx.effect(() =>
-        bootPromise
-          .then((service) => service.dispose())
-          .catch(() => {
-            /* a failed boot has nothing left to release */
-          }),
-      );
-    } catch {
-      /* hosts that reject effect() still get an explicit service.dispose() */
+      ctx.effect(() => () => teardown(), 'dsh-agy-codex:lifecycle');
+    } catch (error) {
+      warn(ctx, `dsh-agy-codex: ctx.effect registration failed: ${asText(error && error.message)}`);
     }
   }
 
