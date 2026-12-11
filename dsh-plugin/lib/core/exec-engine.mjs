@@ -20,6 +20,8 @@ import path from 'node:path';
 
 import {
   assertWorkspaceScopedPath,
+  isSensitiveCredentialPath,
+  isUncPath,
   sanitizeHostExecEnv,
   scanArgsForDeniedPaths,
 } from './security-policy.mjs';
@@ -204,6 +206,104 @@ function isExistingDirectory(directory) {
   }
 }
 
+const WIN_EXECUTABLE_EXTS = new Set(['.exe', '.cmd', '.bat', '.com']);
+
+/** @param {string} target */
+function isExistingExecutableFile(target) {
+  try {
+    if (!fs.statSync(target).isFile()) return false;
+  } catch {
+    return false;
+  }
+  if (process.platform === 'win32') {
+    if (target.toLowerCase() === process.execPath.toLowerCase()) return true;
+    return WIN_EXECUTABLE_EXTS.has(path.extname(target).toLowerCase());
+  }
+  return true;
+}
+
+/** @param {string} p */
+function normDir(p) {
+  const resolved = path.resolve(p).replace(/\\/g, '/').replace(/\/+$/, '');
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+/** @param {string} targetDir @param {string} rootDir */
+function isDirWithin(targetDir, rootDir) {
+  if (targetDir === '' || rootDir === '') return false;
+  return targetDir === rootDir || targetDir.startsWith(`${rootDir}/`);
+}
+
+/**
+ * 判断 `fileInput` 是否指向受信任的系统/工具链可执行文件（允许跨盘，如 `C:\Program Files\nodejs\node.exe` 或裸名 `node`）。
+ * 绝不放行工作区外的任意脚本文件（`.js`/`.mjs`/`.ps1`/`.py` 等）。
+ *
+ * @param {string} fileInput
+ * @returns {string}
+ */
+function resolveTrustedSystemExecutable(fileInput) {
+  if (typeof fileInput !== 'string' || fileInput.trim() === '') return '';
+  const trimmed = fileInput.trim();
+  if (isUncPath(trimmed) || isSensitiveCredentialPath(trimmed)) return '';
+
+  const pathEntries = (process.env.PATH || process.env.Path || '')
+    .split(path.delimiter)
+    .map((entry) => entry.trim().replace(/^"(.*)"$/, '$1'))
+    .filter((entry) => entry !== '' && entry !== '.' && !isUncPath(entry) && !isSensitiveCredentialPath(entry));
+
+  // 情况 1：裸命令名（不含路径分隔符与盘符，例如 `node` / `git` / `pwsh`）
+  if (!/[\\/:]/.test(trimmed)) {
+    const lower = trimmed.toLowerCase();
+    if (lower === 'node' || lower === 'node.exe') return process.execPath;
+    const exts =
+      process.platform === 'win32'
+        ? path.extname(trimmed) !== ''
+          ? ['']
+          : ['.exe', '.cmd', '.bat', '.com']
+        : [''];
+    for (const dir of pathEntries) {
+      for (const ext of exts) {
+        const candidate = path.join(dir, `${trimmed}${ext}`);
+        if (!isUncPath(candidate) && !isSensitiveCredentialPath(candidate) && isExistingExecutableFile(candidate)) {
+          return path.resolve(candidate);
+        }
+      }
+    }
+    return '';
+  }
+
+  // 情况 2：绝对路径的系统可执行文件
+  if (!path.isAbsolute(trimmed)) return '';
+  const resolved = path.resolve(trimmed);
+  if (isUncPath(resolved) || isSensitiveCredentialPath(resolved)) return '';
+  if (!isExistingExecutableFile(resolved)) return '';
+
+  const targetDir = normDir(path.dirname(resolved));
+  const execDir = normDir(path.dirname(process.execPath));
+  if (targetDir === execDir) return resolved;
+
+  const trustedSubtrees = [];
+  if (process.platform === 'win32') {
+    for (const envDir of [
+      process.env.SystemRoot,
+      process.env.ProgramFiles,
+      process.env['ProgramFiles(x86)'],
+      process.env.ProgramW6432,
+      process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Programs') : '',
+    ]) {
+      if (typeof envDir === 'string' && envDir.trim() !== '') trustedSubtrees.push(normDir(envDir));
+    }
+  } else {
+    trustedSubtrees.push('/usr/bin', '/usr/local/bin', '/bin', '/opt/homebrew/bin');
+  }
+  if (trustedSubtrees.some((root) => isDirWithin(targetDir, root))) return resolved;
+
+  for (const dir of pathEntries) {
+    if (normDir(dir) === targetDir) return resolved;
+  }
+  return '';
+}
+
 /* ------------------------------------------------------------------ *
  * spawn 计划
  * ------------------------------------------------------------------ */
@@ -354,24 +454,47 @@ export class ExecEngine {
     if (!cwdCheck.ok) return fail(cwdCheck.code, cwdCheck.reason);
     const resolvedCwd = cwdCheck.resolvedPath;
 
-    // ---- file：相对路径按已校验的 cwd 解释，再走一次边界判定 ----
+    // ---- file：优先按工作区脚本校验；跨盘/工作区外时仅放行受信任的系统可执行文件 ----
     const fileInput = typeof req.file === 'string' ? req.file.trim() : '';
     let resolvedFile = '';
     if (fileInput !== '') {
+      if (isUncPath(fileInput)) {
+        return fail('UNC_PATH_DENIED', `UNC path is not allowed: ${fileInput}`);
+      }
+      if (isSensitiveCredentialPath(fileInput, undefined, { baseDir: resolvedCwd })) {
+        return fail('CREDENTIAL_PATH_DENIED', 'path touches a protected credential location');
+      }
+      const isBareName = !/[\\/:]/.test(fileInput);
       const candidate = path.isAbsolute(fileInput) ? fileInput : path.resolve(resolvedCwd, fileInput);
-      const fileCheck = assertWorkspaceScopedPath(candidate, roots);
-      if (!fileCheck.ok) return fail(fileCheck.code, fileCheck.reason);
-      resolvedFile = fileCheck.resolvedPath;
+      if (isBareName && !fs.existsSync(candidate)) {
+        const sysExe = resolveTrustedSystemExecutable(fileInput);
+        if (sysExe !== '') resolvedFile = sysExe;
+      }
+      if (resolvedFile === '') {
+        const fileCheck = assertWorkspaceScopedPath(candidate, roots);
+        if (fileCheck.ok) {
+          resolvedFile = fileCheck.resolvedPath;
+        } else if (fileCheck.code === 'CROSS_DRIVE_DENIED' || fileCheck.code === 'PATH_OUTSIDE_WORKSPACE') {
+          const sysExe = resolveTrustedSystemExecutable(fileInput);
+          if (sysExe !== '') {
+            resolvedFile = sysExe;
+          } else {
+            return fail(fileCheck.code, fileCheck.reason);
+          }
+        } else {
+          return fail(fileCheck.code, fileCheck.reason);
+        }
+      }
     }
 
     const args = Array.isArray(req.args) ? req.args.map((argument) => (typeof argument === 'string' ? argument : String(argument))) : [];
     const command = typeof req.command === 'string' ? req.command.trim() : '';
 
-    // ---- 参数与命令文本的凭据/UNC 扫描（spawn 前） ----
-    const argScan = scanArgsForDeniedPaths(args, roots);
+    // ---- 参数与命令文本的凭据/UNC 扫描（spawn 前，相对路径按 resolvedCwd 而非宿主 process.cwd() 解释） ----
+    const argScan = scanArgsForDeniedPaths(args, roots, { baseDir: resolvedCwd });
     if (!argScan.ok) return fail(argScan.code, argScan.reason, { token: argScan.token });
     if (command !== '') {
-      const commandScan = scanArgsForDeniedPaths([command], roots);
+      const commandScan = scanArgsForDeniedPaths([command], roots, { baseDir: resolvedCwd });
       if (!commandScan.ok) return fail(commandScan.code, commandScan.reason, { token: commandScan.token });
     }
 

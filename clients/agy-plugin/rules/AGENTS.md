@@ -7,14 +7,16 @@
 
 | 角色 | 只做这些 | 绝不做这些 |
 | :--- | :--- | :--- |
-| **AGY** | 架构设计、任务拆解、方案权衡、盲审结论裁决、产品/README 文案 | 大规模写码、逐文件机械改写、跑构建/单测收口 |
+| **AGY** | 架构设计、任务拆解、方案权衡、盲审结论裁决、产品/README 文案 | 大规模写码、逐文件机械改写、跑构建/单测收口、用 `run_command` 跑大段内联统计/扫描脚本（如 `node -e` 扫全盘日志）、多轮本地重 I/O 调研或联网取证 |
 | **Codex** | **零跳**算法问诊（`codex_consult`）、只读盲审（`codex_review`） | 写文件、执行命令、审批任何操作（服务端已硬锁 `read-only` + `approvalPolicy:"never"`） |
-| **DSH** | 写码、批量脚本、编译/单测/构建验收，一律走宿主 `dsh_exec` | 由 AGY 代跑验收、在无编译器沙箱里反复通读自检 |
+| **DSH** | 写码、批量脚本、日志/全盘统计调研、联网取证、编译/单测/构建验收，一律走宿主 `dsh_exec` | 由 AGY 代跑验收、在无编译器沙箱里反复通读自检 |
 
 - Codex 的两条通道**不经过 DSH 的 LLM 跳数**：AGY ⟶ 桥 ⟶ Codex 直连。因此问诊与盲审不消耗 DSH 回合，
   也不允许把问题转发给第三个模型（服务端 `hopDepth != 0` 直接 403 `RECURSIVE_CONSULT_DENIED`）。
 - 代码交接判定式：**同时满足** `≤150 行` 且 `≤3 文件` 且 `不含新增模块` 才可在 AGY 直接改；
   否则出只读修改计划/分块契约交 DSH 实施。
+- **强制派发触发器**：当用户显式点名 DSH，或任务涉及批量脚本、全盘日志/历史统计、多轮本地重 I/O 调研、联网取证时，
+  **首轮直接派 DSH 返回摘要**；严禁 AGY 自己用 `run_command` + `search_web` 硬扛。
 
 ## 二、三域密钥（模型看不到，也选不了）
 
@@ -37,25 +39,33 @@
   `verifyCmd` / `dependsOn`）并排波次，单波并发 ≤3；文件独占冲突、依赖缺失、依赖成环由该工具拦截。
 - 一个块只交给一个 DSH 会话；块之间不得共享 `ownedFiles`。
 
-## 四、工具速查
+## 四、工具速查（含核心签名，免去再读 schema 一轮）
 
-| 工具 | 默认行为要点 |
-| :--- | :--- |
-| `tri_status` | 桥/构建/驱动在线性与计数；先看它再决定派发 |
-| `dsh_context` | 无 `sessionId` 做发现（默认 compact）；带 `sessionId` + `sinceSeq` 增量读 |
-| `dsh_wait` | 等回合或收延迟回复；**非空 `targets` 自动走批量**（≤8 路，一个共享 deadline） |
-| `dsh_create_session` | 建/复用会话（`cwd` 必填，自动注册工作区） |
-| `dsh_send_message` | 追发提示（`auto`/`steer`/`queue`），`interrupt:true` 硬打断 |
-| `dsh_exec` | 宿主执行；**优先 `{file, args, cwd}`**，按 `exitCode` 判成败 |
-| `dsh_quote_session` / `dsh_cli_sessions` | 受控摘录引用 / 打开 CLI 会话与配额面板 |
-| `dsh_ask` / `dsh_approve` | 阻塞提问 / 敏感操作审批 |
-| `dsh_notify` | 非阻塞进度与产物推送 |
+| 工具 | 默认行为要点 | 核心签名 |
+| :--- | :--- | :--- |
+| `dsh_create_session` | 建/复用会话（`cwd` 必填，自动注册工作区；**已知 `cwd` 直接派，失败再查 `tri_status`**） | `dsh_create_session({ cwd, title?, prompt?, sessionId? })` |
+| `dsh_wait` | 等回合或收延迟回复；**非空 `targets` 自动走批量**（≤8 路，共享 deadline） | `dsh_wait({ sessionId?, sinceSeq?, targets?:[{chunkId?,sessionId,sinceSeq?}], mode?:"all", runId?, timeoutSec? })` |
+| `dsh_exec` | 宿主执行；**优先 `{file, args, cwd}`**（`file` 传绝对路径），按 `exitCode` 判成败 | `dsh_exec({ file, args?, cwd?, timeoutSec? })` |
+| `bridge_plan_chunks` | 校验分块契约并排波次（单波并发 ≤3） | `bridge_plan_chunks({ chunks:[{chunkId, ownedFiles, readOnlyRefs?, verifyCmd?, dependsOn?}], maxConcurrency? })` |
+| `dsh_context` | 无 `sessionId` 做发现（默认 compact）；带 `sessionId` + `sinceSeq` 增量读 | `dsh_context({ sessionId?, sinceSeq?, compact? })` |
+| `dsh_send_message` | 追发提示（`auto`/`steer`/`queue`），`interrupt:true` 硬打断 | `dsh_send_message({ sessionId?, prompt, mode?, interrupt? })` |
+| `tri_status` | 桥/构建/驱动在线性与计数；**仅在派发失败或排查异常时调用，勿作每次派发前门禁** | `tri_status({})` |
+| `dsh_cancel_turn` | 取消 DSH 当前运行回合 | `dsh_cancel_turn({ sessionId? })` |
+| `dsh_quote_session` / `dsh_cli_sessions` | 受控摘录引用 / 打开 CLI 会话与配额面板 | |
+| `dsh_ask` / `dsh_approve` | 阻塞提问 / 敏感操作审批 | |
+| `dsh_notify` | 非阻塞进度与产物推送 | |
 
-## 五、纪律
+## 五、纪律与红线（触发即收敛）
 
 1. 收到 `[DSH 转向指令]` / `[DSH 协作指令]`（PreInvocation 注入）必须立即遵从；`[DSH 中止指令]` 立即停止。
-2. 派发给 DSH 的 prompt 强制附加「**写完即停、禁止多轮静态通读自检**」；验收一律交宿主 `dsh_exec`。
-3. 复杂写入/多步命令**合并为单脚本**走 `dsh_exec({file, args, cwd})`，禁止逐条转发琐碎命令（每次都吃全量上下文）。
-4. 跨任务或闲置 >5 分钟必换仓开新会话；预算前置交接（`hook-pre-tool-use.mjs`，默认 80% 预警 / 100% 强制交接）
-   命中后**先落盘再冷切**，禁止在旧会话堆轮次「补完」。
-5. 上游 `RATE_LIMITED`（429）永不重试；`UPSTREAM_ERROR`（5xx）仅零输出时重试 1 次；半流中断绝不重试。
+2. 派发给 DSH 的 prompt 强制附加「**写完即停、禁止多轮静态通读自检**」；编译/单测/构建验收一律交宿主 `dsh_exec`。
+3. 复杂写入/多步命令**合并为单脚本**走 `dsh_exec({file, args, cwd})`，禁止逐条转发琐碎命令（每次都吃全量上下文）。验收优先在 `dsh_exec` 末尾附带 `git diff --stat` / 关键 diff，避免整文件重读。
+4. **跨仓盲搜上限**：查 DSH 宿主根因最多 2 轮 `batch_search`（排除 `backups/`、`payloads/`、`android/`），未命中立即改用 `dsh_ask`。
+5. **轮次、上下文与换仓红线（先到者触发）**：
+   - Carbon：轮次 8 预警 / 12 止损；Neon：15 / 20；Hydrogen：20 / 25；上下文全档 **120k 预警 / 150k 止损**。
+   - **跨任务或闲置 >5 分钟必换仓 / 开新会话**（KV 缓存过期会整包按 uncached input 重算）；单会话写码尽量控制在 <4 分钟以保 5 分钟 KV 缓存。
+   - **预算前置交接**：`hook-pre-tool-use.mjs` 在阈值前（默认 80% 预警 / 100% `handoff-required`）注入落盘指令；命中后**先落盘再冷切新会话**，禁止在旧会话堆轮次「补完」。开关：`DSH_BRIDGE_HOOK_BUDGET=off`。
+6. **Windows `workspace-write` 沙箱执行白名单**：
+   - 沙箱内仅允许：内置文件读写、`node --check`、单进程静态检查、不含 `child_process` 的 `node --test --test-isolation=none <单文件>`。
+   - 严禁在沙箱内运行：`npm test`、默认 `node --test`、`npm run build:ui`（`esbuild`）、`npm ci`/`install`、`gate-and-sync.mjs`、`pack-release.mjs`、`doctor.mjs` 及任何含 `spawn`/`execFile` 的测试——均由主控走宿主 `dsh_exec` 收口。
+7. 上游 `RATE_LIMITED`（429）永不重试；`UPSTREAM_ERROR`（5xx）仅零输出时重试 1 次；半流中断绝不重试。

@@ -1193,6 +1193,7 @@ export class BridgeStore {
       ? Math.max(0, Math.floor(Number(opts.sinceSeq)))
       : availableSeq;
     const waitingOnInbox = askId !== '' || approvalId !== '';
+    const waitForTurnEnd = opts.waitForTurnEnd !== false;
     const startedAt = Date.now();
     const askSettled = () => (askId !== '' ? (this.asks.get(askId) || {}).status !== 'pending' : false);
     const approvalSettled = () =>
@@ -1200,13 +1201,14 @@ export class BridgeStore {
 
     const collect = () =>
       waitingOnInbox || !session ? [] : this.#finalMessages(session, sinceSeq, roles, messagesMode);
+    const turnSettled = () => !waitForTurnEnd || !session || session.running !== true;
     const met = () => {
       if (waitingOnInbox) {
         if (askId !== '' && askSettled()) return true;
         if (approvalId !== '' && approvalSettled()) return true;
         return false;
       }
-      return collect().length > 0;
+      return turnSettled() && collect().length > 0;
     };
 
     let timedOut = false;
@@ -1233,12 +1235,16 @@ export class BridgeStore {
       await this.#park(Math.max(1, Math.min(remainingTotal, remainingStall)));
     }
 
-    const messages = collect();
+    const matched = collect();
+    const collapseFinal = !waitingOnInbox && messagesMode === 'final_only' && matched.length > 1;
+    const omittedIntermediateCount = collapseFinal ? matched.length - 1 : 0;
+    const messages = collapseFinal ? [matched[matched.length - 1]] : matched;
+    const running = session ? session.running === true : false;
     const replyReceived = waitingOnInbox
       ? askId !== ''
         ? askSettled()
         : approvalSettled()
-      : messages.length > 0;
+      : (!waitForTurnEnd || !running) && messages.length > 0;
 
     return {
       ok: true,
@@ -1246,12 +1252,13 @@ export class BridgeStore {
       sinceSeq,
       lastSeq: session ? session.lastSeq : 0,
       messages,
+      omittedIntermediateCount,
       messagesMode,
       roles,
       replyReceived,
       timedOut,
       stalled,
-      running: session ? session.running === true : false,
+      running,
       ask: askId !== '' ? this.getAsk(askId) : null,
       approval: approvalId !== '' ? this.getApproval(approvalId) : null,
       elapsedMs: Date.now() - startedAt,

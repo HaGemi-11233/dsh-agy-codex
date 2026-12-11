@@ -981,3 +981,53 @@ test('plugin boot mirrors host replies into HTTP wait and disposes listeners', a
   assert.equal(live.listeners.get('session/event').length, 0);
   assert.equal(live.listeners.get('agent/status').length, 0);
 });
+
+test('bridge wait stays parked across intermediate progress messages until turn/end', async () => {
+  const { workspace } = tempWorkspace('p2a-wait-turn-end-');
+  const live = createLiveCordis(workspace);
+  const service = await apply(live.ctx, {
+    port: 0, discoveryDir: false, allowedWorkspaces: [workspace], peerTools: false,
+  });
+  const emit = (name, ...args) => {
+    for (const listener of live.listeners.get(name) || []) listener(...args);
+  };
+  try {
+    const created = await service.hostAdapter.createSession({ cwd: workspace, preferHost: false });
+    const sessionId = created.sessionId;
+    const session = { id: sessionId };
+    emit('session/event', session, { type: 'turn/start', data: {} });
+    let settled = false;
+    const pending = requestJson(service.url + '/bridge/wait', {
+      method: 'POST', headers: auth(service.server.clients.codex.readSecret),
+      body: { sessionId, sinceSeq: 0, roles: ['assistant'], messagesMode: 'final_only', timeoutMs: 2000 },
+    }).then((res) => { settled = true; return res; });
+
+    await tick(30);
+    emit('session/event', session, {
+      type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'PROGRESS_1' }] } },
+    });
+    await tick(50);
+    assert.equal(settled, false, 'wait must not settle on intermediate progress while turn is still running');
+
+    emit('session/event', session, {
+      type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'PROGRESS_2' }] } },
+    });
+    await tick(40);
+    assert.equal(settled, false, 'wait must remain parked until turn/end');
+
+    emit('session/event', session, {
+      type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'FINAL_TURN_ANSWER' }] } },
+    });
+    emit('session/event', session, { type: 'turn/end', data: {} });
+
+    const reply = await pending;
+    assert.equal(reply.status, 200);
+    assert.equal(reply.json.replyReceived, true);
+    assert.equal(reply.json.running, false);
+    assert.equal(reply.json.messages.length, 1);
+    assert.equal(reply.json.messages[0].text, 'FINAL_TURN_ANSWER');
+    assert.equal(reply.json.omittedIntermediateCount, 2);
+  } finally {
+    await service.dispose();
+  }
+});

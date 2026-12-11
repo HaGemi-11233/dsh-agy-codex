@@ -194,20 +194,34 @@ export function isCrossDrivePath(targetPath, refRoot) {
  *
  * @param {unknown} targetPath
  * @param {string} [home]
+ * @param {{ baseDir?: string }} [options]
  * @returns {boolean}
  */
-export function isSensitiveCredentialPath(targetPath, home = os.homedir()) {
+export function isSensitiveCredentialPath(targetPath, home = os.homedir(), options = {}) {
   if (typeof targetPath !== 'string') return false;
   const trimmed = targetPath.trim();
   if (trimmed === '') return false;
   if (isUncPath(trimmed)) return true;
 
+  const opts = options && typeof options === 'object' ? options : {};
+  const baseDir = typeof opts.baseDir === 'string' && opts.baseDir.trim() !== '' ? opts.baseDir.trim() : '';
+
   const expanded = expandHome(trimmed, typeof home === 'string' && home !== '' ? home : os.homedir());
   const variants = new Set();
   addVariant(variants, expanded);
   addVariant(variants, toPosix(expanded));
-  const resolved = safeResolve(expanded);
-  if (resolved !== '') addVariant(variants, resolved);
+
+  if (path.isAbsolute(expanded) || windowsDriveLetter(expanded) !== '') {
+    const resolved = safeResolve(expanded);
+    if (resolved !== '') addVariant(variants, resolved);
+  } else {
+    // 相对路径绝不按宿主 `process.cwd()` 展开（DSH 宿主常驻于 `~/.dsh`，会把 `-e` 误判为凭据路径）。
+    addVariant(variants, path.posix.normalize(toPosix(expanded)));
+    if (baseDir !== '') {
+      const resolvedFromBase = safeResolveFromBase(baseDir, expanded);
+      if (resolvedFromBase !== '') addVariant(variants, resolvedFromBase);
+    }
+  }
 
   for (const variant of variants) {
     if (matchesSensitiveSegments(variant.toLowerCase())) return true;
@@ -287,12 +301,15 @@ export function assertWorkspaceScopedPath(targetPath, allowedRoots = [], options
  *
  * @param {unknown[]|string} args
  * @param {string[]|string} [allowedRoots]
+ * @param {{ baseDir?: string, home?: string }} [options]
  * @returns {{ ok: true, code: 'OK', checked: number } | { ok: false, code: string, reason: string, token: string }}
  */
-export function scanArgsForDeniedPaths(args, allowedRoots = []) {
+export function scanArgsForDeniedPaths(args, allowedRoots = [], options = {}) {
   const list = Array.isArray(args) ? args : typeof args === 'string' ? [args] : [];
   const roots = normalizeRoots(allowedRoots);
   void roots;
+  const opts = options && typeof options === 'object' ? options : {};
+  const home = typeof opts.home === 'string' && opts.home !== '' ? opts.home : os.homedir();
 
   for (const item of list) {
     if (typeof item !== 'string') continue;
@@ -304,7 +321,7 @@ export function scanArgsForDeniedPaths(args, allowedRoots = []) {
       if (isUncPath(part)) {
         return { ok: false, code: 'UNC_PATH_DENIED', reason: `argument references a UNC path: ${token}`, token: part };
       }
-      if (isSensitiveCredentialPath(part)) {
+      if (isSensitiveCredentialPath(part, home, opts)) {
         return {
           ok: false,
           code: 'CREDENTIAL_PATH_DENIED',
@@ -533,6 +550,15 @@ function safeResolve(value) {
   if (typeof value !== 'string' || value.trim() === '') return '';
   try {
     return path.resolve(value.trim());
+  } catch {
+    return '';
+  }
+}
+
+/** @param {string} baseDir @param {string} relativePath */
+function safeResolveFromBase(baseDir, relativePath) {
+  try {
+    return path.resolve(baseDir, relativePath);
   } catch {
     return '';
   }

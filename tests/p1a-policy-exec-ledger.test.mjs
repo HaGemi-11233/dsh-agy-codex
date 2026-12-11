@@ -517,6 +517,58 @@ describe('exec-engine', () => {
     assert.equal(afterSet.ok, true);
     assert.equal(afterSet.stdout, 'scoped-ok');
   });
+
+  test('系统可执行文件（绝对路径/裸名）允许跨目录/跨盘执行，同时不误拦 -e 且仍拦截工作区外脚本', async () => {
+    const dir = freshDir('exec-sys-bin');
+    const engine = new ExecEngine({ allowedWorkspaces: [dir] });
+
+    // 1. file 传 process.execPath（位于工作区外，Windows 上常在 C: 盘）+ args 含 -e
+    const byAbs = await engine.exec({
+      file: process.execPath,
+      args: ['-e', "process.stdout.write('sys-abs-ok')"],
+      cwd: dir,
+    });
+    assert.equal(byAbs.ok, true);
+    assert.equal(byAbs.stdout, 'sys-abs-ok');
+
+    // 2. file 传裸名 'node'
+    const byBare = await engine.exec({
+      file: 'node',
+      args: ['-e', "process.stdout.write('sys-bare-ok')"],
+      cwd: dir,
+    });
+    assert.equal(byBare.ok, true);
+    assert.equal(byBare.stdout, 'sys-bare-ok');
+
+    // 3. 当宿主 process.cwd() 位于 .dsh 目录内时，-e 等相对参数不得误触发 CREDENTIAL_PATH_DENIED
+    const fakeDshCwd = path.join(SANDBOX, '.dsh', 'host-runtime');
+    fs.mkdirSync(fakeDshCwd, { recursive: true });
+    const prevCwd = process.cwd();
+    try {
+      process.chdir(fakeDshCwd);
+      const scanOk = scanArgsForDeniedPaths(['-e', 'console.log(1)'], [dir], { baseDir: dir });
+      assert.equal(scanOk.ok, true);
+      const scanBlocked = scanArgsForDeniedPaths(['a/../.dsh/secret.json'], [dir], { baseDir: dir });
+      assert.equal(scanBlocked.ok, false);
+      assert.equal(scanBlocked.code, 'CREDENTIAL_PATH_DENIED');
+
+      const underDshCwd = await engine.exec({
+        file: process.execPath,
+        args: ['-e', "process.stdout.write('no-false-cred')"],
+        cwd: dir,
+      });
+      assert.equal(underDshCwd.ok, true);
+      assert.equal(underDshCwd.stdout, 'no-false-cred');
+    } finally {
+      process.chdir(prevCwd);
+    }
+
+    // 4. 工作区外普通脚本仍被拒绝
+    const outsideScript = writeFile(path.join(SANDBOX, 'outside-script.mjs'), "console.log('nope');\n");
+    const blocked = await engine.exec({ file: outsideScript, cwd: dir });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.code, 'PATH_OUTSIDE_WORKSPACE');
+  });
 });
 
 /* ================================================================== *
