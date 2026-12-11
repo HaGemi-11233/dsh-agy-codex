@@ -20,7 +20,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { callBridge, readClientDiscovery } from './lib/bridge-client.mjs';
+import { callBridge, readClientDiscovery, resolveWaitTimeoutMs } from './lib/bridge-client.mjs';
 import { startMcpStdioServer } from './lib/mcp-stdio.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -388,12 +388,13 @@ function failResult({ tool, code, status, error, body }) {
  * 工具分发
  * ------------------------------------------------------------------ */
 
-/** 单路等待与批量等待的超时放大：给桥的等待循环留 10s 余量。 */
+/**
+ * 单路等待与批量等待的超时放大：服务端要等到 `turn/end` 才回包，客户端必须
+ * 比它晚放手，公式与上限见 `resolveWaitTimeoutMs`（315s 封顶）。
+ */
 function waitTimeoutMs(payload, isBatch) {
-  const raw = Number(payload.timeoutSec);
-  const seconds = Number.isFinite(raw) ? (raw <= 0 ? 0 : Math.min(300, Math.max(1, raw))) : 240;
-  if (seconds <= 0) return isBatch ? 15_000 : 10_000;
-  return Math.min(315_000, seconds * 1000 + 10_000);
+  const source = payload && typeof payload === 'object' ? payload : {};
+  return resolveWaitTimeoutMs(source.timeoutSec, { defaultMs: isBatch ? 15_000 : 15_000 });
 }
 
 /** 提问/审批：wait:false 只等投递，否则按 timeoutSec 放大。 */

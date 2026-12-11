@@ -1,0 +1,47 @@
+/**
+ * Codex 侧薄客户端的等待路由预算（纯函数，无副作用，可被单测直接 import）。
+ *
+ * 与 AGY 侧 `clients/agy-plugin/bin/lib/bridge-client.mjs` 的
+ * `resolveWaitTimeoutMs` 保持同一公式：两个薄客户端会被分别复制到各自的
+ * 家目录独立运行，所以各自留一份实现，由回归测试做一致性比对防漂移。
+ *
+ * `clients/codex-plugin/bin/tri-codex-mcp.mjs` 在模块顶层调用 `start()`，
+ * 不能被测试 import；把公式放在本文件是它唯一可测的形态。
+ */
+
+/** 等待类路由的客户端预算上限：服务端最多等 300s，客户端必须比它晚放手。 */
+export const WAIT_TIMEOUT_CAP_MS = 315_000;
+/** 等待类路由的默认客户端预算（与 READ_TIMEOUT_MS 对齐）。 */
+export const WAIT_TIMEOUT_DEFAULT_MS = 30_000;
+/** 调用方没给（或给了 0/非法）`timeoutSec` 时的服务端兜底等待秒数。 */
+export const WAIT_TIMEOUT_FALLBACK_SEC = 30;
+/** 客户端必须比服务端多留的余量。 */
+export const WAIT_TIMEOUT_MARGIN_SEC = 15;
+
+/**
+ * `/bridge/wait` 与 `/bridge/wait-batch` 的客户端 HTTP 超时预算。
+ *
+ * 服务端阻塞到 `turn/end` 才回包，固定的 `READ_TIMEOUT_MS` 会把正常的长等待
+ * 误判成 `BRIDGE_TIMEOUT`。公式：`Math.max(默认超时, (timeoutSec + 15) * 1000)`，
+ * 封顶 315s。
+ *
+ * @param {unknown} timeoutSec 调用方给的等待秒数；缺省 / 非正数 / 非法值按 30s 计
+ * @param {{ defaultMs?: number, capMs?: number }} [options]
+ * @returns {number}
+ */
+export function resolveWaitTimeoutMs(timeoutSec, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const defaultMs = Number.isFinite(Number(opts.defaultMs))
+    ? Math.max(1, Number(opts.defaultMs))
+    : WAIT_TIMEOUT_DEFAULT_MS;
+  const capMs = Number.isFinite(Number(opts.capMs)) ? Math.max(1, Number(opts.capMs)) : WAIT_TIMEOUT_CAP_MS;
+  const raw = Number(timeoutSec);
+  const seconds = Number.isFinite(raw) && raw > 0 ? raw : WAIT_TIMEOUT_FALLBACK_SEC;
+  return Math.min(capMs, Math.max(defaultMs, (seconds + WAIT_TIMEOUT_MARGIN_SEC) * 1000));
+}
+
+/** 该路由是否属于「服务端阻塞等待」类，需要放大客户端预算。 */
+export function isWaitRoute(routePath) {
+  const route = String(routePath ?? '');
+  return route === '/bridge/wait' || route === '/bridge/wait-batch';
+}

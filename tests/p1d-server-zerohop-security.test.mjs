@@ -692,6 +692,77 @@ test('status reports freshness and both drivers', async () => {
   assert.equal(typeof response.json.counts, 'object');
 });
 
+test('compact /bridge/context with sessionId drops redundant fields and truncates user prompts', async () => {
+  const h = await harness();
+  const session = h.store.createSession({
+    workspaceRoot: h.wsA,
+    clientId: 'agy',
+    threadOrConvId: 'compact-1',
+  });
+  assert.equal(session.ok, true);
+
+  // 真实形状：AGY 自己发出去的长 prompt（5000 字）后面跟着一段短回复。
+  const longPrompt = `长 prompt${'P'.repeat(5_000)}`;
+  const shortReply = '回答完毕。';
+  h.store.appendMessage(session.sessionId, { role: 'user', text: longPrompt });
+  h.store.appendMessage(session.sessionId, { role: 'assistant', text: shortReply });
+
+  const slim = await requestJson(`${h.tierA.url}/bridge/context`, {
+    method: 'POST',
+    headers: auth(h.agyFile.readSecret),
+    body: { sessionId: session.sessionId, compact: true },
+  });
+  assert.equal(slim.status, 200);
+  assert.equal(slim.json.ok, true);
+  assert.equal(slim.json.compact, true);
+
+  // sessionId 已在顶层给出，重复的 sessions 数组、全量 counts 块必须消失。
+  assert.equal(slim.json.sessions, undefined, 'the duplicated sessions array must be dropped');
+  assert.equal(slim.json.counts, undefined, 'the verbose counts block must be dropped');
+  // 空数组省略，非空字段保留。
+  assert.equal(slim.json.pendingAsks, undefined);
+  assert.equal(slim.json.pendingApprovals, undefined);
+  assert.equal(slim.json.inbox, undefined);
+  assert.equal(slim.json.steerQueued, 0);
+  assert.equal(slim.json.session.sessionId, session.sessionId, 'the single session object must survive');
+  assert.equal(typeof slim.json.totalSessions, 'number', 'totalSessions stays for shape compatibility');
+
+  // user 文本截断到 120 字 + 标记；assistant 正文完整。
+  const user = slim.json.messages.find((m) => m.role === 'user');
+  assert.equal(user.text, `${longPrompt.slice(0, 120)}…[truncated]`);
+  assert.equal(user.text.length, 120 + '…[truncated]'.length);
+  assert.equal(user.truncated, true);
+  const assistant = slim.json.messages.find((m) => m.role === 'assistant');
+  assert.equal(assistant.text, shortReply, 'assistant text must never be truncated');
+
+  // 体积回归：紧凑回包必须比全量视角小 80% 以上。
+  const full = await requestJson(`${h.tierA.url}/bridge/context`, {
+    method: 'POST',
+    headers: auth(h.agyFile.readSecret),
+    body: { sessionId: session.sessionId, compact: false },
+  });
+  assert.equal(full.status, 200);
+  assert.ok(Array.isArray(full.json.sessions), 'compact:false must keep the legacy full shape');
+  assert.equal(typeof full.json.counts, 'object');
+  assert.ok(Array.isArray(full.json.pendingAsks));
+  const fullBytes = Buffer.byteLength(JSON.stringify(full.json), 'utf8');
+  const slimBytes = Buffer.byteLength(JSON.stringify(slim.json), 'utf8');
+  assert.ok(
+    slimBytes * 5 < fullBytes,
+    `compact response must shed 80%+ of the payload (full=${fullBytes}B, slim=${slimBytes}B)`,
+  );
+
+  // 没有 sessionId 的工作区视角维持旧结构：不触发紧凑裁剪。
+  const overview = await requestJson(`${h.tierA.url}/bridge/context`, {
+    method: 'POST',
+    headers: auth(h.agyFile.readSecret),
+    body: { workspaceRoot: h.wsA, compact: true },
+  });
+  assert.equal(overview.status, 200);
+  assert.ok(Array.isArray(overview.json.sessions), 'workspace overview still lists sessions');
+  assert.equal(typeof overview.json.counts, 'object');
+});
+
 test('quote refuses a cross-workspace session', async () => {
   const h = await harness();
 

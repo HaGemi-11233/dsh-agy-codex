@@ -38,7 +38,7 @@ dsh-agy-codex/
 │   ├── install.mjs             # 可回滚安装与切流脚本（支持 --dry-run）
 │   ├── doctor.mjs              # 离线自检门禁（零生产 profile 侵入）
 │   └── gate-and-sync.mjs       # 单测 + 静态扫描 + doctor 一体化门禁
-└── tests/                      # Phase 1 / Phase 2 自动化测试套件（118 tests）
+└── tests/                      # Phase 1 / Phase 2 自动化测试套件（121 tests）
 ```
 
 ---
@@ -81,16 +81,22 @@ npm run install:dry-run
 
 ## 变更记录（近期关键修复）
 
+- **薄客户端与紧凑回包优化（`dsh_wait` / `/bridge/context`）**
+  - `dsh_wait` 客户端 HTTP 预算：服务端要阻塞到 `turn/end` 才回包，客户端沿用 15s/30s 固定预算会被 `AbortSignal.timeout` 提前掐断并误报 `BRIDGE_TIMEOUT`；AGY 与 Codex 两个薄客户端统一按 `Math.max(默认超时, (timeoutSec + 15) * 1000)` 放大、315s 封顶。
+  - `/bridge/context` 在 `compact` 且指定 `sessionId` 时收窄回包：不再重复返回 `sessions`，省略冗长 `counts` 与空的 `pendingAsks` / `pendingApprovals` / `inbox`；`role === 'user'` 文本超过 120 字截断为 `…[truncated]`，`assistant` 正文保持完整（实测回包体积下降 80%+）。无 `sessionId` 的工作区视角与 `compact: false` 保持旧结构。
+  - 新增回归：紧凑回包字段与体积、工作区视角向后兼容、双客户端等待预算一致性（测试 118 → 121）。
+- **`363a420` 已修复项归档**
+  - `dsh_wait` 等 `turn/end`：修正启动期生命周期订阅遗漏，助手回复落地后 `lastSeq` 正常推进，不再在服务端仍等待时超时。
+  - `dsh_exec` 跨盘受信任可执行文件：位于另一盘符的受信任可执行文件不再被判越界，跨盘合法调用恢复可用。
+  - `CREDENTIAL_PATH_DENIED` 误拦：参数安全检查不再把 `--skip-live-sync` 这类非路径 CLI flag 当成敏感凭据路径。
 - **DSH 宿主派发与回执同步修复（待发版 `v0.2.1`）**
   - 修复 `dsh-plugin/index.js` 启动期遗漏 `hostAdapter.attachLifecycleListeners()` 导致 `dsh_wait` 收不到助手回复（`lastSeq` 停滞超时）的根因，并移除重复的 `attachSessionActivityListeners`。
   - 适配 DSH 44.7.0 `sessionController.prompt(request, signal)`、`permissionPresets.set(session, preset)` 与 `approval.setPolicy(agent, policy)` 真实签名。
-  - 修复 `session/event` 双参数解析与 `reasoning`/`thinking` 过滤，补齐启动到 HTTP `dsh_wait` 的端到端回归测试（118/118 PASS）。
+  - 修复 `session/event` 双参数解析与 `reasoning`/`thinking` 过滤，补齐启动到 HTTP `dsh_wait` 的端到端回归测试（基线 118/118 PASS；当前 121）。
 - **`v0.2.0`**
   - 统一三端桥接服务、双薄客户端与可回滚安装器；加固 Cordis 实时启动、收紧版冷启动只读问诊门禁与 `question` 参数别名。
 
 ---
 
 ## 已知待跟进项
-
-- `dsh_exec` 参数安全检查会将 `--skip-live-sync` 误判为 `CREDENTIAL_PATH_DENIED`（待后续放宽非路径 CLI flag 判定）。
 - `agy` CLI `1.5.28` 不支持 `--ignore-user-config` 参数（当前可通过显式 `ignoreUserConfig: false` 规避，待后续调整驱动默认参数）。

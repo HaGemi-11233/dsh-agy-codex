@@ -3,8 +3,9 @@
  * tri-codex-mcp.mjs -- zero-dependency stdio MCP client for @local/dsh-agy-codex.
  *
  * This file is the Codex-side thin client. It deliberately imports nothing from
- * the DSH plugin tree: only Node.js built-ins (node:fs, node:http, node:os,
- * node:path), so the client keeps working after it is copied out of this repo.
+ * the DSH plugin tree: only Node.js built-ins plus the single local helper
+ * `./lib/wait-timeout.mjs`, so the client keeps working after it is copied out
+ * of this repo (copy that helper along with this file).
  *
  * Transport:
  *   - Bridge talks: plain HTTP on loopback, authenticated with `x-bridge-secret`.
@@ -29,6 +30,8 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+
+import { isWaitRoute, resolveWaitTimeoutMs } from './lib/wait-timeout.mjs';
 
 const SERVER_NAME = 'tri-codex-bridge';
 const SERVER_VERSION = '0.2.0';
@@ -565,10 +568,14 @@ async function callTool(name, args) {
   }
 
   const routePath = typeof spec.route === 'function' ? spec.route(args) : spec.route;
+  // `/bridge/wait*` 在服务端阻塞到 `turn/end`，固定 READ_TIMEOUT_MS 会误报 BRIDGE_TIMEOUT。
+  const timeoutMs = isWaitRoute(routePath)
+    ? resolveWaitTimeoutMs(args && args.timeoutSec, { defaultMs: spec.timeoutMs })
+    : spec.timeoutMs;
 
   let response;
   try {
-    response = await requestBridge(discovery.baseUrl, spec.method, routePath, secret, args, spec.timeoutMs);
+    response = await requestBridge(discovery.baseUrl, spec.method, routePath, secret, args, timeoutMs);
   } catch (error) {
     return textResult(`BRIDGE_UNREACHABLE: ${error && error.message ? error.message : String(error)}`, true);
   }

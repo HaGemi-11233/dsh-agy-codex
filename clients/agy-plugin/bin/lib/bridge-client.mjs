@@ -185,6 +185,38 @@ function describeFailure(status, parsed, text) {
   return code ? `${code} (HTTP ${status}): ${errorText}` : `HTTP ${status}: ${errorText}`;
 }
 
+/** 等待类路由的客户端预算上限：服务端最多等 300s，客户端必须比它晚放手。 */
+export const WAIT_TIMEOUT_CAP_MS = 315_000;
+/** 等待类路由的默认客户端预算（与 Codex 侧 READ_TIMEOUT_MS=30s 对齐）。 */
+export const WAIT_TIMEOUT_DEFAULT_MS = 30_000;
+/** 调用方没给（或给了 0/非法）`timeoutSec` 时的服务端兜底等待秒数。 */
+export const WAIT_TIMEOUT_FALLBACK_SEC = 30;
+/** 客户端必须比服务端多留的余量：服务端要等 `turn/end`，收尾回包还要时间。 */
+export const WAIT_TIMEOUT_MARGIN_SEC = 15;
+
+/**
+ * `/bridge/wait` 与 `/bridge/wait-batch` 的客户端 HTTP 超时预算。
+ *
+ * 这两条路由在服务端要一直阻塞到 `turn/end`（或 `timeoutSec` 到期）才回包。
+ * 客户端若沿用普通读路由的 15s/30s 预算，就会在服务端仍在等待时被
+ * `AbortSignal.timeout` 提前掐断，把「还在等」误报成 `BRIDGE_TIMEOUT`。
+ * 因此统一放大为 `Math.max(默认超时, (timeoutSec + 15) * 1000)`，并封顶 315s。
+ *
+ * @param {unknown} timeoutSec 调用方给的等待秒数；缺省 / 非正数 / 非法值按 30s 计
+ * @param {{ defaultMs?: number, capMs?: number }} [options]
+ * @returns {number}
+ */
+export function resolveWaitTimeoutMs(timeoutSec, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const defaultMs = Number.isFinite(Number(opts.defaultMs))
+    ? Math.max(1, Number(opts.defaultMs))
+    : WAIT_TIMEOUT_DEFAULT_MS;
+  const capMs = Number.isFinite(Number(opts.capMs)) ? Math.max(1, Number(opts.capMs)) : WAIT_TIMEOUT_CAP_MS;
+  const raw = Number(timeoutSec);
+  const seconds = Number.isFinite(raw) && raw > 0 ? raw : WAIT_TIMEOUT_FALLBACK_SEC;
+  return Math.min(capMs, Math.max(defaultMs, (seconds + WAIT_TIMEOUT_MARGIN_SEC) * 1000));
+}
+
 /**
  * 调用统一桥的一次 HTTP 请求，自动注入该域的 Bearer 密钥。
  *

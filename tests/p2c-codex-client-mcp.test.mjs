@@ -26,6 +26,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { startUnifiedBridgeServer } from '../dsh-plugin/lib/core/bridge-server.mjs';
+import { isWaitRoute, resolveWaitTimeoutMs } from '../clients/codex-plugin/bin/lib/wait-timeout.mjs';
+import { resolveWaitTimeoutMs as agyResolveWaitTimeoutMs } from '../clients/agy-plugin/bin/lib/bridge-client.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLIENT_DIR = path.join(ROOT, 'clients', 'codex-plugin');
@@ -558,6 +560,27 @@ test('manifests keep the approval ladder and point at the client package', () =>
  * 6. Portability: built-in modules only, no hardcoded local paths
  * ------------------------------------------------------------------ */
 
+test('codex wait budget matches the agy formula, caps at 315s and only targets wait routes', () => {
+  // 两个薄客户端会被分别复制部署，各留一份实现；这里锁死两边公式不许漂移。
+  for (const value of [undefined, null, 0, 1, 30, 60, 240, 300, 600, 'oops']) {
+    const codex = resolveWaitTimeoutMs(value);
+    const agy = agyResolveWaitTimeoutMs(value);
+    assert.equal(codex, agy, `wait budget drifted for timeoutSec=${JSON.stringify(value)}`);
+    assert.ok(codex >= 30_000, `timeoutSec=${JSON.stringify(value)} must stay at or above the read default`);
+    assert.ok(codex <= 315_000, `timeoutSec=${JSON.stringify(value)} must stay under the hard cap`);
+  }
+
+  assert.equal(resolveWaitTimeoutMs(undefined), 45_000, 'missing timeoutSec = server 30s default + 15s margin');
+  assert.equal(resolveWaitTimeoutMs(240), 255_000);
+  assert.equal(resolveWaitTimeoutMs(600), 315_000);
+  // 关键回归：服务端仍在等 turn/end 时，客户端的地板值必须高于旧的固定 30s。
+  assert.ok(resolveWaitTimeoutMs(999) > REQUEST_TIMEOUT_MS);
+
+  assert.equal(isWaitRoute('/bridge/wait'), true);
+  assert.equal(isWaitRoute('/bridge/wait-batch'), true);
+  assert.equal(isWaitRoute('/bridge/context'), false, 'ordinary read routes must keep the short budget');
+});
+
 test('client sources are self-contained and free of hardcoded local paths', () => {
   const source = fs.readFileSync(CLIENT_BIN, 'utf8');
   const scanned = [
@@ -581,10 +604,31 @@ test('client sources are self-contained and free of hardcoded local paths', () =
   const specifiers = [...source.matchAll(/^\s*import\s+[^'"]*from\s+['"]([^'"]+)['"]/gm)].map((match) => match[1]);
   assert.ok(specifiers.length >= 4, 'the client should import fs/http/os/path');
   for (const specifier of specifiers) {
+    // 允许两类：Node 内置模块，以及客户端目录内的相对路径（`./lib/wait-timeout.mjs`）。
+    // 与 P2-B 的口径一致：客户端可以带自己的小工具文件，但不能 import 宿主 dsh-plugin。
+    const isBuiltin = specifier.startsWith('node:');
+    const isClientLocal = specifier.startsWith('./');
     assert.ok(
-      specifier.startsWith('node:'),
-      `the client must import built-ins only, found "${specifier}"`,
+      isBuiltin || isClientLocal,
+      `the client must import built-ins or its own ./lib helpers, found "${specifier}"`,
     );
+    if (isClientLocal) {
+      const resolved = path.resolve(path.dirname(CLIENT_BIN), specifier);
+      assert.equal(
+        resolved.startsWith(CLIENT_DIR + path.sep),
+        true,
+        `"${specifier}" must stay inside the client directory (copy-out portability)`,
+      );
+      assert.equal(fs.existsSync(resolved), true, `"${specifier}" must ship with the client`);
+    }
+  }
+
+  // 新加的 helper 也必须通过硬编码绝对路径扫描。
+  for (const file of [path.join(CLIENT_DIR, 'bin', 'lib', 'wait-timeout.mjs')]) {
+    const text = fs.readFileSync(file, 'utf8').toLowerCase();
+    for (const needle of forbidden) {
+      assert.equal(text.includes(needle), false, `${path.basename(file)} must not hardcode a local absolute path`);
+    }
   }
 
   assert.equal(/from\s+['"][^'"]*dsh-plugin/.test(source), false, 'no relative import of dsh-plugin internals');

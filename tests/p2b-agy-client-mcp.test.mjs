@@ -21,6 +21,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import { startUnifiedBridgeServer } from '../dsh-plugin/lib/core/bridge-server.mjs';
+import { resolveWaitTimeoutMs } from '../clients/agy-plugin/bin/lib/bridge-client.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..');
@@ -351,6 +352,26 @@ test('read scope: dsh_context returns the workspace discovery payload', async ()
   assert.equal(body._scope, 'read');
   assert.equal(body._route, '/bridge/context');
   assert.equal(typeof body.totalSessions, 'number');
+});
+
+test('dsh_wait client budget always outlives the server wait window', () => {
+  // 服务端阻塞到 turn/end；客户端必须是 (timeoutSec + 15) * 1000，且不低于默认预算。
+  assert.equal(resolveWaitTimeoutMs(undefined), 45_000, 'missing timeoutSec falls back to 30s + 15s margin');
+  assert.equal(resolveWaitTimeoutMs(0), 45_000, '0 must not produce a 15s budget that aborts a live wait');
+  assert.equal(resolveWaitTimeoutMs('not-a-number'), 45_000);
+  assert.equal(resolveWaitTimeoutMs(-5), 45_000);
+  assert.equal(resolveWaitTimeoutMs(1), 30_000);
+  assert.equal(resolveWaitTimeoutMs(240), 255_000);
+  assert.equal(resolveWaitTimeoutMs(300), 315_000);
+  assert.equal(resolveWaitTimeoutMs(600), 315_000, 'the cap keeps the abort signal below the HTTP layer limits');
+  assert.equal(resolveWaitTimeoutMs(5, { defaultMs: 30_000 }), 30_000, 'never go below the caller default');
+  // 关键回归：任何入参下都必须晚于服务端的 300s 上限或自身等待窗口。
+  for (const seconds of [1, 30, 60, 240, 300]) {
+    assert.ok(
+      resolveWaitTimeoutMs(seconds) > seconds * 1000,
+      `timeoutSec=${seconds} would abort before the server finishes waiting`,
+    );
+  }
 });
 
 /* ------------------------------------------------------------------ *

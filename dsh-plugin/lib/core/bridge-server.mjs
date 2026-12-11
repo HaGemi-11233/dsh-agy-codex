@@ -408,10 +408,57 @@ export async function startUnifiedBridgeServer(options = {}) {
     return source;
   }
 
+  /** 单条 `user` 消息回显上限：AGY 自己发出去的长 prompt 不该原样灌回上下文。 */
+  const CONTEXT_USER_TEXT_LIMIT = 120;
+  const CONTEXT_TRUNCATED_SUFFIX = '…[truncated]';
+
+  /**
+   * 收窄 `compact` + `sessionId` 的 `/bridge/context` 回包。
+   *
+   * `sessionId` 已经足以定位会话，再带一份内容相同的 `sessions` 数组、全量
+   * `counts` 统计块和三个空的待办数组，只是把 AGY 的上下文预算浪费在冗余字段上；
+   * 而 `role === 'user'` 的消息本身是 AGY 自己写出去的长 prompt，原样回显属于
+   * 自问自答式噪声，超过 120 字截断（`assistant` 正文保持完整）。
+   *
+   * `compact` 的语义与 `BridgeStore.getContext` 一致：缺省即视为紧凑，只有显式
+   * `compact: false` 才返回全量结构。
+   *
+   * @param {any} result `store.getContext(payload)` 的结果
+   * @param {Record<string, unknown>} payload 已注入调用方租户的请求体/查询
+   */
+  function slimCompactContext(result, payload) {
+    const compact = !(payload && typeof payload === 'object' && payload.compact === false);
+    const sessionId = asText(result && result.sessionId).trim();
+    if (!result || result.ok !== true || !compact || sessionId === '') return result;
+
+    const slim = { ...result };
+    delete slim.sessions;
+    delete slim.counts;
+    for (const key of ['pendingAsks', 'pendingApprovals', 'inbox']) {
+      if (Array.isArray(slim[key]) && slim[key].length === 0) delete slim[key];
+    }
+    if (Array.isArray(slim.messages)) {
+      slim.messages = slim.messages.map((message) => {
+        if (!message || message.role !== 'user') return message;
+        const text = typeof message.text === 'string' ? message.text : '';
+        if (text.length <= CONTEXT_USER_TEXT_LIMIT) return message;
+        return {
+          ...message,
+          text: `${text.slice(0, CONTEXT_USER_TEXT_LIMIT)}${CONTEXT_TRUNCATED_SUFFIX}`,
+          truncated: true,
+        };
+      });
+    }
+    return slim;
+  }
+
   function handleContext(ctx) {
     const payload = withCallerClient(ctx.method === 'GET' ? ctx.query : ctx.body, ctx.clientId);
     const result = store.getContext(payload);
-    return { status: result && result.ok === false ? 400 : 200, body: result };
+    return {
+      status: result && result.ok === false ? 400 : 200,
+      body: slimCompactContext(result, payload),
+    };
   }
 
   function handleQuote(ctx) {
