@@ -1,0 +1,96 @@
+# dsh-agy-codex
+
+零第三方依赖的 **DeepSeek Harness (DSH) × Antigravity (AGY) × Codex (GPT)** 三端统一桥接中心。
+
+通过本地 HTTP 桥接服务、三域最小权限密钥（`read` / `consult` / `exec`）、零跳对端问诊/盲审通道与 `handoff/v2` CAS 交接协议，将三端能力分工协同：
+
+- **DSH（宿主执行端）**：承载桥接服务插件（`@local/dsh-agy-codex`），负责写码实施、批量脚本与编译/单测验收（`dsh_exec`）。
+- **AGY（薄客户端 `clients/agy-plugin`）**：负责架构设计、任务拆解、分块契约（`bridge_plan_chunks`）与结论裁决，提供 PreInvocation 转向钩子与 CLI Sessions 侧栏 UI。
+- **Codex / GPT（薄客户端 `clients/codex-plugin`）**：负责只读算法问诊（`codex_consult`）与只读盲审（`codex_review`），不经过 DSH LLM 跳数（Zero-Hop），服务端强制锁定 `read-only` + `approvalPolicy: "never"`。
+
+---
+
+## 环境要求
+
+- Node.js `>= 22.0.0`（零外部 npm 依赖）
+- DeepSeek Harness 桌面端（已适配 DSH 44.7.0 Cordis 宿主签名）
+- 可选对端 CLI：`agy` / `codex`
+
+---
+
+## 目录结构
+
+```text
+dsh-agy-codex/
+├── dsh-plugin/                 # DSH Cordis 宿主插件（桥接服务端、安全策略、双驱动、宿主适配器）
+│   ├── index.js                # 插件入口（bootPlugin、挂载 hostAdapter 生命周期监听与 HTTP 桥）
+│   ├── cordis.patch.yml        # Cordis 挂载补丁（默认 allowedWorkspaces: []）
+│   └── lib/
+│       ├── core/               # bridge-server / bridge-store / dsh-host-adapter / exec-engine / security-policy / unified-ledger
+│       ├── drivers/            # agy & codex 驱动与错误分类
+│       ├── orchestration/      # chunk-planner（多块独占文件与 DAG 校验）
+│       └── tools/              # DSH 侧工具定义
+├── clients/
+│   ├── agy-plugin/             # Antigravity 薄客户端（MCP stdio、hooks、rules、CLI Sessions UI）
+│   └── codex-plugin/           # Codex 薄客户端（MCP stdio、tri-bridge skill）
+├── contracts/                  # JSON Schemas（handoff-envelope / adversarial-finding / ledger-event）
+├── scripts/
+│   ├── install.mjs             # 可回滚安装与切流脚本（支持 --dry-run）
+│   ├── doctor.mjs              # 离线自检门禁（零生产 profile 侵入）
+│   └── gate-and-sync.mjs       # 单测 + 静态扫描 + doctor 一体化门禁
+└── tests/                      # Phase 1 / Phase 2 自动化测试套件（118 tests）
+```
+
+---
+
+## 快速开始与验收
+
+```bash
+# 1. 运行全量单元测试
+npm test
+
+# 2. 运行离线自检（仅使用临时目录与随机端口，不触碰本机 ~/.dsh）
+npm run doctor
+
+# 3. 一体化门禁（单测 + 静态安全扫描 + doctor）
+node scripts/gate-and-sync.mjs --skip-live-sync
+
+# 4. 预览安装计划（不修改本机配置）
+npm run install:dry-run
+```
+
+---
+
+## 核心安全与架构特性
+
+1. **三域密钥隔离（3-Scope Auth）**
+   - `readSecret`：`tri_status`、`dsh_context`、`dsh_wait`、`dsh_notify`、`dsh_ask`、`dsh_approve`、`dsh_quote_session`、`dsh_cli_sessions`
+   - `consultSecret`：`codex_consult`、`codex_review`、`bridge_plan_chunks`
+   - `execSecret`：`dsh_exec`、`dsh_create_session`、`dsh_send_message`、`dsh_cancel_turn`
+   - 客户端按工具名自动注入对应域密钥，越权由服务端直接返回 `403 INSUFFICIENT_SCOPE`。
+2. **零跳对端问诊/盲审与冷启动只读门禁**
+   - `AGY ⇄ 桥 ⇄ Codex` 直连，服务端强制 `hopDepth === 0`（防递归调用 `403 RECURSIVE_CONSULT_DENIED`）。
+   - 未配置 `allowedWorkspaces` 且尚未登记任何工作区时，只读 `codex_consult` / `codex_review` 仅对真实 Git 仓库开放冷启动只读入口，同时使用原始路径与 `fs.realpathSync` 双重校验敏感凭据路径黑名单；一旦存在已登记工作区，未登记目录立即返回 `WORKSPACE_OUT_OF_SCOPE`。
+   - `/bridge/peer/codex/consult` 兼容 `question` 参数别名（显式 `prompt` 优先）。
+3. **DSH 宿主派发与事件回执同步（DSH 44.7.0+）**
+   - `sessionController.prompt(request, abortSignal)` 传入结构化 `content`、唯一 `requestId` 与独立 `AbortSignal`，仅在宿主返回 `accepted: true` 时报告 `transport: "host"`。
+   - 会话创建期按宿主签名调用 `permissionPresets.set(agent.session, mode)` 与 `approval.setPolicy(agent, policy)`。
+   - 插件启动时挂载 `hostAdapter.attachLifecycleListeners()`，按 `(session, event)` 双参数监听 `session/event`：跟踪 `turn/start` / `turn/end` 运行态，过滤 `reasoning` / `thinking` 块，将 `assistant/message` 写入 `BridgeStore` 并实时唤醒 `dsh_wait`。
+
+---
+
+## 变更记录（近期关键修复）
+
+- **DSH 宿主派发与回执同步修复（待发版 `v0.2.1`）**
+  - 修复 `dsh-plugin/index.js` 启动期遗漏 `hostAdapter.attachLifecycleListeners()` 导致 `dsh_wait` 收不到助手回复（`lastSeq` 停滞超时）的根因，并移除重复的 `attachSessionActivityListeners`。
+  - 适配 DSH 44.7.0 `sessionController.prompt(request, signal)`、`permissionPresets.set(session, preset)` 与 `approval.setPolicy(agent, policy)` 真实签名。
+  - 修复 `session/event` 双参数解析与 `reasoning`/`thinking` 过滤，补齐启动到 HTTP `dsh_wait` 的端到端回归测试（118/118 PASS）。
+- **`v0.2.0`**
+  - 统一三端桥接服务、双薄客户端与可回滚安装器；加固 Cordis 实时启动、收紧版冷启动只读问诊门禁与 `question` 参数别名。
+
+---
+
+## 已知待跟进项
+
+- `dsh_exec` 参数安全检查会将 `--skip-live-sync` 误判为 `CREDENTIAL_PATH_DENIED`（待后续放宽非路径 CLI flag 判定）。
+- `agy` CLI `1.5.28` 不支持 `--ignore-user-config` 参数（当前可通过显式 `ignoreUserConfig: false` 规避，待后续调整驱动默认参数）。
