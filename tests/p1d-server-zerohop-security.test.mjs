@@ -132,7 +132,7 @@ function createMockCordis(cwd) {
         return { sessionId: 'host-session-1' };
       },
       async prompt() {
-        return { ok: true };
+        return { accepted: true };
       },
       async cancelTurn() {
         return { ok: true };

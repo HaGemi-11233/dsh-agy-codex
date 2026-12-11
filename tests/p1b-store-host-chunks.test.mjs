@@ -57,16 +57,25 @@ function freshStore(t) {
 function createMockCordis({ failPrompt = false } = {}) {
   const calls = [];
   const listeners = new Map();
+  const hostSession = { header: { id: 'host-session-1' } };
+  const hostAgent = { session: hostSession };
   const services = {
     sessionController: {
       async create(args) {
         calls.push(['create', args]);
         return { sessionId: 'host-session-1' };
       },
-      async prompt(args) {
-        calls.push(['prompt', args]);
+      async prompt(request, signal) {
+        assert.ok(signal instanceof AbortSignal);
+        signal.throwIfAborted();
+        assert.equal(request.sessionId, hostSession.header.id);
+        assert.match(request.requestId, /^[a-f0-9-]{36}$/);
+        assert.equal(request.mode, 'queue');
+        assert.equal(request.content.length, 1);
+        assert.equal(request.content[0].type, 'text');
+        calls.push(['prompt', request]);
         if (failPrompt) throw new Error('host prompt exploded');
-        return { ok: true };
+        return { accepted: true };
       },
       async cancelTurn(args) {
         calls.push(['cancelTurn', args]);
@@ -100,15 +109,17 @@ function createMockCordis({ failPrompt = false } = {}) {
         };
       },
     },
-    agents: { get: () => null },
+    agents: { get: (id) => id === hostSession.header.id ? hostAgent : undefined },
     approval: {
-      setPolicy(policy) {
+      setPolicy(agent, policy) {
+        assert.equal(agent, hostAgent);
         calls.push(['setPolicy', policy]);
         return true;
       },
     },
     permissionPresets: {
-      set(preset) {
+      set(session, preset) {
+        assert.equal(session, hostSession);
         calls.push(['setPreset', preset]);
         return true;
       },
@@ -598,6 +609,15 @@ test('createHostAdapter drives the Cordis services and never calls agent.inject'
   assert.equal(send.ok, true);
   assert.equal(send.transport, 'host');
   assert.equal(send.method, 'sessionController.prompt');
+  assert.equal(send.degraded, false);
+  assert.deepEqual(created.notes, []);
+  assert.deepEqual(ctx.calls.filter(([name]) => name === 'setPreset' || name === 'setPolicy'), [
+    ['setPreset', 'workspace-write'],
+    ['setPolicy', 'never'],
+  ]);
+  const requests = ctx.calls.filter(([name]) => name === 'prompt').map(([, request]) => request);
+  assert.deepEqual(requests.map(({ content }) => content[0].text), ['do the thing', 'second prompt']);
+  assert.notEqual(requests[0].requestId, requests[1].requestId);
 
   // steer 只入 store 队列，不重复走 prompt（否则文本会被投递两次）
   const steer = await adapter.sendMessage({

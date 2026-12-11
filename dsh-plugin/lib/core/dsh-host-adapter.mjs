@@ -29,6 +29,7 @@
  */
 
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { BridgeStore } from './bridge-store.mjs';
 
 const DEFAULT_PERMISSION_PRESET = 'workspace-write';
@@ -47,7 +48,7 @@ const MAX_QUOTE_BYTES = 16_384;
 
 /** Method names that may carry a prompt. `inject` is deliberately absent. */
 const CONTROLLER_CREATE_METHODS = ['create', 'createSession', 'newSession', 'openSession'];
-const CONTROLLER_PROMPT_METHODS = ['prompt', 'send', 'sendMessage', 'submit', 'message'];
+const CONTROLLER_PROMPT_METHODS = ['send', 'sendMessage', 'submit', 'message'];
 /** Dedicated steer channels only: never reuse `prompt` here or text is delivered twice. */
 const CONTROLLER_STEER_METHODS = ['steer', 'queueSteer', 'queueMessage', 'followUp'];
 const CONTROLLER_CANCEL_METHODS = ['cancelTurn', 'cancel', 'abort', 'interrupt', 'stop'];
@@ -150,11 +151,14 @@ function looksLikeShapeError(error) {
 }
 
 /** Race a host call against a hard timeout; never throws. */
-async function callWithTimeout(fn, args, timeoutMs) {
+async function callWithTimeout(fn, args, timeoutMs, abortController) {
   const limit = Number.isFinite(Number(timeoutMs)) ? Math.max(1, Math.floor(Number(timeoutMs))) : CREATE_TIMEOUT_MS;
   let timer = null;
   const timeout = new Promise((resolve) => {
-    timer = setTimeout(() => resolve(TIMED_OUT), limit);
+    timer = setTimeout(() => {
+      resolve(TIMED_OUT);
+      abortController?.abort();
+    }, limit);
   });
   try {
     const value = await Promise.race([Promise.resolve().then(() => fn(...args)), timeout]);
@@ -231,6 +235,7 @@ function textOfContent(content) {
     for (const block of content) {
       if (typeof block === 'string') parts.push(block);
       else if (block && typeof block === 'object') {
+        if (block.type === 'reasoning' || block.type === 'thinking') continue;
         if (typeof block.text === 'string') parts.push(block.text);
         else if (typeof block.content === 'string') parts.push(block.content);
       }
@@ -439,16 +444,22 @@ export class DshHostAdapter {
   }
 
   /** Best-effort host policy setup (permission preset + approval policy). */
-  async #applyHostPolicy({ permissionMode, approvalPolicy, notes }) {
+  async #applyHostPolicy({ sessionId, permissionMode, approvalPolicy, notes }) {
+    const agents = this.getService('agents');
+    const agent = sessionId === '' ? undefined : agents?.get?.(sessionId);
     const presets = this.getService('permissionPresets');
     if (presets && typeof presets.set === 'function' && permissionMode !== '') {
-      const outcome = await callWithTimeout(presets.set.bind(presets), [permissionMode], POLICY_TIMEOUT_MS);
+      const outcome = agent?.session
+        ? await callWithTimeout(presets.set.bind(presets), [agent.session, permissionMode], POLICY_TIMEOUT_MS)
+        : { error: new Error('host session unavailable') };
       if (!outcome.ok) notes.push(`permissionPresets.set: ${describeFailure(outcome)}`);
       else this.policyState.permissionMode = permissionMode;
     }
     const approval = this.getService('approval');
     if (approval && typeof approval.setPolicy === 'function' && approvalPolicy !== '') {
-      const outcome = await callWithTimeout(approval.setPolicy.bind(approval), [approvalPolicy], POLICY_TIMEOUT_MS);
+      const outcome = agent?.session
+        ? await callWithTimeout(approval.setPolicy.bind(approval), [agent, approvalPolicy], POLICY_TIMEOUT_MS)
+        : { error: new Error('host agent unavailable') };
       if (!outcome.ok) notes.push(`approval.setPolicy: ${describeFailure(outcome)}`);
       else this.policyState.approvalPolicy = approvalPolicy;
     }
@@ -506,7 +517,9 @@ export class DshHostAdapter {
       }
     }
 
-    await this.#applyHostPolicy({ permissionMode, approvalPolicy, notes });
+    if (hostSessionId !== '') {
+      await this.#applyHostPolicy({ sessionId: hostSessionId, permissionMode, approvalPolicy, notes });
+    }
 
     const storeOptions = {
       workspaceRoot: workspace.workspaceRoot,
@@ -548,10 +561,10 @@ export class DshHostAdapter {
         clientId: created.clientId,
         timeoutMs: opts.timeoutMs,
       });
-      result.promptSent = delivery.ok === true;
+      result.promptSent = delivery.ok === true && (hostSessionId === '' || delivery.transport === 'host');
       result.promptTransport = delivery.transport;
       result.promptNotes = delivery.notes || [];
-      if (delivery.ok !== true) result.notes.push(`prompt not delivered: ${asText(delivery.code, 'unknown')}`);
+      if (!result.promptSent) result.notes.push(`prompt not delivered: ${asText(delivery.code, 'unknown')}`);
       if (result.promptSent && opts.wait === true) {
         result.reply = await this.store.waitForActivity({
           sessionId,
@@ -585,6 +598,30 @@ export class DshHostAdapter {
    */
   async #deliverPrompt({ sessionId, text, interrupt = false, timeoutMs = PROMPT_TIMEOUT_MS }) {
     const controller = this.getService('sessionController');
+    if (typeof controller?.prompt === 'function') {
+      const method = 'sessionController.prompt';
+      const abortController = new AbortController();
+      const request = {
+        sessionId,
+        requestId: randomUUID(),
+        mode: 'queue',
+        content: [{ type: 'text', text }],
+      };
+      const outcome = await callWithTimeout(
+        controller.prompt.bind(controller),
+        [request, abortController.signal],
+        timeoutMs,
+        abortController,
+      );
+      if (outcome.ok && outcome.value?.accepted === true) {
+        return { ok: true, method, value: outcome.value, notes: [] };
+      }
+      return {
+        ok: false,
+        code: 'HOST_CALL_FAILED',
+        notes: [`${method}: ${outcome.ok ? 'missing acceptance receipt' : describeFailure(outcome)}`],
+      };
+    }
     return this.#tryVariants({
       service: controller,
       label: 'sessionController',
@@ -977,7 +1014,7 @@ export class DshHostAdapter {
       const id = asText(sessionId).trim();
       if (id === '') return;
       const text = asText(
-        payload.text ?? textOfContent(payload.content) ?? textOfContent(payload.message?.content),
+        payload.text ?? (textOfContent(payload.content) || textOfContent(payload.message?.content)),
       );
       if (text.trim() === '') return;
       if (!store.getSession(id)) return;
@@ -1014,7 +1051,17 @@ export class DshHostAdapter {
       record(sessionId, running);
     });
 
-    subscribe('session/event', (payload) => {
+    subscribe('session/event', (session, event) => {
+      if (event && typeof event === 'object') {
+        const sessionId = session?.id ?? session?.header?.id;
+        if (event.type === 'turn/start') record(sessionId, true);
+        if (event.type === 'turn/end') record(sessionId, false);
+        if (event.type === 'assistant/message') {
+          recordMessage(sessionId, { ...event.data, role: 'assistant', final: true });
+        }
+        return;
+      }
+      const payload = session;
       if (!payload || typeof payload !== 'object') return;
       const sessionId = payload.sessionId ?? payload.session?.id ?? payload.data?.sessionId;
       const type = asText(payload.type).trim().toLowerCase();

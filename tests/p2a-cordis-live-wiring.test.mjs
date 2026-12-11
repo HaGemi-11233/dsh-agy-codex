@@ -218,7 +218,10 @@ function createLiveCordis(cwd) {
       const list = listeners.get(event) || [];
       list.push(listener);
       listeners.set(event, list);
-      return () => {};
+      return () => {
+        const index = list.indexOf(listener);
+        if (index >= 0) list.splice(index, 1);
+      };
     },
     effect: createEffect('root'),
     inject(deps, callback) {
@@ -933,4 +936,48 @@ test('probeDrivers reports both vendors without throwing', async () => {
   assert.equal(probes.codex.available, true);
   assert.equal(probes.agy.available, false);
   assert.match(probes.agy.reason, /PROBE_FAILED/);
+});
+
+test('plugin boot mirrors host replies into HTTP wait and disposes listeners', async () => {
+  const { workspace } = tempWorkspace('p2a-host-reply-');
+  const live = createLiveCordis(workspace);
+  const service = await apply(live.ctx, {
+    port: 0, discoveryDir: false, allowedWorkspaces: [workspace], peerTools: false,
+  });
+  const emit = (name, ...args) => {
+    for (const listener of live.listeners.get(name) || []) listener(...args);
+  };
+  try {
+    const created = await service.hostAdapter.createSession({ cwd: workspace, preferHost: false });
+    assert.equal(created.ok, true);
+    const sessionId = created.sessionId;
+    const session = { id: sessionId };
+    const context = await service.hostAdapter.getContext({ sessionId, workspaceRoot: workspace });
+    assert.equal(context.lifecycleAttached, true);
+    assert.equal(live.listeners.get('session/event').length, 1);
+    emit('session/event', session, { type: 'turn/start', data: {} });
+    assert.equal(service.store.getSessionActivity(sessionId).running, true);
+    const pending = requestJson(service.url + '/bridge/wait', {
+      method: 'POST', headers: auth(service.server.clients.codex.readSecret),
+      body: { sessionId, sinceSeq: 0, roles: ['assistant'], timeoutMs: 2000 },
+    });
+    await tick(50);
+    emit('session/event', session, {
+      type: 'assistant/message', data: { message: { content: [
+        { type: 'reasoning', text: 'private' },
+        { type: 'text', text: 'DSH_BOOT_WIRING_RECEIVED' },
+      ] } },
+    });
+    emit('session/event', session, { type: 'turn/end', data: {} });
+    const reply = await pending;
+    assert.equal(reply.status, 200);
+    assert.equal(reply.json.replyReceived, true);
+    assert.equal(reply.json.messages.length, 1);
+    assert.equal(reply.json.messages[0].text, 'DSH_BOOT_WIRING_RECEIVED');
+    assert.equal(service.store.getSessionActivity(sessionId).running, false);
+  } finally {
+    await service.dispose();
+  }
+  assert.equal(live.listeners.get('session/event').length, 0);
+  assert.equal(live.listeners.get('agent/status').length, 0);
 });

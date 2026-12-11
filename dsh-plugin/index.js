@@ -213,58 +213,6 @@ function mountSystemPrompt(ctx, store) {
 }
 
 /**
- * Mirror the host's agent status and turn events into the store's activity map,
- * which is what the inbox digest and `/bridge/cli-sessions` read.
- *
- * @param {object|null} ctx
- * @param {object} store
- */
-function attachSessionActivityListeners(ctx, store) {
-  if (!ctx || typeof ctx.on !== 'function') return;
-
-  const note = (sessionId, running) => {
-    const id = asText(sessionId).trim();
-    if (id === '') return;
-    try {
-      store.noteSessionActivity(id, running);
-    } catch {
-      /* activity telemetry must never break a turn */
-    }
-  };
-
-  try {
-    ctx.on(
-      'agent/status',
-      (payload) => {
-        const source = asObject(payload);
-        const id = asText(source.agent?.session?.id ?? source.agent?.id ?? source.sessionId);
-        note(id, source.status === 'running');
-      },
-      { global: true },
-    );
-  } catch {
-    /* optional host event */
-  }
-
-  try {
-    ctx.on(
-      'session/event',
-      (session, event) => {
-        const source = asObject(session);
-        const outcome = asObject(event);
-        const id = asText(source.id ?? outcome.sessionId);
-        const running =
-          outcome.type === 'turn/start' ? true : outcome.type === 'turn/end' ? false : undefined;
-        note(id, running);
-      },
-      { global: true },
-    );
-  } catch {
-    /* optional host event */
-  }
-}
-
-/**
  * Mount the tool surface on a live host.
  *
  * With `probes` precomputed the registration inside the inject callback is fully
@@ -394,6 +342,7 @@ async function bootPlugin(ctx, config) {
   const engine = new ExecEngine({ allowedWorkspaces: config.allowedWorkspaces });
   const handoffPool = new HandoffCasPool();
   const hostAdapter = createHostAdapter(ctx, store);
+  hostAdapter.attachLifecycleListeners();
 
   const codexDriver = new CodexDriver({
     ledger,
@@ -446,8 +395,6 @@ async function bootPlugin(ctx, config) {
       },
     },
   );
-
-  attachSessionActivityListeners(ctx, store);
 
   const promptInjected = config.injectPromptContext ? injectPromptContext(ctx, store) : false;
   const systemPromptHook = promptInjected ? 'inject:systemPrompt' : mountSystemPrompt(ctx, store);
