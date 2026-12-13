@@ -113,7 +113,16 @@ function upgrade() {
       refreshFiles(CODEX_PLUGIN_SOURCE,cache,saved,undo);
     } else if (updateCodex) {
       preserve('codex',cache);
-      installCodex();
+      try {
+        installCodex();
+      } catch (codexErr) {
+        if (codexErr && codexErr.code === 'ENOENT') {
+          summary.updateCodex = false;
+          summary.codexSkipped = 'codex-cli-not-found';
+        } else {
+          throw codexErr;
+        }
+      }
     }
     if (!refresh) {
       const switched = runCutover({profile});
@@ -132,7 +141,7 @@ function upgrade() {
       if (result.error) throw new Error(result.error);
     }
     if (!samePath(depLinkPath(plan.profile.dir),PLUGIN_SOURCE) ||
-        !matches(AGY_PLUGIN_SOURCE,agy) || !matches(CODEX_PLUGIN_SOURCE,cache)) {
+        !matches(AGY_PLUGIN_SOURCE,agy) || (!summary.codexSkipped && !matches(CODEX_PLUGIN_SOURCE,cache))) {
       throw new Error('Installed plugin verification failed');
     }
     return {...summary,verified:true};

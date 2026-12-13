@@ -13,7 +13,7 @@
  *      overwritten;
  *   4. `--rollback-legacy`: profile bytes, legacy links and the old AGY tree
  *      restored exactly, unified link removed;
- *   5. the four `version` fields all read `0.2.0`.
+ *   5. the four `version` fields all read `0.3.0`.
  */
 
 import assert from 'node:assert/strict';
@@ -256,7 +256,7 @@ test('--switch removes both legacy bridges, mounts the unified plugin and syncs 
 
   // AGY client tree now mirrors clients/agy-plugin byte-for-byte.
   assertTreeEqual(fixture.agyDest, readTree(AGY_SOURCE), 'AGY plugin tree must equal clients/agy-plugin');
-  assert.equal(JSON.parse(fs.readFileSync(path.join(fixture.agyDest, 'plugin.json'), 'utf8')).version, '0.2.0');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(fixture.agyDest, 'plugin.json'), 'utf8')).version, '0.3.0');
   assert.equal(fs.existsSync(path.join(fixture.agyDest, 'rules', 'legacy-only.md')), false, 'stale 0.1.0 files must be pruned');
 
   // Snapshot: profile bytes + manifest + legacy AGY tree + legacy link targets.
@@ -359,7 +359,7 @@ test('Doctor reports the version it actually checked', async () => {
   assert.ok((await check()).detail.endsWith(` at ${version}`));
 });
 
-test('root, plugin, AGY client and Codex client all declare 0.2.0', () => {
+test('root, plugin, AGY client and Codex client all declare 0.3.0', () => {
   const read = (file) => JSON.parse(fs.readFileSync(path.join(REPO_ROOT, file), 'utf8'));
   const manifests = {
     root: read('package.json'),
@@ -368,7 +368,7 @@ test('root, plugin, AGY client and Codex client all declare 0.2.0', () => {
     codexClient: read(path.join('clients', 'codex-plugin', '.codex-plugin', 'plugin.json')),
   };
   for (const [label, pkg] of Object.entries(manifests)) {
-    assert.equal(pkg.version, '0.2.0', `${label} version must be 0.2.0`);
+    assert.equal(pkg.version, '0.3.0', `${label} version must be 0.3.0`);
   }
   assert.equal(new Set(Object.values(manifests).map((pkg) => pkg.version)).size, 1, 'all four manifests must agree');
 
@@ -384,7 +384,7 @@ test('upgrade selects the only bridge profile, refreshes independently and resto
   const f = buildLegacyFixture();
   t.after(() => fs.rmSync(f.root,{recursive:true,force:true}));
   const codex = path.join(f.root,'codex');
-  const cache = path.join(codex,'plugins','cache','dsh-agy-codex-local','dsh-agy-codex','0.2.0');
+  const cache = path.join(codex,'plugins','cache','dsh-agy-codex-local','dsh-agy-codex','0.3.0');
   fs.cpSync(path.join(REPO_ROOT,'clients','codex-plugin'),cache,{recursive:true});
   const home = {DSH_BRIDGE_DSH_HOME:f.dsh,DSH_BRIDGE_AGY_HOME:f.agy,CODEX_HOME:codex};
   const upgrade = (...args) => {

@@ -1,6 +1,6 @@
 {
   "name": "dsh-agy-codex",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "mcpServers": "./.mcp.json",
   "skills": "./skills/",
   "description": "Thin Codex client for the unified DSH x Antigravity x Codex bridge: read-scope status, zero-hop AGY consult/review, chunk-contract planning, and approval-gated exec.",

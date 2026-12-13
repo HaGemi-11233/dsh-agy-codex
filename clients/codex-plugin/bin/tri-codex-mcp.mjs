@@ -34,7 +34,7 @@ import path from 'node:path';
 import { isWaitRoute, waitOptions } from './lib/wait-timeout.mjs';
 
 const SERVER_NAME = 'tri-codex-bridge';
-const SERVER_VERSION = '0.2.0';
+const SERVER_VERSION = '0.3.0';
 const DEFAULT_PROTOCOL_VERSION = '2025-06-18';
 
 const BRIDGE_CLIENT_HEADER = `${SERVER_NAME}/${SERVER_VERSION}`;
