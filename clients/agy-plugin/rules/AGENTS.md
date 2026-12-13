@@ -47,8 +47,8 @@
 | `dsh_wait` | 等回合或收延迟回复；**非空 `targets` 自动走批量**（≤8 路，共享 deadline） | `dsh_wait({ sessionId?, sinceSeq?, targets?:[{chunkId?,sessionId,sinceSeq?}], mode?:"all", runId?, timeoutSec? })` |
 | `dsh_exec` | 宿主执行；**优先 `{file, args, cwd}`**（`file` 传绝对路径），按 `exitCode` 判成败 | `dsh_exec({ file, args?, cwd?, timeoutSec? })` |
 | `bridge_plan_chunks` | 校验分块契约并排波次（单波并发 ≤3） | `bridge_plan_chunks({ chunks:[{chunkId, ownedFiles, readOnlyRefs?, verifyCmd?, dependsOn?}], maxConcurrency? })` |
-| `dsh_context` | 无 `sessionId` 做发现（默认 compact）；带 `sessionId` + `sinceSeq` 增量读 | `dsh_context({ sessionId?, sinceSeq?, compact? })` |
-| `dsh_send_message` | 追发提示（`auto`/`steer`/`queue`），`interrupt:true` 硬打断 | `dsh_send_message({ sessionId?, prompt, mode?, interrupt? })` |
+| `dsh_context` | 无 `sessionId` 做发现（默认 compact）；带 `sessionId` + `sinceSeq` 增量读 | `dsh_context({ sessionId?, sinceSeq?, compact?, full?, maxMessageChars? })` |
+| `dsh_send_message` | 追发提示（`auto`/`steer`/`queue`），`interrupt:true` 硬打断 | `dsh_send_message({ sessionId?, text, mode?, interrupt? })` |
 | `tri_status` | 桥/构建/驱动在线性与计数；**仅在派发失败或排查异常时调用，勿作每次派发前门禁** | `tri_status({})` |
 | `dsh_cancel_turn` | 取消 DSH 当前运行回合 | `dsh_cancel_turn({ sessionId? })` |
 | `dsh_quote_session` / `dsh_cli_sessions` | 受控摘录引用 / 打开 CLI 会话与配额面板 | |
@@ -56,6 +56,14 @@
 | `dsh_notify` | 非阻塞进度与产物推送 | |
 
 长写入等待时，AGY 的 timeoutSec 默认 120、上限 150。超时后按原 sinceSeq 续等。对比同一回合的 phase、lastActivityAt、lastStreamChunkAt 和 streamedChars。计数增长或阶段变化时禁止因静默取消。超过 90 秒无活动且阶段不变才排查，缺少流事件、文件未落盘、lastSeq 不变或 stalled 均不能单独作为取消依据。
+
+**长写入非阻塞等待（强制）**：派发长任务后**不要原地阻塞**，更禁止用重复游标 `dsh_context` 轮询进度。
+优先 `schedule(DurationSeconds=220)`（220–240s，给 5 分钟 KV cache 过期留足余量），到点后**一次性** `dsh_wait` 收口。
+`dsh_context` 只用来取增量正文：回包出现 `unchanged: true` 说明没有新活动，立即转 `dsh_wait`，不得原地换个体位重试。
+
+**优先增量游标与摘要**：`dsh_context({ sessionId, sinceSeq })` 只取新增正文；单条回包过大时传 `maxMessageChars`
+取摘要（附 `truncated` / `originalChars`），确需全文再显式 `full: true` 展开。`dsh_wait` 可加 `waitMode: 'turn_end'`
+（回合仍在跑时只有内容冻结才算 stall）与 `compactUnsettled`（默认 true，未定局的空占位不占回包）。
 
 ## 五、纪律与红线（触发即收敛）
 

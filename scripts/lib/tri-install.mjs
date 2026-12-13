@@ -25,7 +25,7 @@
  *     the only state a rollback can ever need.
  */
 
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
@@ -683,6 +683,139 @@ export function syncAgyClient({ mode = 'copy', dryRun = false } = {}) {
 }
 
 /* ------------------------------------------------------------------ *
+ * Installed-client drift (P0-2)
+ * ------------------------------------------------------------------ */
+
+/** Repository market/plugin/version the Codex CLI caches this plugin under. */
+export const CODEX_CLIENT_MARKET = 'dsh-agy-codex-local';
+export const CODEX_CLIENT_NAME = 'dsh-agy-codex';
+
+/** Key AGY client files whose bytes must match `clients/agy-plugin`. */
+export const AGY_CLIENT_KEY_FILES = Object.freeze([
+  'rules/AGENTS.md',
+  'bin/tri-agy-mcp.mjs',
+  'bin/lib/bridge-client.mjs',
+  'mcp_config.json',
+]);
+
+/** Key Codex client files whose bytes must match `clients/codex-plugin`. */
+export const CODEX_CLIENT_KEY_FILES = Object.freeze([
+  'skills/tri-bridge/SKILL.md',
+  'bin/tri-codex-mcp.mjs',
+  'bin/lib/wait-timeout.mjs',
+  '.mcp.json',
+]);
+
+/**
+ * Where the Codex CLI caches the installed plugin.
+ *
+ * `DSH_BRIDGE_CODEX_CLIENT_DIR` overrides the whole path (useful for tests and
+ * CI); otherwise `CODEX_HOME` (default `~/.codex`) decides the root.
+ */
+export function codexClientCacheDir() {
+  const override = String(process.env.DSH_BRIDGE_CODEX_CLIENT_DIR || '').trim();
+  if (override !== '') return resolve(override);
+  const home = String(process.env.CODEX_HOME || '').trim() || join(homedir(), '.codex');
+  return join(resolve(home), 'plugins', 'cache', CODEX_CLIENT_MARKET, CODEX_CLIENT_NAME, BRIDGE_VERSION);
+}
+
+/** @param {string} file @returns {string|null} */
+function sha256OrNull(file) {
+  try {
+    return sha256File(file);
+  } catch {
+    return null;
+  }
+}
+
+/** @param {string} target @returns {import('node:fs').Stats|null} */
+function statOrNull(target) {
+  try {
+    return statSync(target);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Compare the *installed* thin clients against the repo sources byte-for-byte.
+ *
+ * Only the key files that define each client's contract are hashed: menus,
+ * hook wiring and the MCP launcher. A side whose target directory is absent is
+ * skipped (never an error), so CI and throwaway machines stay green; an
+ * installed side with changed or missing key files is real drift.
+ *
+ * @param {{ repoRoot?: string, agyTargetDir?: string, codexTargetDir?: string }} [options]
+ * @returns {{ ok: boolean, drifted: object[], checkedCount: number,
+ *             skipped: object[], targets: { agy: string, codex: string } }}
+ */
+export function checkInstalledClientDrift(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const repoRoot = String(opts.repoRoot || '').trim() !== '' ? resolve(String(opts.repoRoot)) : REPO_ROOT;
+  const agyTargetDir =
+    String(opts.agyTargetDir || '').trim() !== '' ? resolve(String(opts.agyTargetDir)) : agyClientDir();
+  const codexTargetDir =
+    String(opts.codexTargetDir || '').trim() !== '' ? resolve(String(opts.codexTargetDir)) : codexClientCacheDir();
+
+  const sides = [
+    {
+      side: 'agy',
+      sourceDir: join(repoRoot, 'clients', 'agy-plugin'),
+      targetDir: agyTargetDir,
+      files: AGY_CLIENT_KEY_FILES,
+    },
+    {
+      side: 'codex',
+      sourceDir: join(repoRoot, 'clients', 'codex-plugin'),
+      targetDir: codexTargetDir,
+      files: CODEX_CLIENT_KEY_FILES,
+    },
+  ];
+
+  const drifted = [];
+  const skipped = [];
+  let checkedCount = 0;
+
+  for (const entry of sides) {
+    const stat = statOrNull(entry.targetDir);
+    if (!stat) {
+      skipped.push({ side: entry.side, dir: entry.targetDir, reason: 'not-installed' });
+      continue;
+    }
+    if (!stat.isDirectory()) {
+      skipped.push({ side: entry.side, dir: entry.targetDir, reason: 'not-a-directory' });
+      continue;
+    }
+    for (const relPath of entry.files) {
+      const installedPath = join(entry.targetDir, ...relPath.split('/'));
+      const repoPath = join(entry.sourceDir, ...relPath.split('/'));
+      const installedSha = sha256OrNull(installedPath);
+      const repoSha = sha256OrNull(repoPath);
+      checkedCount += 1;
+      if (installedSha !== null && repoSha !== null && installedSha === repoSha) continue;
+      drifted.push({
+        side: entry.side,
+        relPath,
+        repoSha,
+        installedSha,
+        installedPath,
+        repoPath,
+        reason:
+          repoSha === null ? 'repo-source-missing' : installedSha === null ? 'installed-missing' : 'content-mismatch',
+      });
+    }
+  }
+
+  return {
+    ok: drifted.length === 0,
+    drifted,
+    checkedCount,
+    skipped,
+    targets: { agy: agyTargetDir, codex: codexTargetDir },
+  };
+}
+
+/* ------------------------------------------------------------------ *
  * Cutover
  * ------------------------------------------------------------------ */
 
@@ -711,7 +844,7 @@ function baseResult(action, dryRun) {
       'Codex 侧重新加载本地插件（marketplace 指向 ./clients/codex-plugin）',
     ],
     verify: [
-      'node scripts/doctor.mjs --json  # 11 项自检全绿',
+      'node scripts/doctor.mjs --json  # 12 项自检全绿',
       'AGY 侧：tri_status 返回 clientId=agy 且 bootId 与发现文件一致',
       'Codex 侧：tri_status 返回 clientId=codex，四项 exec 工具仍需审批',
     ],

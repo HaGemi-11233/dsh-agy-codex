@@ -1086,3 +1086,195 @@ test('/bridge/peer/codex/consult normalizes question alias while preserving prom
     fs.rmSync(sandbox, { recursive: true, force: true });
   }
 });
+
+/* ------------------------------------------------------------------ *
+ * 9. P0-1: dsh_send_message alias ladder, strict text > message > prompt
+ * ------------------------------------------------------------------ */
+
+test('dsh_send_message accepts the prompt alias with text > message > prompt precedence', async () => {
+  const h = await harness();
+  const session = h.store.createSession({ workspaceRoot: h.wsA, clientId: 'agy', threadOrConvId: 'send-alias-1' });
+  assert.equal(session.ok, true);
+
+  const send = (body) =>
+    requestJson(`${h.tierA.url}/bridge/session/send`, {
+      method: 'POST',
+      headers: auth(h.agyFile.execSecret),
+      body: { sessionId: session.sessionId, ...body },
+    });
+
+  const allThree = await send({ text: 'from-text', message: 'from-message', prompt: 'from-prompt' });
+  assert.equal(allThree.status, 200);
+  assert.equal(allThree.json.ok, true);
+
+  const messageOverPrompt = await send({ message: 'from-message', prompt: 'from-prompt' });
+  assert.equal(messageOverPrompt.status, 200);
+
+  const promptOnly = await send({ prompt: 'from-prompt' });
+  assert.equal(promptOnly.status, 200);
+
+  const context = h.store.getContext({ sessionId: session.sessionId, clientId: 'agy' });
+  const userTexts = context.messages.filter((message) => message.role === 'user').map((message) => message.text);
+  assert.deepEqual(
+    userTexts,
+    ['from-text', 'from-message', 'from-prompt'],
+    'text must win over message, and message over prompt',
+  );
+});
+
+/* ------------------------------------------------------------------ *
+ * 10. P2: async consult job handles on the existing peer routes
+ * ------------------------------------------------------------------ */
+
+test('codex_consult jobId polls a job and /bridge/peer/codex/status stays consult-scoped', async () => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-agy-codex-p1d-jobs-'));
+  const workspace = path.join(sandbox, 'ws');
+  fs.mkdirSync(workspace, { recursive: true });
+
+  const calls = [];
+  const jobs = new Map([
+    [
+      'cxj_demo_1',
+      {
+        ok: true,
+        jobId: 'cxj_demo_1',
+        status: 'running',
+        provider: 'codex',
+        kind: 'consult',
+        threadId: 'thread-1',
+        elapsedMs: 42,
+        progress: ['spawned'],
+        events: 2,
+      },
+    ],
+  ]);
+  const jobDriver = {
+    async probe() {
+      return { available: true, provider: 'codex', binPath: '/fake/codex', version: '9.9.9' };
+    },
+    async consult(options) {
+      calls.push({ action: 'consult', options });
+      return { ok: true, provider: 'codex', action: 'consult', jobId: 'cxj_new' };
+    },
+    async review() {
+      return { ok: true, provider: 'codex', action: 'review' };
+    },
+    getConsultJob(jobId) {
+      const job = jobs.get(String(jobId || '').trim());
+      return job ? { ...job } : { ok: false, code: 'JOB_NOT_FOUND', error: 'unknown consult job' };
+    },
+  };
+
+  const server = await startUnifiedBridgeServer({
+    pluginRoot: PLUGIN_ROOT,
+    port: 0,
+    discoveryDir: path.join(sandbox, 'discovery'),
+    allowedWorkspaces: [workspace],
+    codexDriver: jobDriver,
+  });
+
+  try {
+    const discovery = readJson(path.join(sandbox, 'discovery', 'dsh-agy-client.json'));
+    const post = (route, secret, body) =>
+      requestJson(`${server.url}${route}`, { method: 'POST', headers: auth(secret), body });
+
+    // A jobId on the consult route is a pure handle lookup: no provider turn.
+    const viaConsult = await post('/bridge/peer/codex/consult', discovery.consultSecret, {
+      cwd: workspace,
+      jobId: 'cxj_demo_1',
+      hopDepth: 0,
+    });
+    assert.equal(viaConsult.status, 200);
+    assert.equal(viaConsult.json.jobId, 'cxj_demo_1');
+    assert.equal(viaConsult.json.status, 'running');
+    assert.equal(calls.length, 0, 'a jobId poll must never spend a consult turn');
+
+    // Dedicated consult-scope status route resolves the same job view.
+    const status = await post('/bridge/peer/codex/status', discovery.consultSecret, { jobId: 'cxj_demo_1' });
+    assert.equal(status.status, 200);
+    assert.equal(status.json.ok, true);
+    assert.equal(status.json.threadId, 'thread-1');
+
+    const unknown = await post('/bridge/peer/codex/status', discovery.consultSecret, { jobId: 'cxj_nope' });
+    assert.equal(unknown.status, 404);
+    assert.equal(unknown.json.code, 'JOB_NOT_FOUND');
+
+    const empty = await post('/bridge/peer/codex/status', discovery.consultSecret, {});
+    assert.equal(empty.status, 400);
+    assert.equal(empty.json.code, 'JOB_ID_REQUIRED');
+
+    // Read secret reaching the consult-scope status route is a hard 403.
+    const denied = await post('/bridge/peer/codex/status', discovery.readSecret, { jobId: 'cxj_demo_1' });
+    assert.equal(denied.status, 403);
+    assert.equal(denied.json.code, 'INSUFFICIENT_SCOPE');
+    assert.equal(denied.json.required, 'consult');
+    assert.equal(denied.json.granted, 'read');
+
+    // A normal consult still reaches the driver and forwards async/threadId verbatim.
+    const normal = await post('/bridge/peer/codex/consult', discovery.consultSecret, {
+      cwd: workspace,
+      prompt: 'launch async',
+      async: true,
+      threadId: 'thread-9',
+      hopDepth: 0,
+    });
+    assert.equal(normal.status, 200);
+    assert.equal(normal.json.jobId, 'cxj_new');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].options.async, true);
+    assert.equal(calls[0].options.threadId, 'thread-9');
+    assert.equal(calls[0].options.prompt, 'launch async');
+  } finally {
+    await server.close();
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+});
+
+/* ------------------------------------------------------------------ *
+ * 11. P1-2: `unchanged` passthrough and opt-in `maxMessageChars`
+ * ------------------------------------------------------------------ */
+
+test('context returns the unchanged dedupe packet verbatim and caps assistant text only on request', async () => {
+  const h = await harness();
+  const session = h.store.createSession({ workspaceRoot: h.wsA, clientId: 'agy', threadOrConvId: 'ctx-p1-2' });
+  assert.equal(session.ok, true);
+
+  const longReply = 'R'.repeat(900);
+  h.store.appendMessage(session.sessionId, { role: 'assistant', text: longReply });
+  const lastSeq = h.store.getSession(session.sessionId).lastSeq;
+  assert.ok(Number.isInteger(lastSeq) && lastSeq > 0);
+
+  const read = (body) =>
+    requestJson(`${h.tierA.url}/bridge/context`, {
+      method: 'POST',
+      headers: auth(h.agyFile.readSecret),
+      body: { sessionId: session.sessionId, ...body },
+    });
+
+  // No maxMessageChars: assistant text stays byte-for-byte intact (regression guard).
+  const unlimited = await read({});
+  assert.equal(unlimited.status, 200);
+  const fullAssistant = unlimited.json.messages.find((message) => message.role === 'assistant');
+  assert.equal(fullAssistant.text, longReply);
+  assert.equal(fullAssistant.truncated, undefined);
+
+  // Explicit positive cap: head + suffix + truncated/originalChars.
+  const capped = await read({ maxMessageChars: 300 });
+  assert.equal(capped.status, 200);
+  const cappedAssistant = capped.json.messages.find((message) => message.role === 'assistant');
+  assert.equal(cappedAssistant.text, `${'R'.repeat(300)}…[truncated]`);
+  assert.equal(cappedAssistant.truncated, true);
+  assert.equal(cappedAssistant.originalChars, longReply.length);
+
+  // Same cursor, identical signature -> the store's minimal packet is returned as-is.
+  const unchanged = await read({ sinceSeq: lastSeq });
+  assert.equal(unchanged.status, 200);
+  assert.equal(unchanged.json.ok, true);
+  assert.equal(unchanged.json.unchanged, true);
+  assert.equal(unchanged.json.sessionId, session.sessionId);
+  assert.equal(unchanged.json.lastSeq, lastSeq);
+  assert.match(String(unchanged.json.hint), /dsh_wait/);
+  assert.deepEqual(unchanged.json.messages, []);
+  assert.equal(unchanged.json.sessions, undefined, 'the dedupe packet must not be re-inflated');
+  assert.equal(unchanged.json.counts, undefined);
+});

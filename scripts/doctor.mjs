@@ -5,6 +5,9 @@
  * Runs every gate that can be verified without a human, using only throwaway
  * temp directories and `port: 0`. It never reads, writes or even checks the
  * live `~/.dsh` profile: a doctor run must be safe on a production machine.
+ * The installed-client drift gate is the one read-only exception: it hashes the
+ * thin clients the user actually installed (when they exist) and only fails on
+ * real content drift, never on absence.
  *
  * Usage:
  *   node scripts/doctor.mjs            # human summary
@@ -32,6 +35,11 @@ import {
 } from '../dsh-plugin/lib/core/security-policy.mjs';
 import { probeCodexCli } from '../dsh-plugin/lib/drivers/codex/codex-bin.mjs';
 import { probeAgyCli } from '../dsh-plugin/lib/drivers/agy/usage-probe.mjs';
+import {
+  agyClientDir,
+  checkInstalledClientDrift as compareInstalledClientDrift,
+  codexClientCacheDir,
+} from './lib/tri-install.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PLUGIN_ROOT = path.join(REPO_ROOT, 'dsh-plugin');
@@ -627,6 +635,46 @@ async function checkCodexClientManifest() {
   };
 }
 
+/**
+ * 9b. Installed thin clients must match this repo (P0-2 drift gate).
+ *
+ * An uninstalled side is skipped, so CI and temporary machines stay green.
+ * A side that exists but whose key files changed or vanished is real drift:
+ * the installed client would keep talking an old contract, so name every
+ * drifted file and the exact command that re-syncs it.
+ */
+async function checkInstalledClientDrift() {
+  const report = compareInstalledClientDrift({
+    repoRoot: REPO_ROOT,
+    agyTargetDir: agyClientDir(),
+    codexTargetDir: codexClientCacheDir(),
+  });
+
+  const shortSha = (value) => (typeof value === 'string' && value.length > 0 ? `${value.slice(0, 12)}…` : '<missing>');
+
+  if (report.ok) {
+    if (report.checkedCount === 0) {
+      return {
+        detail: 'no installed thin client on this machine; drift check skipped (nothing to compare)',
+        evidence: `checked 0 files; skipped ${report.skipped.map((entry) => `${entry.side} (${entry.reason})`).join(', ')}`,
+      };
+    }
+    return {
+      detail: `installed thin clients match the repo sources (${report.checkedCount} key files)`,
+      evidence: `${report.targets.agy}; ${report.targets.codex}`,
+    };
+  }
+
+  const lines = report.drifted.map(
+    (entry) =>
+      `${entry.side}:${entry.relPath} repo ${shortSha(entry.repoSha)} ≠ installed ${shortSha(entry.installedSha)} (${entry.reason})`,
+  );
+  throw new Error(
+    `installed thin client drift (${report.drifted.length}/${report.checkedCount} key files): ${lines.join('; ')} — ` +
+      're-sync with "node scripts/upgrade.mjs" (or reinstall the AGY / Codex plugin) so the installed copies match this repo',
+  );
+}
+
 /** 10. Cordis lifecycle: double-arrow static shape plus a live apply/dispose cycle. */
 async function checkCordisLifecycleContract() {
   const indexFile = path.join(PLUGIN_ROOT, 'index.js');
@@ -888,6 +936,7 @@ const CHECKS = [
   ['loopback-3scope-zerohop', 'Loopback gateway: 3 scopes, 6 secrets, zero hop, tier A/B', checkLoopbackZeroHop],
   ['agy-client-manifest', 'AGY thin client manifest (0.2.0, MCP config, hooks, UI)', checkAgyClientManifest],
   ['codex-client-manifest', 'Codex thin client manifest (marketplace, 0.2.0, exec prompts)', checkCodexClientManifest],
+  ['installed-client-drift', 'Installed thin clients match the repo sources (drift check)', checkInstalledClientDrift],
   ['cordis-lifecycle-contract', 'Cordis ctx.effect double-arrow lifecycle contract', checkCordisLifecycleContract],
   ['stdio-e2e-handshake', 'stdio end-to-end handshake for both thin clients', checkStdioE2EHandshake],
 ];

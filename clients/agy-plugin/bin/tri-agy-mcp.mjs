@@ -55,6 +55,11 @@ const TOOLS = [
         includeSystem: { type: 'boolean', description: 'Include system noise (def false).' },
         includeSubagents: { type: 'boolean', description: 'Include subagents (def false).' },
         maxTextChars: { type: 'number', description: 'Max chars per message (def 4000).' },
+        maxMessageChars: {
+          type: 'number',
+          description: 'Explicit positive cap on one assistant body (adds truncated/originalChars). Omit for full text.',
+        },
+        full: { type: 'boolean', description: 'Bypass the incremental cursor dedupe and return the full payload.' },
         compact: { type: 'boolean', description: 'Compact discovery payload (def true without sessionId).' },
       },
       additionalProperties: false,
@@ -75,6 +80,15 @@ const TOOLS = [
         timeoutSec: { type: 'number', description: 'Seconds (0-150, default 120; 0 checks now).' },
         stallTimeoutSec: { type: 'number', description: 'Report stalled after N idle seconds (def 90; 0 off).' },
         messagesMode: { type: 'string', enum: ['final_only', 'all'], description: 'final_only (def) | all.' },
+        waitMode: {
+          type: 'string',
+          enum: ['legacy', 'turn_end'],
+          description: 'legacy (def) | turn_end: a running turn only reports a stall once content freezes.',
+        },
+        compactUnsettled: {
+          type: 'boolean',
+          description: 'Drop empty answer placeholders while a turn is unsettled (def true).',
+        },
         targets: {
           type: 'array',
           description: 'Batch: wait up to 8 sessions inside ONE shared deadline.',
@@ -201,6 +215,9 @@ const TOOLS = [
         files: { type: 'array', items: { type: 'string' }, description: 'Files Codex may read (read-only).' },
         cwd: { type: 'string' },
         timeoutSec: { type: 'number', description: 'Seconds (def 120).' },
+        async: { type: 'boolean', description: 'Launch and return a jobId immediately instead of blocking.' },
+        threadId: { type: 'string', description: 'Reuse one in-flight consult on this thread (same-thread dedupe).' },
+        jobId: { type: 'string', description: 'Poll one async consult job; returns its view without spending a turn.' },
         hopDepth: { type: 'number', description: 'Recursion guard; any non-zero value is refused by the server.' },
       },
       additionalProperties: false,
@@ -296,6 +313,7 @@ const TOOLS = [
       properties: {
         text: { type: 'string' },
         message: { type: 'string', description: 'Alias of text.' },
+        prompt: { type: 'string', description: 'Deprecated alias of text.' },
         sessionId: { type: 'string' },
         mode: { type: 'string', enum: ['auto', 'steer', 'queue'] },
         interrupt: { type: 'boolean', description: 'Cancel the running turn first (def false).' },

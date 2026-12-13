@@ -73,6 +73,11 @@ const TOOLS = [
         sessionId: { type: 'string', description: 'Read this specific host session transcript instead of the newest one.' },
         sinceSeq: { type: 'number', description: 'Only include transcript messages with a sequence number greater than this.' },
         limit: { type: 'number', description: 'Maximum transcript messages to return (default 20).' },
+        maxMessageChars: {
+          type: 'number',
+          description: 'Explicit positive cap on one assistant body (adds truncated/originalChars). Omit for full text.',
+        },
+        full: { type: 'boolean', description: 'Bypass the incremental cursor dedupe and return the full payload.' },
       },
     },
   },
@@ -121,6 +126,15 @@ const TOOLS = [
         traceId: {type:'string'},
         timeoutMs: { type: 'number', description: 'Wait in ms (default 180000, capped at 270000 to fit MCP deadline).' },
         stallTimeoutMs: { type: 'number', description: 'Treat the wait as stalled after this many milliseconds.' },
+        waitMode: {
+          type: 'string',
+          enum: ['legacy', 'turn_end'],
+          description: 'legacy (default) | turn_end: while the turn runs, only a frozen stream counts as stalled.',
+        },
+        compactUnsettled: {
+          type: 'boolean',
+          description: 'Drop empty answer placeholders while a turn is unsettled (default true).',
+        },
         targets: {
           type: 'array',
           items: { type: 'object' },
@@ -336,10 +350,12 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       additionalProperties: false,
-      required: ['sessionId', 'text'],
+      required: ['sessionId'],
       properties: {
         sessionId: { type: 'string', description: 'Target DSH session id.' },
         text: { type: 'string', description: 'Message body to deliver.' },
+        message: { type: 'string', description: 'Alias of text.' },
+        prompt: { type: 'string', description: 'Deprecated alias of text.' },
         mode: { type: 'string', enum: ['auto', 'steer', 'queue'], description: 'Default auto uses host steer for a running session, queue for idle.' },
       },
     },

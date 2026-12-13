@@ -648,3 +648,45 @@ test('client sources are self-contained and free of hardcoded local paths', () =
 
   assert.equal(fs.existsSync(path.join(CLIENT_DIR, 'node_modules')), false, 'the client must not ship dependencies');
 });
+
+/* ------------------------------------------------------------------ *
+ * 7. P0-1 / P1 schema additions (no tool-count change)
+ * ------------------------------------------------------------------ */
+
+test('the codex client advertises the alias and refinement knobs on existing tools', async () => {
+  const h = await harness();
+  const client = startClient({ DSH_CODEX_CLIENT_FILE: h.codexDiscoveryFile });
+
+  try {
+    const listed = await client.request('tools/list', {});
+    const tools = listed.message.result.tools;
+    assert.equal(tools.length, EXPECTED_TOOLS.length, 'schema additions must never add or drop a tool');
+
+    const propertiesOf = (name) => {
+      const tool = tools.find((entry) => entry.name === name);
+      assert.ok(tool, `${name} must be advertised`);
+      return tool.inputSchema.properties || {};
+    };
+
+    // P0-1: text is still the contract field; message/prompt are aliases.
+    const send = tools.find((entry) => entry.name === 'dsh_send_message');
+    const sendProps = propertiesOf('dsh_send_message');
+    for (const key of ['text', 'message', 'prompt']) {
+      assert.ok(sendProps[key], `dsh_send_message.${key} must be advertised`);
+    }
+    assert.match(sendProps.prompt.description, /Deprecated alias of text/);
+    assert.deepEqual(send.inputSchema.required, ['sessionId'], 'an alias must be usable without `text`');
+
+    // P1-2: incremental cursor + opt-in summary.
+    const contextProps = propertiesOf('dsh_context');
+    assert.equal(contextProps.full.type, 'boolean');
+    assert.equal(contextProps.maxMessageChars.type, 'number');
+
+    // P1-1: wait refinement knobs.
+    const waitProps = propertiesOf('dsh_wait');
+    assert.deepEqual(waitProps.waitMode.enum, ['legacy', 'turn_end']);
+    assert.equal(waitProps.compactUnsettled.type, 'boolean');
+  } finally {
+    await client.close();
+  }
+});

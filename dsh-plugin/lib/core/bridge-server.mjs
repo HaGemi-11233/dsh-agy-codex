@@ -423,11 +423,23 @@ export async function startUnifiedBridgeServer(options = {}) {
    * `compact` 的语义与 `BridgeStore.getContext` 一致：缺省即视为紧凑，只有显式
    * `compact: false` 才返回全量结构。
    *
+   * P1-2 additions:
+   *   - `unchanged: true` from the store's cursor dedupe is already a minimal packet;
+   *     it is returned verbatim so the `unchanged` / `hint` contract survives.
+   *   - an explicit positive `maxMessageChars` caps each oversized `assistant` body
+   *     (head + `truncated: true` + `originalChars`). Without it assistant text stays
+   *     byte-for-byte intact, so existing machine JSON and callers are untouched.
+   *
    * @param {any} result `store.getContext(payload)` 的结果
    * @param {Record<string, unknown>} payload 已注入调用方租户的请求体/查询
    */
   function slimCompactContext(result, payload) {
-    const compact = !(payload && typeof payload === 'object' && payload.compact === false);
+    // The dedupe packet is the smallest possible answer; never re-shape it.
+    if (result && result.unchanged === true) return result;
+    const opts = payload && typeof payload === 'object' ? payload : {};
+    const compact = opts.compact !== false;
+    const maxMessageChars =
+      Number.isInteger(opts.maxMessageChars) && opts.maxMessageChars > 0 ? opts.maxMessageChars : 0;
     const sessionId = asText(result && result.sessionId).trim();
     if (!result || result.ok !== true || !compact || sessionId === '') return result;
 
@@ -446,14 +458,26 @@ export async function startUnifiedBridgeServer(options = {}) {
     }
     if (Array.isArray(slim.messages)) {
       slim.messages = slim.messages.map((message) => {
-        if (!message || message.role !== 'user') return message;
+        if (!message || typeof message !== 'object') return message;
         const text = typeof message.text === 'string' ? message.text : '';
-        if (text.length <= CONTEXT_USER_TEXT_LIMIT) return message;
-        return {
-          ...message,
-          text: `${text.slice(0, CONTEXT_USER_TEXT_LIMIT)}${CONTEXT_TRUNCATED_SUFFIX}`,
-          truncated: true,
-        };
+        if (message.role === 'user') {
+          if (text.length <= CONTEXT_USER_TEXT_LIMIT) return message;
+          return {
+            ...message,
+            text: `${text.slice(0, CONTEXT_USER_TEXT_LIMIT)}${CONTEXT_TRUNCATED_SUFFIX}`,
+            truncated: true,
+          };
+        }
+        // Opt-in assistant cap only: no `maxMessageChars` keeps the full reply.
+        if (message.role === 'assistant' && maxMessageChars > 0 && text.length > maxMessageChars) {
+          return {
+            ...message,
+            text: `${text.slice(0, maxMessageChars)}${CONTEXT_TRUNCATED_SUFFIX}`,
+            truncated: true,
+            originalChars: text.length,
+          };
+        }
+        return message;
       });
     }
     return slim;
@@ -474,12 +498,29 @@ export async function startUnifiedBridgeServer(options = {}) {
   }
 
   async function handleWait(ctx) {
-    const result = await store.waitForActivity({ ...ctx.body, clientId: ctx.clientId });
+    const body = ctx.body;
+    // P1-1: forward the two refinement knobs explicitly. The store owns their
+    // defaults (`waitMode` -> legacy, `compactUnsettled` -> true), so passing
+    // `undefined` keeps every existing caller on the legacy envelope.
+    const result = await store.waitForActivity({
+      ...body,
+      clientId: ctx.clientId,
+      waitMode: body.waitMode,
+      compactUnsettled: body.compactUnsettled,
+    });
     return { status: result && result.ok === false ? 400 : 200, body: result };
   }
 
   async function handleWaitBatch(ctx) {
-    const result = await store.waitBatch({ ...ctx.body, clientId: ctx.clientId });
+    const body = ctx.body;
+    // P1-1: same passthrough for the shared-deadline batch route; per-target
+    // overrides inside `targets[i]` keep precedence in the store.
+    const result = await store.waitBatch({
+      ...body,
+      clientId: ctx.clientId,
+      waitMode: body.waitMode,
+      compactUnsettled: body.compactUnsettled,
+    });
     return { status: result && result.ok === false ? 400 : 200, body: result };
   }
 
@@ -677,6 +718,54 @@ export async function startUnifiedBridgeServer(options = {}) {
       };
     }
 
+    // P2: a consult `jobId` is a read-only handle lookup, not a new provider turn.
+    // Short-circuiting here keeps the async consult contract on the existing
+    // `/bridge/peer/codex/consult` route (no new tool name, no hook whitelist churn).
+    if (provider === 'codex' && action === 'consult') {
+      const jobId = asText(ctx.body && ctx.body.jobId).trim();
+      if (jobId !== '') {
+        if (typeof driver.getConsultJob !== 'function') {
+          return {
+            status: 501,
+            body: {
+              ok: false,
+              code: 'CONSULT_JOB_UNAVAILABLE',
+              provider,
+              error: `${provider} driver cannot report consult jobs`,
+            },
+          };
+        }
+        let job;
+        try {
+          job = driver.getConsultJob(jobId);
+        } catch (error) {
+          return {
+            status: 500,
+            body: {
+              ok: false,
+              code: asText(error && error.code) || 'CONSULT_JOB_FAILED',
+              provider,
+              error: error && error.message ? String(error.message) : String(error),
+            },
+          };
+        }
+        if (!job || job.ok === false) {
+          const notFound = !job || job.code === 'JOB_NOT_FOUND';
+          return {
+            status: notFound ? 404 : 400,
+            body: job || {
+              ok: false,
+              code: 'CONSULT_JOB_NOT_FOUND',
+              provider,
+              jobId,
+              error: `unknown consult job: ${jobId}`,
+            },
+          };
+        }
+        return { status: 200, body: job };
+      }
+    }
+
     // Server-side hard lock: the caller cannot widen the sandbox, cannot approve,
     // and cannot forward a hop counter into the driver.
     const forwarded = { ...ctx.body, sandboxMode: 'read-only', approvalPolicy: 'never', headlessDenyOnAsk: true };
@@ -725,6 +814,66 @@ export async function startUnifiedBridgeServer(options = {}) {
         },
       };
     }
+  }
+
+  /**
+   * `POST /bridge/peer/codex/status` — poll one async consult job.
+   *
+   * Consult-scope only (the route table enforces it): the payload is a job view,
+   * never a provider turn, so no zero-hop/sandbox lock is needed here.
+   *
+   * @param {{body: Record<string, unknown>}} ctx
+   * @returns {{status: number, body: object}}
+   */
+  function handlePeerStatus(ctx) {
+    const provider = 'codex';
+    const driver = codexDriver;
+    if (!driver || typeof driver.getConsultJob !== 'function') {
+      return {
+        status: 501,
+        body: {
+          ok: false,
+          code: 'CONSULT_JOB_UNAVAILABLE',
+          provider,
+          error: 'codex driver cannot report consult jobs',
+        },
+      };
+    }
+    const jobId = asText(ctx.body && ctx.body.jobId).trim();
+    if (jobId === '') {
+      return {
+        status: 400,
+        body: { ok: false, code: 'JOB_ID_REQUIRED', provider, error: 'jobId is required' },
+      };
+    }
+    let job;
+    try {
+      job = driver.getConsultJob(jobId);
+    } catch (error) {
+      return {
+        status: 500,
+        body: {
+          ok: false,
+          code: asText(error && error.code) || 'CONSULT_JOB_FAILED',
+          provider,
+          error: error && error.message ? String(error.message) : String(error),
+        },
+      };
+    }
+    if (!job || job.ok === false) {
+      const notFound = !job || job.code === 'JOB_NOT_FOUND';
+      return {
+        status: notFound ? 404 : 400,
+        body: job || {
+          ok: false,
+          code: 'CONSULT_JOB_NOT_FOUND',
+          provider,
+          jobId,
+          error: `unknown consult job: ${jobId}`,
+        },
+      };
+    }
+    return { status: 200, body: job };
   }
 
   function readExecTicket(ctx) {
@@ -800,7 +949,10 @@ export async function startUnifiedBridgeServer(options = {}) {
 
   async function handleSessionSend(ctx) {
     const body = ctx.body;
-    const payload = { sessionId: body.sessionId, text: body.text ?? body.message, mode: body.mode, clientId: ctx.clientId };
+    // P0-1 alias ladder, strictly text > message > prompt: `prompt` is the
+    // deprecated spelling kept for older AGY prompts, never the preferred one.
+    const text = body.text ?? body.message ?? body.prompt;
+    const payload = { sessionId: body.sessionId, text, mode: body.mode, clientId: ctx.clientId };
     let result;
     if (hostAdapter && typeof hostAdapter.sendMessage === 'function') {
       result = await hostAdapter.sendMessage(payload);
@@ -868,6 +1020,10 @@ export async function startUnifiedBridgeServer(options = {}) {
   define('POST', '/bridge/session/cancel', 'exec', handleSessionCancel);
 
   const PEER_ROUTE_RE = /^\/bridge\/peer\/(agy|codex)\/(consult|review)$/;
+
+  // P2 async consult handles live on their own consult-scope route, so the
+  // existing peer pattern (and every tool name riding on it) stays untouched.
+  define('POST', '/bridge/peer/codex/status', 'consult', handlePeerStatus);
 
   async function dispatch(ctx) {
     // 1) Loopback-only: a DNS-rebound page arrives with a foreign Host/Origin.

@@ -56,12 +56,16 @@ dsh_send_message({ sessionId, text })           → 派活，要求产出 diff /
 dsh_cancel_turn({ sessionId, reason? })         → 只取消本桥拥有的在飞回合
 ```
 
+`text` 是唯一正式字段；`message` / `prompt` 仅为兼容旧调用的别名（优先级 `text > message > prompt`）。
+
 ## 5. 等待与回执
 
 - 长写入时比较同一回合的 phase、lastActivityAt、lastStreamChunkAt 和 streamedChars。计数增长或阶段变化时继续等待，超过 90 秒无活动且阶段不变才排查。不要仅凭 lastSeq 不变、未落盘或等待超时取消。
 - 单目标：`dsh_wait({ sessionId | askId | approvalId, sinceSeq?, timeoutMs? })`。
 - 多目标：`dsh_wait({ targets: [{ sessionId }], maxConcurrency? })`；客户端会自动改走 `/bridge/wait-batch`，不要自己猜路由。
 - 提问用 `dsh_ask({ question, options? })` 拿 `askId`，再用 `dsh_wait({ askId })` 等回答；回答已有问题用 `dsh_ask({ askId, reply })`。
+- 可选 `waitMode: 'turn_end'`：回合仍在跑时，只有内容冻结才算 stall（默认 `legacy` 按聚合静默计时）。`compactUnsettled: false` 可强制保留未定局的空占位（默认 true 省略）。
+- **优先增量游标与摘要**：`dsh_context({ sessionId, sinceSeq })` 只取新增正文；回包 `unchanged: true` 表示没有新活动，立即转 `dsh_wait`，不要原地重复轮询。单条回包过大时传 `maxMessageChars` 取摘要（附 `truncated` / `originalChars`），确需全文再显式 `full: true` 展开。
 
 ## 6. 发现文件与密钥边界
 

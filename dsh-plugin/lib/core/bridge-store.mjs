@@ -55,6 +55,8 @@ export const DEFAULT_STALL_MS = 90_000;
 export const MAX_WAIT_MS = 600_000;
 
 const CONTEXT_MESSAGE_LIMIT = 50;
+/** Upper bound on `getContext` dedupe signatures (`${clientId||'default'}:${sessionId}`). */
+const CONTEXT_CURSOR_LIMIT = 256;
 const DEFAULT_INBOX_LIMIT = 30;
 const MAX_INBOX_RETURN = 200;
 const MAX_INBOX_ITEMS = 500;
@@ -155,6 +157,14 @@ function normalizeMessagesMode(value, fallback = 'final_only') {
   return MESSAGES_MODES.has(mode) ? mode : fallback;
 }
 
+/**
+ * `turn_end` fences the stall clock on the progress signature instead of the aggregate
+ * signal clock; every other value keeps the legacy behaviour byte-for-byte.
+ */
+function normalizeWaitMode(value) {
+  return asText(value).trim().toLowerCase() === 'turn_end' ? 'turn_end' : 'legacy';
+}
+
 function normalizeRoles(value, fallback = ['assistant']) {
   const list = Array.isArray(value) ? value : [];
   const out = [];
@@ -207,6 +217,27 @@ function trimMapBySize(map, maxEntries) {
     if (oldest.done) break;
     map.delete(oldest.value);
   }
+}
+
+/**
+ * Activity fingerprint used by `waitMode: 'turn_end'`.
+ *
+ * The aggregate `lastEventAt` clock fires a stall as soon as it goes quiet, even when
+ * the turn is visibly still producing output (counters / phase advancing), and every
+ * such early return costs the controller a pointless wake-up. This signature only
+ * changes when the *content* of the running turn actually advances.
+ *
+ * @param {object|null} session
+ * @returns {string}
+ */
+function progressSignature(session) {
+  if (!session) return '';
+  return JSON.stringify([
+    session.lastEventAt ?? null,
+    session.progress?.lastStreamChunkAt ?? null,
+    session.progress?.streamedChars ?? 0,
+    session.running === true ? session.progress?.phase || 'thinking' : 'idle',
+  ]);
 }
 
 /**
@@ -283,6 +314,14 @@ export class BridgeStore {
     this.reverseBindings = new Map();
     /** @type {Map<string, object>} sessionId -> { running, updatedAt, lastEventAt } (also for foreign sessions) */
     this.activity = new Map();
+    /**
+     * @type {Map<string, { lastSeq: number, running: boolean, phase: string,
+     *                       streamedChars: number, lastActivityAt: number|null }>}
+     * `(clientId || 'default'):sessionId` -> signature of the last `getContext` read.
+     * A repeated poll with the same cursor and an identical signature is answered with
+     * the slim `unchanged` packet instead of a full context payload.
+     */
+    this.contextCursors = new Map();
     /** @type {Map<string, object[]>} sessionId -> pending steer items */
     this.steerQueues = new Map();
     /** @type {object[]} append-only inbox (notifications + ask/approval markers) */
@@ -841,6 +880,28 @@ export class BridgeStore {
   // -- incremental context & byte-bounded quoting --------------------------
 
   /**
+   * Progress fingerprint of one session as seen by `getContext`.
+   *
+   * Deliberately limited to what a poller can actually observe: a new message seq, a
+   * turn boundary, the streaming phase, the produced character count and the last
+   * activity stamp. Anything else would defeat the dedupe.
+   *
+   * @param {object} session
+   * @returns {{ lastSeq: number, running: boolean, phase: string,
+   *             streamedChars: number, lastActivityAt: number|null }}
+   */
+  #contextSignature(session) {
+    const running = session.running === true;
+    return {
+      lastSeq: session.lastSeq,
+      running,
+      phase: running ? session.progress?.phase || 'thinking' : 'idle',
+      streamedChars: session.progress?.streamedChars ?? 0,
+      lastActivityAt: session.lastEventAt ?? null,
+    };
+  }
+
+  /**
    * Incremental context for one session, or a workspace overview when no
    * `sessionId` is given.
    *
@@ -859,7 +920,15 @@ export class BridgeStore {
     const sinceSeq = Number.isFinite(Number(opts.sinceSeq))
       ? Math.max(0, Math.floor(Number(opts.sinceSeq)))
       : 0;
+    // `null` / `''` coerce to 0, which is *not* an explicit cursor: those calls keep the
+    // legacy full payload and must never be answered with `unchanged`.
+    const sinceSeqExplicit =
+      opts.sinceSeq !== undefined &&
+      opts.sinceSeq !== null &&
+      asText(opts.sinceSeq).trim() !== '' &&
+      Number.isFinite(Number(opts.sinceSeq));
     const compact = opts.compact !== false;
+    const full = opts.full === true;
     const counts = this.getCounts();
 
     if (requestedSessionId !== '') {
@@ -895,6 +964,42 @@ export class BridgeStore {
         time: message.time,
         meta: message.meta ? { ...message.meta } : null,
       }));
+
+      // P1-2 cursor dedupe: a repeated poll with an explicit cursor and an identical
+      // progress signature carries no information at all. Answer it with a minimal
+      // packet that redirects the caller to `dsh_wait`, instead of re-sending the
+      // session snapshot, inbox tail, counts and pending queues on every poll.
+      const signature = this.#contextSignature(session);
+      const signatureKey = JSON.stringify(signature);
+      const cursorKey = `${clientId || 'default'}:${session.sessionId}`;
+      const previous = this.contextCursors.get(cursorKey);
+      const dedupeEligible =
+        sinceSeqExplicit &&
+        compact &&
+        !full &&
+        messages.length === 0 &&
+        previous !== undefined &&
+        JSON.stringify(previous) === signatureKey;
+      // Refresh insertion order so the bounded map evicts genuinely cold cursors.
+      this.contextCursors.delete(cursorKey);
+      this.contextCursors.set(cursorKey, signature);
+      trimMapBySize(this.contextCursors, CONTEXT_CURSOR_LIMIT);
+      if (dedupeEligible) {
+        return {
+          ok: true,
+          sessionId: session.sessionId,
+          unchanged: true,
+          sinceSeq,
+          lastSeq: signature.lastSeq,
+          running: signature.running,
+          phase: signature.phase,
+          streamedChars: signature.streamedChars,
+          lastActivityAt: signature.lastActivityAt,
+          messages: [],
+          hint: 'no new activity; use dsh_wait instead of polling dsh_context',
+        };
+      }
+
       return {
         ok: true,
         compact,
@@ -1189,9 +1294,20 @@ export class BridgeStore {
    * `stallTimeoutMs` fires when the store has seen no signal at all for that long
    * (turn wedged / bridge dead), which is different from a plain `timeoutMs` expiry.
    *
+   * `waitMode: 'turn_end'` refines the stall clock: while the target session is still
+   * running, the stall only fires when its activity snapshot (last activity, last
+   * stream chunk, streamed characters, phase) is frozen compared with the previous
+   * check. A turn whose counters are still moving keeps waiting internally until
+   * turn/end or the hard `timeoutMs`, so the controller is not woken for nothing.
+   *
+   * `compactUnsettled` (default `true`) drops redundant empty fields (`ask: null`,
+   * `approval: null`, `omittedIntermediateCount: 0`) from a still-running, reply-less
+   * envelope. Core fields plus the progress snapshot are always kept.
+   *
    * @param {{ sessionId?: string, sinceSeq?: number, timeoutMs?: number,
    *           stallTimeoutMs?: number, messagesMode?: string, roles?: string[],
-   *           askId?: string, approvalId?: string }} [options]
+   *           askId?: string, approvalId?: string, waitMode?: string,
+   *           compactUnsettled?: boolean }} [options]
    */
   async waitForActivity(options = {}) {
     const opts = options && typeof options === 'object' ? options : {};
@@ -1202,6 +1318,8 @@ export class BridgeStore {
     const roles = normalizeRoles(opts.roles);
     const timeoutMs = waitBudget(opts);
     const stallTimeoutMs = stallBudget(opts);
+    const waitMode = normalizeWaitMode(opts.waitMode);
+    const compactUnsettled = opts.compactUnsettled !== false;
 
     const base = { sessionId, sinceSeq: 0, messages: [], messagesMode, roles, replyReceived: false };
 
@@ -1258,6 +1376,11 @@ export class BridgeStore {
 
     let timedOut = false;
     let stalled = false;
+    // P1-1 `turn_end` fence: while the turn is still running, a stall means "the
+    // content froze", not merely "the aggregate clock went quiet".
+    const turnEndFence = () => waitMode === 'turn_end' && !waitingOnInbox && session !== null && session.running === true;
+    let fenceSignature = turnEndFence() ? progressSignature(session) : '';
+    let fenceSince = startedAt;
     for (;;) {
       if (met()) break;
       if (this.disposed) {
@@ -1270,13 +1393,28 @@ export class BridgeStore {
         timedOut = true;
         break;
       }
-      const lastSignal = Math.max(startedAt, session && !waitingOnInbox ? session.lastEventAt || 0 : this.lastSignalAt);
-      if (stallTimeoutMs > 0 && now - lastSignal >= stallTimeoutMs) {
+      let silencedMs;
+      if (turnEndFence()) {
+        const signature = progressSignature(session);
+        if (signature !== fenceSignature) {
+          // Counters/phase are still advancing: reset the baseline and keep waiting
+          // internally instead of returning a bogus stall to the controller.
+          fenceSignature = signature;
+          fenceSince = now;
+        }
+        silencedMs = now - fenceSince;
+      } else {
+        const lastSignal = Math.max(startedAt, session && !waitingOnInbox ? session.lastEventAt || 0 : this.lastSignalAt);
+        silencedMs = now - lastSignal;
+      }
+      if (stallTimeoutMs > 0 && silencedMs >= stallTimeoutMs) {
         stalled = true;
         break;
       }
       const remainingTotal = timeoutMs - elapsed;
-      const remainingStall = stallTimeoutMs > 0 ? Math.min(remainingTotal, stallTimeoutMs - (now - lastSignal)) : remainingTotal;
+      const remainingStall = stallTimeoutMs > 0
+        ? Math.min(remainingTotal, Math.max(1, stallTimeoutMs - silencedMs))
+        : remainingTotal;
       await this.#park(Math.max(1, Math.min(remainingTotal, remainingStall)));
     }
 
@@ -1285,6 +1423,8 @@ export class BridgeStore {
     const omittedIntermediateCount = collapseFinal ? matched.length - 1 : 0;
     const messages = collapseFinal ? [matched[matched.length - 1]] : matched;
     const running = session ? session.running === true : false;
+    // Every return path (met / timeout / stall) must describe the *current* turn.
+    const snapshot = session ? progressSnapshot(session) : null;
     const marker = !waitingOnInbox && asText(opts.completionMarker).trim();
     const markerFound = !running && messages.at(-1)?.role === 'assistant' && messages.at(-1).text.trim().split(/\r?\n/).at(-1).trim() === marker;
     const replyReceived = waitingOnInbox
@@ -1299,13 +1439,14 @@ export class BridgeStore {
       cursors.set(cursorKey, Math.max(cursors.get(cursorKey) ?? 0, replyReceived ? session.lastSeq : sinceSeq));
       trimMapBySize(cursors, 128);
     }
-    return {
+    const result = {
       ok: true,
       sessionId,
       traceId,
       ...(runId ? {runId} : {}),
       ...(chunkId ? {chunkId} : {}),
       ...(marker ? { markerFound: Boolean(markerFound) } : {}),
+      ...(waitMode === 'turn_end' ? { waitMode } : {}),
       status: marker && !running && messages.length && !markerFound
         ? 'incomplete' : waitStatus(running && !waitingOnInbox, replyReceived, stalled),
       sinceSeqUsed: sinceSeq,
@@ -1314,7 +1455,7 @@ export class BridgeStore {
         sinceSeqSource: Number.isFinite(Number(opts.sinceSeq)) ? 'explicit' : saved !== undefined ? 'run-store' : 'legacy'},
       sinceSeq,
       lastSeq: session ? session.lastSeq : 0,
-      ...(session ? progressSnapshot(session) : {}),
+      ...(snapshot || {}),
       messages,
       omittedIntermediateCount,
       messagesMode,
@@ -1327,6 +1468,15 @@ export class BridgeStore {
       approval: approvalId !== '' ? this.getApproval(approvalId) : null,
       elapsedMs: Date.now() - startedAt,
     };
+    // P1-1: an unsettled still-running turn carries no answer yet, so empty
+    // placeholders only inflate the envelope. Progress fields stay authoritative.
+    if (compactUnsettled && running && !replyReceived && messages.length === 0) {
+      result.compacted = true;
+      if (result.ask === null) delete result.ask;
+      if (result.approval === null) delete result.approval;
+      if (result.omittedIntermediateCount === 0) delete result.omittedIntermediateCount;
+    }
+    return result;
   }
 
   /**
@@ -1334,7 +1484,8 @@ export class BridgeStore {
    * Results are returned in `targets` order; `summary` buckets are exhaustive.
    *
    * @param {{ targets?: (string|object)[], timeoutMs?: number, stallTimeoutMs?: number,
-   *           maxConcurrency?: number, messagesMode?: string }} [options]
+   *           maxConcurrency?: number, messagesMode?: string, waitMode?: string,
+   *           compactUnsettled?: boolean }} [options]
    */
   async waitBatch(options = {}) {
     const opts = options && typeof options === 'object' ? options : {};
@@ -1343,6 +1494,7 @@ export class BridgeStore {
     const stallTimeoutMs = stallBudget(opts);
     const maxConcurrency = clampConcurrency(opts.maxConcurrency);
     const messagesMode = normalizeMessagesMode(opts.messagesMode);
+    const waitMode = normalizeWaitMode(opts.waitMode);
     const emptySummary = { total: targets.length, replyReceived: 0, stillRunning: 0, stalled: 0, timeout: 0, failed: 0 };
 
     if (opts.mode && opts.mode !== 'all') {
@@ -1385,6 +1537,8 @@ export class BridgeStore {
           askId: spec.askId,
           approvalId: spec.approvalId,
           messagesMode: spec.messagesMode || messagesMode,
+          waitMode: spec.waitMode ?? opts.waitMode,
+          compactUnsettled: spec.compactUnsettled ?? opts.compactUnsettled,
           timeoutMs: Math.min(remaining, perTargetTimeout),
           stallTimeoutMs: perTargetStall,
         });
@@ -1440,6 +1594,7 @@ export class BridgeStore {
       timeoutMs,
       stallTimeoutMs,
       messagesMode,
+      ...(waitMode === 'turn_end' ? { waitMode } : {}),
       elapsedMs: Date.now() - startedAt,
     };
   }

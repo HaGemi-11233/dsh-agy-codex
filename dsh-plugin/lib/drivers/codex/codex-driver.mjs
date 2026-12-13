@@ -52,6 +52,8 @@ const MAX_LINE_CHARS = 1_000_000;
 const MAX_STDERR_CHARS = 64_000;
 const MAX_ATTEMPTS = 2;
 const PROBE_CACHE_MS = 30_000;
+const DEFAULT_MAX_CONSULT_JOBS = 128;
+const MAX_CONSULT_PROGRESS_ENTRIES = 200;
 
 const HANDOFF_PROVIDERS = new Set(['agy', 'codex', 'dsh']);
 const SENSITIVE_SEGMENTS = new Set(['.dsh', '.codex', '.ssh', '.aws', '.gnupg']);
@@ -239,6 +241,41 @@ function gateError(gate) {
   error.code = gate.code;
   error.result = gate;
   return /** @type {Error & { code: string, result: object }} */ (error);
+}
+
+/**
+ * P0-2: carry a gate's actionable hint onto the denial object. The denial
+ * itself (`ok: false`, original `code`) is preserved verbatim, so a hint can
+ * never widen a permission boundary.
+ *
+ * @param {object} result
+ * @param {{ hint?: string }} gate
+ * @returns {object}
+ */
+function withGateHint(result, gate) {
+  const hint = gate && typeof gate.hint === 'string' ? gate.hint.trim() : '';
+  return hint === '' ? result : { ...result, hint };
+}
+
+/**
+ * P2-1: split the assistant messages of one turn into the final answer and the
+ * interim progress that preceded it.
+ *
+ * The last `agent_message` item is the final answer. Every earlier item is
+ * progress, and is never concatenated into `text`. A state without a `messages`
+ * array (for example an injected `_spawnOnce` stub) yields an empty final text
+ * so the caller falls back to the legacy combined `state.text`.
+ *
+ * @param {{ messages?: unknown[], text?: string }} state
+ * @returns {{ finalText: string, progressMessages: string[], progressText: string }}
+ */
+function splitProgressFromFinal(state) {
+  const messages = Array.isArray(state && state.messages)
+    ? state.messages.map((item) => String(item ?? '')).filter((item) => item.trim() !== '')
+    : [];
+  const progressMessages = messages.length > 1 ? messages.slice(0, -1) : [];
+  const finalText = messages.length > 0 ? String(messages[messages.length - 1] || '').trim() : '';
+  return { finalText, progressMessages, progressText: progressMessages.join('\n') };
 }
 
 // ---------------------------------------------------------------------------
@@ -563,6 +600,7 @@ export class CodexDriver {
    *   onProgress?: Function|null,
    *   ignoreUserConfig?: boolean,
    *   timeoutSec?: number,
+   *   maxConsultJobs?: number,
    * }} [options]
    */
   constructor({
@@ -583,6 +621,7 @@ export class CodexDriver {
     onProgress = null,
     ignoreUserConfig = true,
     timeoutSec = DEFAULT_TIMEOUT_SEC,
+    maxConsultJobs = DEFAULT_MAX_CONSULT_JOBS,
   } = {}) {
     this.binPath = typeof binPath === 'string' ? binPath.trim() : '';
     this.probeFn = typeof probeFn === 'function' ? probeFn : null;
@@ -623,6 +662,17 @@ export class CodexDriver {
     /** sessionKey -> { threadId, turnCount, updatedAtMs } */
     this._sessions = new Map();
     this._probeCache = null;
+
+    // P2-2: bounded consult-job table plus a threadId index of in-flight work.
+    /** jobId -> { jobId, kind, threadId, status, startedAtMs, elapsedMs, progress, events, result, error, promise, inFlight } */
+    this._consultJobs = new Map();
+    /** threadId -> in-flight entry; a second call on the same thread reuses it. */
+    this._inFlightByThread = new Map();
+    this.maxConsultJobs =
+      Number.isFinite(Number(maxConsultJobs)) && Number(maxConsultJobs) > 0
+        ? Math.floor(Number(maxConsultJobs))
+        : DEFAULT_MAX_CONSULT_JOBS;
+    this._consultJobSeq = 0;
   }
 
   // -------------------------------------------------------------------------
@@ -678,6 +728,184 @@ export class CodexDriver {
   }
 
   // -------------------------------------------------------------------------
+  // P2-2: consult job handles (async launches + same-thread dedupe)
+  // -------------------------------------------------------------------------
+
+  /**
+   * Inspect one consult job by id.
+   *
+   * @param {string} jobId
+   * @returns {{
+   *   ok: true, jobId: string, status: 'running'|'completed'|'failed'|'timeout',
+   *   provider: 'codex', kind: string, threadId: string, elapsedMs: number,
+   *   progress: string[], events: number, result?: object, error?: string,
+   * } | { ok: false, code: 'JOB_NOT_FOUND', error: string }}
+   */
+  getConsultJob(jobId) {
+    const key = String(jobId ?? '').trim();
+    if (key === '') {
+      return { ok: false, code: 'JOB_NOT_FOUND', error: 'jobId is required' };
+    }
+    const job = this._consultJobs.get(key);
+    if (!job) {
+      return { ok: false, code: 'JOB_NOT_FOUND', error: `unknown consult job: ${key}` };
+    }
+    const view = {
+      ok: /** @type {const} */ (true),
+      jobId: job.jobId,
+      status: job.status,
+      provider: /** @type {const} */ ('codex'),
+      kind: job.kind,
+      threadId: job.threadId,
+      elapsedMs:
+        job.status === 'running' ? Math.max(0, Date.now() - job.startedAtMs) : Math.max(0, job.elapsedMs),
+      progress: [...job.progress],
+      events: job.events,
+    };
+    if (job.status !== 'running' && job.result) view.result = job.result;
+    if (job.status === 'failed' || job.status === 'timeout') view.error = job.error;
+    return view;
+  }
+
+  /**
+   * Create and register a running job record. Nothing is spawned here.
+   *
+   * @param {{ kind: string, threadId?: string }} input
+   * @returns {object}
+   */
+  _createConsultJob({ kind, threadId = '' } = /** @type {any} */ ({})) {
+    this._consultJobSeq += 1;
+    const jobId = `cxj_${Date.now().toString(36)}_${this._consultJobSeq.toString(36)}`;
+    const job = {
+      jobId,
+      kind: String(kind || 'consult'),
+      threadId: String(threadId || ''),
+      status: 'running',
+      startedAtMs: Date.now(),
+      elapsedMs: 0,
+      progress: [],
+      events: 0,
+      result: null,
+      error: '',
+      promise: null,
+      inFlight: null,
+    };
+    this._consultJobs.set(jobId, job);
+    this._pruneConsultJobs();
+    return job;
+  }
+
+  /**
+   * Wrap the turn promise in job bookkeeping and publish it under `threadId`.
+   *
+   * @param {object} job
+   * @param {string} threadKey
+   * @param {Promise<object>} promise
+   * @returns {Promise<object>}
+   */
+  _trackConsultPromise(job, threadKey, promise) {
+    /** @type {{ jobId: string, status: string, startedAtMs: number, promise: Promise<object>|null }} */
+    const entry = { jobId: job.jobId, status: 'running', startedAtMs: job.startedAtMs, promise: null };
+    job.inFlight = entry;
+    if (threadKey !== '') this._inFlightByThread.set(threadKey, entry);
+
+    const tracked = Promise.resolve(promise)
+      .then(
+        (result) => {
+          this._settleConsultJob(job, result);
+          return result;
+        },
+        (error) => {
+          this._settleConsultJob(job, {
+            ok: false,
+            code: 'EXEC_FAILED',
+            error: error && error.message ? String(error.message) : String(error),
+          });
+          throw error;
+        },
+      )
+      .finally(() => {
+        entry.status = job.status;
+        job.inFlight = null;
+        if (threadKey !== '') {
+          const current = this._inFlightByThread.get(threadKey);
+          if (current === entry) this._inFlightByThread.delete(threadKey);
+        }
+        this._pruneConsultJobs();
+      });
+
+    // An async caller never awaits `tracked`; keep a settled rejection observed.
+    void tracked.catch(() => {});
+
+    entry.promise = tracked;
+    job.promise = tracked;
+    return tracked;
+  }
+
+  /**
+   * Fold a finished turn into the job record (status + split progress text).
+   *
+   * @param {object} job
+   * @param {unknown} result
+   */
+  _settleConsultJob(job, result) {
+    const record = result && typeof result === 'object' ? /** @type {Record<string, any>} */ (result) : {};
+    const code = String(record.code || '');
+    const elapsed = Number(record.elapsedMs);
+    job.elapsedMs =
+      Number.isFinite(elapsed) && elapsed >= 0 ? Math.trunc(elapsed) : Math.max(0, Date.now() - job.startedAtMs);
+    job.result = record;
+    if (record.ok === true) job.status = 'completed';
+    else if (code === 'TIMEOUT' || record.timedOut === true) job.status = 'timeout';
+    else job.status = 'failed';
+    if (job.status !== 'completed') job.error = String(record.error || code || 'codex turn failed');
+    const threadId = String(record.threadId || job.threadId || '');
+    if (threadId !== '') job.threadId = threadId;
+    for (const message of Array.isArray(record.progressMessages) ? record.progressMessages : []) {
+      this._pushConsultProgress(job, message);
+    }
+  }
+
+  /**
+   * @param {object} job
+   * @param {unknown} event
+   */
+  _noteConsultProgress(job, event) {
+    if (!job || job.status !== 'running') return;
+    job.events += 1;
+    const elapsedMs = Math.max(0, Math.trunc(Number(event && event.elapsedMs) || 0));
+    const stage = String((event && event.stage) || 'streaming');
+    this._pushConsultProgress(job, `${stage} after ${elapsedMs}ms`);
+  }
+
+  /**
+   * @param {object} job
+   * @param {unknown} text
+   */
+  _pushConsultProgress(job, text) {
+    const line = String(text ?? '').trim();
+    if (line === '') return;
+    job.progress.push(line.length > 500 ? `${line.slice(0, 500)}...` : line);
+    if (job.progress.length > MAX_CONSULT_PROGRESS_ENTRIES) {
+      job.progress.splice(0, job.progress.length - MAX_CONSULT_PROGRESS_ENTRIES);
+    }
+  }
+
+  /** Drop the oldest settled jobs so the table stays bounded. */
+  _pruneConsultJobs() {
+    const limit =
+      Number.isFinite(Number(this.maxConsultJobs)) && Number(this.maxConsultJobs) > 0
+        ? Math.floor(Number(this.maxConsultJobs))
+        : DEFAULT_MAX_CONSULT_JOBS;
+    if (this._consultJobs.size <= limit) return;
+    for (const [jobId, job] of this._consultJobs) {
+      if (this._consultJobs.size <= limit) break;
+      if (job.status === 'running') continue;
+      this._consultJobs.delete(jobId);
+    }
+  }
+
+  // -------------------------------------------------------------------------
   // Public peer entry points
   // -------------------------------------------------------------------------
 
@@ -729,7 +957,7 @@ export class CodexDriver {
       hasThreadId,
       peerReadOnlyGate: true,
     });
-    if (!gate.ok) return { ok: false, code: gate.code, provider: 'codex', error: gate.error };
+    if (!gate.ok) return withGateHint({ ok: false, code: gate.code, provider: 'codex', error: gate.error }, gate);
 
     const probe = await this.probe();
     if (!probe || probe.available !== true) {
@@ -741,7 +969,7 @@ export class CodexDriver {
       };
     }
 
-    return this.runTurn({
+    const turnOptions = {
       ...options,
       cwd,
       prompt,
@@ -752,7 +980,52 @@ export class CodexDriver {
       review,
       ignoreUserConfig: options.ignoreUserConfig === false ? false : true,
       [PEER_READONLY_GATE]: true,
-    });
+    };
+    const wantAsync = options.async === true;
+    const threadKey = String(options.threadId || '').trim();
+
+    // Same-thread dedupe runs after the fast-fail checks and before any spawn:
+    // gate + probe validation above stay identical for the deduped caller.
+    if (threadKey !== '') {
+      const inFlight = this._inFlightByThread.get(threadKey);
+      if (inFlight) {
+        if (wantAsync) {
+          return {
+            ok: true,
+            status: /** @type {const} */ ('running'),
+            provider: /** @type {const} */ ('codex'),
+            jobId: inFlight.jobId,
+            threadId: threadKey,
+            kind,
+            deduped: /** @type {const} */ (true),
+          };
+        }
+        const shared = await inFlight.promise;
+        return shared && typeof shared === 'object' ? { ...shared, deduped: true } : shared;
+      }
+    }
+
+    const job = this._createConsultJob({ kind, threadId: threadKey });
+    this._trackConsultPromise(
+      job,
+      threadKey,
+      this.runTurn({
+        ...turnOptions,
+        onProgress: (event) => this._noteConsultProgress(job, event),
+      }),
+    );
+
+    if (wantAsync) {
+      return {
+        ok: true,
+        status: /** @type {const} */ ('running'),
+        provider: /** @type {const} */ ('codex'),
+        jobId: job.jobId,
+        threadId: threadKey,
+        kind,
+      };
+    }
+    return await job.promise;
   }
 
   // -------------------------------------------------------------------------
@@ -782,7 +1055,7 @@ export class CodexDriver {
     const peerReadOnlyGate = options[PEER_READONLY_GATE] === true;
     const hasThreadId = Boolean(String(options.threadId || '').trim());
     const gate = this._evaluateWorkspaceGate({ cwd, sandboxMode, mode, review, hasThreadId, peerReadOnlyGate });
-    if (!gate.ok) return { ok: false, code: gate.code, provider: 'codex', error: gate.error };
+    if (!gate.ok) return withGateHint({ ok: false, code: gate.code, provider: 'codex', error: gate.error }, gate);
     if (prompt === '' && !review) {
       return { ok: false, code: 'PROMPT_REQUIRED', provider: 'codex', error: 'prompt is required' };
     }
@@ -821,6 +1094,7 @@ export class CodexDriver {
       openItems: toStringArray(options.openItems),
       touchedFiles: toStringArray(options.touchedFiles),
       sessionKey: String(options.sessionKey || '').trim(),
+      onProgress: typeof options.onProgress === 'function' ? options.onProgress : null,
       _gate: gate,
     };
     const sessionKey = turnOpts.sessionKey || computeCodexSessionKey(turnOpts);
@@ -878,8 +1152,13 @@ export class CodexDriver {
     const elapsedMs = Date.now() - startedAt;
     const state = last.state;
     const succeeded = !last.spawnError && !last.timedOut && last.exitCode === 0;
+    // P2-1: the last assistant message is the final answer; earlier messages are
+    // interim progress and never get concatenated into the reply text.
+    const { finalText, progressMessages, progressText } = splitProgressFromFinal(state);
+    const combinedText = String(state.text || '').trim();
     const outputText =
-      state.text.trim() ||
+      finalText ||
+      combinedText ||
       (succeeded && !last.spawnError && !last.timedOut ? String(last.rawStdout || '').trim() : '');
 
     let code = 'OK';
@@ -904,6 +1183,10 @@ export class CodexDriver {
       provider: 'codex',
       engine: 'codex_exec',
       text: outputText,
+      finalText,
+      progressMessages,
+      progressText,
+      combinedText,
       threadId,
       turnId: String(state.turnId || ''),
       model: String(state.model || turnOpts.model || ''),
@@ -1072,7 +1355,14 @@ export class CodexDriver {
         if (coldReadOnlyAllowed) {
           return { ok: true, isGitRepo: true, skipGitRepoCheck: false };
         }
-        return { ok: false, code: 'WORKSPACE_OUT_OF_SCOPE', error: `workspace is not registered: ${target}` };
+        return {
+          ok: false,
+          code: 'WORKSPACE_OUT_OF_SCOPE',
+          error: `workspace is not registered: ${target}`,
+          hint:
+            'Register this workspace root in DSH first (workspace registry / settings) and retry; ' +
+            'a peer turn never auto-registers a root, and a git repository path is not a substitute for registration.',
+        };
       }
       return { ok: true, isGitRepo: true, skipGitRepoCheck: false };
     }
@@ -1081,6 +1371,9 @@ export class CodexDriver {
         ok: false,
         code: 'WORKSPACE_NOT_GIT_REPO',
         error: `workspace is not registered and is not a git repository: ${target}`,
+        hint:
+          'Pick one: (a) register this workspace root in DSH and retry a read-only turn, or ' +
+          '(b) pass a path inside a git repository (git init / git clone). Registration is never automatic.',
       };
     }
 
@@ -1090,6 +1383,9 @@ export class CodexDriver {
         ok: false,
         code: 'WORKSPACE_NOT_GIT_REPO',
         error: `native review requires a git repository: ${target}`,
+        hint:
+          'Register a git workspace root in DSH (or pass a path inside one) and retry; ' +
+          'native review is never run against a non-git root and no git check is skipped for it.',
       };
     }
     if (sandboxMode !== 'read-only') {
@@ -1097,6 +1393,9 @@ export class CodexDriver {
         ok: false,
         code: 'WORKSPACE_NOT_GIT_REPO',
         error: `Codex sandboxMode=${sandboxMode} requires a git repository: ${target}`,
+        hint:
+          'Register a git workspace root in DSH, or retry with sandboxMode=read-only: ' +
+          'write modes and native review always require a git repository and are never relaxed.',
       };
     }
     // Read-only cold start or resume inside a registered umbrella (non-git) workspace.
@@ -1235,6 +1534,7 @@ export class CodexDriver {
 
     const state = {
       text: '',
+      messages: [],
       threadId: '',
       turnId: '',
       model: '',
@@ -1390,10 +1690,11 @@ export class CodexDriver {
       }, timeoutMs);
       timer.unref?.();
 
-      if (this.heartbeatIntervalMs > 0 && this.onProgress) {
+      const progressSink = typeof opts.onProgress === 'function' ? opts.onProgress : this.onProgress;
+      if (this.heartbeatIntervalMs > 0 && progressSink) {
         heartbeat = setInterval(() => {
           try {
-            this.onProgress({
+            progressSink({
               elapsedMs: Date.now() - startedAt,
               stage: 'streaming',
               eventCount: state.eventCount,
@@ -1406,6 +1707,22 @@ export class CodexDriver {
         heartbeat.unref?.();
       }
     });
+  }
+
+  /**
+   * P2-1: record one assistant message. `messages` keeps every message in
+   * arrival order (the last one is the final answer); `text` stays the legacy
+   * joined transcript so existing consumers keep working.
+   *
+   * @param {object} state
+   * @param {unknown} text
+   */
+  _appendAssistantMessage(state, text) {
+    const value = String(text ?? '');
+    if (value.trim() === '') return;
+    state.text += `${state.text ? '\n' : ''}${value}`;
+    if (!Array.isArray(state.messages)) state.messages = [];
+    state.messages.push(value);
   }
 
   /**
@@ -1456,14 +1773,14 @@ export class CodexDriver {
 
     const item = record.item;
     if (item && item.type === 'agent_message' && typeof item.text === 'string') {
-      state.text += `${state.text ? '\n' : ''}${item.text}`;
+      this._appendAssistantMessage(state, item.text);
     }
 
     const payload = record.payload && typeof record.payload === 'object' ? record.payload : null;
     if (payload) {
       if (typeof payload.model === 'string' && payload.model !== '') state.model = payload.model;
       if (payload.type === 'agent_message' && typeof payload.message === 'string') {
-        state.text += `${state.text ? '\n' : ''}${payload.message}`;
+        this._appendAssistantMessage(state, payload.message);
       }
       if (payload.type === 'token_count') {
         const rawUsage = payload.info?.total_token_usage || payload.info?.last_token_usage || payload.usage;

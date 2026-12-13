@@ -430,3 +430,79 @@ test('failed first switch restores legacy links and removes the new mount',t=>{
   assert.deepEqual(fs.readFileSync(f.profileFile),f.initialPackageBytes);
   assert.equal(fs.readFileSync(f.agyDest,'utf8'),'occupied');
 });
+
+/* ------------------------------------------------------------------ *
+ * 6. P0-2 installed-client drift detection
+ * ------------------------------------------------------------------ */
+
+test('installed thin-client drift compares key files byte-for-byte', async () => {
+  const { checkInstalledClientDrift } = await import('../scripts/lib/tri-install.mjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-agy-codex-drift-'));
+  const agyInstalled = path.join(root, 'agy-installed');
+  const codexInstalled = path.join(root, 'codex-installed');
+  fs.cpSync(path.join(REPO_ROOT, 'clients', 'agy-plugin'), agyInstalled, { recursive: true });
+  fs.cpSync(path.join(REPO_ROOT, 'clients', 'codex-plugin'), codexInstalled, { recursive: true });
+
+  try {
+    // Identical bytes on both sides: 4 AGY + 4 Codex key files, nothing drifted.
+    const clean = checkInstalledClientDrift({
+      repoRoot: REPO_ROOT,
+      agyTargetDir: agyInstalled,
+      codexTargetDir: codexInstalled,
+    });
+    assert.equal(clean.ok, true, JSON.stringify(clean.drifted));
+    assert.deepEqual(clean.drifted, []);
+    assert.equal(clean.checkedCount, 8);
+    assert.deepEqual(clean.skipped, []);
+
+    // Flip exactly one byte inside one installed key file -> one precise drift entry.
+    const target = path.join(agyInstalled, 'rules', 'AGENTS.md');
+    const bytes = fs.readFileSync(target);
+    assert.equal(bytes[0], 0x23, 'AGENTS.md starts with "#"'); // '#'
+    bytes[0] = 0x21; // '!'
+    fs.writeFileSync(target, bytes);
+
+    const drifted = checkInstalledClientDrift({
+      repoRoot: REPO_ROOT,
+      agyTargetDir: agyInstalled,
+      codexTargetDir: codexInstalled,
+    });
+    assert.equal(drifted.ok, false);
+    assert.equal(drifted.drifted.length, 1);
+    const [entry] = drifted.drifted;
+    assert.equal(entry.side, 'agy');
+    assert.equal(entry.relPath, 'rules/AGENTS.md');
+    assert.equal(entry.installedPath, target);
+    assert.equal(entry.reason, 'content-mismatch');
+    assert.match(entry.repoSha, /^[0-9a-f]{64}$/);
+    assert.match(entry.installedSha, /^[0-9a-f]{64}$/);
+    assert.notEqual(entry.repoSha, entry.installedSha);
+
+    // An absent install is skipped, never failed (CI / throwaway machines).
+    const absent = checkInstalledClientDrift({
+      repoRoot: REPO_ROOT,
+      agyTargetDir: path.join(root, 'no-agy'),
+      codexTargetDir: path.join(root, 'no-codex'),
+    });
+    assert.equal(absent.ok, true);
+    assert.equal(absent.checkedCount, 0);
+    assert.deepEqual(absent.drifted, []);
+    assert.deepEqual(absent.skipped.map((item) => item.side).sort(), ['agy', 'codex']);
+
+    // A key file missing from an existing install is drift, not a skip.
+    fs.rmSync(path.join(codexInstalled, 'bin', 'lib', 'wait-timeout.mjs'));
+    const missingFile = checkInstalledClientDrift({
+      repoRoot: REPO_ROOT,
+      agyTargetDir: path.join(root, 'no-agy'),
+      codexTargetDir: codexInstalled,
+    });
+    assert.equal(missingFile.ok, false);
+    assert.equal(missingFile.drifted.length, 1);
+    assert.equal(missingFile.drifted[0].side, 'codex');
+    assert.equal(missingFile.drifted[0].relPath, 'bin/lib/wait-timeout.mjs');
+    assert.equal(missingFile.drifted[0].installedSha, null);
+    assert.equal(missingFile.drifted[0].reason, 'installed-missing');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

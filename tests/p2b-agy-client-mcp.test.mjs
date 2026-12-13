@@ -634,3 +634,38 @@ test('reported wait durations keep 15 seconds of transport margin', () => {
     assert.equal(httpMs, payload.timeoutMs+15000);
   }
 });
+
+test('new bridge knobs are advertised without changing the tool set', async () => {
+  const response = await fixture.client.request('tools/list', {});
+  const tools = response.result.tools;
+  assert.equal(tools.length, EXPECTED_TOOLS.length, 'schema additions must never add or drop a tool');
+
+  const propertiesOf = (name) => {
+    const tool = tools.find((entry) => entry.name === name);
+    assert.ok(tool, `${name} must be advertised`);
+    return tool.inputSchema.properties || {};
+  };
+
+  // P0-1: `text` stays the contract field, `prompt` is the deprecated alias.
+  const sendProps = propertiesOf('dsh_send_message');
+  for (const key of ['text', 'message', 'prompt', 'mode', 'interrupt']) {
+    assert.ok(sendProps[key], `dsh_send_message.${key} must be advertised`);
+  }
+  assert.match(sendProps.prompt.description, /Deprecated alias of text/);
+
+  // P1-2: incremental cursor + opt-in summary knobs.
+  const contextProps = propertiesOf('dsh_context');
+  assert.equal(contextProps.full.type, 'boolean');
+  assert.equal(contextProps.maxMessageChars.type, 'number');
+
+  // P1-1: wait refinement knobs with the exact server enum.
+  const waitProps = propertiesOf('dsh_wait');
+  assert.deepEqual(waitProps.waitMode.enum, ['legacy', 'turn_end']);
+  assert.equal(waitProps.compactUnsettled.type, 'boolean');
+
+  // P2: async consult handles ride the existing consult tool.
+  const consultProps = propertiesOf('codex_consult');
+  assert.equal(consultProps.async.type, 'boolean');
+  assert.equal(consultProps.threadId.type, 'string');
+  assert.equal(consultProps.jobId.type, 'string');
+});

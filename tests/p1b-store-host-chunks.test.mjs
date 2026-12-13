@@ -12,7 +12,12 @@
  *   5. `createHostAdapter` 在 Mock Cordis 服务与纯内存降级两种模式下创建 / 发消息 /
  *      取消回合，且**从不**触碰 `agent.inject`；
  *   6. `planChunks` 无重叠拓扑排波次成功 vs 文件重叠 / 父子目录重叠 / 循环依赖 /
- *      缺失依赖 / 非法路径精确报错拦截。
+ *      缺失依赖 / 非法路径精确报错拦截；
+ *   7. P1-2 `getContext` 游标去重：同一 `(client, session)` 连续相同 `sinceSeq` 且进度
+ *      未变返回 `unchanged: true` 极简回包，进度变化或显式 `compact: false` / `full: true`
+ *      时退回全量；
+ *   8. P1-1 `waitMode: 'turn_end'` 在活动仍增长时自动续等（不提前 stall），以及未就绪
+ *      回包的 `compactUnsettled` 瘦身不丢核心字段。
  *
  * 只用内置模块（`node:test`、`node:assert/strict`、`node:fs`、`node:os`、`node:path`），
  * 工作区路径全部落在 `os.tmpdir()` 下，不依赖也不写入任何真实工程目录。
@@ -1075,4 +1080,181 @@ test('host permission and cancellation rejection must not produce success', asyn
   ctx.services.sessionController.cancelTurn = () => ({ok:false});
   assert.equal((await adapter.cancelTurn({sessionId})).code,'CANCEL_REJECTED');
   assert.equal(store.getSession(sessionId).running,true);
+});
+
+// ---------------------------------------------------------------------------
+// P1-1 / P1-2：事件驱动终态等待、进度快照与 dsh_context 游标去重
+// ---------------------------------------------------------------------------
+
+test('dsh_context dedupes an identical cursor and stops deduping when progress moves', (t) => {
+  const store = freshStore(t);
+  const {sessionId} = store.createSession({workspaceRoot:wsA,clientId:'agy'});
+  store.appendMessage(sessionId,{role:'assistant',text:'first',meta:{final:true}});
+
+  // 首次读取（无历史签名）永远是全量回包。
+  const first = store.getContext({sessionId,clientId:'agy',sinceSeq:1});
+  assert.equal(first.ok,true);
+  assert.equal(first.unchanged,undefined);
+  assert.equal(first.session.sessionId,sessionId);
+  assert.deepEqual(first.messages,[]);
+
+  // 连续相同 sinceSeq 且进度未变 -> 极简 unchanged 回包。
+  const repeat = store.getContext({sessionId,clientId:'agy',sinceSeq:1});
+  assert.equal(repeat.ok,true);
+  assert.equal(repeat.unchanged,true);
+  assert.deepEqual(repeat.messages,[]);
+  assert.equal(repeat.sessionId,sessionId);
+  assert.equal(repeat.sinceSeq,1);
+  assert.equal(repeat.lastSeq,1);
+  assert.equal(repeat.running,false);
+  assert.equal(repeat.phase,'idle');
+  assert.match(repeat.hint,/dsh_wait/);
+  // 精简：不再携带 session / sessions / inbox 等重字段。
+  assert.equal(repeat.session,undefined);
+  assert.equal(repeat.sessions,undefined);
+  assert.equal(repeat.inbox,undefined);
+
+  // 去重签名按 (clientId || 'default') + sessionId 索引：换默认租户即不复用。
+  assert.equal(store.getContext({sessionId,sinceSeq:1}).unchanged,undefined);
+
+  // streamedChars 变化后不再 unchanged。
+  store.noteSessionActivity(sessionId,true);
+  store.noteProgress(sessionId,'streaming_text',null,3);
+  const moved = store.getContext({sessionId,clientId:'agy',sinceSeq:1});
+  assert.equal(moved.unchanged,undefined);
+  assert.equal(moved.session.streamedChars,3);
+  assert.equal(moved.session.phase,'streaming_text');
+
+  // 进度再次静止 -> 恢复 unchanged，并回带最新进度快照字段。
+  const resting = store.getContext({sessionId,clientId:'agy',sinceSeq:1});
+  assert.equal(resting.unchanged,true);
+  assert.equal(resting.running,true);
+  assert.equal(resting.phase,'streaming_text');
+  assert.equal(resting.streamedChars,3);
+
+  // phase 变化后不再 unchanged。
+  store.noteProgress(sessionId,'running_tool','read');
+  const phaseMoved = store.getContext({sessionId,clientId:'agy',sinceSeq:1});
+  assert.equal(phaseMoved.unchanged,undefined);
+  assert.equal(phaseMoved.session.phase,'running_tool');
+
+  // 显式 full: true / compact: false 绝不返回 unchanged。
+  const fullRead = store.getContext({sessionId,clientId:'agy',sinceSeq:1,full:true});
+  assert.equal(fullRead.unchanged,undefined);
+  assert.equal(fullRead.session.sessionId,sessionId);
+  const verbose = store.getContext({sessionId,clientId:'agy',sinceSeq:1,compact:false});
+  assert.equal(verbose.unchanged,undefined);
+  assert.equal(verbose.compact,false);
+  assert.ok(Array.isArray(verbose.messages));
+
+  // 缺 sinceSeq 的读取、以及无 sessionId 的发现调用，保持原有全量行为。
+  assert.equal(store.getContext({sessionId,clientId:'agy'}).unchanged,undefined);
+  const discovery = store.getContext({workspaceRoot:wsA,clientId:'agy'});
+  assert.equal(discovery.unchanged,undefined);
+  assert.ok(Array.isArray(discovery.sessions));
+
+  // 新消息必须打破去重。
+  store.appendMessage(sessionId,{role:'assistant',text:'second',meta:{final:true}});
+  const afterMessage = store.getContext({sessionId,clientId:'agy',sinceSeq:1});
+  assert.equal(afterMessage.unchanged,undefined);
+  assert.deepEqual(afterMessage.messages.map((message) => message.seq),[2]);
+});
+
+test('waitMode turn_end keeps waiting while the turn still produces output', async (t) => {
+  const store = freshStore(t);
+  const {sessionId} = store.createSession({workspaceRoot:wsA,clientId:'agy'});
+  store.noteSessionActivity(sessionId,true);
+  const session = store.sessions.get(sessionId);
+  // 冻结聚合时钟：此后只有每回合的进度签名还能变化。
+  session.lastEventAt = Date.now() - 60_000;
+  const ticker = setInterval(() => {
+    session.progress ??= {streamedChars:0};
+    session.progress.streamedChars += 4;
+    session.progress.lastStreamChunkAt = Date.now();
+    session.progress.phase = session.progress.phase === 'streaming_text' ? 'thinking' : 'streaming_text';
+  },15);
+  t.after(() => clearInterval(ticker));
+
+  // 缺省（legacy）模式：聚合时钟一冻结就判 stalled，哪怕计数器还在长。
+  const legacy = await store.waitForActivity({sessionId,timeoutMs:2_000,stallTimeoutMs:50});
+  assert.equal(legacy.stalled,true);
+  assert.equal(legacy.timedOut,false);
+
+  // turn_end 模式：活动仍在增长时不提前 stall，继续内部等待直至 turn/end。
+  const pending = store.waitForActivity({sessionId,timeoutMs:4_000,stallTimeoutMs:50,waitMode:'turn_end'});
+  await new Promise((resolve) => setTimeout(resolve,180)); // ≈3.6 × stallTimeoutMs
+  assert.ok(session.progress.streamedChars > 0);
+  clearInterval(ticker);
+  store.appendMessage(sessionId,{role:'assistant',text:'turn finished',meta:{final:true}});
+  store.noteSessionActivity(sessionId,false);
+  const settled = await pending;
+  assert.equal(settled.stalled,false);
+  assert.equal(settled.timedOut,false);
+  assert.equal(settled.status,'completed');
+  assert.equal(settled.replyReceived,true);
+  assert.equal(settled.waitMode,'turn_end');
+  assert.equal(settled.messages.length,1);
+
+  // 真正冻结的跑步会话在 turn_end 模式下仍必须 stall（不是无脑无限等）。
+  store.noteSessionActivity(sessionId,true);
+  session.lastEventAt = Date.now() - 60_000;
+  session.progress = {streamedChars:7,phase:'thinking',lastStreamChunkAt:1};
+  const frozen = await store.waitForActivity({sessionId,timeoutMs:2_000,stallTimeoutMs:50,waitMode:'turn_end'});
+  assert.equal(frozen.stalled,true);
+  assert.equal(frozen.running,true);
+});
+
+test('an unsettled wait envelope is slimmed without losing core fields', async (t) => {
+  const store = freshStore(t);
+  const {sessionId} = store.createSession({workspaceRoot:wsA,clientId:'agy'});
+  store.noteSessionActivity(sessionId,true);
+  store.noteProgress(sessionId,'streaming_text',null,5);
+
+  const slim = await store.waitForActivity({sessionId,timeoutMs:0});
+  assert.equal(slim.ok,true);
+  assert.equal(slim.running,true);
+  assert.equal(slim.replyReceived,false);
+  assert.equal(slim.timedOut,true);
+  assert.equal(slim.stalled,false);
+  assert.equal(slim.status,'still_running');
+  assert.equal(slim.compacted,true);
+  assert.deepEqual(slim.messages,[]);
+  // 核心向后兼容字段 + 进度快照一个都不能少。
+  for (const key of ['ok','sessionId','status','running','replyReceived','timedOut','stalled',
+    'sinceSeq','sinceSeqUsed','lastSeq','nextSeq','messages','elapsedMs',
+    'phase','streamedChars','lastActivityAt','lastStreamChunkAt']) {
+    assert.ok(key in slim,`核心字段 ${key} 必须保留`);
+  }
+  // 冗余空占位被省略。
+  assert.equal('ask' in slim,false);
+  assert.equal('approval' in slim,false);
+  assert.equal('omittedIntermediateCount' in slim,false);
+
+  // 显式 compactUnsettled: false -> 旧形状，空占位仍在。
+  const verbose = await store.waitForActivity({sessionId,timeoutMs:0,compactUnsettled:false});
+  assert.equal(verbose.compacted,undefined);
+  assert.equal(verbose.ask,null);
+  assert.equal(verbose.approval,null);
+  assert.equal(verbose.omittedIntermediateCount,0);
+  assert.ok(JSON.stringify(slim).length < JSON.stringify(verbose).length,'瘦身必须真的更小');
+
+  // 已收到回复（未在运行）时不瘦身，既有断言字段全部在位。
+  store.noteSessionActivity(sessionId,false);
+  store.appendMessage(sessionId,{role:'assistant',text:'done',meta:{final:true}});
+  const answered = await store.waitForActivity({sessionId,sinceSeq:0,timeoutMs:0});
+  assert.equal(answered.compacted,undefined);
+  assert.equal(answered.replyReceived,true);
+  assert.equal(answered.status,'completed');
+  assert.equal(answered.messages.length,1);
+  assert.equal(answered.ask,null);
+  assert.equal(answered.omittedIntermediateCount,0);
+
+  // 批次回包同样传递 waitMode / compactUnsettled，且 summary 分区不变。
+  const batch = await store.waitBatch({
+    targets:[{sessionId,sinceSeq:0}],timeoutMs:0,waitMode:'turn_end',compactUnsettled:false,
+  });
+  assert.equal(batch.ok,true);
+  assert.equal(batch.waitMode,'turn_end');
+  assert.equal(batch.summary.replyReceived,1);
+  assert.equal(batch.results[0].compacted,undefined);
 });

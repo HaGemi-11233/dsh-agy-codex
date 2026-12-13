@@ -655,3 +655,219 @@ test('registered read-only consult resumes a timed-out thread with bounded file 
     }
   }
 });
+
+// ---------------------------------------------------------------------------
+// P0-2 workspace hints / P2-1 progress-vs-final / P2-2 job handles
+// ---------------------------------------------------------------------------
+
+/** Non-registered, non-git directory: must be rejected with a hint. */
+const unregisteredNonGitRoot = path.join(sandboxRoot, 'unregistered-non-git');
+fs.mkdirSync(unregisteredNonGitRoot, { recursive: true });
+
+/** Fake Codex CLI: two interim progress messages, then the final answer. */
+const fakeCodexProgress = path.join(sandboxRoot, 'fake-codex-progress.mjs');
+fs.writeFileSync(
+  fakeCodexProgress,
+  String.raw`
+const emit = (event) => process.stdout.write(JSON.stringify(event) + '\n');
+emit({ type: 'item.completed', item: { type: 'agent_message', text: 'PROGRESS: scanning the workspace' } });
+emit({ type: 'item.completed', item: { type: 'agent_message', text: 'PROGRESS: drafting findings' } });
+emit({ type: 'item.completed', item: { type: 'agent_message', text: 'FINAL: no blocking defects found' } });
+emit({ type: 'turn.completed', usage: { input_tokens: 7, cached_input_tokens: 0, output_tokens: 2, reasoning_output_tokens: 0 } });
+`,
+  'utf8',
+);
+
+/** Fake Codex CLI: slow single answer, so a second call overlaps the first. */
+const fakeCodexSlow = path.join(sandboxRoot, 'fake-codex-slow.mjs');
+fs.writeFileSync(
+  fakeCodexSlow,
+  String.raw`
+await new Promise((resolve) => setTimeout(resolve, 80));
+process.stdout.write(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'SLOW: done' } }) + '\n');
+process.stdout.write(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 5, cached_input_tokens: 0, output_tokens: 1, reasoning_output_tokens: 0 } }) + '\n');
+`,
+  'utf8',
+);
+
+/**
+ * Driver wired to an arbitrary fake CLI (same injection shape as makeCodexDriver).
+ *
+ * @param {string} fakeBin
+ * @param {{ allowedWorkspaces?: string[], onSpawn?: Function, heartbeatIntervalMs?: number }} [options]
+ * @returns {CodexDriver}
+ */
+function makeCodexDriverWith(fakeBin, { allowedWorkspaces = [nonGitRoot], onSpawn = null, heartbeatIntervalMs = 0 } = {}) {
+  return new CodexDriver({
+    allowedWorkspaces,
+    heartbeatIntervalMs,
+    probeFn: () => ({ available: true, provider: 'codex', binPath: fakeBin, version: 'test' }),
+    spawnFn: (binPath, args, spawnOptions) => {
+      if (typeof onSpawn === 'function') onSpawn({ binPath, args, spawnOptions });
+      return spawnFake(fakeBin, args, spawnOptions);
+    },
+  });
+}
+
+/**
+ * Poll one consult job until it leaves `running`.
+ *
+ * @param {CodexDriver} driver
+ * @param {string} jobId
+ * @param {string} expected
+ * @param {number} [timeoutMs]
+ * @returns {Promise<object>}
+ */
+async function waitForJob(driver, jobId, expected, timeoutMs = 10_000) {
+  const deadline = Date.now() + timeoutMs;
+  let view = driver.getConsultJob(jobId);
+  while (view.ok === true && view.status === 'running' && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    view = driver.getConsultJob(jobId);
+  }
+  assert.equal(view.ok, true);
+  assert.equal(view.status, expected);
+  return view;
+}
+
+test('WORKSPACE_NOT_GIT_REPO denial carries an actionable hint and still fails closed', async () => {
+  let spawnCount = 0;
+  const driver = makeCodexDriver({
+    onSpawn: () => {
+      spawnCount += 1;
+    },
+  });
+
+  const result = await driver.consult({ cwd: unregisteredNonGitRoot, prompt: 'ping' });
+
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'WORKSPACE_NOT_GIT_REPO');
+  assert.equal(typeof result.hint, 'string');
+  assert.ok(result.hint.length > 20, 'hint must say what to do, not just restate the failure');
+  assert.match(result.hint, /regist/i);
+  assert.match(result.hint, /git/i);
+  assert.equal(spawnCount, 0, 'a hint must never relax the gate');
+});
+
+test('WORKSPACE_OUT_OF_SCOPE denial carries an actionable hint and still fails closed', async () => {
+  let spawnCount = 0;
+  const driver = makeCodexDriver({
+    onSpawn: () => {
+      spawnCount += 1;
+    },
+  });
+
+  const result = await driver.consult({ cwd: gitDirRoot, prompt: 'ping' });
+
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'WORKSPACE_OUT_OF_SCOPE');
+  assert.equal(typeof result.hint, 'string');
+  assert.match(result.hint, /DSH/i);
+  assert.match(result.hint, /regist/i);
+  assert.equal(spawnCount, 0);
+});
+
+test('write-mode and native-review denials on a non-git root carry hints without relaxing', async () => {
+  let spawnCount = 0;
+  const driver = makeCodexDriver({
+    onSpawn: () => {
+      spawnCount += 1;
+    },
+  });
+
+  const write = await driver.runTurn({ cwd: nonGitRoot, sandboxMode: 'workspace-write', prompt: 'write' });
+  assert.equal(write.ok, false);
+  assert.equal(write.code, 'WORKSPACE_NOT_GIT_REPO');
+  assert.match(String(write.hint || ''), /git/i);
+
+  const review = await driver.review({ cwd: nonGitRoot, prompt: 'review' });
+  assert.equal(review.ok, false);
+  assert.equal(review.code, 'WORKSPACE_NOT_GIT_REPO');
+  assert.match(String(review.hint || ''), /git/i);
+
+  assert.equal(spawnCount, 0);
+});
+
+test('progress text is separated from the final answer', async () => {
+  const driver = makeCodexDriverWith(fakeCodexProgress);
+
+  const result = await driver.consult({ cwd: nonGitRoot, prompt: 'audit', taskId: 'progress-split' });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.code, 'OK');
+  assert.equal(result.text, 'FINAL: no blocking defects found');
+  assert.equal(result.text.includes('PROGRESS:'), false, 'text must carry only the final answer');
+  assert.equal(result.finalText, 'FINAL: no blocking defects found');
+  assert.deepEqual(result.progressMessages, ['PROGRESS: scanning the workspace', 'PROGRESS: drafting findings']);
+  assert.match(result.progressText, /scanning the workspace/);
+  assert.match(result.progressText, /drafting findings/);
+  assert.match(result.combinedText, /FINAL: no blocking defects found/);
+});
+
+test('concurrent consults on one threadId spawn exactly once (in-flight dedupe)', async () => {
+  let spawnCount = 0;
+  const driver = makeCodexDriverWith(fakeCodexSlow, {
+    onSpawn: () => {
+      spawnCount += 1;
+    },
+  });
+
+  const request = { cwd: nonGitRoot, threadId: 'thread-dedupe', prompt: 'inspect' };
+  const [first, second] = await Promise.all([driver.consult(request), driver.consult(request)]);
+
+  assert.equal(spawnCount, 1, 'the second call must reuse the in-flight job');
+  assert.equal(first.ok, true);
+  assert.equal(second.ok, true);
+  assert.equal(first.text, 'SLOW: done');
+  assert.equal(second.text, 'SLOW: done');
+  assert.equal(first.deduped, undefined, 'the owner of the job keeps the legacy result shape');
+  assert.equal(second.deduped, true);
+});
+
+test('async consult returns a job handle that settles to the final result', async () => {
+  let spawnCount = 0;
+  const driver = makeCodexDriverWith(fakeCodexSlow, {
+    onSpawn: () => {
+      spawnCount += 1;
+    },
+  });
+
+  const start = await driver.consult({ cwd: nonGitRoot, threadId: 'thread-async', prompt: 'work', async: true });
+
+  assert.equal(start.ok, true);
+  assert.equal(start.status, 'running');
+  assert.equal(start.threadId, 'thread-async');
+  assert.match(start.jobId, /^cxj_/);
+
+  const deduped = await driver.consult({ cwd: nonGitRoot, threadId: 'thread-async', prompt: 'work-again', async: true });
+  assert.equal(deduped.ok, true);
+  assert.equal(deduped.deduped, true);
+  assert.equal(deduped.jobId, start.jobId);
+  assert.equal(deduped.status, 'running');
+
+  const running = driver.getConsultJob(start.jobId);
+  assert.equal(running.ok, true);
+  assert.equal(running.status, 'running');
+  assert.equal(running.threadId, 'thread-async');
+  assert.ok(Array.isArray(running.progress));
+  assert.ok(running.elapsedMs >= 0);
+  assert.equal(running.result, undefined, 'a running job exposes no result yet');
+
+  const settled = await waitForJob(driver, start.jobId, 'completed');
+  assert.equal(settled.result.ok, true);
+  assert.equal(settled.result.text, 'SLOW: done');
+  assert.equal(settled.threadId, 'thread-async');
+  assert.equal(spawnCount, 1, 'the deduped async call must not spawn a second child');
+});
+
+test('getConsultJob reports JOB_NOT_FOUND for an unknown or blank id', () => {
+  const driver = makeCodexDriver();
+
+  const missing = driver.getConsultJob('cxj_missing');
+  assert.equal(missing.ok, false);
+  assert.equal(missing.code, 'JOB_NOT_FOUND');
+
+  const blank = driver.getConsultJob('');
+  assert.equal(blank.ok, false);
+  assert.equal(blank.code, 'JOB_NOT_FOUND');
+});
