@@ -38,9 +38,10 @@ dsh-agy-codex/
 ├── contracts/                  # JSON Schemas（handoff-envelope / adversarial-finding / ledger-event）
 ├── scripts/
 │   ├── install.mjs             # 可回滚安装与切流脚本（支持 --dry-run）
-│   ├── doctor.mjs              # 离线自检门禁（零生产 profile 侵入）
+│   ├── upgrade.mjs             # 日常原子刷新与跨版本升级脚本（支持无 Codex CLI 时仅刷新 AGY）
+│   ├── doctor.mjs              # 离线自检门禁（12 项检查，含已安装客户端 SHA-256 漂移校验）
 │   └── gate-and-sync.mjs       # 单测 + 静态扫描 + doctor 一体化门禁
-└── tests/                      # Phase 1 / Phase 2 自动化测试套件（121 tests）
+└── tests/                      # Phase 1 / Phase 2 自动化测试套件（161 tests）
 ```
 
 ---
@@ -81,8 +82,13 @@ npm run install:dry-run
 
 ---
 
-## 变更记录（近期关键修复）
+## 变更记录（版本里程碑）
 
+- **`v0.3.0`**（当前版本，161/161 单测全绿 · Doctor 12/12）
+  - **协议减税与长写入等待**：`dsh_wait` 新增 `waitMode: "turn_end"`（会话仍在输出时重置静默基线，仅进度冻结才 `stalled`）与 `compactUnsettled` 未就绪瘦身；`dsh_context` 新增按 `(clientId, sessionId)` LRU-256 游标去重（`unchanged: true`）、`maxMessageChars` 摘要截断与 `full: true` 全文展开。
+  - **异步对端问诊与字段统一**：`codex_consult` 支持异步作业模式（`async` / `jobId` + `/bridge/peer/codex/status`）；`dsh_send_message` 统一正文为 `text` 并兼容 `message`/`prompt` 别名（严格优先级 `text > message > prompt`）。
+  - **防漂移自检与弹性升级**：`doctor.mjs` 升级至 12 项门禁，新增 `installed-client-drift`（8 个核心客户端文件逐字节 SHA-256 比对）；`upgrade.mjs` 兼容跨版本升级时本机缺少 `codex` CLI 的场景（优雅跳过 Codex 缓存并完成 AGY 原子刷新）。
+  - **Read 分流与防卡死纪律**：在 AGY `AGENTS.md` 与 Codex `SKILL.md` 同步落地「Read 分流纪律」（精准小读留原生并行读、广域盲搜与日志扫描外派 DSH 只回摘要 + 行号指针、写后用 diff 验收禁整文件重读），并强制要求派发 DSH 禁止调用 `ask_user_question`（遇冲突直接汇报结束回合）。
 - **薄客户端与紧凑回包优化（`dsh_wait` / `/bridge/context`）**
   - AGY 传 timeoutSec（默认 120，上限 150），Codex 传 timeoutMs（默认 180000，上限 270000）。服务端以毫秒优先，零值立即快照。HTTP 至少额外预留 15 秒。详见 [兼容审查与验收](docs/bridge-compat-20261212.md)。
   - `/bridge/context` 在 `compact` 且指定 `sessionId` 时收窄回包：不再重复返回 `sessions`，省略冗长 `counts` 与空的 `pendingAsks` / `pendingApprovals` / `inbox`；`role === 'user'` 文本超过 120 字截断为 `…[truncated]`，`assistant` 正文保持完整（实测回包体积下降 80%+）。无 `sessionId` 的工作区视角与 `compact: false` 保持旧结构。
@@ -91,7 +97,7 @@ npm run install:dry-run
   - `dsh_wait` 等 `turn/end`：修正启动期生命周期订阅遗漏，助手回复落地后 `lastSeq` 正常推进，不再在服务端仍等待时超时。
   - `dsh_exec` 跨盘受信任可执行文件：位于另一盘符的受信任可执行文件不再被判越界，跨盘合法调用恢复可用。
   - `CREDENTIAL_PATH_DENIED` 误拦：参数安全检查不再把 `--skip-live-sync` 这类非路径 CLI flag 当成敏感凭据路径。
-- **DSH 宿主派发与回执同步修复（待发版 `v0.2.1`）**
+- **DSH 宿主派发与回执同步修复（已并入 `v0.3.0`）**
   - 修复 `dsh-plugin/index.js` 启动期遗漏 `hostAdapter.attachLifecycleListeners()` 导致 `dsh_wait` 收不到助手回复（`lastSeq` 停滞超时）的根因，并移除重复的 `attachSessionActivityListeners`。
   - 适配 DSH 44.7.0 `sessionController.prompt(request, signal)`、`permissionPresets.set(session, preset)` 与 `approval.setPolicy(agent, policy)` 真实签名。
   - 修复 `session/event` 双参数解析与 `reasoning`/`thinking` 过滤，补齐启动到 HTTP `dsh_wait` 的端到端回归测试（基线 118/118 PASS；当前 121）。
