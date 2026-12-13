@@ -40,6 +40,17 @@ export function resolveWaitTimeoutMs(timeoutSec, options = {}) {
   return Math.min(capMs, Math.max(defaultMs, (seconds + WAIT_TIMEOUT_MARGIN_SEC) * 1000));
 }
 
+/** Map the MCP millisecond field onto the HTTP budget, including transport slack. */
+export function waitOptions(args = {}) {
+  const raw = args.timeoutMs;
+  const timeoutMs = Number.isFinite(raw) && raw >= 0 ? Math.min(270_000, Math.floor(raw)) : 180_000;
+  const stallTimeoutMs = args.stallTimeoutMs ?? Math.max(90_000, timeoutMs);
+  return {
+    payload: { ...args, timeoutMs, stallTimeoutMs },
+    httpMs: resolveWaitTimeoutMs(timeoutMs / 1000),
+  };
+}
+
 /** 该路由是否属于「服务端阻塞等待」类，需要放大客户端预算。 */
 export function isWaitRoute(routePath) {
   const route = String(routePath ?? '');

@@ -70,7 +70,7 @@ function createMockCordis({ failPrompt = false } = {}) {
         signal.throwIfAborted();
         assert.equal(request.sessionId, hostSession.header.id);
         assert.match(request.requestId, /^[a-f0-9-]{36}$/);
-        assert.equal(request.mode, 'queue');
+        assert.ok(['queue', 'steer'].includes(request.mode));
         assert.equal(request.content.length, 1);
         assert.equal(request.content[0].type, 'text');
         calls.push(['prompt', request]);
@@ -139,8 +139,8 @@ function createMockCordis({ failPrompt = false } = {}) {
       listeners.set(name, handlers);
       return () => handlers.delete(handler);
     },
-    emit(name, payload) {
-      for (const handler of listeners.get(name) || []) handler(payload);
+    emit(name, ...args) {
+      for (const handler of listeners.get(name) || []) handler(...args);
     },
     listenerCount(name) {
       return (listeners.get(name) || new Set()).size;
@@ -613,26 +613,30 @@ test('createHostAdapter drives the Cordis services and never calls agent.inject'
   assert.deepEqual(created.notes, []);
   assert.deepEqual(ctx.calls.filter(([name]) => name === 'setPreset' || name === 'setPolicy'), [
     ['setPreset', 'workspace-write'],
-    ['setPolicy', 'never'],
+    ['setPolicy', 'ask'],
   ]);
   const requests = ctx.calls.filter(([name]) => name === 'prompt').map(([, request]) => request);
   assert.deepEqual(requests.map(({ content }) => content[0].text), ['do the thing', 'second prompt']);
   assert.notEqual(requests[0].requestId, requests[1].requestId);
 
-  // steer 只入 store 队列，不重复走 prompt（否则文本会被投递两次）
-  const steer = await adapter.sendMessage({
-    sessionId: 'host-session-1',
-    text: 'change course',
-    mode: 'steer',
-    interrupt: true,
-  });
-  assert.equal(steer.ok, true);
-  assert.equal(steer.mode, 'steer');
-  assert.equal(steer.queued, true);
-  assert.equal(steer.transport, 'store');
-  assert.equal(store.drainSteerQueue('host-session-1').count, 1);
+  assert.deepEqual(requests.map(x => x.mode), ['queue', 'queue']);
+  // Running sessions must receive the text exactly once through the host.
+  const disposeTest = adapter.attachLifecycleListeners();
+  ctx.emit('agent/status', { sessionId: 'host-session-1', status: 'running' });
+  for (const [mode, expected] of [[undefined, 'steer'], ['steer', 'steer'], ['queue', 'queue']]) {
+    const text = 'course ' + String(mode);
+    const reply = await adapter.sendMessage({sessionId:'host-session-1', text, mode});
+    assert.equal(reply.ok, true);
+    assert.equal(reply.mode, expected);
+    assert.equal(reply.accepted, true);
+    assert.equal(reply.transport, 'host');
+    const sent = ctx.calls.filter(([k,q])=>k==='prompt' && q.content[0].text===text);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0][1].mode, expected);
+  }
+  assert.equal(store.getCounts().steerQueued, 0);
+  disposeTest();
 
-  // 生命周期监听：幂等 dispose + 双向同步
   const disposeListeners = adapter.attachLifecycleListeners();
   assert.equal(typeof disposeListeners, 'function');
   assert.equal(adapter.attachLifecycleListeners(), disposeListeners);
@@ -651,6 +655,9 @@ test('createHostAdapter drives the Cordis services and never calls agent.inject'
   const cancelled = await adapter.cancelTurn({ sessionId: 'host-session-1', reason: 'user asked' });
   assert.equal(cancelled.ok, true);
   assert.equal(cancelled.transport, 'host');
+  assert.equal(cancelled.pending, true);
+  assert.equal(store.getSession('host-session-1').running, true);
+  store.noteSessionActivity('host-session-1', false);
   assert.equal(store.getSession('host-session-1').running, false);
 
   // 跨工作区 quote 必须失败，即便宿主认得这个会话
@@ -741,6 +748,18 @@ test('createHostAdapter degrades to the in-memory store without host services', 
 // ---------------------------------------------------------------------------
 // 6. planChunks
 // ---------------------------------------------------------------------------
+
+test('failed steer does not create a transcript or pending message', async t => {
+  const store = freshStore(t);
+  const adapter = createHostAdapter(createMockCordis({failPrompt:true}), store);
+  t.after(()=>adapter.dispose());
+  const created = await adapter.createSession({cwd:wsA,clientId:'codex'});
+  const reply = await adapter.sendMessage({sessionId:created.sessionId,mode:'steer',text:'lost'});
+  assert.equal(reply.ok,false);
+  assert.equal(reply.accepted,false);
+  assert.equal(store.getCounts().steerQueued,0);
+  assert.equal(store.getSession(created.sessionId).messages.length,0);
+});
 
 test('planChunks orders a conflict-free contract into bounded waves', () => {
   const plan = planChunks({
@@ -945,4 +964,115 @@ test('planChunks splits oversized layers at maxConcurrency', () => {
   const waveOfA = sequential.waves.findIndex((wave) => wave.includes('a'));
   const waveOfB = sequential.waves.findIndex((wave) => wave.includes('b'));
   assert.ok(waveOfA < waveOfB);
+});
+
+test('live and legacy progress stays private, ordered and visible after batch expiry', async t => {
+  const store = freshStore(t);
+  const ctx = createMockCordis();
+  const adapter = createHostAdapter(ctx, store);
+  t.after(adapter.attachLifecycleListeners());
+  const {sessionId} = store.createSession({ workspaceRoot: wsA, clientId: 'agy' });
+  const agent = { session: { id: sessionId } };
+  const event = (type, data = {}) => ctx.emit('session/event', agent.session, { type, data });
+  const send = (revision, chunk) => ctx.emit('agent/assistant-stream', {agent, frame:{type:'chunk', revision, chunk}});
+  const snapshot = () => store.getContext({sessionId}).session;
+  event('turn/start');
+  send(1, {type:'reasoning-delta', text:'secret'});
+  send(1, {type:'reasoning-delta', text:'secret'});
+  assert.equal(snapshot().streamedChars, 6);
+  send(2, {type:'tool-call-delta', name:'write', argumentsDelta:'private'});
+  assert.equal(snapshot().phase, 'streaming_tool_call');
+  assert.equal(snapshot().activeToolName, 'write');
+  event('tool/call', {name:'write', arguments:'private'});
+  const batch = await store.waitBatch({targets:[sessionId,sessionId], timeoutSec:0, maxConcurrency:1});
+  for (const item of batch.results) {
+    assert.equal(item.ok && item.timedOut && item.running, true);
+    assert.equal(item.phase, 'running_tool');
+    assert.equal(item.streamedChars, 13);
+    assert.ok(item.lastStreamChunkAt > 0);
+    assert.equal(item.lastSeq, 0);
+  }
+  assert.doesNotMatch(JSON.stringify([batch, store.getContext({sessionId})]), /secret|private/);
+  event('tool/result');
+  event('assistant/chunk', {chunk:{type:'text-delta', text:'abc'}});
+  assert.equal(snapshot().phase, 'streaming_text');
+  assert.equal(snapshot().liveTextPreview, 'abc');
+  assert.equal((await store.waitForActivity({sessionId,timeoutMs:0})).liveTextPreview, 'abc');
+  assert.equal(snapshot().lastSeq, 0);
+  event('turn/end');
+  send(3, {type:'text-delta', text:'late'});
+  assert.equal(snapshot().phase, 'idle');
+  assert.equal(snapshot().streamedChars, 16);
+  assert.equal(snapshot().liveTextPreview, undefined);
+  event('turn/start');
+  assert.equal(snapshot().streamedChars, 0);
+  send(0, {type:'text-delta',text:'next'});
+  assert.equal((await store.waitBatch({targets:[sessionId],timeoutMs:0})).results[0].liveTextPreview,'next');
+});
+
+test('stall clock ignores other sessions and tracks content-free heartbeats', async t => {
+  const store = freshStore(t);
+  const {sessionId} = store.createSession({workspaceRoot:wsA,clientId:'agy'});
+  store.noteSessionActivity(sessionId,true);
+  const wait = () => store.waitForActivity({sessionId,timeoutMs:160,stallTimeoutSec:0.06});
+  const noise = setInterval(() => store.noteSessionActivity('unrelated',true), 10);
+  t.after(() => clearInterval(noise));
+  assert.equal((await wait()).stalled,true);
+  const pulse = setInterval(() => store.noteProgress(sessionId,'streaming_text',null,1), 10);
+  t.after(() => clearInterval(pulse));
+  const result = await wait();
+  assert.equal(result.timedOut,true);
+  assert.equal(result.stalled,false);
+  assert.ok(result.streamedChars > 0);
+});
+
+test('batch cursor is monotonic, isolated by client and does not consume running replies', async t => {
+  const store = freshStore(t);
+  const {sessionId} = store.createSession({workspaceRoot:wsA,clientId:'agy'});
+  const spec = {sessionId,chunkId:'c'};
+  const wait = (args={},clientId='agy') => store.waitBatch({
+    targets:[{...spec,...args}],clientId,runId:'r',traceId:'trace',timeoutMs:0,
+  }).then(batch => batch.results[0]);
+  store.noteSessionActivity(sessionId,true);
+  store.appendMessage(sessionId,{role:'assistant',text:'ready',meta:{final:true}});
+  assert.equal((await wait({sinceSeq:0})).status,'still_running');
+  store.noteSessionActivity(sessionId,false);
+  assert.equal((await wait({},'codex')).status,'timeout');
+  const done = await wait();
+  assert.equal(done.status,'completed');
+  assert.equal(done.traceId,'trace:0');
+  assert.equal(done._timing.sinceSeqSource,'run-store');
+  assert.equal((await wait()).sinceSeqUsed,1);
+  assert.equal((await wait({sinceSeq:0})).replyReceived,true);
+  assert.equal((await store.waitBatch({mode:'any'})).ok,false);
+});
+
+test('required final marker distinguishes a stopped worker from delivery', async t => {
+  const store = freshStore(t);
+  const {sessionId} = store.createSession({workspaceRoot:wsA,clientId:'agy'});
+  const target = {sessionId, runId:'r', chunkId:'p', completionMarker:'DONE:p'};
+  const wait = () => store.waitBatch({targets:[target],timeoutMs:0});
+  store.appendMessage(sessionId,{role:'assistant',text:'DONE:p later',meta:{final:true}});
+  const first = await store.waitForActivity({...target,sinceSeq:0,timeoutMs:0});
+  assert.equal(first.status,'incomplete');
+  assert.equal((await wait()).summary.failed,1);
+  store.appendMessage(sessionId,{role:'assistant',text:'ok\nDONE:p',meta:{final:true}});
+  assert.equal((await wait()).summary.replyReceived,1);
+  assert.equal((await wait()).results[0].status,'timeout');
+});
+
+test('host permission and cancellation rejection must not produce success', async t => {
+  const store = freshStore(t);
+  const ctx = createMockCordis();
+  const adapter = createHostAdapter(ctx,store);
+  ctx.services.approval.setPolicy = () => ({ok:false});
+  const failed = await adapter.createSession({cwd:wsA,clientId:'agy',prompt:'blocked'});
+  assert.equal(failed.code,'PERMISSION_NOT_CONFIRMED');
+  const {sessionId} = failed;
+  assert.equal((await adapter.sendMessage({sessionId,text:'retry'})).accepted,false);
+  assert.ok(!ctx.calls.some(([name]) => name==='prompt'));
+  store.noteSessionActivity(sessionId,true);
+  ctx.services.sessionController.cancelTurn = () => ({ok:false});
+  assert.equal((await adapter.cancelTurn({sessionId})).code,'CANCEL_REJECTED');
+  assert.equal(store.getSession(sessionId).running,true);
 });

@@ -132,7 +132,7 @@ async function checkZeroDependencies() {
   assert.equal(pluginPkg.version, DOCTOR_VERSION, `plugin version ${pluginPkg.version} != ${DOCTOR_VERSION}`);
   assert.equal(pluginPkg.main, './index.js', 'plugin main must be ./index.js');
   return {
-    detail: 'both manifests are dependency-free at 0.1.0',
+    detail: `both manifests are dependency-free at ${rootPkg.version}`,
     evidence: `root=${rootPkg.name}@${rootPkg.version}; plugin=${pluginPkg.name}@${pluginPkg.version}`,
   };
 }
@@ -305,6 +305,7 @@ async function checkDriversDegradation() {
     pluginRoot: PLUGIN_ROOT,
     port: 0,
     discoveryDir: path.join(base, 'discovery'),
+    allowedWorkspaces: [base],
     codexDriver: stubFor('codex'),
     agyDriver: stubFor('agy'),
   });

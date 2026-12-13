@@ -58,6 +58,7 @@ dsh_cancel_turn({ sessionId, reason? })         → 只取消本桥拥有的在�
 
 ## 5. 等待与回执
 
+- 长写入时比较同一回合的 phase、lastActivityAt、lastStreamChunkAt 和 streamedChars。计数增长或阶段变化时继续等待，超过 90 秒无活动且阶段不变才排查。不要仅凭 lastSeq 不变、未落盘或等待超时取消。
 - 单目标：`dsh_wait({ sessionId | askId | approvalId, sinceSeq?, timeoutMs? })`。
 - 多目标：`dsh_wait({ targets: [{ sessionId }], maxConcurrency? })`；客户端会自动改走 `/bridge/wait-batch`，不要自己猜路由。
 - 提问用 `dsh_ask({ question, options? })` 拿 `askId`，再用 `dsh_wait({ askId })` 等回答；回答已有问题用 `dsh_ask({ askId, reply })`。

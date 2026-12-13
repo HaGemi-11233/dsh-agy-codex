@@ -364,6 +364,15 @@ test('readSecret cannot reach peer, plan-chunks or exec routes', async () => {
   const h = await harness();
   const readSecret = h.agyFile.readSecret;
 
+  const legacy = await requestJson(h.tierA.url+'/bridge/wait-turn',{
+    method:'POST', body:{sessionId:'absent',timeoutSec:0},
+  });
+  assert.equal(legacy.status,401);
+  const allowed = await requestJson(h.tierA.url+'/bridge/wait-turn',{
+    method:'POST',headers:auth(readSecret),body:{sessionId:'absent',timeoutSec:0},
+  });
+  assert.equal(allowed.json.code,'SESSION_NOT_FOUND');
+
   for (const peerPath of [
     '/bridge/peer/codex/consult',
     '/bridge/peer/codex/review',

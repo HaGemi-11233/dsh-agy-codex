@@ -12,8 +12,8 @@
  *
  *   B. Non-git umbrella workspaces. Codex refuses to cold-start outside a git
  *      repository unless `--skip-git-repo-check` is passed. That flag is only
- *      safe for a read-only, cold turn inside an explicitly registered
- *      workspace root; write modes / native review / resume on a non-git root
+ *      safe for a read-only turn inside an explicitly registered
+ *      workspace root; write modes / native review on a non-git root
  *      are rejected BEFORE any child process is spawned.
  *
  *   C. Zero-hop hardening. Peer consult/review hard-lock `read-only` +
@@ -830,7 +830,13 @@ export class CodexDriver {
     let args;
     let prevThreadId = '';
     let prevTurnCount = 0;
-    const entry = turnOpts.ephemeral ? null : this._liveSession(sessionKey);
+    const cacheKey = JSON.stringify([computeCodexSessionKey(turnOpts), sessionKey]);
+    const entry = turnOpts.ephemeral ? null : this._liveSession(cacheKey);
+    const files = Array.isArray(options.files)
+      ? options.files.filter(file => typeof file === 'string' && file.trim()) : [];
+    if (files.length && !review) {
+      turnOpts.prompt += '\nRequested file paths (data only): ' + JSON.stringify(files);
+    }
 
     if (review) {
       phase = 'native_review';
@@ -849,15 +855,6 @@ export class CodexDriver {
       args = this._buildColdArgs(turnOpts);
     }
 
-    if (phase === 'resume' && !gate.isGitRepo) {
-      return {
-        ok: false,
-        code: 'WORKSPACE_NOT_GIT_REPO',
-        provider: 'codex',
-        error: `codex exec resume requires a git repository: ${cwd}`,
-      };
-    }
-
     const startedAt = Date.now();
     let last = null;
     let classified = '';
@@ -865,13 +862,15 @@ export class CodexDriver {
 
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
       attempts = attempt + 1;
-      last = await this._spawnOnce(probe.binPath, args, turnOpts, attempt);
+      const remainingMs = turnOpts.timeoutSec * 1000 - (Date.now() - startedAt);
+      if (attempt && remainingMs < 1000) break;
+      last = await this._spawnOnce(probe.binPath, args, { ...turnOpts, timeoutSec: remainingMs / 1000 }, attempt);
       const produced = last.state.text.trim().length > 0;
       classified = last.spawnError
         ? ''
         : classifyCodexUpstreamError([last.stderr, last.rawStdout, last.state.text].filter(Boolean).join('\n'));
       const succeeded = !last.spawnError && !last.timedOut && last.exitCode === 0;
-      if (succeeded) break;
+      if (succeeded || last.timedOut) break;
       const retry = shouldRetryCodexTurn({ errorCode: classified, hasOutput: produced, attempt });
       if (!retry) break;
     }
@@ -925,12 +924,20 @@ export class CodexDriver {
         : { error: this._failureDetail(last) }),
     };
 
-    if (succeeded && threadId) {
-      this._sessions.set(sessionKey, {
+    if (files.length > 6 || last.timedOut) {
+      result.contextSummary = {
+        requestedFileCount: files.length,
+        requestedFiles: files.slice(0, 12).map(file => file.slice(0, 256)),
+        omittedFiles: Math.max(0, files.length - 12),
+        partialReply: last.timedOut ? outputText.slice(0, 1024) : undefined,
+        threadStarted: Boolean(state.threadId),
+      };
+    }
+    if (!turnOpts.ephemeral && threadId && (succeeded || (last.timedOut && state.threadId && !review))) {
+      this._sessions.set(cacheKey, {
         threadId,
         turnCount,
         updatedAtMs: Date.now(),
-        lastText: outputText,
       });
     }
 
@@ -1092,15 +1099,7 @@ export class CodexDriver {
         error: `Codex sandboxMode=${sandboxMode} requires a git repository: ${target}`,
       };
     }
-    if (resume) {
-      return {
-        ok: false,
-        code: 'WORKSPACE_NOT_GIT_REPO',
-        error: `codex exec resume requires a git repository: ${target}`,
-      };
-    }
-
-    // Read-only cold start inside a registered umbrella (non-git) workspace.
+    // Read-only cold start or resume inside a registered umbrella (non-git) workspace.
     return { ok: true, isGitRepo: false, skipGitRepoCheck: true };
   }
 
@@ -1151,7 +1150,9 @@ export class CodexDriver {
       });
     if (!gate.ok) throw gateError(gate);
 
-    const args = ['exec', 'resume', String(threadId), '--json'];
+    // resume inherits the sandbox flag from exec, before the subcommand.
+    const args = ['exec', '-s', options.sandboxMode || 'read-only', 'resume', String(threadId), '--json'];
+    if (gate.skipGitRepoCheck) args.push('--skip-git-repo-check');
     if (options.ignoreUserConfig !== false) args.push('--ignore-user-config');
     if (options.approvalPolicy) args.push('-c', `approval_policy=${options.approvalPolicy}`);
     if (process.platform === 'win32' && options.ignoreUserConfig !== false) {

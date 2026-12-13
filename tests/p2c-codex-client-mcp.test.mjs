@@ -26,7 +26,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { startUnifiedBridgeServer } from '../dsh-plugin/lib/core/bridge-server.mjs';
-import { isWaitRoute, resolveWaitTimeoutMs } from '../clients/codex-plugin/bin/lib/wait-timeout.mjs';
+import { isWaitRoute, resolveWaitTimeoutMs, waitOptions } from '../clients/codex-plugin/bin/lib/wait-timeout.mjs';
 import { resolveWaitTimeoutMs as agyResolveWaitTimeoutMs } from '../clients/agy-plugin/bin/lib/bridge-client.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -559,6 +559,16 @@ test('manifests keep the approval ladder and point at the client package', () =>
 /* ------------------------------------------------------------------ *
  * 6. Portability: built-in modules only, no hardcoded local paths
  * ------------------------------------------------------------------ */
+
+test('MCP wait uses millisecond payload and keeps the HTTP deadline beyond the server', () => {
+  for (const [args, ms, budget] of [[{},180000,195000],[{timeoutMs:240000},240000,255000],[{timeoutMs:600000},270000,285000]]) {
+    const {payload,httpMs}=waitOptions(args);
+    assert.equal(payload.timeoutMs,ms);
+    assert.equal(payload.stallTimeoutMs,ms);
+    assert.equal(httpMs,budget);
+  }
+  assert.equal(waitOptions({targets:[{}],stallTimeoutMs:41000}).payload.stallTimeoutMs,41000);
+});
 
 test('codex wait budget matches the agy formula, caps at 315s and only targets wait routes', () => {
   // 两个薄客户端会被分别复制部署，各留一份实现；这里锁死两边公式不许漂移。

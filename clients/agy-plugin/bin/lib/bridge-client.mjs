@@ -217,6 +217,20 @@ export function resolveWaitTimeoutMs(timeoutSec, options = {}) {
   return Math.min(capMs, Math.max(defaultMs, (seconds + WAIT_TIMEOUT_MARGIN_SEC) * 1000));
 }
 
+/** Keep the request and transport on the same budget inside a 180s MCP call. */
+export function waitOptions(args = {}) {
+  const sec = args.timeoutSec;
+  const timeoutSec = Number.isFinite(sec) && sec >= 0 ? Math.min(150, sec) : 120;
+  const timeoutMs = Math.floor(timeoutSec * 1000);
+  const payload = { ...args, timeoutSec, timeoutMs };
+  if (Number.isFinite(args.stallTimeoutSec) && args.stallTimeoutSec >= 0) {
+    payload.stallTimeoutMs = Math.floor(args.stallTimeoutSec * 1000);
+  }
+  const httpMs = timeoutMs === 0 ? WAIT_TIMEOUT_MARGIN_SEC * 1000
+    : Math.ceil(resolveWaitTimeoutMs(timeoutMs / 1000, { defaultMs: 15_000 }));
+  return { payload, httpMs };
+}
+
 /**
  * 调用统一桥的一次 HTTP 请求，自动注入该域的 Bearer 密钥。
  *

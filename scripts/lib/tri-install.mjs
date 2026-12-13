@@ -607,7 +607,7 @@ function removeLegacyArtifacts(profileDir, { snapshotPath, dryRun = false } = {}
       continue;
     }
     mkdirSync(dirname(dest), { recursive: true });
-    if (existsSync(dest)) rmSync(dest, { recursive: true, force: true });
+    if (existsSync(dest)) throw new Error('Legacy backup already exists: ' + dest);
     try {
       renameSync(linkPath, dest);
     } catch {
@@ -770,7 +770,11 @@ export function runCutover(options = {}) {
   result.changes = changes;
 
   const snapPath = snapshotDir();
-  const snapshotExisted = readSnapshot().complete;
+  const previous = readSnapshot();
+  const snapshotExisted = previous.complete;
+  if (snapshotExisted && (previous.manifest.profile?.dir !== profile.dir || previous.manifest.agyHome !== agyHome())) {
+    return { ...result, code: 'SNAPSHOT_SCOPE_MISMATCH', error: 'Snapshot belongs to another profile or AGY home' };
+  }
   const legacyLinks = captureLegacyLinks(profile.dir);
   const legacyDependencies = LEGACY_DEPS.filter((name) => {
     const deps = isPlainObject(pkg.dependencies) ? pkg.dependencies : {};
@@ -843,31 +847,17 @@ export function runCutover(options = {}) {
       writes,
     };
   } catch (error) {
-    recoverFromSnapshot(profile, snapshot);
-    return { ...result, ok: false, code: 'WRITE_FAILED', error: error.message, recovered: true };
-  }
-}
-
-/**
- * Best-effort recovery for a half-finished switch: restore the profile bytes,
- * the legacy links and the AGY tree captured moments ago.
- */
-function recoverFromSnapshot(profile, snapshot) {
-  try {
-    const source = join(snapshot.dir, 'profile-package.json');
-    if (existsSync(source)) copyFileSync(source, profile.packageFile);
-  } catch {
-    /* recovery is best-effort only */
-  }
-  try {
-    restoreLegacyLinks(snapshot.manifest, { dryRun: false });
-  } catch {
-    /* ignore */
-  }
-  try {
-    restoreAgyPlugin(snapshot.manifest, { dryRun: false });
-  } catch {
-    /* ignore */
+    if (!snapshot.created) return { ...result, ok:false, code:'WRITE_FAILED', error:error.message, recovered:false };
+    let recovered = false;
+    let recoveryError;
+    try {
+      const restore = runRollback({profile: profile.name});
+      recovered = restore.ok === true;
+      if (!recovered) recoveryError = restore.error || restore.errors;
+    } catch (failure) {
+      recoveryError = failure.message;
+    }
+    return { ...result, ok:false, code:'WRITE_FAILED', error:error.message, recovered, recoveryError };
   }
 }
 
@@ -881,7 +871,17 @@ function restoreLegacyLinks(manifest, { dryRun = false } = {}) {
   const planned = [];
   for (const entry of Array.isArray(manifest.legacyDeps) ? manifest.legacyDeps : []) {
     if (entry.kind !== 'symlink') {
-      if (entry.kind === 'directory') skipped.push({ name: entry.name, reason: '原为实体目录，见 snapshot/legacy-node-modules' });
+      if (['directory','file'].includes(entry.kind) && LEGACY_DEPS.includes(entry.name)) {
+        const backup = join(snapshotDir(), 'legacy-node-modules', entry.name.split('/').join('__'));
+        const target = depLinkPath(manifest.profile.dir, entry.name);
+        if (!existsSync(backup) || lstatOrNull(target)) {
+          skipped.push({name: entry.name, reason: 'missing backup or occupied destination'});
+        } else if (!dryRun) {
+          mkdirSync(dirname(target), {recursive:true});
+          renameSync(backup, target);
+          restored.push({name:entry.name, linkPath:target});
+        }
+      }
       continue;
     }
     const linkPath = entry.linkPath;
@@ -953,6 +953,12 @@ export function runRollback(options = {}) {
     };
   }
   const manifest = snap.manifest;
+  if ((options.profile && options.profile !== manifest.profile?.name) ||
+      !manifest.profile?.name || manifest.profile.dir !== join(dshHome(),'profiles',manifest.profile.name) ||
+      manifest.profile.packageFile !== join(manifest.profile.dir,'package.json') ||
+      manifest.agy?.dir !== agyClientDir()) {
+    return { ...result, code:'SNAPSHOT_SCOPE_MISMATCH', error:'Refusing rollback outside selected profile' };
+  }
   const packageFile = manifest.profile && typeof manifest.profile.packageFile === 'string' ? manifest.profile.packageFile : '';
   if (!packageFile || !existsSync(packageFile)) {
     return { ...result, code: 'PROFILE_MISSING', error: `快照记录的 profile package.json 不存在：${packageFile}` };
@@ -963,7 +969,15 @@ export function runRollback(options = {}) {
     packageFile,
   };
 
-  const newLinkPath = manifest.profile.dir ? depLinkPath(manifest.profile.dir) : '';
+  const newLinkPath = depLinkPath(manifest.profile.dir);
+  const live = lstatOrNull(newLinkPath);
+  if (live && (!live.isSymbolicLink() || pathKey(realpathOrNull(newLinkPath) || '') !== pathKey(realpathOrNull(PLUGIN_SOURCE) || PLUGIN_SOURCE))) {
+    return { ...result, code:'LINK_CONFLICT', error:'Rollback would detach another installation' };
+  }
+  if (manifest.legacyDeps?.some(entry => !LEGACY_DEPS.includes(entry.name) ||
+      entry.linkPath !== depLinkPath(manifest.profile.dir, entry.name))) {
+    return { ...result, code:'SNAPSHOT_SCOPE_MISMATCH', error:'Unexpected legacy snapshot target' };
+  }
 
   if (dryRun) {
     return {
@@ -1006,6 +1020,8 @@ export function runRollback(options = {}) {
   restored.legacy = restoreLegacyLinks(manifest, { dryRun: false });
   restored.agy = restoreAgyPlugin(manifest, { dryRun: false });
 
+  if (restored.legacy.skipped.length) errors.push('Some legacy installations could not be restored');
+  if (restored.agy.status === 'missing-backup') errors.push('Missing AGY backup');
   const ok = errors.length === 0 && restored.packageFile && restored.packageFile.byteExact === true;
   return {
     ...result,

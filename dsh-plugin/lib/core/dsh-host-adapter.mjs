@@ -1,3 +1,4 @@
+import { createProgressSink } from './host-progress.mjs';
 /**
  * dsh-host-adapter.mjs -- Cordis host bridge for `@local/dsh-agy-codex`.
  *
@@ -9,15 +10,15 @@
  *   sessionController  -> create / prompt / (cancel|abort|interrupt|...)
  *   sessionQuery       -> readSession / listSessions
  *   agents             -> get (cancel fallback only)
- *   approval           -> setPolicy        (default `never`)
+ *   approval           -> setPolicy        (default `ask`)
  *   permissionPresets  -> set              (default `workspace-write`)
  *
  * Design rules:
  *  - **Every host capability is optional.** When a service is missing (plain unit
  *    tests, a stripped profile) each method degrades to the in-memory store and
  *    reports `degraded: true` instead of throwing.
- *  - **No `agent.inject()`.** Delivery goes through `sessionController.prompt()` or
- *    the store steer queue only. This list is enforced by a name filter, not by
+ *  - **No `agent.inject()`.** Steering uses sessionController.prompt with the full message.
+ *    This list is enforced by a name filter, not by
  *    convention, because inject bypasses the host's own turn accounting.
  *  - **Cross-workspace isolation is not delegated.** `quoteSession` forwards the
  *    claimed workspace root to the store and returns `SESSION_WORKSPACE_MISMATCH`
@@ -33,7 +34,7 @@ import { randomUUID } from 'node:crypto';
 import { BridgeStore } from './bridge-store.mjs';
 
 const DEFAULT_PERMISSION_PRESET = 'workspace-write';
-const DEFAULT_APPROVAL_POLICY = 'never';
+const DEFAULT_APPROVAL_POLICY = 'ask';
 
 const CREATE_TIMEOUT_MS = 20_000;
 const PROMPT_TIMEOUT_MS = 20_000;
@@ -49,8 +50,6 @@ const MAX_QUOTE_BYTES = 16_384;
 /** Method names that may carry a prompt. `inject` is deliberately absent. */
 const CONTROLLER_CREATE_METHODS = ['create', 'createSession', 'newSession', 'openSession'];
 const CONTROLLER_PROMPT_METHODS = ['send', 'sendMessage', 'submit', 'message'];
-/** Dedicated steer channels only: never reuse `prompt` here or text is delivered twice. */
-const CONTROLLER_STEER_METHODS = ['steer', 'queueSteer', 'queueMessage', 'followUp'];
 const CONTROLLER_CANCEL_METHODS = ['cancelTurn', 'cancel', 'abort', 'interrupt', 'stop'];
 const AGENT_CANCEL_METHODS = ['abort', 'cancel', 'interrupt', 'stop'];
 const QUERY_READ_METHODS = ['readSession', 'getSession', 'read', 'get'];
@@ -443,27 +442,29 @@ export class DshHostAdapter {
     };
   }
 
-  /** Best-effort host policy setup (permission preset + approval policy). */
   async #applyHostPolicy({ sessionId, permissionMode, approvalPolicy, notes }) {
-    const agents = this.getService('agents');
-    const agent = sessionId === '' ? undefined : agents?.get?.(sessionId);
-    const presets = this.getService('permissionPresets');
-    if (presets && typeof presets.set === 'function' && permissionMode !== '') {
-      const outcome = agent?.session
-        ? await callWithTimeout(presets.set.bind(presets), [agent.session, permissionMode], POLICY_TIMEOUT_MS)
-        : { error: new Error('host session unavailable') };
-      if (!outcome.ok) notes.push(`permissionPresets.set: ${describeFailure(outcome)}`);
-      else this.policyState.permissionMode = permissionMode;
+    try {
+      const agent = this.getService('agents')?.get?.(sessionId);
+      if (!agent?.session) throw Error('agent unavailable');
+      for (const [name, setter, getter, target, expected] of [
+        ['permissionPresets', 'set', 'current', agent.session, permissionMode],
+        ['approval', 'setPolicy', 'getPolicy', agent, approvalPolicy],
+      ]) {
+        const service = this.getService(name);
+        if (typeof service?.[setter] !== 'function') throw Error(name + ' unavailable');
+        const result = await callWithTimeout(service[setter].bind(service), [target, expected], POLICY_TIMEOUT_MS);
+        if (!result.ok || result.value === false || result.value?.ok === false) throw Error(name + ' rejected');
+        if (typeof service[getter] === 'function') {
+          const read = await callWithTimeout(service[getter].bind(service), [target], POLICY_TIMEOUT_MS);
+          if (!read.ok || (read.value?.name ?? read.value?.id ?? read.value) !== expected) throw Error(name + ' mismatch');
+        }
+      }
+      this.policyState = {permissionMode, approvalPolicy};
+      return true;
+    } catch (err) {
+      notes.push(err.message);
+      return false;
     }
-    const approval = this.getService('approval');
-    if (approval && typeof approval.setPolicy === 'function' && approvalPolicy !== '') {
-      const outcome = agent?.session
-        ? await callWithTimeout(approval.setPolicy.bind(approval), [agent, approvalPolicy], POLICY_TIMEOUT_MS)
-        : { error: new Error('host agent unavailable') };
-      if (!outcome.ok) notes.push(`approval.setPolicy: ${describeFailure(outcome)}`);
-      else this.policyState.approvalPolicy = approvalPolicy;
-    }
-    return notes;
   }
 
   /**
@@ -517,8 +518,9 @@ export class DshHostAdapter {
       }
     }
 
+    let confirmed = true;
     if (hostSessionId !== '') {
-      await this.#applyHostPolicy({ sessionId: hostSessionId, permissionMode, approvalPolicy, notes });
+      confirmed = await this.#applyHostPolicy({ sessionId: hostSessionId, permissionMode, approvalPolicy, notes });
     }
 
     const storeOptions = {
@@ -536,6 +538,12 @@ export class DshHostAdapter {
     const created = this.store.createSession(storeOptions);
     if (!created.ok) return { ...created, source: 'store', notes };
     const sessionId = created.sessionId;
+    const record = this.store.getSession(sessionId);
+    if (hostSessionId) record.hostManaged = true;
+    if (!confirmed) {
+      record.permissionBlocked = true;
+      return {ok:false, sessionId, permissionConfirmed:false, promptSent:false, code:'PERMISSION_NOT_CONFIRMED', notes};
+    }
 
     const result = {
       ok: true,
@@ -596,7 +604,7 @@ export class DshHostAdapter {
    * Deliver text to a host session through a prompt-like controller method.
    * No `agent.inject()`, by construction (see the name filter in `#tryVariants`).
    */
-  async #deliverPrompt({ sessionId, text, interrupt = false, timeoutMs = PROMPT_TIMEOUT_MS }) {
+  async #deliverPrompt({ sessionId, text, mode = 'queue', interrupt = false, timeoutMs = PROMPT_TIMEOUT_MS }) {
     const controller = this.getService('sessionController');
     if (typeof controller?.prompt === 'function') {
       const method = 'sessionController.prompt';
@@ -604,7 +612,7 @@ export class DshHostAdapter {
       const request = {
         sessionId,
         requestId: randomUUID(),
-        mode: 'queue',
+        mode,
         content: [{ type: 'text', text }],
       };
       const outcome = await callWithTimeout(
@@ -613,7 +621,7 @@ export class DshHostAdapter {
         timeoutMs,
         abortController,
       );
-      if (outcome.ok && outcome.value?.accepted === true) {
+      if (outcome.ok && outcome.value?.ok !== false && outcome.value?.accepted === true) {
         return { ok: true, method, value: outcome.value, notes: [] };
       }
       return {
@@ -622,6 +630,7 @@ export class DshHostAdapter {
         notes: [`${method}: ${outcome.ok ? 'missing acceptance receipt' : describeFailure(outcome)}`],
       };
     }
+    if (mode === 'steer') return { ok: false, code: 'HOST_STEER_UNAVAILABLE', notes: ['sessionController.prompt unavailable'] };
     return this.#tryVariants({
       service: controller,
       label: 'sessionController',
@@ -635,23 +644,11 @@ export class DshHostAdapter {
     });
   }
 
-  /** Ask for an immediate steer interruption without re-sending the text. */
-  async #deliverSteerInterrupt({ sessionId, timeoutMs = CANCEL_TIMEOUT_MS }) {
-    const controller = this.getService('sessionController');
-    return this.#tryVariants({
-      service: controller,
-      label: 'sessionController',
-      names: CONTROLLER_STEER_METHODS,
-      timeoutMs,
-      variants: () => [[{ sessionId }], [sessionId]],
-    });
-  }
-
   /**
    * Send a message.
    *
    * - `mode: 'queue'`  -> host prompt (turn is queued by the host);
-   * - `mode: 'steer'`  -> enqueue into the store steer queue (drained by the next turn);
+   * - `mode: 'steer'`  -> send content to the running host turn via prompt;
    * - `mode: 'auto'`   -> steer when the session is running, queue otherwise.
    *
    * @param {{ sessionId?: string, text?: string, message?: string, mode?: string,
@@ -665,6 +662,7 @@ export class DshHostAdapter {
     if (!session) {
       return { ok: false, code: 'SESSION_NOT_FOUND', error: `session not found: ${sessionId}` };
     }
+    if (session.permissionBlocked) return {ok:false, sessionId, accepted:false, code:'PERMISSION_NOT_CONFIRMED'};
     if (text.trim() === '') {
       return { ok: false, code: 'EMPTY_TEXT', error: 'text must not be empty', sessionId };
     }
@@ -684,81 +682,29 @@ export class DshHostAdapter {
     const running = session.running === true || (activity ? activity.running === true : false);
     const effectiveMode = requestedMode === 'auto' ? (running ? 'steer' : 'queue') : requestedMode;
 
-    const appended = this.store.appendMessage(sessionId, {
-      role: 'user',
-      text,
-      meta: { source: 'dsh-host-adapter', mode: effectiveMode, interrupt },
-    });
-    const seq = appended.ok === true ? appended.seq : 0;
-
-    if (effectiveMode === 'steer') {
-      const queued = this.store.enqueueSteer(sessionId, {
-        text,
-        mode: asText(opts.steerMode, 'user') || 'user',
-        interrupt,
-        clientId: session.clientId,
-      });
-      if (!queued.ok) return { ...queued, sessionId, seq };
-      let interruptDelivered = false;
-      let method = 'store.enqueueSteer';
-      if (interrupt) {
-        const signal = await this.#deliverSteerInterrupt({ sessionId, timeoutMs: opts.timeoutMs });
-        interruptDelivered = signal.ok === true;
-        if (signal.ok === true) method = signal.method;
-      }
-      return {
-        ok: true,
-        sessionId,
-        seq,
-        mode: 'steer',
-        queued: true,
-        steerId: queued.item.id,
-        interrupt,
-        interruptDelivered,
-        transport: 'store',
-        method,
-        degraded: this.getService('sessionController') === null,
-      };
-    }
-
+    // One host request per message. A local transcript is not a delivery receipt.
     const delivery = await this.#deliverPrompt({
-      sessionId,
-      text,
-      interrupt,
-      timeoutMs: opts.timeoutMs,
+      sessionId, text, mode: effectiveMode, interrupt, timeoutMs: opts.timeoutMs,
     });
-    if (!delivery.ok) {
-      // Degrade instead of failing: the text is already in the store transcript, so the
-      // next turn still has it, and the caller learns exactly what the host refused.
-      return {
-        ok: true,
-        sessionId,
-        seq,
-        mode: 'queue',
-        queued: false,
-        transport: 'store',
-        degraded: true,
-        method: 'store.appendMessage',
-        code: delivery.code,
-        notes: delivery.notes,
-      };
+    const offline = !this.getService('sessionController') && effectiveMode === 'queue';
+    if (!delivery.ok && !offline) {
+      return { ok: false, sessionId, mode: effectiveMode, queued: false, accepted: false,
+        transport: 'host', degraded: true, code: delivery.code, notes: delivery.notes };
     }
+    const appended = this.store.appendMessage(sessionId, {
+      role: 'user', text,
+      meta: { source: 'dsh-host-adapter', mode: effectiveMode, accepted: delivery.ok },
+    });
     return {
-      ok: true,
-      sessionId,
-      seq,
-      mode: 'queue',
-      queued: true,
-      transport: 'host',
-      degraded: false,
-      method: delivery.method,
-      notes: delivery.notes,
+      ok: true, sessionId, seq: appended.ok ? appended.seq : 0,
+      mode: effectiveMode, accepted: delivery.ok, queued: delivery.ok && effectiveMode === 'queue',
+      transport: delivery.ok ? 'host' : 'store', degraded: !delivery.ok,
+      method: delivery.ok ? delivery.method : 'store.appendMessage', notes: delivery.notes,
     };
   }
 
   /**
-   * Cancel the in-flight turn. The store is always updated first so a wedged host
-   * cannot leave a session stuck in `running`.
+   * Keep host activity authoritative until stop is confirmed.
    *
    * @param {{ sessionId?: string, reason?: string, turnId?: string, timeoutMs?: number }} [options]
    */
@@ -775,7 +721,8 @@ export class DshHostAdapter {
       return { ok: false, code: 'SESSION_NOT_FOUND', error: `session not found: ${sessionId}` };
     }
 
-    const memory = this.store.cancelSessionTurn(sessionId, reason);
+    if (turnId && session.turnId !== turnId) return {ok:false, cancelled:false, code:'TURN_CHANGED'};
+    const activeTurn = session.turnId;
     const notes = [];
     let host = { ok: false };
 
@@ -791,7 +738,7 @@ export class DshHostAdapter {
       if (!host.ok) notes.push(...host.notes);
     }
 
-    if (!host.ok) {
+    if (!host.ok && host.code !== 'HOST_CALL_FAILED') {
       const agents = this.getService('agents');
       if (agents && typeof agents.get === 'function') {
         let agent = null;
@@ -815,6 +762,18 @@ export class DshHostAdapter {
       }
     }
 
+    if (host.ok && (host.value === false || host.value?.ok === false || host.value?.accepted === false ||
+        host.value?.cancelled === false || host.value?.success === false)) {
+      return {ok:false, sessionId, cancelled:false, code:'CANCEL_REJECTED'};
+    }
+    if (!host.ok && (controller || session.hostManaged)) {
+      return {ok:false, sessionId, cancelled:false, code:'CANCEL_UNCONFIRMED', notes};
+    }
+    if (host.ok && session.running) {
+      if (session.turnId !== activeTurn) return {ok:false, sessionId, cancelled:false, code:'TURN_CHANGED'};
+      return {ok:true, sessionId, cancelled:false, pending:true, transport:'host', code:'CANCEL_PENDING'};
+    }
+    const memory = this.store.cancelSessionTurn(sessionId, reason);
     return {
       ok: true,
       sessionId,
@@ -1042,6 +1001,8 @@ export class DshHostAdapter {
       }
     };
 
+    const progress = createProgressSink(store);
+    subscribe('agent/assistant-stream', progress.stream);
     subscribe('agent/status', (payload) => {
       if (!payload || typeof payload !== 'object') return;
       const sessionId = payload.sessionId ?? payload.id ?? payload.session?.id ?? payload.agent?.session?.id;
@@ -1052,24 +1013,18 @@ export class DshHostAdapter {
     });
 
     subscribe('session/event', (session, event) => {
-      if (event && typeof event === 'object') {
-        const sessionId = session?.id ?? session?.header?.id;
-        if (event.type === 'turn/start') record(sessionId, true);
-        if (event.type === 'turn/end') record(sessionId, false);
-        if (event.type === 'assistant/message') {
-          recordMessage(sessionId, { ...event.data, role: 'assistant', final: true });
-        }
-        return;
-      }
-      const payload = session;
+      const payload = event ?? session;
       if (!payload || typeof payload !== 'object') return;
-      const sessionId = payload.sessionId ?? payload.session?.id ?? payload.data?.sessionId;
+      const id = session?.id ?? session?.header?.id ?? payload.sessionId ?? payload.session?.id ?? payload.data?.sessionId;
       const type = asText(payload.type).trim().toLowerCase();
-      const status = asText(payload.status).trim().toLowerCase();
-      const running = payload.running === true || status === 'running';
-      record(sessionId, running);
-      if (type.includes('message') || type === 'agent/text' || type === 'assistant/message') {
-        recordMessage(sessionId, payload);
+      const data = payload.data ?? payload;
+      if (type === 'turn/start') record(id, true);
+      else if (type === 'turn/end') record(id, false);
+      else if (typeof payload.running === 'boolean') record(id, payload.running);
+      else if (payload.status === 'running' || payload.status === 'idle') record(id, payload.status === 'running');
+      progress.event(id, type, data);
+      if (type === 'assistant/message' || type === 'agent/text' || type === 'message') {
+        recordMessage(id, type === 'assistant/message' ? { ...data, role: 'assistant' } : data);
       }
     });
 

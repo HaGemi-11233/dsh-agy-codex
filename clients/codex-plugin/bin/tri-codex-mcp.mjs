@@ -31,7 +31,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 
-import { isWaitRoute, resolveWaitTimeoutMs } from './lib/wait-timeout.mjs';
+import { isWaitRoute, waitOptions } from './lib/wait-timeout.mjs';
 
 const SERVER_NAME = 'tri-codex-bridge';
 const SERVER_VERSION = '0.2.0';
@@ -114,8 +114,12 @@ const TOOLS = [
         sessionId: { type: 'string', description: 'Wait on this session.' },
         askId: { type: 'string', description: 'Wait for a reply to this question id.' },
         approvalId: { type: 'string', description: 'Wait for this approval id to be decided.' },
+        completionMarker: { type: 'string', description: 'Require this exact last line in the final assistant reply.' },
         sinceSeq: { type: 'number', description: 'Return only items after this sequence number.' },
-        timeoutMs: { type: 'number', description: 'Server-side wait budget in milliseconds.' },
+        runId: {type:'string'},
+        chunkId: {type:'string'},
+        traceId: {type:'string'},
+        timeoutMs: { type: 'number', description: 'Wait in ms (default 180000, capped at 270000 to fit MCP deadline).' },
         stallTimeoutMs: { type: 'number', description: 'Treat the wait as stalled after this many milliseconds.' },
         targets: {
           type: 'array',
@@ -214,6 +218,7 @@ const TOOLS = [
       type: 'object',
       additionalProperties: true,
       properties: {
+        cwd: { type: 'string', description: 'Registered workspace for this peer turn.' },
         prompt: { type: 'string', description: 'Task or question handed to AGY.' },
         title: { type: 'string', description: 'Optional AGY conversation title.' },
         files: { type: 'array', items: { type: 'string' }, description: 'Files to attach for AGY.' },
@@ -234,6 +239,7 @@ const TOOLS = [
       type: 'object',
       additionalProperties: true,
       properties: {
+        cwd: { type: 'string', description: 'Registered workspace for this peer turn.' },
         diffText: { type: 'string', description: 'Unified diff under review.' },
         requirementText: { type: 'string', description: 'Requirement the diff must satisfy.' },
         prompt: { type: 'string', description: 'Extra reviewer instruction.' },
@@ -334,6 +340,7 @@ const TOOLS = [
       properties: {
         sessionId: { type: 'string', description: 'Target DSH session id.' },
         text: { type: 'string', description: 'Message body to deliver.' },
+        mode: { type: 'string', enum: ['auto', 'steer', 'queue'], description: 'Default auto uses host steer for a running session, queue for idle.' },
       },
     },
   },
@@ -569,13 +576,12 @@ async function callTool(name, args) {
 
   const routePath = typeof spec.route === 'function' ? spec.route(args) : spec.route;
   // `/bridge/wait*` 在服务端阻塞到 `turn/end`，固定 READ_TIMEOUT_MS 会误报 BRIDGE_TIMEOUT。
-  const timeoutMs = isWaitRoute(routePath)
-    ? resolveWaitTimeoutMs(args && args.timeoutSec, { defaultMs: spec.timeoutMs })
-    : spec.timeoutMs;
+  const { payload, httpMs: timeoutMs } = isWaitRoute(routePath)
+    ? waitOptions(args) : { payload: args, httpMs: spec.timeoutMs };
 
   let response;
   try {
-    response = await requestBridge(discovery.baseUrl, spec.method, routePath, secret, args, timeoutMs);
+    response = await requestBridge(discovery.baseUrl, spec.method, routePath, secret, payload, timeoutMs);
   } catch (error) {
     return textResult(`BRIDGE_UNREACHABLE: ${error && error.message ? error.message : String(error)}`, true);
   }

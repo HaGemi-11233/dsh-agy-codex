@@ -20,7 +20,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { callBridge, readClientDiscovery, resolveWaitTimeoutMs } from './lib/bridge-client.mjs';
+import { callBridge, readClientDiscovery, waitOptions } from './lib/bridge-client.mjs';
 import { startMcpStdioServer } from './lib/mcp-stdio.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -70,8 +70,9 @@ const TOOLS = [
         sessionId: { type: 'string', description: 'Target session (def bound/latest).' },
         askId: { type: 'string', description: 'Fetch a late ask_* reply.' },
         approvalId: { type: 'string', description: 'Wait for an apr_* decision.' },
+        completionMarker: { type: 'string', description: 'Require this exact last line in the final assistant reply.' },
         sinceSeq: { type: 'number', description: 'Baseline seq.' },
-        timeoutSec: { type: 'number', description: 'Seconds (0-300, def 240; 0 checks now).' },
+        timeoutSec: { type: 'number', description: 'Seconds (0-150, default 120; 0 checks now).' },
         stallTimeoutSec: { type: 'number', description: 'Report stalled after N idle seconds (def 90; 0 off).' },
         messagesMode: { type: 'string', enum: ['final_only', 'all'], description: 'final_only (def) | all.' },
         targets: {
@@ -82,6 +83,7 @@ const TOOLS = [
             properties: {
               chunkId: { type: 'string' },
               sessionId: { type: 'string' },
+              completionMarker: { type: 'string' },
               sinceSeq: { type: 'number' },
             },
             required: ['sessionId'],
@@ -89,6 +91,7 @@ const TOOLS = [
           },
         },
         mode: { type: 'string', enum: ['all'], description: 'Batch mode (only "all").' },
+        traceId: { type:'string' },
         runId: { type: 'string', description: 'Chunk run id binding the cursor (opt).' },
         chunkId: { type: 'string', description: 'Chunk id inside runId (opt).' },
       },
@@ -194,6 +197,7 @@ const TOOLS = [
       properties: {
         question: { type: 'string', description: 'Question / problem statement.' },
         prompt: { type: 'string', description: 'Alias of question.' },
+        sessionKey: { type: 'string', description: 'Reuse a consult session in this workspace.' },
         files: { type: 'array', items: { type: 'string' }, description: 'Files Codex may read (read-only).' },
         cwd: { type: 'string' },
         timeoutSec: { type: 'number', description: 'Seconds (def 120).' },
@@ -388,14 +392,6 @@ function failResult({ tool, code, status, error, body }) {
  * 工具分发
  * ------------------------------------------------------------------ */
 
-/**
- * 单路等待与批量等待的超时放大：服务端要等到 `turn/end` 才回包，客户端必须
- * 比它晚放手，公式与上限见 `resolveWaitTimeoutMs`（315s 封顶）。
- */
-function waitTimeoutMs(payload, isBatch) {
-  const source = payload && typeof payload === 'object' ? payload : {};
-  return resolveWaitTimeoutMs(source.timeoutSec, { defaultMs: isBatch ? 15_000 : 15_000 });
-}
 
 /** 提问/审批：wait:false 只等投递，否则按 timeoutSec 放大。 */
 function askTimeoutMs(payload) {
@@ -416,11 +412,12 @@ async function dispatchTool(toolName, args) {
     const body = isBatch
       ? { ...payload, targets, mode: typeof payload.mode === 'string' && payload.mode.trim() ? payload.mode : 'all' }
       : { ...payload, messagesMode: payload.messagesMode || 'final_only' };
+    const wait = waitOptions(body);
     const result = await callBridge(isBatch ? '/bridge/wait-batch' : '/bridge/wait', {
       scope: 'read',
       method: 'POST',
-      body,
-      timeoutMs: waitTimeoutMs(payload, isBatch),
+      body: wait.payload,
+      timeoutMs: wait.httpMs,
     });
     return okResult({ ...result, _route: isBatch ? '/bridge/wait-batch' : '/bridge/wait' });
   }
@@ -431,13 +428,18 @@ async function dispatchTool(toolName, args) {
   }
 
   // GET 路由不能带 body；其余一律 JSON body。
+  if (toolName === 'codex_consult' || toolName === 'codex_review') {
+    const fallback = toolName === 'codex_consult' ? 120 : 180;
+    payload.timeoutSec = Number.isFinite(payload.timeoutSec) && payload.timeoutSec > 0
+      ? Math.ceil(Math.min(600, payload.timeoutSec)) : fallback;
+  }
   const timeoutMs =
     toolName === 'dsh_exec'
       ? Math.min(615_000, Math.max(1, Math.min(600, Number(payload.timeoutSec) || 120)) * 1000 + 15_000)
       : toolName === 'dsh_ask' || toolName === 'dsh_approve'
         ? askTimeoutMs(payload)
         : toolName === 'codex_consult' || toolName === 'codex_review'
-          ? Math.min(615_000, Math.max(1, Math.min(600, Number(payload.timeoutSec) || 180)) * 1000 + 15_000)
+          ? payload.timeoutSec * 1000 + 15_000
           : toolName === 'tri_status' || toolName === 'dsh_quote_session'
             ? 10_000
             : 25_000;

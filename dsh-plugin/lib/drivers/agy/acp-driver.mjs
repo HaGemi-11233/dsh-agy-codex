@@ -4,9 +4,7 @@
  * Fused hardening over the legacy bridge client:
  *   - the child environment always passes through `sanitizePeerSpawnEnv`, so
  *     both vendors' billing keys and every `*BRIDGE*` variable are stripped;
- *   - `--ignore-user-config` is injected by default, isolating the user's MCP
- *     bridge configuration and preventing recursive callback loops (callers
- *     may still pass `extraArgs` / disable it explicitly);
+ *   - AGY ACP runs with terminal sandboxing and no supplied MCP servers;
  *   - `session/request_permission` is answered synchronously through
  *     `evaluateAgyPermissionRequest`: in read-only / headless mode a write,
  *     command or unknown request is denied immediately and the turn never
@@ -191,9 +189,9 @@ export class AcpClient {
    */
   buildSpawnArgs() {
     const args = [];
-    if (this.ignoreUserConfig) args.push('--ignore-user-config');
+
     args.push(...this.extraArgs);
-    args.push('acp', '--process-per-session', '--add-dir', this.baseCwd);
+    args.push('acp', '--sandbox', '--process-per-session', '--add-dir', this.baseCwd);
     return args;
   }
 

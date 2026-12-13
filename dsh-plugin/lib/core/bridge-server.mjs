@@ -434,6 +434,13 @@ export async function startUnifiedBridgeServer(options = {}) {
     const slim = { ...result };
     delete slim.sessions;
     delete slim.counts;
+    // Keep one copy of potentially long workspace paths.
+    if (slim.session) {
+      slim.session = { ...slim.session };
+      for (const key of ['workspaceKey', 'workspaceRoot', 'threadOrConvId']) {
+        if (slim.session[key] === slim[key]) delete slim.session[key];
+      }
+    }
     for (const key of ['pendingAsks', 'pendingApprovals', 'inbox']) {
       if (Array.isArray(slim[key]) && slim[key].length === 0) delete slim[key];
     }
@@ -467,12 +474,12 @@ export async function startUnifiedBridgeServer(options = {}) {
   }
 
   async function handleWait(ctx) {
-    const result = await store.waitForActivity(ctx.body);
+    const result = await store.waitForActivity({ ...ctx.body, clientId: ctx.clientId });
     return { status: result && result.ok === false ? 400 : 200, body: result };
   }
 
   async function handleWaitBatch(ctx) {
-    const result = await store.waitBatch(ctx.body);
+    const result = await store.waitBatch({ ...ctx.body, clientId: ctx.clientId });
     return { status: result && result.ok === false ? 400 : 200, body: result };
   }
 
@@ -682,6 +689,17 @@ export async function startUnifiedBridgeServer(options = {}) {
     }
     delete forwarded.hopDepth;
     delete forwarded.execTicket;
+    delete forwarded.extraArgs;
+    delete forwarded.addDirs;
+    delete forwarded.ignoreUserConfig;
+    delete forwarded.engine;
+    if (provider === 'agy') {
+      const roots = currentWorkspaceRoots();
+      forwarded.cwd = asText(forwarded.cwd).trim() || roots[0];
+      if (!forwarded.cwd || !roots.some(root => store.normalizeWorkspaceKey(root) === store.normalizeWorkspaceKey(forwarded.cwd))) {
+        return { status: 403, body: {ok:false, code:'WORKSPACE_NOT_ALLOWED', provider} };
+      }
+    }
 
     try {
       const result = await driver[action](forwarded);
@@ -768,7 +786,7 @@ export async function startUnifiedBridgeServer(options = {}) {
     const payload = {
       cwd: body.cwd,
       workspaceRoot: body.workspaceRoot,
-      clientId: asText(body.clientId).trim() || ctx.clientId,
+      clientId: ctx.clientId,
       threadOrConvId: body.threadOrConvId,
       title: body.title,
       prompt: body.prompt,
@@ -782,7 +800,7 @@ export async function startUnifiedBridgeServer(options = {}) {
 
   async function handleSessionSend(ctx) {
     const body = ctx.body;
-    const payload = { sessionId: body.sessionId, text: body.text ?? body.message, clientId: ctx.clientId };
+    const payload = { sessionId: body.sessionId, text: body.text ?? body.message, mode: body.mode, clientId: ctx.clientId };
     let result;
     if (hostAdapter && typeof hostAdapter.sendMessage === 'function') {
       result = await hostAdapter.sendMessage(payload);
@@ -796,7 +814,11 @@ export async function startUnifiedBridgeServer(options = {}) {
 
   async function handleSessionCancel(ctx) {
     const body = ctx.body;
-    const payload = { sessionId: body.sessionId, reason: body.reason };
+    const payload = { sessionId: body.sessionId, reason: body.reason, turnId: body.turnId };
+    const target = store.getSession(body.sessionId);
+    if (target && target.clientId !== ctx.clientId) {
+      return {status:403, body:{ok:false, code:'SESSION_CLIENT_MISMATCH'}};
+    }
     let result;
     if (hostAdapter && typeof hostAdapter.cancelTurn === 'function') {
       result = await hostAdapter.cancelTurn(payload);
@@ -829,6 +851,7 @@ export async function startUnifiedBridgeServer(options = {}) {
   define('POST', '/bridge/context', 'read', handleContext);
   define('POST', '/bridge/quote', 'read', handleQuote);
   define('POST', '/bridge/wait', 'read', handleWait);
+  define('POST', '/bridge/wait-turn', 'read', handleWait); // v0.2.6 route, same scoped authentication
   define('POST', '/bridge/wait-batch', 'read', handleWaitBatch);
   define('POST', '/bridge/notify', 'read', handleNotify);
   define('POST', '/bridge/ask', 'read', handleAsk);

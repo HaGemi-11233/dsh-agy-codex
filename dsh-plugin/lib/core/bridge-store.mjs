@@ -1,3 +1,5 @@
+import { runOrdered, waitStatus } from './wait-contract.mjs';
+import { progressSnapshot, updateProgress } from './host-progress.mjs';
 /**
  * bridge-store.mjs -- fused in-memory brain for `@local/dsh-agy-codex`.
  *
@@ -166,12 +168,21 @@ function normalizeRoles(value, fallback = ['assistant']) {
   return out.length > 0 ? out : [...fallback];
 }
 
+// Legacy callers use seconds. Explicit milliseconds take precedence.
+function waitBudget(opts, fallback = DEFAULT_WAIT_MS) {
+  const ms = opts.timeoutMs ?? (Number.isFinite(opts.timeoutSec) && opts.timeoutSec >= 0
+    ? opts.timeoutSec * 1000 : fallback);
+  return clampWaitMs(ms, fallback);
+}
+
 function clampWaitMs(value, fallback = DEFAULT_WAIT_MS) {
   const numeric = asCount(value, fallback);
   return Math.max(0, Math.min(MAX_WAIT_MS, Math.floor(numeric)));
 }
 
-function clampStallMs(value, fallback = DEFAULT_STALL_MS) {
+function stallBudget(opts, fallback = DEFAULT_STALL_MS) {
+  const value = opts.stallTimeoutMs ?? (Number.isFinite(opts.stallTimeoutSec) && opts.stallTimeoutSec >= 0
+    ? opts.stallTimeoutSec * 1000 : fallback);
   const numeric = asCount(value, fallback);
   return Math.max(0, Math.min(MAX_WAIT_MS, Math.floor(numeric)));
 }
@@ -580,7 +591,7 @@ export class BridgeStore {
       threadOrConvId,
       title: asText(opts.title),
       permissionMode: asText(opts.permissionMode).trim() || 'workspace-write',
-      approvalPolicy: asText(opts.approvalPolicy).trim() || 'never',
+      approvalPolicy: asText(opts.approvalPolicy).trim() || 'ask',
       running: false,
       turnId: '',
       cancelReason: '',
@@ -609,6 +620,26 @@ export class BridgeStore {
     return this.sessions.get(key) || null;
   }
 
+  // Never retain raw frames or wake all waiters for every delta.
+  progressTurn(id) {
+    const session = this.sessions.get(id);
+    return session?.running ? (session.progressTurn ??= Symbol()) : null;
+  }
+
+  noteProgress(id, phase, name, chars = null) {
+    const session = this.sessions.get(id);
+    if (!session?.running) return;
+    updateProgress(session, phase, name, chars);
+    const activity = this.activity.get(id);
+    if (activity) activity.lastEventAt = session.lastEventAt;
+  }
+
+  notePublicText(id, text) {
+    const session = this.sessions.get(id);
+    if (!session?.running || !session.progress || typeof text !== 'string') return;
+    session.progress.liveTextPreview = ((session.progress.liveTextPreview || '') + text.slice(-512)).slice(-512);
+  }
+
   #sessionSnapshot(session) {
     return {
       sessionId: session.sessionId,
@@ -621,6 +652,7 @@ export class BridgeStore {
       permissionMode: session.permissionMode,
       approvalPolicy: session.approvalPolicy,
       running: session.running === true,
+      ...progressSnapshot(session),
       turnId: session.turnId,
       lastSeq: session.lastSeq,
       messageCount: session.messages.length,
@@ -740,10 +772,16 @@ export class BridgeStore {
 
     const session = this.sessions.get(id);
     if (session) {
+      if (flag && !session.running) {
+        session.progress = null;
+        session.progressTurn = Symbol();
+      }
       session.running = flag;
-      if (!flag) session.turnId = '';
+      if (!flag) {
+        session.turnId = '';
+        if (session.progress) delete session.progress.liveTextPreview;
+      }
       this.#bumpSession(session, now);
-      session.running = flag;
     }
     this.#signal();
     return {
@@ -768,6 +806,7 @@ export class BridgeStore {
     }
     const cancelledTurn = session.turnId;
     session.running = false;
+    if (session.progress) delete session.progress.liveTextPreview;
     session.turnId = '';
     session.cancelReason = asText(reason);
     this.#bumpSession(session);
@@ -1161,8 +1200,8 @@ export class BridgeStore {
     const approvalId = asText(opts.approvalId).trim();
     const messagesMode = normalizeMessagesMode(opts.messagesMode);
     const roles = normalizeRoles(opts.roles);
-    const timeoutMs = clampWaitMs(opts.timeoutMs);
-    const stallTimeoutMs = clampStallMs(opts.stallTimeoutMs);
+    const timeoutMs = waitBudget(opts);
+    const stallTimeoutMs = stallBudget(opts);
 
     const base = { sessionId, sinceSeq: 0, messages: [], messagesMode, roles, replyReceived: false };
 
@@ -1188,7 +1227,13 @@ export class BridgeStore {
       return { ok: false, code: 'SESSION_NOT_FOUND', error: `session not found: ${sessionId}`, ...base, failed: true };
     }
 
-    const availableSeq = session ? session.lastSeq : 0;
+    const traceId = asText(opts.traceId).trim() || randomUUID();
+    const runId = asText(opts.runId).trim();
+    const chunkId = asText(opts.chunkId).trim();
+    const cursorKey = session && runId && chunkId && !askId && !approvalId
+      ? JSON.stringify([opts.clientId, runId, chunkId]) : null;
+    const saved = cursorKey ? session.waitCursors?.get(cursorKey) : undefined;
+    const availableSeq = saved ?? session?.lastSeq ?? 0;
     const sinceSeq = Number.isFinite(Number(opts.sinceSeq))
       ? Math.max(0, Math.floor(Number(opts.sinceSeq)))
       : availableSeq;
@@ -1225,7 +1270,7 @@ export class BridgeStore {
         timedOut = true;
         break;
       }
-      const lastSignal = Math.max(startedAt, this.lastSignalAt, session ? session.lastEventAt || 0 : 0);
+      const lastSignal = Math.max(startedAt, session && !waitingOnInbox ? session.lastEventAt || 0 : this.lastSignalAt);
       if (stallTimeoutMs > 0 && now - lastSignal >= stallTimeoutMs) {
         stalled = true;
         break;
@@ -1240,17 +1285,36 @@ export class BridgeStore {
     const omittedIntermediateCount = collapseFinal ? matched.length - 1 : 0;
     const messages = collapseFinal ? [matched[matched.length - 1]] : matched;
     const running = session ? session.running === true : false;
+    const marker = !waitingOnInbox && asText(opts.completionMarker).trim();
+    const markerFound = !running && messages.at(-1)?.role === 'assistant' && messages.at(-1).text.trim().split(/\r?\n/).at(-1).trim() === marker;
     const replyReceived = waitingOnInbox
       ? askId !== ''
         ? askSettled()
         : approvalSettled()
-      : (!waitForTurnEnd || !running) && messages.length > 0;
+      : !running && messages.length > 0 && (!marker || markerFound);
 
+    if (cursorKey) {
+      // A still-running snapshot must not consume a reply before turn/end.
+      const cursors = session.waitCursors ??= new Map();
+      cursors.set(cursorKey, Math.max(cursors.get(cursorKey) ?? 0, replyReceived ? session.lastSeq : sinceSeq));
+      trimMapBySize(cursors, 128);
+    }
     return {
       ok: true,
       sessionId,
+      traceId,
+      ...(runId ? {runId} : {}),
+      ...(chunkId ? {chunkId} : {}),
+      ...(marker ? { markerFound: Boolean(markerFound) } : {}),
+      status: marker && !running && messages.length && !markerFound
+        ? 'incomplete' : waitStatus(running && !waitingOnInbox, replyReceived, stalled),
+      sinceSeqUsed: sinceSeq,
+      nextSeq: session?.lastSeq ?? 0,
+      _timing: {traceId, totalMs: Date.now() - startedAt, sinceSeqUsed: sinceSeq,
+        sinceSeqSource: Number.isFinite(Number(opts.sinceSeq)) ? 'explicit' : saved !== undefined ? 'run-store' : 'legacy'},
       sinceSeq,
       lastSeq: session ? session.lastSeq : 0,
+      ...(session ? progressSnapshot(session) : {}),
       messages,
       omittedIntermediateCount,
       messagesMode,
@@ -1275,12 +1339,15 @@ export class BridgeStore {
   async waitBatch(options = {}) {
     const opts = options && typeof options === 'object' ? options : {};
     const targets = Array.isArray(opts.targets) ? opts.targets : [];
-    const timeoutMs = clampWaitMs(opts.timeoutMs);
-    const stallTimeoutMs = clampStallMs(opts.stallTimeoutMs);
+    const timeoutMs = waitBudget(opts);
+    const stallTimeoutMs = stallBudget(opts);
     const maxConcurrency = clampConcurrency(opts.maxConcurrency);
     const messagesMode = normalizeMessagesMode(opts.messagesMode);
     const emptySummary = { total: targets.length, replyReceived: 0, stillRunning: 0, stalled: 0, timeout: 0, failed: 0 };
 
+    if (opts.mode && opts.mode !== 'all') {
+      return {ok:false, code:'UNSUPPORTED_MODE', error:'Only batch mode all is supported'};
+    }
     if (targets.length > MAX_BATCH_TARGETS) {
       return {
         ok: false,
@@ -1297,43 +1364,32 @@ export class BridgeStore {
 
     const startedAt = Date.now();
     const deadline = startedAt + timeoutMs;
-    const results = new Array(targets.length).fill(null);
+    const traceId = asText(opts.traceId).trim() || randomUUID();
 
     const runOne = async (target, index) => {
       const spec = typeof target === 'string' ? { sessionId: target } : target && typeof target === 'object' ? target : {};
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) {
-        results[index] = {
-          ok: false,
-          code: 'DEADLINE_EXCEEDED',
-          error: 'shared batch deadline was already exhausted before this target started',
-          sessionId: asText(spec.sessionId).trim(),
-          messages: [],
-          replyReceived: false,
-          timedOut: true,
-          stalled: false,
-          running: false,
-          failed: false,
-        };
-        return;
-      }
-      const perTargetTimeout = Number.isFinite(Number(spec.timeoutMs)) ? Number(spec.timeoutMs) : remaining;
-      const perTargetStall = Number.isFinite(Number(spec.stallTimeoutMs))
-        ? Number(spec.stallTimeoutMs)
-        : stallTimeoutMs;
+      // Even queued targets deserve a current snapshot at the shared deadline.
+      const remaining = Math.max(0, deadline - Date.now());
+      const perTargetTimeout = waitBudget(spec, remaining);
+      const perTargetStall = stallBudget(spec, stallTimeoutMs);
       try {
-        results[index] = await this.waitForActivity({
+        return await this.waitForActivity({
+          runId: spec.runId || opts.runId,
+          completionMarker: spec.completionMarker || opts.completionMarker,
+          chunkId: spec.chunkId,
+          traceId: traceId + ':' + index,
+          clientId: opts.clientId,
           sessionId: spec.sessionId,
           sinceSeq: spec.sinceSeq,
           roles: spec.roles,
           askId: spec.askId,
           approvalId: spec.approvalId,
           messagesMode: spec.messagesMode || messagesMode,
-          timeoutMs: Math.max(1, Math.min(remaining, perTargetTimeout)),
+          timeoutMs: Math.min(remaining, perTargetTimeout),
           stallTimeoutMs: perTargetStall,
         });
       } catch (error) {
-        results[index] = {
+        return {
           ok: false,
           code: 'TARGET_FAILED',
           error: asText(error && error.message, String(error)) || 'waitForActivity failed',
@@ -1348,23 +1404,7 @@ export class BridgeStore {
       }
     };
 
-    let cursor = 0;
-    const workerCount = Math.min(maxConcurrency, Math.max(1, targets.length));
-    const workers = [];
-    for (let worker = 0; worker < workerCount; worker += 1) {
-      workers.push(
-        (async () => {
-          for (;;) {
-            const index = cursor;
-            cursor += 1;
-            if (index >= targets.length) return;
-            await runOne(targets[index], index);
-          }
-        })(),
-      );
-    }
-    await Promise.all(workers);
-
+    const results = await runOrdered(targets, maxConcurrency, runOne);
     const finalResults = results.map(
       (result, index) =>
         result || {
@@ -1385,6 +1425,7 @@ export class BridgeStore {
     for (const result of finalResults) {
       if (result.failed === true) summary.failed += 1;
       else if (result.replyReceived === true) summary.replyReceived += 1;
+      else if (result.status === 'incomplete') summary.failed += 1;
       else if (result.stalled === true) summary.stalled += 1;
       else if (result.running === true) summary.stillRunning += 1;
       else summary.timeout += 1;
@@ -1392,6 +1433,7 @@ export class BridgeStore {
 
     return {
       ok: true,
+      traceId,
       results: finalResults,
       summary,
       maxConcurrency,

@@ -957,6 +957,18 @@ test('plugin boot mirrors host replies into HTTP wait and disposes listeners', a
     assert.equal(live.listeners.get('session/event').length, 1);
     emit('session/event', session, { type: 'turn/start', data: {} });
     assert.equal(service.store.getSessionActivity(sessionId).running, true);
+    emit('agent/assistant-stream', {agent:{session},frame:{
+      type:'chunk',revision:1,chunk:{type:'tool-call-delta',name:'write',argumentsDelta:'hidden'},
+    }});
+    const legacy = await requestJson(service.url + '/bridge/wait-turn', {
+      method:'POST', headers:auth(service.server.clients.agy.readSecret),
+      body:{sessionId,timeoutSec:0},
+    });
+    assert.equal(legacy.status, 200);
+    assert.equal(legacy.json.timedOut, true);
+    assert.equal(legacy.json.phase, 'streaming_tool_call');
+    assert.equal(legacy.json.streamedChars, 6);
+    assert.doesNotMatch(JSON.stringify(legacy.json), /hidden/);
     const pending = requestJson(service.url + '/bridge/wait', {
       method: 'POST', headers: auth(service.server.clients.codex.readSecret),
       body: { sessionId, sinceSeq: 0, roles: ['assistant'], timeoutMs: 2000 },

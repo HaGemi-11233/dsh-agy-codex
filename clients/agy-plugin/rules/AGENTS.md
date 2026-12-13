@@ -55,6 +55,8 @@
 | `dsh_ask` / `dsh_approve` | 阻塞提问 / 敏感操作审批 | |
 | `dsh_notify` | 非阻塞进度与产物推送 | |
 
+长写入等待时，AGY 的 timeoutSec 默认 120、上限 150。超时后按原 sinceSeq 续等。对比同一回合的 phase、lastActivityAt、lastStreamChunkAt 和 streamedChars。计数增长或阶段变化时禁止因静默取消。超过 90 秒无活动且阶段不变才排查，缺少流事件、文件未落盘、lastSeq 不变或 stalled 均不能单独作为取消依据。
+
 ## 五、纪律与红线（触发即收敛）
 
 1. 收到 `[DSH 转向指令]` / `[DSH 协作指令]`（PreInvocation 注入）必须立即遵从；`[DSH 中止指令]` 立即停止。

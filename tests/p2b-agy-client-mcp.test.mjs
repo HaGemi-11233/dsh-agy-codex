@@ -21,7 +21,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import { startUnifiedBridgeServer } from '../dsh-plugin/lib/core/bridge-server.mjs';
-import { resolveWaitTimeoutMs } from '../clients/agy-plugin/bin/lib/bridge-client.mjs';
+import { resolveWaitTimeoutMs, waitOptions } from '../clients/agy-plugin/bin/lib/bridge-client.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..');
@@ -394,6 +394,7 @@ test('consult scope: codex_consult round-trips with zero DSH LLM hops', async ()
   assert.equal(body.sandboxMode, 'read-only');
   assert.equal(fixture.codexCalls.length, before + 1, 'the mock driver must receive exactly one consult');
   const forwarded = fixture.codexCalls.at(-1).request;
+  assert.equal(forwarded.timeoutSec, 120);
   assert.equal(forwarded.hopDepth, undefined, 'hopDepth must be stripped before reaching the driver');
 });
 
@@ -602,5 +603,34 @@ test('no local absolute paths are hardcoded in the client sources or this test',
     for (const pattern of forbidden) {
       assert.doesNotMatch(source, pattern, `${path.basename(file)} contains a machine-specific absolute path`);
     }
+  }
+});
+
+test('AGY stdio -> HTTP wait uses seconds, including immediate batch snapshots', async () => {
+  const store = fixture.server.store;
+  const {sessionId} = store.createSession({workspaceRoot:fixture.workspace, clientId:'agy'});
+  store.noteSessionActivity(sessionId, true);
+  const single = await fixture.client.callTool('dsh_wait',{sessionId,timeoutSec:0.025});
+  assert.equal(single.structuredContent.timedOut, true);
+  assert.equal(single.structuredContent.running, true);
+  const targets = [{sessionId}];
+  for (const [timeoutSec, ms] of [[0,0],[0.025,25],[300,150000],[undefined,120000]]) {
+    if (ms > 1000) {
+      store.noteSessionActivity(sessionId, false);
+      store.appendMessage(sessionId, {role:'assistant', text:'done', meta:{final:true}});
+      targets[0].sinceSeq = 0;
+    }
+    const {structuredContent: batch} = await fixture.client.callTool('dsh_wait',{targets,timeoutSec,stallTimeoutSec:0});
+    assert.equal(batch.stallTimeoutMs, 0);
+    assert.equal(batch.timeoutMs, ms);
+    assert.equal(batch.results[0].running, ms <= 1000);
+  }
+});
+
+test('reported wait durations keep 15 seconds of transport margin', () => {
+  for (const sec of [0,45,90,150,240]) {
+    const {payload,httpMs} = waitOptions({timeoutSec:sec});
+    assert.equal(payload.timeoutMs, Math.min(150, sec)*1000);
+    assert.equal(httpMs, payload.timeoutMs+15000);
   }
 });

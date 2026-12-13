@@ -425,6 +425,21 @@ test('Codex child process strips vendor keys and every *BRIDGE* variable', async
   });
 });
 
+test('AGY print keeps plan active and quotes multiline slash input as data', () => {
+  const prompt = '/help\r\n/clear\n"quoted" 你好';
+  const args = new AgyDriver()._buildArgs(prompt);
+  assert.deepEqual(args.slice(0, 2), ['--mode', 'plan']);
+  assert.ok(!args.includes('--disable-slash-commands'));
+  const request = args[args.indexOf('-p') + 1];
+  assert.doesNotMatch(request, /^\s*\/|[\r\n]/);
+  assert.ok(request.endsWith(JSON.stringify(prompt)));
+  const settings = JSON.parse(args[args.indexOf('--settings') + 1]);
+  assert.equal(settings.allowNonWorkspaceAccess, false);
+  for (const rule of ['command(*)', 'write_file(*)', 'mcp(*)', 'read_url(*)', 'unsandboxed(*)']) {
+    assert.ok(settings.permissions.deny.includes(rule));
+  }
+});
+
 test('AGY child process strips vendor keys and every *BRIDGE* variable', async () => {
   await withSentinelEnv(async () => {
     const driver = new AgyDriver({
@@ -438,7 +453,12 @@ test('AGY child process strips vendor keys and every *BRIDGE* variable', async (
     assert.equal(result.ok, true);
     const payload = JSON.parse(result.text);
     assert.ok(Array.isArray(payload.argv));
-    assert.ok(payload.argv.includes('--ignore-user-config'));
+    assert.ok(!payload.argv.includes('--ignore-user-config'));
+    assert.ok(payload.argv.includes('plan'));
+    const settings = JSON.parse(payload.argv[payload.argv.indexOf('--settings') + 1]);
+    assert.equal(settings.allowNonWorkspaceAccess, false);
+    assert.ok(settings.permissions.deny.includes('command(*)'));
+    assert.ok(settings.permissions.deny.includes('write_file(*)'));
 
     for (const key of Object.keys(SENTINEL_ENV)) {
       assert.equal(payload.env[key], undefined, `${key} must be stripped from the AGY child env`);
@@ -611,4 +631,27 @@ test('CodexDriver Policy B: cold read-only consult allows git repo only when all
   const afterRegister = await driver.consult({ cwd: gitDirRoot, prompt: 'other repo' });
   assert.equal(afterRegister.ok, false);
   assert.equal(afterRegister.code, 'WORKSPACE_OUT_OF_SCOPE');
+});
+
+test('registered read-only consult resumes a timed-out thread with bounded file context', async () => {
+  const driver = makeCodexDriver();
+  const files = Array.from({length:13}, (_,i) => 'spec-' + i);
+  const calls = [];
+  driver._spawnOnce = async (_, args, opts) => {
+    calls.push({args,opts});
+    return {state:{threadId:'thr_test',text:'partial'},timedOut:calls.length===1,exitCode:0};
+  };
+  const request = {cwd:nonGitRoot, prompt:'inspect', files};
+  const first = await driver.consult(request);
+  assert.equal(first.code,'TIMEOUT');
+  assert.equal(first.contextSummary.omittedFiles,1);
+  assert.equal(first.contextSummary.partialReply,'partial');
+  assert.ok(calls[0].opts.prompt.includes('spec-12'));
+  for (const extra of [{}, {threadId:'thr_test'}]) {
+    const next = await driver.consult({...request,...extra});
+    assert.equal(next.phase,'resume');
+    for (const arg of ['resume','thr_test','--skip-git-repo-check','read-only','approval_policy=never']) {
+      assert.ok(calls.at(-1).args.includes(arg), arg);
+    }
+  }
 });

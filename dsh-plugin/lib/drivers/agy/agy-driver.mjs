@@ -7,7 +7,7 @@
  *   2. rejects credential workspaces (`.dsh`, `.codex`, ...) before spawning;
  *   3. hard-locks `sandboxMode = 'read-only'` + `headlessDenyOnAsk = true`,
  *      strips both vendors' credentials and every `*BRIDGE*` variable from the
- *      child environment and injects `--ignore-user-config`;
+ *      child environment and applies session-only permission denials;
  *   4. runs either the default ACP transport / CLI subprocess or an injected
  *      `runnerFn` (unit tests), attributes usage to the UnifiedLedger with
  *      `provider: 'agy'`, and commits the `handoff/v2` envelope through the
@@ -235,7 +235,7 @@ export class AgyDriver {
     }
 
     // 2) Credential workspaces are fail-closed.
-    const cwd = String(options.cwd || '').trim() || process.cwd();
+    const cwd = String(options.cwd || '').trim() || this.allowedWorkspaces[0] || process.cwd();
     const sensitiveReason = this._sensitivePathReason(cwd);
     if (sensitiveReason) {
       return {
@@ -427,16 +427,17 @@ export class AgyDriver {
    * @returns {string[]}
    */
   _buildArgs(prompt, options = {}) {
-    const args = [];
-    if (this.ignoreUserConfig && options.ignoreUserConfig !== false) args.push('--ignore-user-config');
-    args.push('-p', String(prompt), '--output-format', 'text');
+    // AGY print mode has no --ignore-user-config. Use session-scoped deny rules.
+    const settings = { allowNonWorkspaceAccess: false, permissions: {
+      deny: ['command(*)', 'write_file(*)', 'mcp(*)', 'read_url(*)', 'unsandboxed(*)'],
+    }};
+    // AGY 1.5.29 ignores plan with --disable-slash-commands. Keep user
+    // input inside one quoted line so a leading slash cannot start a command.
+    const request = 'Read-only consultation. Answer the following JSON-encoded request without edits or commands: '
+      + JSON.stringify(String(prompt));
+    const args = ['--mode', 'plan', '--settings', JSON.stringify(settings),
+      '-p', request, '--output-format', 'text'];
     if (options.model) args.push('--model', String(options.model));
-    for (const dir of Array.isArray(options.addDirs) ? options.addDirs : []) {
-      if (typeof dir === 'string' && dir.trim() !== '') args.push('--add-dir', dir.trim());
-    }
-    for (const arg of Array.isArray(options.extraArgs) ? options.extraArgs : []) {
-      if (typeof arg === 'string' && arg !== '') args.push(arg);
-    }
     return args;
   }
 
@@ -502,7 +503,6 @@ export class AgyDriver {
       });
       child.on('close', (code) => finish(code));
       try {
-        if (prompt) child.stdin?.write?.(prompt);
         child.stdin?.end?.();
       } catch {
         /* ignore */

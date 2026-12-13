@@ -352,6 +352,13 @@ test('--rollback-legacy restores bytes, links and the legacy AGY tree', () => {
  * 5. Four-way version alignment
  * ------------------------------------------------------------------ */
 
+test('Doctor reports the version it actually checked', async () => {
+  const { CHECKS } = await import('../scripts/doctor.mjs');
+  const [, , check] = CHECKS.find(([id]) => id === 'zero-dependencies');
+  const { version } = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
+  assert.ok((await check()).detail.endsWith(` at ${version}`));
+});
+
 test('root, plugin, AGY client and Codex client all declare 0.2.0', () => {
   const read = (file) => JSON.parse(fs.readFileSync(path.join(REPO_ROOT, file), 'utf8'));
   const manifests = {
@@ -371,4 +378,55 @@ test('root, plugin, AGY client and Codex client all declare 0.2.0', () => {
   assert.equal(root.scripts.doctor, 'node scripts/doctor.mjs');
   assert.equal(root.scripts.gate, 'node scripts/gate-and-sync.mjs');
   assert.equal(root.scripts['install:dry-run'], 'node scripts/install.mjs --dry-run');
+});
+
+test('upgrade selects the only bridge profile, refreshes independently and restores physical legacy directories', t => {
+  const f = buildLegacyFixture();
+  t.after(() => fs.rmSync(f.root,{recursive:true,force:true}));
+  const codex = path.join(f.root,'codex');
+  const cache = path.join(codex,'plugins','cache','dsh-agy-codex-local','dsh-agy-codex','0.2.0');
+  fs.cpSync(path.join(REPO_ROOT,'clients','codex-plugin'),cache,{recursive:true});
+  const home = {DSH_BRIDGE_DSH_HOME:f.dsh,DSH_BRIDGE_AGY_HOME:f.agy,CODEX_HOME:codex};
+  const upgrade = (...args) => {
+    const r = spawnSync(process.execPath,[path.join(REPO_ROOT,'scripts','upgrade.mjs'),...args],
+      {env:cleanEnv(home),encoding:'utf8',windowsHide:true});
+    assert.equal(r.status,0,r.stderr);
+    return JSON.parse(r.stdout);
+  };
+  const physical = path.join(f.profileDir,'node_modules','@local','dsh-agy-bridge');
+  fs.unlinkSync(physical);
+  writeFile(path.join(physical,'legacy.txt'),'original');
+  writeFile(path.join(f.dsh,'profiles','web','package.json'),'{}');
+  assert.equal(upgrade('--dry-run').action,'switch');
+  assert.equal(fs.existsSync(path.join(f.dsh,'backups')),false);
+  assert.equal(upgrade().verified,true);
+  const file = path.join(f.agyDest,'bin','tri-agy-mcp.mjs');
+  writeFile(file,'old');
+  const cachedFile = path.join(cache,'bin','tri-codex-mcp.mjs');
+  writeFile(cachedFile,'old codex');
+  const update = upgrade();
+  assert.equal(update.action,'refresh');
+  assert.equal(fs.readFileSync(path.join(update.backup,'codex','bin','tri-codex-mcp.mjs'),'utf8'),'old codex');
+  assert.equal(sha256File(cachedFile),sha256File(path.join(REPO_ROOT,'clients','codex-plugin','bin','tri-codex-mcp.mjs')));
+  assert.equal(fs.readFileSync(path.join(update.backup,'agy','bin','tri-agy-mcp.mjs'),'utf8'),'old');
+  assert.equal(upgrade().backup,undefined);
+  assert.notEqual(runCli(['--rollback-legacy','--profile=web','--json'],home).status,0);
+  assert.equal(runCli(['--rollback-legacy','--profile=desktop','--json'],home).status,0);
+  assert.equal(fs.readFileSync(path.join(physical,'legacy.txt'),'utf8'),'original');
+  assert.deepEqual(fs.readFileSync(f.profileFile),f.initialPackageBytes);
+});
+
+test('failed first switch restores legacy links and removes the new mount',t=>{
+  const f = buildLegacyFixture();
+  t.after(()=>fs.rmSync(f.root,{recursive:true,force:true}));
+  fs.renameSync(f.agyDest,f.agyDest+'-old');
+  writeFile(f.agyDest,'occupied');
+  const r = runCli(['--switch','--json','--profile=desktop'],{
+    DSH_BRIDGE_DSH_HOME:f.dsh,DSH_BRIDGE_AGY_HOME:f.agy,
+  });
+  assert.equal(r.json.ok,false);
+  assert.equal(r.json.recovered,true);
+  assert.equal(fs.existsSync(path.join(f.profileDir,'node_modules','@local','dsh-agy-codex')),false);
+  assert.deepEqual(fs.readFileSync(f.profileFile),f.initialPackageBytes);
+  assert.equal(fs.readFileSync(f.agyDest,'utf8'),'occupied');
 });

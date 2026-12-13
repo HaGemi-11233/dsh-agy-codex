@@ -1,5 +1,7 @@
 # dsh-agy-codex
 
+本仓库是三端研发主线。运行 `npm run upgrade -- --dry-run` 预览，再用 `npm run upgrade` 从双端切换或更新现有安装。多套桥并存时可追加 `-- --profile=desktop`。共享模块的回移、回滚边界及验证步骤见[维护记录](docs/bridge-compat-20261212.md)。
+
 零第三方依赖的 **DeepSeek Harness (DSH) × Antigravity (AGY) × Codex (GPT)** 三端统一桥接中心。
 
 通过本地 HTTP 桥接服务、三域最小权限密钥（`read` / `consult` / `exec`）、零跳对端问诊/盲审通道与 `handoff/v2` CAS 交接协议，将三端能力分工协同：
@@ -82,7 +84,7 @@ npm run install:dry-run
 ## 变更记录（近期关键修复）
 
 - **薄客户端与紧凑回包优化（`dsh_wait` / `/bridge/context`）**
-  - `dsh_wait` 客户端 HTTP 预算：服务端要阻塞到 `turn/end` 才回包，客户端沿用 15s/30s 固定预算会被 `AbortSignal.timeout` 提前掐断并误报 `BRIDGE_TIMEOUT`；AGY 与 Codex 两个薄客户端统一按 `Math.max(默认超时, (timeoutSec + 15) * 1000)` 放大、315s 封顶。
+  - AGY 传 timeoutSec（默认 120，上限 150），Codex 传 timeoutMs（默认 180000，上限 270000）。服务端以毫秒优先，零值立即快照。HTTP 至少额外预留 15 秒。详见 [兼容审查与验收](docs/bridge-compat-20261212.md)。
   - `/bridge/context` 在 `compact` 且指定 `sessionId` 时收窄回包：不再重复返回 `sessions`，省略冗长 `counts` 与空的 `pendingAsks` / `pendingApprovals` / `inbox`；`role === 'user'` 文本超过 120 字截断为 `…[truncated]`，`assistant` 正文保持完整（实测回包体积下降 80%+）。无 `sessionId` 的工作区视角与 `compact: false` 保持旧结构。
   - 新增回归：紧凑回包字段与体积、工作区视角向后兼容、双客户端等待预算一致性（测试 118 → 121）。
 - **`363a420` 已修复项归档**

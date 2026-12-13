@@ -192,7 +192,7 @@ export function main(argv = process.argv.slice(2)) {
 
   const result =
     opts.action === 'rollback'
-      ? runRollback({ dryRun: opts.dryRun })
+      ? runRollback({ dryRun: opts.dryRun, profile: opts.profile })
       : runCutover({ dryRun: opts.dryRun, profile: opts.profile, agyMode: opts.agyMode });
 
   if (opts.json) {
