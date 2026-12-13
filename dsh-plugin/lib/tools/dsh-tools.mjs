@@ -19,6 +19,8 @@
 
 import { planChunks } from '../orchestration/chunk-planner.mjs';
 import { assertWorkspaceScopedPath } from '../core/security-policy.mjs';
+import { JobRuntime, TERMINAL_JOB_STATUSES } from '../core/job-runtime.mjs';
+import { ACTIVE_TASK_STATUSES, computeEffectiveWaitBudget, normalizeWaitOutcome } from '../core/wait-contract.mjs';
 
 export const TOOL_NAMES = Object.freeze({
   status: 'bridge_status',
@@ -28,9 +30,15 @@ export const TOOL_NAMES = Object.freeze({
   codexConsult: 'codex_consult',
   codexReview: 'codex_review',
   codexRun: 'codex_run',
+  codexJobStatus: 'codex_status',
+  codexJobWait: 'codex_wait',
+  codexJobCancel: 'codex_cancel',
   agyConsult: 'agy_consult',
   agyReview: 'agy_review',
   agyRun: 'agy_run',
+  agyJobStatus: 'agy_status',
+  agyJobWait: 'agy_wait',
+  agyJobCancel: 'agy_cancel',
 });
 
 const SANDBOX_MODES = Object.freeze(['read-only', 'workspace-write', 'danger-full-access']);
@@ -51,7 +59,19 @@ const RUN_TOOL_MATRIX = Object.freeze([
     name: TOOL_NAMES.codexRun,
     provider: 'codex',
     title: 'Run a Codex turn with explicit host-controlled parameters (hot-resume by taskId)',
-    allowedKeys: Object.freeze(['prompt', 'taskId', 'cwd', 'workspaceRoot', 'sandboxMode', 'timeoutSec', 'model']),
+    allowedKeys: Object.freeze([
+      'prompt',
+      'taskId',
+      'cwd',
+      'workspaceRoot',
+      'sandboxMode',
+      'timeoutSec',
+      'model',
+      'async',
+      'requestId',
+      'sessionKey',
+      'executionTimeoutSec',
+    ]),
   },
   {
     name: TOOL_NAMES.agyRun,
@@ -65,7 +85,30 @@ const RUN_TOOL_MATRIX = Object.freeze([
       'sandboxMode',
       'timeoutSec',
       'conversationId',
+      'async',
+      'requestId',
+      'sessionKey',
+      'executionTimeoutSec',
     ]),
+  },
+]);
+
+/**
+ * P0-E/P0-F lifecycle trio per provider. Identical shape on both ends so a host
+ * agent never has to remember which vendor it is polling.
+ */
+const JOB_TOOL_MATRIX = Object.freeze([
+  {
+    provider: 'codex',
+    status: TOOL_NAMES.codexJobStatus,
+    wait: TOOL_NAMES.codexJobWait,
+    cancel: TOOL_NAMES.codexJobCancel,
+  },
+  {
+    provider: 'agy',
+    status: TOOL_NAMES.agyJobStatus,
+    wait: TOOL_NAMES.agyJobWait,
+    cancel: TOOL_NAMES.agyJobCancel,
   },
 ]);
 
@@ -255,10 +298,94 @@ function runToolSchema(entry) {
     workspaceRoot: { type: 'string', description: 'Registered workspace root used for the scope check.' },
     sandboxMode: { type: 'string', enum: [...SANDBOX_MODES], description: 'Sandbox mode (default read-only).' },
     timeoutSec: { type: 'number', description: 'Hard timeout in seconds.' },
+    async: {
+      type: 'boolean',
+      description: 'Launch this turn as a background Job and return a jobId immediately; omit to block.',
+    },
+    requestId: { type: 'string', description: 'Idempotency key: the same id + same input reuses one Job.' },
+    sessionKey: { type: 'string', description: 'Logical session lock key (one non-terminal Job per key).' },
+    executionTimeoutSec: { type: 'number', description: 'Wall-clock budget for the async Job itself.' },
   };
   if (entry.provider === 'codex') properties.model = { type: 'string', description: 'Optional model override.' };
   else properties.conversationId = { type: 'string', description: 'Optional AGY conversation id to continue.' };
   return { type: 'object', additionalProperties: false, required: ['prompt'], properties };
+}
+
+/** Shared shape for the status/wait/cancel trio: one job handle. */
+function jobToolSchema(extra = {}) {
+  return {
+    type: 'object',
+    additionalProperties: false,
+    required: ['jobId'],
+    properties: {
+      jobId: { type: 'string', description: 'Job id returned by an `async: true` call.' },
+      ...extra,
+    },
+  };
+}
+
+/**
+ * Unified wait vocabulary for a *task* status: `still_running` means "poll again",
+ * everything else is a P0-D wait outcome.
+ *
+ * @param {string} taskStatus
+ * @returns {string}
+ */
+function waitStatusForTask(taskStatus) {
+  const status = asText(taskStatus).trim();
+  if (status === 'completed') return 'completed';
+  if (status === 'cancelled') return 'interrupted';
+  if (status === 'failed') return 'error';
+  if (status === 'orphaned') return 'stalled';
+  if (status === 'timed_out') return 'timeout';
+  if (TERMINAL_JOB_STATUSES.includes(status)) return 'timeout';
+  return 'still_running';
+}
+
+/** Lazily created fallback runtime, shared by every tool mount in this process. */
+let sharedJobRuntime = null;
+
+/**
+ * Resolve the Job kernel: an injected instance wins, then the one the server
+ * already built, and only then a lazily created shared instance.
+ *
+ * @param {object} options registerUnifiedDshTools options
+ * @param {object|null} serverHandle
+ * @returns {object|null}
+ */
+function resolveJobRuntime(options, serverHandle) {
+  const candidates = [options.jobRuntime, serverHandle?.jobRuntime, sharedJobRuntime];
+  for (const candidate of candidates) {
+    if (candidate && typeof candidate === 'object' && typeof candidate.submitJob === 'function') {
+      return candidate;
+    }
+  }
+  try {
+    const jobsRoot = asText(options.jobsRoot).trim();
+    sharedJobRuntime = new JobRuntime(jobsRoot === '' ? {} : { jobsRoot });
+    return sharedJobRuntime;
+  } catch {
+    return null;
+  }
+}
+
+/** @param {object} waited JobRuntime.waitJob result @param {string} provider */
+function jobWaitView(waited, provider) {
+  const taskStatus =
+    asText(waited.taskStatus) ||
+    asText(waited.status) ||
+    asText(waited.job && waited.job.status) ||
+    'unknown';
+  const outcome = normalizeWaitOutcome({
+    running: ACTIVE_TASK_STATUSES.includes(taskStatus),
+    hasReply: taskStatus === 'completed',
+    interrupted: taskStatus === 'cancelled',
+    error: taskStatus === 'failed' ? { code: 'JOB_FAILED' } : null,
+    stalled: taskStatus === 'orphaned',
+    timedOut: asText(waited.waitStatus) === 'timeout',
+    taskStatus,
+  });
+  return { ...waited, provider, taskStatus, waitStatus: outcome.waitStatus, isNormalTimeout: outcome.isNormalTimeout };
 }
 
 /** @param {object|null} store */
@@ -600,43 +727,102 @@ export async function registerUnifiedDshTools(ctx, deps = {}) {
             approvalPolicy: 'never',
             mode: entry.provider === 'codex' ? 'codex_run' : 'agy_run',
           };
-          if (entry.provider === 'codex') {
-            payload.model = asText(args.model).trim();
-            if (typeof driver.runTurn !== 'function') {
-              return {
-                ok: false,
-                code: 'DRIVER_METHOD_MISSING',
-                provider: entry.provider,
-                error: 'codex driver has no runTurn()',
-              };
-            }
-            try {
-              const result = await driver.runTurn(payload);
-              return result && typeof result === 'object' ? result : { ok: true, provider: 'codex', result };
-            } catch (error) {
-              return {
-                ok: false,
-                code: asText(error && error.code) || 'PEER_FAILURE',
-                provider: entry.provider,
-                error: error && error.message ? String(error.message) : String(error),
-              };
-            }
+          if (entry.provider === 'codex') payload.model = asText(args.model).trim();
+          else {
+            const conversationId = asText(args.conversationId).trim();
+            if (conversationId !== '') payload.conversationId = conversationId;
           }
 
-          const agyRun = resolveAgyRun(driver);
-          if (!agyRun) {
-            return {
-              ok: false,
-              code: 'DRIVER_METHOD_MISSING',
+          /**
+           * One provider turn. `extra` only ever carries the Job signal/handle,
+           * so the async path sends byte-identical payloads to the sync path.
+           */
+          const invokeTurn = async (extra = {}) => {
+            const turnPayload = { ...payload, ...extra };
+            if (entry.provider === 'codex') {
+              if (typeof driver.runTurn !== 'function') {
+                const failure = new Error('codex driver has no runTurn()');
+                failure.code = 'DRIVER_METHOD_MISSING';
+                throw failure;
+              }
+              return driver.runTurn(turnPayload);
+            }
+            const agyRun = resolveAgyRun(driver);
+            if (!agyRun) {
+              const failure = new Error('agy driver exposes none of runTurn / _runPeerTurn / consult');
+              failure.code = 'DRIVER_METHOD_MISSING';
+              throw failure;
+            }
+            return agyRun(turnPayload);
+          };
+
+          // ---- P0-E/P0-F: `async: true` hands the turn to the shared kernel ----
+          if (args.async === true) {
+            const runtime = resolveJobRuntime(options, serverHandle);
+            if (!runtime || typeof runtime.submitJob !== 'function') {
+              return {
+                ok: false,
+                code: 'JOB_RUNTIME_UNAVAILABLE',
+                provider: entry.provider,
+                error: 'no JobRuntime is attached to this tool mount',
+              };
+            }
+            const executionTimeoutSec = Number(args.executionTimeoutSec);
+            const rawStall = args.stallTimeoutSec;
+            const explicitStall =
+              rawStall !== undefined && rawStall !== null && rawStall !== '' && Number.isFinite(Number(rawStall)) && Number(rawStall) >= 0
+                ? Number(rawStall)
+                : null;
+            const budgets = {};
+            if (Number.isFinite(executionTimeoutSec) && executionTimeoutSec > 0) {
+              budgets.executionTimeoutSec = executionTimeoutSec;
+            }
+            if (explicitStall !== null) {
+              budgets.stallTimeoutSec = explicitStall;
+            } else if (entry.provider === 'codex') {
+              budgets.stallTimeoutSec = 240;
+            }
+            const requestId = asText(args.requestId).trim();
+            const submitted = runtime.submitJob({
               provider: entry.provider,
-              error: 'agy driver exposes none of runTurn / _runPeerTurn / consult',
+              action: entry.provider === 'codex' ? 'codex_run' : 'agy_run',
+              workspaceRoot,
+              sessionKey: asText(args.sessionKey).trim() || undefined,
+              requestId: requestId === '' ? undefined : requestId,
+              prompt,
+              metadata: { source: 'dsh-tools', tool: entry.name, sandboxMode, taskId },
+              ...(Object.keys(budgets).length > 0 ? { budgets } : {}),
+              run: (jobCtx) => invokeTurn({ signal: jobCtx.signal, jobId: jobCtx.jobId }),
+            });
+            if (!submitted || submitted.ok !== true) {
+              const code = asText(submitted && submitted.code) || 'SUBMIT_FAILED';
+              return {
+                ...(submitted && typeof submitted === 'object' ? submitted : {}),
+                ok: false,
+                provider: entry.provider,
+                code,
+                requestId: asText(submitted && submitted.requestId) || (requestId === '' ? null : requestId),
+                error: asText(submitted && submitted.detail) || 'async submit failed',
+              };
+            }
+            const taskStatus = asText(submitted.status) || 'queued';
+            return {
+              ok: true,
+              async: true,
+              provider: entry.provider,
+              jobId: submitted.jobId,
+              requestId: asText(submitted.requestId) || null,
+              reused: submitted.reused === true,
+              taskStatus,
+              waitStatus: waitStatusForTask(taskStatus),
+              job: submitted.job,
+              resultPath: asText(submitted.resultPath) || null,
             };
           }
-          const conversationId = asText(args.conversationId).trim();
-          if (conversationId !== '') payload.conversationId = conversationId;
+
           try {
-            const result = await agyRun(payload);
-            return result && typeof result === 'object' ? result : { ok: true, provider: 'agy', result };
+            const result = await invokeTurn();
+            return result && typeof result === 'object' ? result : { ok: true, provider: entry.provider, result };
           } catch (error) {
             return {
               ok: false,
@@ -645,6 +831,159 @@ export async function registerUnifiedDshTools(ctx, deps = {}) {
               error: error && error.message ? String(error.message) : String(error),
             };
           }
+        },
+      });
+    }
+
+    // ---- P0-E/P0-F lifecycle trio: status / wait / cancel ----------------
+    for (const entry of JOB_TOOL_MATRIX) {
+      const driver = entry.provider === 'codex' ? codexDriver : agyDriver;
+      const probe = probes[entry.provider];
+
+      if (!probe.available && !exposeUnavailablePeerTools) {
+        skipped.push(entry.status, entry.wait, entry.cancel);
+        continue;
+      }
+
+      mount({
+        name: entry.status,
+        description: `Report the true status of one ${entry.provider} async job (shared JobRuntime first, legacy in-driver consult jobs second).`,
+        parameters: jobToolSchema(),
+        inputSchema: jobToolSchema(),
+        async handler(input) {
+          const args = asObject(input);
+          const jobId = asText(args.jobId).trim();
+          if (jobId === '') {
+            return { ok: false, code: 'JOB_ID_REQUIRED', provider: entry.provider, error: 'jobId is required' };
+          }
+          const runtime = resolveJobRuntime(options, serverHandle);
+          const found = runtime ? runtime.getJob(jobId) : null;
+          if (found && found.ok === true) {
+            const taskStatus = asText(found.status) || 'queued';
+            return { ...found, provider: entry.provider, jobId, taskStatus, waitStatus: waitStatusForTask(taskStatus) };
+          }
+          if (driver && typeof driver.getConsultJob === 'function') {
+            try {
+              const legacy = driver.getConsultJob(jobId);
+              if (legacy && legacy.ok !== false) return legacy;
+            } catch {
+              /* fall through to JOB_NOT_FOUND */
+            }
+          }
+          return { ok: false, code: 'JOB_NOT_FOUND', provider: entry.provider, jobId };
+        },
+      });
+
+      mount({
+        name: entry.wait,
+        description: `Block up to \`timeoutMs\` on one ${entry.provider} async job. A timeout never cancels the job; the budget and both statuses are returned.`,
+        parameters: jobToolSchema({
+          timeoutMs: { type: 'number', description: 'How long to block, in milliseconds (floored at 1000).' },
+          timeoutSec: { type: 'number', description: 'Same budget in seconds.' },
+        }),
+        inputSchema: jobToolSchema({
+          timeoutMs: { type: 'number', description: 'How long to block, in milliseconds (floored at 1000).' },
+          timeoutSec: { type: 'number', description: 'Same budget in seconds.' },
+        }),
+        async handler(input) {
+          const args = asObject(input);
+          const jobId = asText(args.jobId).trim();
+          if (jobId === '') {
+            return { ok: false, code: 'JOB_ID_REQUIRED', provider: entry.provider, error: 'jobId is required' };
+          }
+          const runtime = resolveJobRuntime(options, serverHandle);
+          if (!runtime || typeof runtime.waitJob !== 'function') {
+            return {
+              ok: false,
+              code: 'JOB_RUNTIME_UNAVAILABLE',
+              provider: entry.provider,
+              error: 'no JobRuntime is attached to this tool mount',
+            };
+          }
+
+          const budget = computeEffectiveWaitBudget({
+            caller: 'dsh',
+            ...(args.timeoutMs !== undefined && args.timeoutMs !== null
+              ? { requestedWaitMs: args.timeoutMs }
+              : args.timeoutSec !== undefined
+                ? { requestedWaitSec: args.timeoutSec }
+                : {}),
+          });
+
+          let waited;
+          try {
+            waited = await runtime.waitJob(jobId, { timeoutMs: budget.effectiveWaitMs });
+          } catch (error) {
+            return {
+              ok: false,
+              code: asText(error && error.code) || 'JOB_WAIT_FAILED',
+              provider: entry.provider,
+              jobId,
+              error: error && error.message ? String(error.message) : String(error),
+            };
+          }
+          if (!waited || waited.ok !== true) {
+            return {
+              ...(waited && typeof waited === 'object' ? waited : {}),
+              ok: false,
+              code: asText(waited && waited.code) || 'JOB_WAIT_FAILED',
+              provider: entry.provider,
+              jobId,
+            };
+          }
+
+          const view = jobWaitView(waited, entry.provider);
+          return {
+            ...view,
+            jobId,
+            requestedWaitMs: budget.requestedWaitMs,
+            effectiveWaitMs: budget.effectiveWaitMs,
+            clamped: budget.clamped,
+            clampReason: budget.clampReason,
+          };
+        },
+      });
+
+      mount({
+        name: entry.cancel,
+        description: `Cancel one ${entry.provider} async job: abort it, kill only its registered PIDs and release its session/thread locks.`,
+        parameters: jobToolSchema({ reason: { type: 'string', description: 'Optional cancel reason.' } }),
+        inputSchema: jobToolSchema({ reason: { type: 'string', description: 'Optional cancel reason.' } }),
+        async handler(input) {
+          const args = asObject(input);
+          const jobId = asText(args.jobId).trim();
+          if (jobId === '') {
+            return { ok: false, code: 'JOB_ID_REQUIRED', provider: entry.provider, error: 'jobId is required' };
+          }
+          const runtime = resolveJobRuntime(options, serverHandle);
+          if (!runtime || typeof runtime.cancelJob !== 'function') {
+            return {
+              ok: false,
+              code: 'JOB_RUNTIME_UNAVAILABLE',
+              provider: entry.provider,
+              error: 'no JobRuntime is attached to this tool mount',
+            };
+          }
+          const result = runtime.cancelJob(jobId, {
+            reason: asText(args.reason).trim() || `${entry.provider}_cancel`,
+          });
+          if (!result || result.ok !== true) {
+            return {
+              ...(result && typeof result === 'object' ? result : {}),
+              ok: false,
+              code: asText(result && result.code) || 'CANCEL_FAILED',
+              provider: entry.provider,
+              jobId,
+            };
+          }
+          const taskStatus = asText(result.status) || 'cancelled';
+          return {
+            ...result,
+            provider: entry.provider,
+            jobId,
+            taskStatus,
+            waitStatus: waitStatusForTask(taskStatus),
+          };
         },
       });
     }

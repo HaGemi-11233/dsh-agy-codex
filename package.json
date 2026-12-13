@@ -8,7 +8,7 @@
     "node": ">=22.0.0"
   },
   "scripts": {
-    "test": "node --test tests/p1a-policy-exec-ledger.test.mjs tests/p1b-store-host-chunks.test.mjs tests/p1c-dual-drivers.test.mjs tests/p1d-server-zerohop-security.test.mjs tests/p2a-cordis-live-wiring.test.mjs tests/p2b-agy-client-mcp.test.mjs tests/p2c-codex-client-mcp.test.mjs tests/p2d-installer-cutover.test.mjs",
+    "test": "node --test tests/p0b-dialogue-exporter.test.mjs tests/p0c-session-quote.test.mjs tests/p0d-wait-contract.test.mjs tests/p0ef-job-runtime.test.mjs tests/p0ef-async-lifecycle.test.mjs tests/v21-watch-return-when.test.mjs tests/p1a-policy-exec-ledger.test.mjs tests/p1b-store-host-chunks.test.mjs tests/p1c-dual-drivers.test.mjs tests/p1d-server-zerohop-security.test.mjs tests/p2a-cordis-live-wiring.test.mjs tests/p2b-agy-client-mcp.test.mjs tests/p2c-codex-client-mcp.test.mjs tests/p2d-installer-cutover.test.mjs",
     "doctor": "node scripts/doctor.mjs",
     "gate": "node scripts/gate-and-sync.mjs",
     "upgrade": "node scripts/upgrade.mjs",

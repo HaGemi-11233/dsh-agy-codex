@@ -25,7 +25,15 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { agyClientDir, readBridgeVersions, toPosix } from './lib/tri-install.mjs';
+import {
+  agyClientDir,
+  detectState,
+  listProfiles,
+  readBridgeVersions,
+  readJsonSafe,
+  resolveProfile,
+  toPosix,
+} from './lib/tri-install.mjs';
 
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
 const SCAN_DIRS = ['dsh-plugin', 'clients', 'scripts', 'tests', 'contracts', '.agents'];
@@ -285,12 +293,55 @@ function stageDoctor() {
   };
 }
 
+/**
+ * Pick the profile the live sync has to refresh.
+ *
+ * `install.mjs` refuses to guess between several profiles (`ambiguous`, exit 2).
+ * That is right for the first cutover, but wrong for a daily sync: an already
+ * cut-over host nearly always carries more than one profile (desktop + web +
+ * leftovers), so passing no `--profile` made this stage report a failure that
+ * needed no action at all. Mirror `upgrade.mjs`: when exactly one profile is
+ * already cut over, that one is the target. Anything else stays unresolved
+ * instead of being guessed, because the cutover edits a real package.json.
+ */
+function resolveLiveSyncProfile() {
+  const resolved = resolveProfile({ name: '' });
+  if (resolved.ok) return { ok: true, name: resolved.profile.name, reason: '' };
+
+  const candidates = Array.isArray(resolved.candidates) ? resolved.candidates.join(', ') : '';
+  if (resolved.reason !== 'ambiguous') {
+    const why = resolved.reason === 'no-profiles-dir'
+      ? `未找到 DSH profile 目录：${toPosix(resolved.profilesDir || '')}`
+      : `无法解析 DSH profile（${resolved.reason}）；候选：${candidates || '（无）'}`;
+    return { ok: false, name: '', reason: why };
+  }
+
+  const switched = listProfiles().profiles.filter((entry) => {
+    if (!entry.hasPackage) return false;
+    return detectState(entry.dir, readJsonSafe(entry.packageFile).value) !== 'clean';
+  });
+  if (switched.length === 1) return { ok: true, name: switched[0].name, reason: '' };
+
+  const names = switched.map((entry) => entry.name).join(', ');
+  return {
+    ok: false,
+    name: '',
+    reason: switched.length === 0
+      ? `多个 profile 均未切桥（${candidates || '（无）'}），无法确定同步目标；请手动执行 node scripts/install.mjs --switch --profile=<名称>`
+      : `多个 profile 均已切桥（${names}），无法确定同步目标；请手动执行 node scripts/install.mjs --switch --profile=<名称>`,
+  };
+}
+
 function stageLiveSync() {
   const target = agyClientDir();
   if (!existsSync(target)) {
     return { id: 'agy-client-sync', ok: true, skipped: true, detail: `本机未安装 AGY 现场（${toPosix(target)} 不存在），跳过真机同步` };
   }
-  const run = runNode([join('scripts', 'install.mjs'), '--switch', '--json'], INSTALL_TIMEOUT_MS);
+  const profile = resolveLiveSyncProfile();
+  if (!profile.ok) {
+    return { id: 'agy-client-sync', ok: false, skipped: false, detail: profile.reason, profile: null, result: null, tail: '', status: null, elapsedMs: 0 };
+  }
+  const run = runNode([join('scripts', 'install.mjs'), '--switch', '--json', `--profile=${profile.name}`], INSTALL_TIMEOUT_MS);
   let result = null;
   try {
     result = JSON.parse(run.stdout);
@@ -301,7 +352,10 @@ function stageLiveSync() {
     id: 'agy-client-sync',
     ok: run.ok && Boolean(result && result.ok === true),
     skipped: false,
-    detail: result && result.ok ? `已同步 ${toPosix(target)}（${(result.agyClient && result.agyClient.mode) || 'copy'} 模式）` : `同步失败（退出码 ${run.status}）`,
+    detail: result && result.ok
+      ? `已同步 ${toPosix(target)}（${(result.agyClient && result.agyClient.mode) || 'copy'} 模式，profile ${profile.name}）`
+      : `同步失败（退出码 ${run.status}）`,
+    profile: profile.name,
     result,
     tail: run.ok ? '' : run.tail,
     status: run.status,

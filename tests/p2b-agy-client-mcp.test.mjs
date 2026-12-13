@@ -29,7 +29,7 @@ const CLIENT_ROOT = path.join(REPO_ROOT, 'clients', 'agy-plugin');
 const CLIENT_BIN = path.join(CLIENT_ROOT, 'bin', 'tri-agy-mcp.mjs');
 const APP_URI = 'ui://dsh-bridge/cli-sessions.html';
 
-/** 契约枚举：8 read + 3 consult + 4 exec = 15 个工具。 */
+/** 契约枚举：8 read + 6 consult + 4 exec = 18 个工具。 */
 const EXPECTED_TOOLS = [
   // read
   'tri_status',
@@ -43,6 +43,9 @@ const EXPECTED_TOOLS = [
   // consult（零 DSH LLM 跳数）
   'codex_consult',
   'codex_review',
+  'codex_status',
+  'codex_wait',
+  'codex_cancel',
   'bridge_plan_chunks',
   // exec
   'dsh_exec',
@@ -305,7 +308,7 @@ test('initialize handshake identifies the thin client and echoes the protocol ve
  * 2. 工具表
  * ------------------------------------------------------------------ */
 
-test('tools/list exposes exactly the 15 contract tools with object schemas', async () => {
+test('tools/list exposes exactly the 18 contract tools with object schemas', async () => {
   const response = await fixture.client.request('tools/list', {});
   const tools = response.result?.tools;
   assert.ok(Array.isArray(tools), 'tools/list must return an array');
@@ -614,7 +617,7 @@ test('AGY stdio -> HTTP wait uses seconds, including immediate batch snapshots',
   assert.equal(single.structuredContent.timedOut, true);
   assert.equal(single.structuredContent.running, true);
   const targets = [{sessionId}];
-  for (const [timeoutSec, ms] of [[0,0],[0.025,25],[300,150000],[undefined,120000]]) {
+  for (const [timeoutSec, ms] of [[0,0],[0.025,25],[300,240000],[undefined,120000]]) {
     if (ms > 1000) {
       store.noteSessionActivity(sessionId, false);
       store.appendMessage(sessionId, {role:'assistant', text:'done', meta:{final:true}});
@@ -628,9 +631,9 @@ test('AGY stdio -> HTTP wait uses seconds, including immediate batch snapshots',
 });
 
 test('reported wait durations keep 15 seconds of transport margin', () => {
-  for (const sec of [0,45,90,150,240]) {
+  for (const sec of [0,45,90,150,210,240,300]) {
     const {payload,httpMs} = waitOptions({timeoutSec:sec});
-    assert.equal(payload.timeoutMs, Math.min(150, sec)*1000);
+    assert.equal(payload.timeoutMs, Math.min(240, sec)*1000);
     assert.equal(httpMs, payload.timeoutMs+15000);
   }
 });

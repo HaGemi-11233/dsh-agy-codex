@@ -87,19 +87,35 @@ const TOOLS = [
     method: 'POST',
     route: '/bridge/quote',
     timeoutMs: READ_TIMEOUT_MS,
-    title: 'Quote a DSH session transcript',
+    title: 'Read a session by Session ID (DSH / AGY / Codex)',
     description:
-      'Return verbatim lines from a DSH session transcript with stable sequence numbers. Read-only; use it instead of guessing what DSH said.',
+      'Read one session by Session ID across DSH / AGY / Codex: pure human-AI dialogue (view="dialogue", optional turn slice) or per-turn tool evidence (view="evidence"). ' +
+      'Use provider="auto" unless you know the host; ambiguous ids are refused instead of guessed. ' +
+      'Legacy v0.2 calls (sessionId + startSeq/endSeq/maxBytes only) keep returning the DSH transcript lines.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       required: ['sessionId'],
       properties: {
-        sessionId: { type: 'string', description: 'DSH session id to quote.' },
-        workspaceRoot: { type: 'string', description: 'Workspace that owns the session (cross-workspace quotes are refused).' },
-        startSeq: { type: 'number', description: 'First sequence number to include (1-based).' },
-        endSeq: { type: 'number', description: 'Last sequence number to include.' },
-        maxBytes: { type: 'number', description: 'Byte budget for the quoted text (server caps at 16384).' },
+        sessionId: { type: 'string', description: 'Session id to read (any of the three hosts).' },
+        provider: {
+          type: 'string',
+          enum: ['auto', 'dsh', 'agy', 'codex'],
+          description: 'Owning host; "auto" probes every host and refuses ambiguous ids.',
+        },
+        view: {
+          type: 'string',
+          enum: ['dialogue', 'evidence', 'legacy'],
+          description: 'dialogue = visible input/output; evidence = raw tool log around one turn; legacy = v0.2 DSH quote.',
+        },
+        fromTurn: { type: 'integer', description: 'First dialogue turn to return (1-based).' },
+        toTurn: { type: 'integer', description: 'Last dialogue turn to return (inclusive).' },
+        turn: { type: 'integer', description: 'Single turn: a dialogue slice here, the evidence window in view="evidence".' },
+        maxChars: { type: 'integer', description: 'Character budget for the returned text.' },
+        workspaceRoot: { type: 'string', description: 'Workspace that owns the session (cross-workspace reads are refused).' },
+        startSeq: { type: 'number', description: 'Legacy: first sequence number to include (1-based).' },
+        endSeq: { type: 'number', description: 'Legacy: last sequence number to include.' },
+        maxBytes: { type: 'number', description: 'Legacy byte budget for the quoted text (server caps at 16384).' },
       },
     },
   },
@@ -236,6 +252,12 @@ const TOOLS = [
         prompt: { type: 'string', description: 'Task or question handed to AGY.' },
         title: { type: 'string', description: 'Optional AGY conversation title.' },
         files: { type: 'array', items: { type: 'string' }, description: 'Files to attach for AGY.' },
+        async: { type: 'boolean', description: 'Launch this consult as a background job and return a jobId immediately.' },
+        requestId: {
+          type: 'string',
+          description: 'Idempotency key: same id + same input reuses one async job; a different payload yields 409 IDEMPOTENCY_CONFLICT.',
+        },
+        jobId: { type: 'string', description: 'Return one async consult job view instead of starting a new consult.' },
         hopDepth: { type: 'number', description: 'Hop counter, passed through verbatim. Only 0 is accepted.' },
       },
     },
@@ -258,7 +280,68 @@ const TOOLS = [
         requirementText: { type: 'string', description: 'Requirement the diff must satisfy.' },
         prompt: { type: 'string', description: 'Extra reviewer instruction.' },
         files: { type: 'array', items: { type: 'string' }, description: 'Files under review.' },
+        async: { type: 'boolean', description: 'Launch this review as a background job and return a jobId immediately.' },
+        requestId: { type: 'string', description: 'Idempotency key for the async review job.' },
+        jobId: { type: 'string', description: 'Return one async review job view instead of starting a new review.' },
         hopDepth: { type: 'number', description: 'Hop counter, passed through verbatim. Only 0 is accepted.' },
+      },
+    },
+  },
+  {
+    name: 'agy_status',
+    scope: 'consult',
+    method: 'POST',
+    route: '/bridge/peer/agy/status',
+    timeoutMs: READ_TIMEOUT_MS,
+    title: 'Report one async AGY job',
+    description:
+      'Report one async AGY consult/review job: the true task status plus waitStatus. A pure handle lookup — it never spends a provider turn and never prompts for approval.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['jobId'],
+      properties: {
+        jobId: { type: 'string', description: 'Job id returned by agy_consult / agy_review with async: true.' },
+      },
+    },
+  },
+  {
+    name: 'agy_wait',
+    scope: 'consult',
+    method: 'POST',
+    route: '/bridge/peer/agy/wait',
+    timeoutMs: EXEC_TIMEOUT_MS,
+    jobWait: true,
+    title: 'Block on one async AGY job',
+    description:
+      'Block up to timeoutMs on one async AGY job. A timeout returns waitStatus="timeout" with the job still running and never cancels it; the budget comes back as requestedWaitMs / effectiveWaitMs / clamped / clampReason.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['jobId'],
+      properties: {
+        jobId: { type: 'string', description: 'Job id returned by agy_consult / agy_review with async: true.' },
+        timeoutMs: { type: 'number', description: 'Blocking budget in milliseconds (default 120000, floored at 1000).' },
+        timeoutSec: { type: 'number', description: 'Same budget expressed in seconds.' },
+      },
+    },
+  },
+  {
+    name: 'agy_cancel',
+    scope: 'consult',
+    method: 'POST',
+    route: '/bridge/peer/agy/cancel',
+    timeoutMs: READ_TIMEOUT_MS,
+    title: 'Cancel one async AGY job',
+    description:
+      'Cancel one async AGY job: abort it, kill only the PIDs it registered and release its session/thread lock. Consult-scope, no approval prompt.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['jobId'],
+      properties: {
+        jobId: { type: 'string', description: 'Job id returned by agy_consult / agy_review with async: true.' },
+        reason: { type: 'string', description: 'Optional cancel reason recorded in meta.json.' },
       },
     },
   },
@@ -592,8 +675,20 @@ async function callTool(name, args) {
 
   const routePath = typeof spec.route === 'function' ? spec.route(args) : spec.route;
   // `/bridge/wait*` 在服务端阻塞到 `turn/end`，固定 READ_TIMEOUT_MS 会误报 BRIDGE_TIMEOUT。
-  const { payload, httpMs: timeoutMs } = isWaitRoute(routePath)
-    ? waitOptions(args) : { payload: args, httpMs: spec.timeoutMs };
+  // `/bridge/peer/<p>/wait` 同理：HTTP 预算必须比服务端的等待预算更长。
+  let payload = args;
+  let timeoutMs = spec.timeoutMs;
+  if (isWaitRoute(routePath)) {
+    const resolved = waitOptions(args);
+    payload = resolved.payload;
+    timeoutMs = resolved.httpMs;
+  } else if (spec.jobWait === true) {
+    const requested = Number(args.timeoutMs);
+    const waitMs =
+      Number.isFinite(requested) && requested >= 0 ? Math.min(600_000, Math.floor(requested)) : 120_000;
+    payload = { ...args, timeoutMs: waitMs };
+    timeoutMs = Math.min(615_000, Math.max(waitMs + 20_000, 20_000));
+  }
 
   let response;
   try {

@@ -93,3 +93,5 @@ dsh_cancel_turn({ sessionId, reason? })         → 只取消本桥拥有的在�
 - 精准查看 1–3 个已知文件时直接就地阅读；未知大文件先看结构再读关键片段。
 - 面向跨 6+ 文件盲搜、大范围日志/构建输出扫描或全盘统计调研时，**优先派 DSH 返回紧凑摘要与精确 `file:L1-L2` 指针**，避免把原始大回包灌入长会话前缀。
 - 审查或验收代码变更时优先基于 `git diff --stat` 与关键 diff 片段，避免无差别整文件重读。
+- 用户给 Session ID 要看某会话的「可见输入输出 / 纯对话 / 历史讨论」时，首选 `dsh_quote_session({ sessionId, provider: "auto", view: "dialogue", fromTurn?, toTurn? })`，**禁止直接读原生** `transcript_full.jsonl` / `rollout-*.jsonl`；多宿主同 ID 会返回 `AMBIGUOUS_SESSION_ID`，按 `candidates` 显式指定宿主。
+- 仅当用户追问某轮的工具原始日志时切 `view: "evidence"` 并给 `turn`；旧版 `startSeq`/`endSeq`/`maxBytes` 调用保持可用（服务端仍走旧路径）。

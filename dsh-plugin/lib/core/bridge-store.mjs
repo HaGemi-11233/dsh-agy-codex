@@ -1,5 +1,6 @@
 import { runOrdered, waitStatus } from './wait-contract.mjs';
 import { progressSnapshot, updateProgress } from './host-progress.mjs';
+import { appendDshDialogueTurn } from './dialogue-exporter.mjs';
 /**
  * bridge-store.mjs -- fused in-memory brain for `@local/dsh-agy-codex`.
  *
@@ -48,6 +49,18 @@ export const COMPACT_SESSION_LIMIT = 8;
 /** `waitBatch` accepts at most this many targets on one shared deadline. */
 export const MAX_BATCH_TARGETS = 8;
 export const DEFAULT_BATCH_CONCURRENCY = 4;
+
+/**
+ * V2.1 batch wake policies.
+ *
+ * `all` keeps the legacy contract exactly (one shared deadline, no early exit).
+ * `any` returns as soon as one target produced a compliant reply.
+ * `all_or_urgent` is the useful middle ground: completions merge into one wake-up,
+ * but a stall / error / incomplete reply / pending ask / pending approval wakes the
+ * controller immediately instead of burning the whole 210s window.
+ */
+export const BATCH_RETURN_WHEN = Object.freeze(['all', 'any', 'all_or_urgent']);
+const RETURN_WHEN_MODES = new Set(BATCH_RETURN_WHEN);
 export const MAX_BATCH_CONCURRENCY = 8;
 
 export const DEFAULT_WAIT_MS = 240_000;
@@ -63,6 +76,8 @@ const MAX_INBOX_ITEMS = 500;
 const MAX_MAP_ENTRIES = 500;
 const DEFAULT_MAX_AUDIT_BYTES = 5 * 1024 * 1024;
 const AUDIT_ROTATE_EVERY = 50;
+/** Opt-out switch for the live DSH dialogue archive (`DSH_BRIDGE_DIALOGUE_EXPORT=off`). */
+export const DIALOGUE_EXPORT_ENV = 'DSH_BRIDGE_DIALOGUE_EXPORT';
 
 const NOTIFICATION_LEVELS = new Set(['info', 'warn', 'error']);
 const APPROVAL_DECISIONS = new Set(['allow', 'deny']);
@@ -299,7 +314,13 @@ export class BridgeStore {
   #auditWrites = 0;
 
   /**
-   * @param {{ allowedWorkspaces?: string[], auditFile?: string, maxAuditBytes?: number }} [options]
+   * @param {{
+   *   allowedWorkspaces?: string[],
+   *   auditFile?: string,
+   *   maxAuditBytes?: number,
+   *   dialogueExport?: boolean,
+   *   dialogueArchiveRoot?: string,
+   * }} [options]
    */
   constructor(options = {}) {
     const opts = options && typeof options === 'object' ? options : {};
@@ -342,6 +363,22 @@ export class BridgeStore {
         ? Math.floor(Number(opts.maxAuditBytes))
         : DEFAULT_MAX_AUDIT_BYTES;
     this.disposed = false;
+
+    // ---- live dialogue archive (P0-C) ----
+    // Every terminal user/assistant message written by `appendMessage` is
+    // mirrored into `<archiveRoot>/dsh/<sessionId>/dialogue.md`, so a session
+    // that outgrew `CONTEXT_MESSAGE_LIMIT = 50` still lands on disk in full.
+    // `DSH_BRIDGE_DIALOGUE_EXPORT=off` (or `dialogueExport: false`) disables it.
+    const exportEnv = asText(process.env[DIALOGUE_EXPORT_ENV]).trim().toLowerCase();
+    const exportOption = opts.dialogueExport;
+    this.dialogueExportEnabled =
+      exportOption === false
+        ? false
+        : exportOption === true
+          ? true
+          : !(exportEnv === 'off' || exportEnv === 'false' || exportEnv === '0');
+    const archiveOverride = asText(opts.dialogueArchiveRoot).trim();
+    this.dialogueArchiveRoot = archiveOverride === '' ? null : archiveOverride;
 
     const allowed = Array.isArray(opts.allowedWorkspaces) ? opts.allowedWorkspaces : [];
     for (const root of allowed) {
@@ -762,6 +799,45 @@ export class BridgeStore {
   }
 
   /**
+   * Mirror one terminal message into the DSH dialogue archive.
+   *
+   * User input is always terminal; an assistant message is terminal only when
+   * the caller did not mark it as a non-final stream chunk. Every failure is
+   * swallowed here -- an advisory archive must never break a live bridge turn.
+   *
+   * @param {object} session
+   * @param {{ role: string, text: string, seq: number, meta?: object|null }} record
+   */
+  #exportTerminalTurn(session, record) {
+    if (this.dialogueExportEnabled !== true) return;
+    if (!session || !record) return;
+    const role = asText(record.role).trim().toLowerCase();
+    if (role !== 'user' && role !== 'assistant') return;
+    const meta = record.meta && typeof record.meta === 'object' ? record.meta : null;
+    if (role === 'assistant' && meta) {
+      if (meta.final === false) return;
+      if (meta.stream === true && meta.final !== true) return;
+      if (meta.partial === true) return;
+    }
+    const text = asText(record.text);
+    if (text.trim() === '') return;
+    try {
+      appendDshDialogueTurn({
+        ...(this.dialogueArchiveRoot ? { archiveRoot: this.dialogueArchiveRoot } : {}),
+        provider: 'dsh',
+        sessionId: session.sessionId,
+        title: session.title,
+        workspaceRoot: session.workspaceRoot,
+        role,
+        content: text,
+        seq: record.seq,
+      });
+    } catch {
+      /* archiving is advisory: a failed write must never surface */
+    }
+  }
+
+  /**
    * Append one transcript message. `seq` is per-session and strictly increasing.
    *
    * @param {string} sessionId
@@ -788,6 +864,7 @@ export class BridgeStore {
     };
     session.messages.push(record);
     this.#bumpSession(session, now);
+    this.#exportTerminalTurn(session, record);
     this.#signal();
     return { ok: true, sessionId: id, seq: record.seq, message: record };
   }
@@ -1230,14 +1307,33 @@ export class BridgeStore {
 
   // -- waiting -------------------------------------------------------------
 
-  #park(ms) {
+  /**
+   * Park the caller for at most `ms`, or until `signal` aborts.
+   *
+   * V2.1: the batch watch aborts every sibling wait the moment one target is
+   * urgent, so the park must be abortable. The abort listener is registered with
+   * `{ once: true }` *and* removed by `finish`, because a waiter that is woken by
+   * `wakeWaiters()` would otherwise leave a live listener on a long-lived signal
+   * (one leak per event-driven wake). Timer and waiter are always released, no
+   * matter which of the three paths (timer / abort / wakeWaiters) settles first.
+   *
+   * @param {number} ms
+   * @param {AbortSignal|null} [signal]
+   */
+  #park(ms, signal = null) {
     if (this.disposed) return Promise.resolve();
+    if (signal && signal.aborted === true) return Promise.resolve();
     return new Promise((resolve) => {
       const waiter = { resolve: null, timer: null };
+      let onAbort = null;
       const finish = () => {
         if (waiter.timer) {
           clearTimeout(waiter.timer);
           waiter.timer = null;
+        }
+        if (onAbort && signal) {
+          signal.removeEventListener('abort', onAbort);
+          onAbort = null;
         }
         this.waiters.delete(waiter);
         resolve();
@@ -1245,6 +1341,10 @@ export class BridgeStore {
       waiter.resolve = finish;
       waiter.timer = setTimeout(finish, Math.max(1, ms));
       this.waiters.add(waiter);
+      if (signal && typeof signal.addEventListener === 'function') {
+        onAbort = () => finish();
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
     });
   }
 
@@ -1307,7 +1407,8 @@ export class BridgeStore {
    * @param {{ sessionId?: string, sinceSeq?: number, timeoutMs?: number,
    *           stallTimeoutMs?: number, messagesMode?: string, roles?: string[],
    *           askId?: string, approvalId?: string, waitMode?: string,
-   *           compactUnsettled?: boolean }} [options]
+   *           compactUnsettled?: boolean, signal?: AbortSignal,
+   *           urgentWake?: boolean }} [options]
    */
   async waitForActivity(options = {}) {
     const opts = options && typeof options === 'object' ? options : {};
@@ -1320,6 +1421,11 @@ export class BridgeStore {
     const stallTimeoutMs = stallBudget(opts);
     const waitMode = normalizeWaitMode(opts.waitMode);
     const compactUnsettled = opts.compactUnsettled !== false;
+    // V2.1: `signal` lets a batch abort every sibling the instant one target is
+    // urgent; `urgentWake` enables the per-target urgent checks below. Both are
+    // opt-in so single-target waits keep the legacy timing byte-for-byte.
+    const signal = opts.signal && typeof opts.signal.addEventListener === 'function' ? opts.signal : null;
+    const urgentWake = opts.urgentWake === true;
 
     const base = { sessionId, sinceSeq: 0, messages: [], messagesMode, roles, replyReceived: false };
 
@@ -1374,6 +1480,38 @@ export class BridgeStore {
       return turnSettled() && collect().length > 0;
     };
 
+    // V2.1 urgent wake (batch only). A target is urgent when it needs a human
+    // (pending approval / ask) or when its turn ended *without* a compliant reply
+    // -- zero new messages, or a completion marker that never appeared.
+    //
+    // `sawRunning` is the important guard: an idle/queued session has no output
+    // yet, and treating that as "finished without a reply" would wake the whole
+    // batch before any work started. Only a turn we actually observed running, or
+    // a finished turn that already left transcript lines, can end non-compliantly.
+    let sawRunning = session ? session.running === true : false;
+    const compliantReply = () => {
+      if (waitingOnInbox) return askId !== '' ? askSettled() : approvalSettled();
+      if (session.running === true) return false;
+      const fresh = collect();
+      if (fresh.length === 0) return false;
+      const markerNow = asText(opts.completionMarker).trim();
+      if (markerNow === '') return true;
+      const last = fresh[fresh.length - 1];
+      if (last.role !== 'assistant') return false;
+      return last.text.trim().split(/\r?\n/).at(-1).trim() === markerNow;
+    };
+    const urgentSignal = () => {
+      if (!urgentWake || waitingOnInbox || !session) return null;
+      const pendingApprovalsCount = this.listPendingApprovals({ sessionId }).length;
+      const pendingAsksCount = this.listPendingAsks({ sessionId }).length;
+      if (pendingApprovalsCount > 0 || pendingAsksCount > 0) {
+        return { pendingApprovalsCount, pendingAsksCount };
+      }
+      const endedWithoutReply = session.running !== true && !compliantReply()
+        && (sawRunning || collect().length > 0);
+      return endedWithoutReply ? { pendingApprovalsCount, pendingAsksCount } : null;
+    };
+
     let timedOut = false;
     let stalled = false;
     // P1-1 `turn_end` fence: while the turn is still running, a stall means "the
@@ -1383,6 +1521,10 @@ export class BridgeStore {
     let fenceSince = startedAt;
     for (;;) {
       if (met()) break;
+      if (session && session.running === true) sawRunning = true;
+      // A sibling target went urgent: hand back the current snapshot at once.
+      // This is a deliberate early stop, so `timedOut` must stay false.
+      if (signal && signal.aborted === true) break;
       if (this.disposed) {
         timedOut = true;
         break;
@@ -1411,11 +1553,13 @@ export class BridgeStore {
         stalled = true;
         break;
       }
+      // Urgent wake wins over parking: return now, the batch aborts the siblings.
+      if (urgentSignal()) break;
       const remainingTotal = timeoutMs - elapsed;
       const remainingStall = stallTimeoutMs > 0
         ? Math.min(remainingTotal, Math.max(1, stallTimeoutMs - silencedMs))
         : remainingTotal;
-      await this.#park(Math.max(1, Math.min(remainingTotal, remainingStall)));
+      await this.#park(Math.max(1, Math.min(remainingTotal, remainingStall)), signal);
     }
 
     const matched = collect();
@@ -1467,6 +1611,14 @@ export class BridgeStore {
       ask: askId !== '' ? this.getAsk(askId) : null,
       approval: approvalId !== '' ? this.getApproval(approvalId) : null,
       elapsedMs: Date.now() - startedAt,
+      // V2.1 urgentWake callers need the inbox counters to explain a wake-up;
+      // every other caller keeps the legacy envelope untouched.
+      ...(urgentWake && !waitingOnInbox && session
+        ? {
+            pendingApprovalsCount: this.listPendingApprovals({ sessionId }).length,
+            pendingAsksCount: this.listPendingAsks({ sessionId }).length,
+          }
+        : {}),
     };
     // P1-1: an unsettled still-running turn carries no answer yet, so empty
     // placeholders only inflate the envelope. Progress fields stay authoritative.
@@ -1485,7 +1637,7 @@ export class BridgeStore {
    *
    * @param {{ targets?: (string|object)[], timeoutMs?: number, stallTimeoutMs?: number,
    *           maxConcurrency?: number, messagesMode?: string, waitMode?: string,
-   *           compactUnsettled?: boolean }} [options]
+   *           compactUnsettled?: boolean, returnWhen?: string }} [options]
    */
   async waitBatch(options = {}) {
     const opts = options && typeof options === 'object' ? options : {};
@@ -1495,10 +1647,26 @@ export class BridgeStore {
     const maxConcurrency = clampConcurrency(opts.maxConcurrency);
     const messagesMode = normalizeMessagesMode(opts.messagesMode);
     const waitMode = normalizeWaitMode(opts.waitMode);
+    // V2.1 wake policy. `all` is the default and keeps the legacy contract.
+    const requestedReturnWhen = asText(opts.returnWhen).trim().toLowerCase();
+    const returnWhen = requestedReturnWhen === '' ? 'all' : requestedReturnWhen;
     const emptySummary = { total: targets.length, replyReceived: 0, stillRunning: 0, stalled: 0, timeout: 0, failed: 0 };
 
     if (opts.mode && opts.mode !== 'all') {
       return {ok:false, code:'UNSUPPORTED_MODE', error:'Only batch mode all is supported'};
+    }
+    if (requestedReturnWhen !== '' && !RETURN_WHEN_MODES.has(requestedReturnWhen)) {
+      return {
+        ok: false,
+        code: 'UNSUPPORTED_RETURN_WHEN',
+        error: `Only returnWhen ${BATCH_RETURN_WHEN.join('|')} is supported, got ${requestedReturnWhen}`,
+        returnWhen: requestedReturnWhen,
+        results: [],
+        summary: emptySummary,
+        maxConcurrency,
+        timeoutMs,
+        stallTimeoutMs,
+      };
     }
     if (targets.length > MAX_BATCH_TARGETS) {
       return {
@@ -1518,6 +1686,32 @@ export class BridgeStore {
     const deadline = startedAt + timeoutMs;
     const traceId = asText(opts.traceId).trim() || randomUUID();
 
+    // V2.1 early wake: one shared AbortController. The first urgent target aborts
+    // every sibling, and each aborted wait hands back its current snapshot at once
+    // instead of parking until the shared deadline.
+    const earlyWake = returnWhen !== 'all';
+    const batchController = earlyWake ? new AbortController() : null;
+    // Every target must be listening from the first millisecond: a queued target
+    // cannot report an approval / ask / stall it was never watching. `targets` is
+    // already bounded by MAX_BATCH_TARGETS, so fanning out costs nothing.
+    const effectiveConcurrency = earlyWake
+      ? Math.max(maxConcurrency, Math.min(targets.length, MAX_BATCH_TARGETS))
+      : maxConcurrency;
+    let wakeReason = null;
+    const urgentReasonFor = (result) => {
+      if (!result || typeof result !== 'object' || result.failed === true) return 'urgent_error';
+      if (Number(result.pendingApprovalsCount) > 0) return 'urgent_approval';
+      if (Number(result.pendingAsksCount) > 0) return 'urgent_ask';
+      if (result.stalled === true) return 'urgent_stalled';
+      if (result.status === 'incomplete') return 'urgent_incomplete';
+      return null;
+    };
+    // First cause wins: a sibling that was already aborted never overwrites it.
+    const noteWake = (reason) => {
+      if (wakeReason === null) wakeReason = reason;
+      if (batchController && !batchController.signal.aborted) batchController.abort();
+    };
+
     const runOne = async (target, index) => {
       const spec = typeof target === 'string' ? { sessionId: target } : target && typeof target === 'object' ? target : {};
       // Even queued targets deserve a current snapshot at the shared deadline.
@@ -1525,7 +1719,7 @@ export class BridgeStore {
       const perTargetTimeout = waitBudget(spec, remaining);
       const perTargetStall = stallBudget(spec, stallTimeoutMs);
       try {
-        return await this.waitForActivity({
+        const result = await this.waitForActivity({
           runId: spec.runId || opts.runId,
           completionMarker: spec.completionMarker || opts.completionMarker,
           chunkId: spec.chunkId,
@@ -1541,7 +1735,17 @@ export class BridgeStore {
           compactUnsettled: spec.compactUnsettled ?? opts.compactUnsettled,
           timeoutMs: Math.min(remaining, perTargetTimeout),
           stallTimeoutMs: perTargetStall,
+          signal: batchController ? batchController.signal : undefined,
+          urgentWake: earlyWake,
         });
+        // The abort guard sits outside, so a sibling that was already aborted can
+        // never overwrite the reason that caused the abort.
+        if (batchController && !batchController.signal.aborted) {
+          const reason = urgentReasonFor(result);
+          if (reason !== null) noteWake(reason);
+          else if (returnWhen === 'any' && result.replyReceived === true) noteWake('any_completed');
+        }
+        return result;
       } catch (error) {
         return {
           ok: false,
@@ -1558,7 +1762,7 @@ export class BridgeStore {
       }
     };
 
-    const results = await runOrdered(targets, maxConcurrency, runOne);
+    const results = await runOrdered(targets, effectiveConcurrency, runOne);
     const finalResults = results.map(
       (result, index) =>
         result || {
@@ -1585,15 +1789,23 @@ export class BridgeStore {
       else summary.timeout += 1;
     }
 
+    // No early wake fired: the batch either finished every target or hit the
+    // shared deadline / stall.
+    const allCompleted = finalResults.length > 0
+      && finalResults.every((result) => result && result.replyReceived === true);
+    if (wakeReason === null) wakeReason = allCompleted ? 'all_completed' : 'deadline';
+
     return {
       ok: true,
       traceId,
       results: finalResults,
       summary,
-      maxConcurrency,
+      maxConcurrency: effectiveConcurrency,
       timeoutMs,
       stallTimeoutMs,
       messagesMode,
+      returnWhen,
+      wakeReason,
       ...(waitMode === 'turn_end' ? { waitMode } : {}),
       elapsedMs: Date.now() - startedAt,
     };

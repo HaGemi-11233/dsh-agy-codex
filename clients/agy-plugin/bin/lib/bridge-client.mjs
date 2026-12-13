@@ -17,6 +17,7 @@
  */
 
 import { readFileSync } from 'node:fs';
+import http from 'node:http';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -217,12 +218,26 @@ export function resolveWaitTimeoutMs(timeoutSec, options = {}) {
   return Math.min(capMs, Math.max(defaultMs, (seconds + WAIT_TIMEOUT_MARGIN_SEC) * 1000));
 }
 
-/** Keep the request and transport on the same budget inside a 180s MCP call. */
+/**
+ * Keep the request and transport on the same budget inside a 240s MCP call.
+ *
+ * V2.1: the cap moves 150 -> 240 so the single blocking watch
+ * (`timeoutSec: 210, returnWhen: 'all_or_urgent'`) fits into one tool call.
+ * `returnWhen` is forwarded only when it is a non-empty string, so single-target
+ * waits keep a byte-identical payload.
+ */
 export function waitOptions(args = {}) {
   const sec = args.timeoutSec;
-  const timeoutSec = Number.isFinite(sec) && sec >= 0 ? Math.min(150, sec) : 120;
+  const timeoutSec = Number.isFinite(sec) && sec >= 0 ? Math.min(240, sec) : 120;
   const timeoutMs = Math.floor(timeoutSec * 1000);
   const payload = { ...args, timeoutSec, timeoutMs };
+  if (typeof args.returnWhen === 'string' && args.returnWhen.trim() !== '') {
+    payload.returnWhen = args.returnWhen.trim();
+  } else {
+    // A blank / non-string policy is not a policy: never leak it upstream, the
+    // server default ('all') must apply.
+    delete payload.returnWhen;
+  }
   if (Number.isFinite(args.stallTimeoutSec) && args.stallTimeoutSec >= 0) {
     payload.stallTimeoutMs = Math.floor(args.stallTimeoutSec * 1000);
   }
@@ -248,6 +263,83 @@ export function waitOptions(args = {}) {
  * }} [options]
  * @returns {Promise<any>}
  */
+/**
+ * 使用 `node:http` 发起单次 JSON 请求，避免 Node 内置 `fetch`（undici）
+ * 默认 300s `headersTimeout` 在长 `dsh_exec` / `codex_consult` / `dsh_wait`
+ * 期间先于调用方 `timeoutMs` 断开并误报 `DSH_BRIDGE_OFFLINE`。
+ */
+function httpRequestOnce({ host, port, path, method, headers, bodyText, timeoutMs }) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    let settled = false;
+    let timedOut = false;
+    const reqHeaders = { ...headers, connection: 'close' };
+    let bodyBuf = null;
+    if (bodyText !== undefined) {
+      bodyBuf = Buffer.from(bodyText, 'utf8');
+      reqHeaders['content-length'] = String(bodyBuf.length);
+    }
+
+    const req = http.request(
+      {
+        hostname: String(host).replace(/^\[|\]$/g, ''),
+        port,
+        path,
+        method,
+        headers: reqHeaders,
+        agent: false,
+      },
+      (res) => {
+        /** @type {Buffer[]} */
+        const chunks = [];
+        res.on('data', (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+        res.on('end', () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          const status = Number(res.statusCode) || 0;
+          resolvePromise({
+            ok: status >= 200 && status < 300,
+            status,
+            text: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+        res.on('error', (err) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          rejectPromise(err);
+        });
+      },
+    );
+
+    req.setTimeout(0);
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      timedOut = true;
+      const err = new Error(`request timed out after ${timeoutMs}ms`);
+      err.name = 'TimeoutError';
+      err.code = 'BRIDGE_TIMEOUT';
+      req.destroy(err);
+    }, timeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
+
+    req.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (timedOut && err && !err.code) {
+        err.name = 'TimeoutError';
+        err.code = 'BRIDGE_TIMEOUT';
+      }
+      rejectPromise(err);
+    });
+
+    if (bodyBuf !== null) req.write(bodyBuf);
+    req.end();
+  });
+}
+
 export async function callBridge(routePath, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   const scope = typeof opts.scope === 'string' && opts.scope ? opts.scope : 'read';
@@ -270,27 +362,37 @@ export async function callBridge(routePath, options = {}) {
     ...(opts.headers && typeof opts.headers === 'object' ? opts.headers : {}),
   };
 
-  const init = {
-    method,
-    headers,
-    signal: AbortSignal.timeout(timeoutMs),
-  };
+  let bodyText;
   if (opts.body !== undefined && method !== 'GET' && method !== 'HEAD') {
     headers['content-type'] = 'application/json';
-    init.body = JSON.stringify(opts.body);
+    bodyText = JSON.stringify(opts.body);
   }
 
   let response;
   try {
-    response = await fetch(target, init);
+    response = await httpRequestOnce({
+      host: discovery.host,
+      port: discovery.port,
+      path: routePath,
+      method,
+      headers,
+      bodyText,
+      timeoutMs,
+    });
   } catch (error) {
+    const causeCode = error?.cause?.code;
+    const isTimeout =
+      error?.name === 'TimeoutError' ||
+      error?.code === 'BRIDGE_TIMEOUT' ||
+      causeCode === 'UND_ERR_HEADERS_TIMEOUT' ||
+      causeCode === 'UND_ERR_BODY_TIMEOUT';
     const wrapped = new Error(`DSH bridge request failed (${target}): ${error?.message || error}`);
-    wrapped.code = error?.name === 'TimeoutError' ? 'BRIDGE_TIMEOUT' : 'DSH_BRIDGE_OFFLINE';
+    wrapped.code = isTimeout ? 'BRIDGE_TIMEOUT' : 'DSH_BRIDGE_OFFLINE';
     wrapped.route = routePath;
     throw wrapped;
   }
 
-  const text = await response.text();
+  const text = response.text;
   let parsed = null;
   try {
     parsed = text ? JSON.parse(text) : {};

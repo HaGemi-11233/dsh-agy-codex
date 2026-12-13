@@ -1,0 +1,1725 @@
+/**
+ * `job-runtime.mjs` — P0-E / P0-F 共享异步 Job 生命周期内核。
+ *
+ * 目标：Codex 桥、AGY 桥与未来的双端桥共用同一份「提交 → 运行 → 终态收口」内核。
+ * 本文件 100% Provider-agnostic（只通过 `provider` 字符串区分来源），
+ * 不认识任何具体 Provider：各桥把自家的 Provider 适配层包成 `run(ctx)` 传进来即可。
+ *
+ * 三条不变量：
+ *  1. 原子落盘：Job 目录里的 `task.md` / `result.md` / `meta.json` 一律走
+ *     「同目录 `.tmp` → `fs.renameSync`」替换，任何时刻磁盘上都是完整文件；
+ *  2. 终态屏障（Terminal Barrier）：先把状态切 `finalizing`，再按顺序
+ *     `result.md` → `meta.json` 终态字段 → 释放并发锁 → 发布终态事件 → 唤醒 `waitJob`。
+ *     屏障内部没有任何 `await`，因此不存在“磁盘还没落盘就暴露 completed”的窗口；
+ *  3. 三层互斥：请求幂等（`requestId` + `requestHash`）/ 逻辑会话锁 / 物理线程锁，
+ *     终态统一释放，只保留 `requestId` 幂等记录供重放与历史查询。
+ *
+ * 零外部依赖，仅 Node.js >= 22 内置模块（`node:crypto` / `node:fs` / `node:os` /
+ * `node:path`；`node:child_process` 只在取消真实外部 PID 时用于 `taskkill`）。
+ * 单元测试通过注入 `killPid` 桩函数验证取消路径，不会 spawn 任何真实子进程。
+ *
+ * 时间口径与仓库其它 core 模块一致：状态字段用 epoch 毫秒，事件时间用 ISO-8601。
+ * 本文件不含任何本机绝对路径。
+ */
+import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+/* ------------------------------------------------------------------ *
+ * 常量与状态机
+ * ------------------------------------------------------------------ */
+
+/** 完整状态机枚举（V2 议题五）。 */
+export const JOB_STATUSES = Object.freeze([
+  'queued',
+  'starting',
+  'running',
+  'waiting_input',
+  'finalizing',
+  'completed',
+  'failed',
+  'cancelled',
+  'timed_out',
+  'orphaned',
+]);
+
+/** 非终态：仍持有并发锁。 */
+export const ACTIVE_JOB_STATUSES = Object.freeze(['queued', 'starting', 'running', 'waiting_input', 'finalizing']);
+
+/** 终态：一进入就释放并发锁，并发布终态事件。 */
+export const TERMINAL_JOB_STATUSES = Object.freeze(['completed', 'failed', 'cancelled', 'timed_out', 'orphaned']);
+
+/** 四类时间预算（秒）。 */
+export const DEFAULT_JOB_BUDGETS = Object.freeze({
+  submitTimeoutSec: 10,
+  waitTimeoutSec: 120,
+  stallTimeoutSec: 120,
+  executionTimeoutSec: 900,
+});
+
+const ACTIVE_STATUS_SET = new Set(ACTIVE_JOB_STATUSES);
+const TERMINAL_STATUS_SET = new Set(TERMINAL_JOB_STATUSES);
+
+/** `run` 回调允许自行设置的中间态；终态与 `finalizing` 只能由终态屏障写入。 */
+const CALLBACK_SETTABLE_STATUSES = new Set(['starting', 'running', 'waiting_input']);
+
+const META_VERSION = 1;
+const EVENTS_FILE_NAME = '_events.json';
+const EVENTS_FILE_VERSION = 1;
+const MAX_PERSISTED_EVENTS = 1000;
+const JOB_FILE_NAMES = Object.freeze({ task: 'task.md', result: 'result.md', meta: 'meta.json' });
+
+const MAX_JOB_ID_LENGTH = 120;
+const SAFE_JOB_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const WINDOWS_RESERVED_NAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i;
+const MAX_PROGRESS_CHARS = 2000;
+const MAX_PROMPT_PREVIEW_CHARS = 200;
+const MAX_NOTIFICATION_ERROR_CHARS = 200;
+const MAX_REQUEST_ID_CHARS = 200;
+const MAX_METADATA_JSON_CHARS = 16_384;
+
+const PROVIDER_LABELS = Object.freeze({ codex: 'Codex', agy: 'AGY', dsh: 'DSH' });
+const STATUS_LABELS = Object.freeze({
+  completed: '完成',
+  failed: '失败',
+  cancelled: '已取消',
+  timed_out: '超时',
+  orphaned: '孤儿',
+});
+
+/* ------------------------------------------------------------------ *
+ * 结构化错误与小工具
+ * ------------------------------------------------------------------ */
+
+export class JobRuntimeError extends Error {
+  constructor(code, message, details = {}) {
+    super(message);
+    this.name = 'JobRuntimeError';
+    this.code = code;
+    for (const [key, value] of Object.entries(details)) {
+      if (value !== undefined) this[key] = value;
+    }
+  }
+}
+
+function jobError(code, message, details = {}) {
+  return new JobRuntimeError(code, message, details);
+}
+
+function trimString(value) {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function normalizeToken(value) {
+  return trimString(value).toLowerCase();
+}
+
+function normalizeSessionKey(value) {
+  const text = trimString(value);
+  return text ? text : null;
+}
+
+function normalizeThreadId(value) {
+  const text = trimString(value);
+  return text ? text.slice(0, MAX_REQUEST_ID_CHARS) : null;
+}
+
+function normalizeRequestId(value) {
+  const text = trimString(value);
+  return text ? text.slice(0, MAX_REQUEST_ID_CHARS) : null;
+}
+
+function toIso(millis) {
+  return Number.isFinite(millis) ? new Date(millis).toISOString() : null;
+}
+
+function sha256(value) {
+  return crypto.createHash('sha256').update(String(value ?? ''), 'utf8').digest('hex');
+}
+
+function isTerminalStatus(status) {
+  return TERMINAL_STATUS_SET.has(status);
+}
+
+export { isTerminalStatus };
+
+/* ------------------------------------------------------------------ *
+ * 目录、原子落盘与 ID 安全
+ * ------------------------------------------------------------------ */
+
+/**
+ * Job 根目录解析优先级：`overrideDir` > `DSH_BRIDGE_JOBS_DIR` > `~/.dsh/bridge-jobs`。
+ * @param {string} [overrideDir]
+ */
+export function resolveJobsRoot(overrideDir) {
+  const candidates = [overrideDir, process.env.DSH_BRIDGE_JOBS_DIR, path.join(os.homedir(), '.dsh', 'bridge-jobs')];
+  for (const candidate of candidates) {
+    const value = trimString(candidate);
+    if (value) return path.resolve(value);
+  }
+  return path.resolve(path.join(os.homedir(), '.dsh', 'bridge-jobs'));
+}
+
+/**
+ * 工作区规范键：绝对化、统一正斜杠、去尾分隔符，Windows 下再折叠大小写。
+ * 只用于锁键与 requestHash，不改写调用方传入的 `workspaceRoot`。
+ */
+export function normalizeWorkspaceRoot(workspaceRoot) {
+  const raw = trimString(workspaceRoot);
+  if (!raw) return '';
+  let resolved = path.resolve(raw);
+  try {
+    const real = typeof fs.realpathSync.native === 'function' ? fs.realpathSync.native(resolved) : fs.realpathSync(resolved);
+    if (real) resolved = real;
+  } catch {
+    /* 目录可能尚不存在：保留 path.resolve 结果 */
+  }
+  const normalized = resolved.replace(/\\/g, '/').replace(/\/+$/, '');
+  const withCase = process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+  return withCase || '/';
+}
+
+/**
+ * 校验 jobId 是否可安全用作单层目录名。
+ * @returns {string} 规范化后的安全 id
+ * @throws {JobRuntimeError} code=INVALID_JOB_ID
+ */
+export function safeJobId(jobId) {
+  const raw = trimString(jobId);
+  if (!raw) throw jobError('INVALID_JOB_ID', 'jobId 必须是非空字符串');
+  if (raw.length > MAX_JOB_ID_LENGTH) throw jobError('INVALID_JOB_ID', `jobId 超过 ${MAX_JOB_ID_LENGTH} 字符`);
+  const unsafe =
+    raw === '.' ||
+    raw === '..' ||
+    raw.startsWith('_') || // `_events.json` 等根级保留名
+    raw.startsWith('.') ||
+    !SAFE_JOB_ID_RE.test(raw) ||
+    /[. ]$/.test(raw) ||
+    WINDOWS_RESERVED_NAME_RE.test(raw);
+  if (unsafe) throw jobError('INVALID_JOB_ID', `jobId 含有不安全字符：${raw}`, { jobId: raw });
+  return raw;
+}
+
+/** 非抛出版本的 `safeJobId`。 */
+export function isSafeJobId(jobId) {
+  try {
+    safeJobId(jobId);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+let tempFileCounter = 0;
+
+/**
+ * 同目录 `.tmp` + `renameSync` 原子替换。
+ * 写入失败时清理临时文件后原样抛出，磁盘上不会残留半截文件。
+ */
+function atomicWriteFileSync(filePath, content) {
+  const directory = path.dirname(filePath);
+  fs.mkdirSync(directory, { recursive: true });
+  tempFileCounter = (tempFileCounter + 1) % 1_000_000;
+  const tempPath = path.join(
+    directory,
+    `.${path.basename(filePath)}.${process.pid.toString(36)}${tempFileCounter.toString(36)}.tmp`,
+  );
+  fs.writeFileSync(tempPath, content, 'utf8');
+  try {
+    fs.renameSync(tempPath, filePath);
+  } catch (error) {
+    try {
+      fs.unlinkSync(tempPath);
+    } catch {
+      /* 临时文件已不存在 */
+    }
+    throw error;
+  }
+}
+
+function atomicWriteJsonSync(filePath, value) {
+  atomicWriteFileSync(filePath, `${JSON.stringify(value, null, 2)}\n`);
+}
+
+function readJsonFile(filePath) {
+  try {
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+/* ------------------------------------------------------------------ *
+ * 锁键、预算、请求哈希
+ * ------------------------------------------------------------------ */
+
+function sessionLockKey(provider, normalizedWorkspace, effectiveSessionKey) {
+  return `session:${provider}:${normalizedWorkspace}:${effectiveSessionKey}`;
+}
+
+function threadLockKey(provider, threadId) {
+  return `thread:${provider}:${threadId}`;
+}
+
+/** 合并四类预算；显式 0 表示“关闭该计时器”，非法值回落默认。 */
+export function mergeBudgets(budgets) {
+  const source = budgets && typeof budgets === 'object' ? budgets : {};
+  const merged = { ...DEFAULT_JOB_BUDGETS };
+  for (const key of Object.keys(DEFAULT_JOB_BUDGETS)) {
+    const value = Number(source[key]);
+    if (Number.isFinite(value) && value >= 0) merged[key] = value;
+  }
+  return Object.freeze(merged);
+}
+
+/** prompt 规范化：统一换行、去行尾空白，保证语义相同的输入得到同一哈希。 */
+function canonicalizePrompt(prompt) {
+  return String(prompt ?? '')
+    .replace(/\r\n?/g, '\n')
+    .replace(/[ \t]+$/gm, '')
+    .replace(/\s+$/, '');
+}
+
+/**
+ * 规范 requestHash：provider + action + normalizedWorkspace + prompt + sessionKey 的 SHA-256。
+ * @param {{provider?: string, action?: string, workspaceRoot?: string, normalizedWorkspace?: string, prompt?: string, sessionKey?: string}} input
+ */
+export function computeRequestHash(input = {}) {
+  const provider = normalizeToken(input.provider);
+  const action = normalizeToken(input.action);
+  const normalizedWorkspace =
+    typeof input.normalizedWorkspace === 'string' && input.normalizedWorkspace
+      ? input.normalizedWorkspace
+      : normalizeWorkspaceRoot(input.workspaceRoot);
+  const payload = JSON.stringify({
+    provider,
+    action,
+    normalizedWorkspace,
+    prompt: canonicalizePrompt(input.prompt),
+    sessionKey: normalizeSessionKey(input.sessionKey),
+  });
+  return sha256(payload);
+}
+
+/* ------------------------------------------------------------------ *
+ * 序列化与通知摘要
+ * ------------------------------------------------------------------ */
+
+function sanitizeMetadata(metadata) {
+  if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) return {};
+  try {
+    const json = JSON.stringify(metadata);
+    if (typeof json !== 'string' || json.length > MAX_METADATA_JSON_CHARS) return {};
+    return JSON.parse(json);
+  } catch {
+    return {};
+  }
+}
+
+/** 结构化元数据（`meta.json` 的全部字段）。 */
+function serializeMeta(record) {
+  return {
+    version: META_VERSION,
+    jobId: record.jobId,
+    provider: record.provider,
+    action: record.action,
+    workspaceRoot: record.workspaceRoot,
+    normalizedWorkspace: record.normalizedWorkspace,
+    sessionKey: record.sessionKey ?? null,
+    effectiveSessionKey: record.effectiveSessionKey ?? null,
+    threadId: record.threadId ?? null,
+    requestId: record.requestId ?? null,
+    requestHash: record.requestHash ?? null,
+    prompt: typeof record.prompt === 'string' ? record.prompt : '',
+    promptSha256: sha256(record.prompt),
+    metadata: record.metadata ?? {},
+    budgets: { ...(record.budgets ?? DEFAULT_JOB_BUDGETS) },
+    status: record.status,
+    statusHistory: Array.isArray(record.statusHistory) ? record.statusHistory.map((entry) => ({ ...entry })) : [],
+    createdAt: record.createdAt ?? null,
+    createdAtIso: toIso(record.createdAt),
+    updatedAt: record.updatedAt ?? null,
+    updatedAtIso: toIso(record.updatedAt),
+    startedAt: record.startedAt ?? null,
+    startedAtIso: toIso(record.startedAt),
+    finishedAt: record.finishedAt ?? null,
+    finishedAtIso: toIso(record.finishedAt),
+    durationMs: record.durationMs ?? null,
+    bootId: record.bootId ?? null,
+    pids: Array.isArray(record.pids) ? [...record.pids] : [],
+    progress: record.progress ?? null,
+    dir: record.dir ?? null,
+    taskPath: record.taskPath ?? null,
+    resultPath: record.resultPath ?? null,
+    metaPath: record.metaPath ?? null,
+    resultBytes: record.resultBytes ?? null,
+    error: record.error ? { ...record.error } : null,
+    cancelReason: record.cancelReason ?? null,
+    notification: record.notification ?? null,
+    barrierWarnings:
+      Array.isArray(record.barrierWarnings) && record.barrierWarnings.length > 0
+        ? record.barrierWarnings.map((warning) => ({ ...warning }))
+        : null,
+  };
+}
+
+function snapshotFromRecord(record, options = {}) {
+  const snapshot = serializeMeta(record);
+  if (options.includePrompt === false) {
+    snapshot.promptPreview = typeof snapshot.prompt === 'string' ? snapshot.prompt.slice(0, MAX_PROMPT_PREVIEW_CHARS) : '';
+    delete snapshot.prompt;
+  }
+  snapshot.settled = Boolean(record.settled);
+  return snapshot;
+}
+
+function snapshotFromMeta(meta, options = {}) {
+  if (!meta || typeof meta !== 'object') return null;
+  const snapshot = { ...meta };
+  if (options.includePrompt === false) {
+    snapshot.promptPreview = typeof meta.prompt === 'string' ? meta.prompt.slice(0, MAX_PROMPT_PREVIEW_CHARS) : '';
+    delete snapshot.prompt;
+  }
+  snapshot.settled = isTerminalStatus(meta.status);
+  return snapshot;
+}
+
+/**
+ * 紧凑通知摘要：`[Codex 完成] cxj_001 | 12.3s | <resultPath>`。
+ * @param {object} job Job 快照（也接受 `{ job }` 包装）
+ */
+export function formatJobNotification(job) {
+  const record = job && typeof job === 'object' && job.job && typeof job.job === 'object' ? job.job : job;
+  if (!record || typeof record !== 'object') return '[Job 未知] unknown | n/a';
+  const provider = String(record.provider ?? '').toLowerCase();
+  const providerLabel = PROVIDER_LABELS[provider] ?? (record.provider ? String(record.provider) : 'Job');
+  const status = String(record.status ?? '');
+  const statusLabel = STATUS_LABELS[status] ?? (status || '未知');
+  const jobId = record.jobId ?? 'unknown';
+  const durationMs = Number.isFinite(record.durationMs)
+    ? record.durationMs
+    : Number.isFinite(record.finishedAt) && Number.isFinite(record.startedAt)
+      ? record.finishedAt - record.startedAt
+      : null;
+  const durationText = Number.isFinite(durationMs) ? `${(Math.max(0, durationMs) / 1000).toFixed(1)}s` : 'n/a';
+  const resultPath = record.resultPath || path.join(String(record.dir ?? ''), JOB_FILE_NAMES.result);
+  let text = `[${providerLabel} ${statusLabel}] ${jobId} | ${durationText} | ${resultPath}`;
+  const errorMessage = record.error && typeof record.error.message === 'string' ? record.error.message : '';
+  if (errorMessage && status !== 'completed') {
+    text += ` | ${errorMessage.replace(/\s+/g, ' ').slice(0, MAX_NOTIFICATION_ERROR_CHARS)}`;
+  }
+  return text;
+}
+
+/* ------------------------------------------------------------------ *
+ * 结果正文与错误归一化
+ * ------------------------------------------------------------------ */
+
+function extractResultText(value) {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'string') return value;
+  if (typeof value === 'object') {
+    if (typeof value.text === 'string') return value.text;
+    if (typeof value.output === 'string') return value.output;
+    if (typeof value.message === 'string' && value.ok === false) return value.message;
+    try {
+      const json = JSON.stringify(value, null, 2);
+      return typeof json === 'string' ? json : String(value);
+    } catch {
+      return String(value);
+    }
+  }
+  return String(value);
+}
+
+function buildResultText(outcome) {
+  if (outcome.status === 'completed') return extractResultText(outcome.result);
+  const code = outcome.error && outcome.error.code ? ` (${outcome.error.code})` : '';
+  const message = String((outcome.error && outcome.error.message) ?? outcome.reason ?? '').trim();
+  return `# Job ${outcome.status}${code}\n\n${message}\n`;
+}
+
+function normalizeError(error) {
+  if (error && typeof error === 'object') {
+    const code =
+      typeof error.code === 'string' && error.code
+        ? error.code
+        : error.name === 'AbortError'
+          ? 'ABORTED'
+          : 'RUN_FAILED';
+    return {
+      code,
+      message: typeof error.message === 'string' && error.message ? error.message : String(error),
+      name: typeof error.name === 'string' ? error.name : 'Error',
+    };
+  }
+  return { code: 'RUN_FAILED', message: String(error), name: 'Error' };
+}
+
+/** `run` 的返回值 → 终态 outcome；驱动式 `{ok:false}` 视作失败。 */
+function outcomeFromResult(value) {
+  if (value && typeof value === 'object' && value.ok === false) {
+    return {
+      status: 'failed',
+      result: value,
+      error: {
+        code: typeof value.code === 'string' && value.code ? value.code : 'RUN_FAILED',
+        message:
+          typeof value.message === 'string'
+            ? value.message
+            : typeof value.text === 'string'
+              ? value.text
+              : 'run 返回 ok:false',
+        name: 'RunResult',
+      },
+    };
+  }
+  return { status: 'completed', result: value };
+}
+
+/** 数组 + 非枚举附加字段：`Array.isArray()` 与 `res.events` / `res.jobs` 两种读法都成立。 */
+function arrayResult(items, extra = {}) {
+  const list = Array.isArray(items) ? items : [];
+  Object.defineProperty(list, 'ok', { value: true, enumerable: false, configurable: true });
+  Object.defineProperty(list, 'count', { value: list.length, enumerable: false, configurable: true });
+  for (const [key, value] of Object.entries(extra)) {
+    Object.defineProperty(list, key, {
+      get: () => (Array.isArray(value) ? value.slice() : value),
+      enumerable: false,
+      configurable: true,
+    });
+  }
+  return list;
+}
+
+function terminalWaitResult(status, snapshot) {
+  const result = {
+    ok: true,
+    waitStatus: status === 'completed' ? 'completed' : status,
+    taskStatus: status,
+    job: snapshot,
+  };
+  if (snapshot && typeof snapshot === 'object') Object.assign(result, snapshot);
+  return result;
+}
+
+function describeSignalReason(signal) {
+  if (!signal || !('reason' in signal)) return null;
+  const reason = signal.reason;
+  if (typeof reason === 'string') return reason;
+  if (reason && typeof reason.message === 'string') return reason.message;
+  return null;
+}
+
+/* ------------------------------------------------------------------ *
+ * 默认 PID 终止实现（仅在取消真实外部 PID 时使用）
+ * ------------------------------------------------------------------ */
+
+/**
+ * 默认 killPid 实现：Windows 用 `taskkill /PID <pid> /T /F` 收整棵树，
+ * POSIX 先 `process.kill(-pid, 'SIGTERM')` 打进程组，失败再杀单进程。
+ * 只应传入本流程通过 `ctx.registerPid()` 登记过的 PID。
+ */
+export function defaultKillPid(pid) {
+  const value = Number(pid);
+  if (!Number.isInteger(value) || value <= 0) throw jobError('INVALID_PID', `非法 pid：${pid}`);
+  if (process.platform === 'win32') {
+    const result = spawnSync('taskkill', ['/PID', String(value), '/T', '/F'], {
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    if (result.error) throw result.error;
+    return { ok: result.status === 0, pid: value, method: 'taskkill' };
+  }
+  try {
+    process.kill(-value, 'SIGTERM');
+    return { ok: true, pid: value, method: 'SIGTERM_PROCESS_GROUP' };
+  } catch {
+    process.kill(value, 'SIGTERM');
+    return { ok: true, pid: value, method: 'SIGTERM' };
+  }
+}
+
+/* ------------------------------------------------------------------ *
+ * JobRuntime
+ * ------------------------------------------------------------------ */
+
+/**
+ * 一个 JobRuntime 实例管理一个 `<jobsRoot>`：
+ *  - 内存态（`jobs`）与磁盘态（`<jobsRoot>/<jobId>/meta.json`）互为回退；
+ *  - 锁表 `sessionLocks` / `threadLocks` 的值是占用该锁的 jobId；
+ *  - `waiters` 是事件驱动的等待者集合（无轮询）。
+ */
+export class JobRuntime {
+  constructor(options = {}) {
+    this.jobsRoot = resolveJobsRoot(options.jobsRoot);
+    this.bootId = trimString(options.bootId) || crypto.randomUUID();
+    this.killPid = typeof options.killPid === 'function' ? options.killPid : defaultKillPid;
+    this.now = typeof options.now === 'function' ? options.now : Date.now;
+    this.logger = options.logger && typeof options.logger === 'object' ? options.logger : null;
+
+    this.jobs = new Map(); // jobId -> record
+    this.activeJobs = new Set(); // 非终态 jobId
+    this.sessionLocks = new Map(); // session lock key -> jobId
+    this.threadLocks = new Map(); // thread lock key -> jobId
+    this.requestIndex = new Map(); // requestId -> jobId
+    this.waiters = new Map(); // jobId -> Set<waiter>
+    this.sequence = 0;
+
+    this.events = [];
+    this.lastEventSeq = 0;
+    this.eventsLoaded = false;
+    this.requestIndexScanned = false;
+
+    for (const method of [
+      'submitJob',
+      'getJob',
+      'listJobs',
+      'waitJob',
+      'cancelJob',
+      'bindThreadId',
+      'touchActivity',
+      'reconcileOrphanedJobs',
+      'ackEvent',
+      'getPendingEvents',
+      'shutdownAll',
+    ]) {
+      this[method] = this[method].bind(this);
+    }
+  }
+
+  /* ---------------- 提交 ---------------- */
+
+  /**
+   * 提交一个 Job。同步返回（`run` 在后台推进），返回值总是带 `ok` 的结构化结果。
+   *
+   * @param {object} options
+   * @param {string} options.provider codex | agy | 任意自定义来源
+   * @param {string} options.action 动作名（exec / consult / review …）
+   * @param {string} options.workspaceRoot 工作区根
+   * @param {string} [options.sessionKey] 逻辑会话键（非空才加会话锁）
+   * @param {string} [options.threadId] 物理线程/会话 id（非空才加线程锁）
+   * @param {string} [options.requestId] 幂等键
+   * @param {string} options.prompt 原始任务文本（落 `task.md`）
+   * @param {object} [options.metadata] 任意结构化元数据
+   * @param {object} [options.budgets] 覆盖四类预算
+   * @param {(ctx: object) => any} options.run 真正干活：`{ jobId, signal, registerPid, bindThreadId, touchActivity, setStatus }`
+   */
+  submitJob(options = {}) {
+    const provider = normalizeToken(options.provider);
+    if (!provider) return { ok: false, code: 'INVALID_ARGUMENT', detail: 'provider 必须是非空字符串' };
+    const action = normalizeToken(options.action);
+    if (!action) return { ok: false, code: 'INVALID_ARGUMENT', detail: 'action 必须是非空字符串' };
+    const workspaceRoot = trimString(options.workspaceRoot);
+    if (!workspaceRoot) return { ok: false, code: 'INVALID_ARGUMENT', detail: 'workspaceRoot 必须是非空字符串' };
+    if (typeof options.prompt !== 'string') {
+      return { ok: false, code: 'INVALID_ARGUMENT', detail: 'prompt 必须是字符串' };
+    }
+    if (typeof options.run !== 'function') {
+      return { ok: false, code: 'INVALID_ARGUMENT', detail: 'run 必须是函数' };
+    }
+
+    const prompt = options.prompt;
+    const normalizedWorkspace = normalizeWorkspaceRoot(workspaceRoot);
+    const sessionKey = normalizeSessionKey(options.sessionKey);
+    const effectiveSessionKey = sessionKey; // 逻辑会话锁只在 sessionKey 非空时生效
+    const threadId = normalizeThreadId(options.threadId);
+    const requestId = normalizeRequestId(options.requestId);
+    const budgets = mergeBudgets(options.budgets);
+    const metadata = sanitizeMetadata(options.metadata);
+    const requestHash = computeRequestHash({
+      provider,
+      action,
+      normalizedWorkspace,
+      prompt,
+      sessionKey,
+    });
+
+    // 1) 请求幂等层
+    if (requestId) {
+      const existing = this.#lookupRequest(requestId);
+      if (existing) {
+        if (existing.requestHash === requestHash) {
+          const job = existing.snapshot();
+          return { ok: true, reused: true, job, ...job };
+        }
+        return {
+          ok: false,
+          code: 'IDEMPOTENCY_CONFLICT',
+          existingJobId: existing.jobId,
+          requestId,
+          detail: '同一 requestId 已存在不同请求内容',
+        };
+      }
+    }
+
+    // 2) 逻辑会话锁
+    if (effectiveSessionKey) {
+      const lockKey = sessionLockKey(provider, normalizedWorkspace, effectiveSessionKey);
+      const busyJobId = this.sessionLocks.get(lockKey);
+      if (busyJobId) {
+        return {
+          ok: false,
+          code: 'SESSION_BUSY',
+          busyJobId,
+          sessionKey: effectiveSessionKey,
+          detail: '同一逻辑会话已有非终态 Job 占用',
+        };
+      }
+    }
+
+    // 3) 物理线程锁
+    if (threadId) {
+      const busyJobId = this.threadLocks.get(threadLockKey(provider, threadId));
+      if (busyJobId) {
+        return {
+          ok: false,
+          code: 'THREAD_BUSY',
+          busyJobId,
+          threadId,
+          detail: '同一物理线程已被其它非终态 Job 占用',
+        };
+      }
+    }
+
+    let jobId;
+    try {
+      jobId = this.#nextJobId(provider);
+    } catch (error) {
+      return { ok: false, code: 'SUBMIT_FAILED', detail: String(error && error.message), cause: error && error.code };
+    }
+
+    const now = this.now();
+    const directory = path.join(this.jobsRoot, jobId);
+    const controller = new AbortController();
+    const record = {
+      jobId,
+      provider,
+      action,
+      workspaceRoot,
+      normalizedWorkspace,
+      sessionKey,
+      effectiveSessionKey,
+      threadId,
+      requestId,
+      requestHash,
+      prompt,
+      metadata,
+      budgets,
+      status: 'queued',
+      statusHistory: [{ status: 'queued', at: toIso(now), atMs: now }],
+      createdAt: now,
+      updatedAt: now,
+      startedAt: null,
+      finishedAt: null,
+      durationMs: null,
+      bootId: this.bootId,
+      pids: [],
+      progress: null,
+      dir: directory,
+      taskPath: path.join(directory, JOB_FILE_NAMES.task),
+      resultPath: null,
+      metaPath: path.join(directory, JOB_FILE_NAMES.meta),
+      resultBytes: null,
+      error: null,
+      cancelReason: null,
+      notification: null,
+      barrierWarnings: null,
+      settled: false,
+      controller,
+      run: options.run,
+      waiters: new Set(),
+      timers: Object.create(null),
+    };
+
+    try {
+      fs.mkdirSync(directory, { recursive: true });
+      atomicWriteFileSync(record.taskPath, prompt); // 原始 prompt，逐字节保留
+      atomicWriteJsonSync(record.metaPath, serializeMeta(record));
+    } catch (error) {
+      this.#cleanupDirectory(directory);
+      return { ok: false, code: 'SUBMIT_FAILED', detail: String(error && error.message), cause: error && error.code };
+    }
+
+    this.jobs.set(jobId, record);
+    this.activeJobs.add(jobId);
+    if (requestId) this.requestIndex.set(requestId, jobId);
+    if (effectiveSessionKey) {
+      this.sessionLocks.set(sessionLockKey(provider, normalizedWorkspace, effectiveSessionKey), jobId);
+    }
+    if (threadId) this.threadLocks.set(threadLockKey(provider, threadId), jobId);
+
+    this.#startRun(record);
+
+    const job = snapshotFromRecord(record);
+    return { ok: true, reused: false, job, ...job };
+  }
+
+  #startRun(record) {
+    const now = this.now();
+    record.startedAt = now;
+    record.updatedAt = now;
+    this.#beginSubmitTimer(record);
+    this.#setStatusInternal(record, 'starting', { note: 'run_invoked' });
+
+    const ctx = this.#createContext(record);
+    let returned;
+    try {
+      returned = record.run(ctx);
+    } catch (error) {
+      this.#finalize(record, { status: 'failed', error: normalizeError(error) });
+      return;
+    }
+    if (!record.settled && record.status === 'starting') {
+      this.#setStatusInternal(record, 'running', { note: 'run_started' });
+    }
+    this.#startExecutionTimer(record);
+    this.#armStallTimer(record);
+
+    Promise.resolve(returned).then(
+      (value) => {
+        if (record.settled) return;
+        this.#finalize(record, outcomeFromResult(value));
+      },
+      (error) => {
+        if (record.settled) return;
+        this.#finalize(record, { status: 'failed', error: normalizeError(error) });
+      },
+    );
+  }
+
+  #createContext(record) {
+    return {
+      jobId: record.jobId,
+      provider: record.provider,
+      action: record.action,
+      workspaceRoot: record.workspaceRoot,
+      signal: record.controller.signal,
+      registerPid: (pid) => this.#registerPid(record, pid),
+      bindThreadId: (threadId) => this.#bindThread(record, threadId),
+      touchActivity: (progressText) => this.#touchActivity(record, progressText),
+      setStatus: (status) => this.#setStatusFromCallback(record, status),
+    };
+  }
+
+  #nextJobId(provider) {
+    const prefix = provider === 'codex' ? 'cxj' : provider === 'agy' ? 'agj' : 'job';
+    for (let attempt = 0; attempt < 1000; attempt += 1) {
+      const sequence = this.sequence + 1;
+      const stamp = Math.max(0, Math.floor(this.now())).toString(36);
+      const nonce = crypto.randomBytes(2).toString('hex');
+      const candidate = `${prefix}_${stamp}_${String(sequence).padStart(4, '0')}${nonce}`;
+      if (!isSafeJobId(candidate)) continue;
+      if (fs.existsSync(path.join(this.jobsRoot, candidate))) continue;
+      this.sequence = sequence;
+      return candidate;
+    }
+    throw jobError('JOB_ID_EXHAUSTED', '无法生成不冲突的 jobId');
+  }
+
+  #cleanupDirectory(directory) {
+    try {
+      fs.rmSync(directory, { recursive: true, force: true });
+    } catch {
+      /* 清理失败不影响提交失败的结果 */
+    }
+  }
+
+  /* ---------------- 查询 ---------------- */
+
+  /** 优先读内存，内存无则回退 `<jobsRoot>/<jobId>/meta.json`（支持跨重启查询）。 */
+  getJob(jobId, options = {}) {
+    const id = trimString(jobId);
+    if (!id || !isSafeJobId(id)) return { ok: false, code: 'INVALID_JOB_ID', jobId: jobId ?? null };
+    const record = this.jobs.get(id);
+    if (record) {
+      const job = snapshotFromRecord(record, options);
+      return { ok: true, job, ...job };
+    }
+    const meta = this.#readMeta(id);
+    if (!meta) return { ok: false, code: 'JOB_NOT_FOUND', jobId: id };
+    const job = snapshotFromMeta(meta, options);
+    return { ok: true, job, ...job };
+  }
+
+  /**
+   * 列出 Job（内存与磁盘合并，内存态覆盖磁盘态）。
+   * `status` 额外支持 `active` / `terminal` 两个聚合过滤。
+   */
+  listJobs(filter = {}) {
+    const provider = normalizeToken(filter.provider);
+    const status = normalizeToken(filter.status);
+    const workspace = trimString(filter.workspaceRoot) ? normalizeWorkspaceRoot(filter.workspaceRoot) : '';
+
+    const byId = new Map();
+    for (const meta of this.#scanMeta()) {
+      const snapshot = snapshotFromMeta(meta, { includePrompt: false });
+      if (snapshot) byId.set(snapshot.jobId, snapshot);
+    }
+    for (const record of this.jobs.values()) {
+      byId.set(record.jobId, snapshotFromRecord(record, { includePrompt: false }));
+    }
+
+    const jobs = [...byId.values()]
+      .filter((job) => (provider ? String(job.provider ?? '').toLowerCase() === provider : true))
+      .filter((job) => {
+        if (!status) return true;
+        if (status === 'active') return ACTIVE_STATUS_SET.has(job.status);
+        if (status === 'terminal') return isTerminalStatus(job.status);
+        return job.status === status;
+      })
+      .filter((job) => {
+        if (!workspace) return true;
+        const candidate =
+          typeof job.normalizedWorkspace === 'string' && job.normalizedWorkspace
+            ? job.normalizedWorkspace
+            : normalizeWorkspaceRoot(job.workspaceRoot);
+        return candidate === workspace;
+      })
+      .sort((left, right) => (right.createdAt ?? 0) - (left.createdAt ?? 0));
+
+    return arrayResult(jobs, { jobs });
+  }
+
+  /**
+   * 事件驱动等待：无轮询。终态立即返回；超时返回
+   * `{ ok: true, waitStatus: 'timeout', taskStatus, job }`，**绝不取消 Job**。
+   */
+  waitJob(jobId, options = {}) {
+    const id = trimString(jobId);
+    if (!id || !isSafeJobId(id)) return Promise.resolve({ ok: false, code: 'INVALID_JOB_ID', jobId: jobId ?? null });
+
+    const live = this.jobs.get(id);
+    if (live && (live.settled || isTerminalStatus(live.status))) {
+      return Promise.resolve(terminalWaitResult(live.status, snapshotFromRecord(live)));
+    }
+
+    let diskMeta = null;
+    if (!live) {
+      diskMeta = this.#readMeta(id);
+      if (!diskMeta) return Promise.resolve({ ok: false, code: 'JOB_NOT_FOUND', jobId: id });
+      const snapshot = snapshotFromMeta(diskMeta);
+      if (snapshot && isTerminalStatus(snapshot.status)) {
+        return Promise.resolve(terminalWaitResult(snapshot.status, snapshot));
+      }
+    }
+
+    const budgetSec = live
+      ? live.budgets.waitTimeoutSec
+      : mergeBudgets(diskMeta && diskMeta.budgets).waitTimeoutSec;
+    const requestedTimeout =
+      Number.isFinite(options.timeoutMs) && options.timeoutMs >= 0
+        ? Math.floor(options.timeoutMs)
+        : Math.floor((Number.isFinite(budgetSec) ? budgetSec : DEFAULT_JOB_BUDGETS.waitTimeoutSec) * 1000);
+
+    const currentSnapshot = () => {
+      const record = this.jobs.get(id);
+      if (record) return snapshotFromRecord(record);
+      const meta = this.#readMeta(id);
+      return meta ? snapshotFromMeta(meta) : null;
+    };
+    const currentStatus = () => {
+      const record = this.jobs.get(id);
+      if (record) return record.status;
+      const meta = this.#readMeta(id);
+      return meta ? (meta.status ?? null) : null;
+    };
+
+    return new Promise((resolve) => {
+      const waiter = { finish: null, timer: null, signal: null, onAbort: null };
+      let finished = false;
+      const finish = (result) => {
+        if (finished) return;
+        finished = true;
+        if (waiter.timer) {
+          clearTimeout(waiter.timer);
+          waiter.timer = null;
+        }
+        if (waiter.signal && waiter.onAbort) {
+          try {
+            waiter.signal.removeEventListener('abort', waiter.onAbort);
+          } catch {
+            /* 已移除 */
+          }
+        }
+        const pending = this.waiters.get(id);
+        if (pending) {
+          pending.delete(waiter);
+          if (pending.size === 0) this.waiters.delete(id);
+        }
+        resolve(result);
+      };
+      waiter.finish = finish;
+
+      if (!this.waiters.has(id)) this.waiters.set(id, new Set());
+      this.waiters.get(id).add(waiter);
+
+      if (Number.isFinite(requestedTimeout)) {
+        waiter.timer = setTimeout(() => {
+          finish({ ok: true, waitStatus: 'timeout', taskStatus: currentStatus(), job: currentSnapshot() });
+        }, Math.max(0, requestedTimeout));
+        waiter.timer.unref?.();
+      }
+
+      const signal = options.signal;
+      if (signal) {
+        if (signal.aborted) {
+          finish({
+            ok: false,
+            code: 'WAIT_ABORTED',
+            taskStatus: currentStatus(),
+            job: currentSnapshot(),
+            reason: describeSignalReason(signal),
+          });
+          return;
+        }
+        waiter.signal = signal;
+        waiter.onAbort = () =>
+          finish({
+            ok: false,
+            code: 'WAIT_ABORTED',
+            taskStatus: currentStatus(),
+            job: currentSnapshot(),
+            reason: describeSignalReason(signal),
+          });
+        signal.addEventListener('abort', waiter.onAbort, { once: true });
+      }
+    });
+  }
+
+  /* ---------------- 取消 / 绑定 / 活动 ---------------- */
+
+  /**
+   * 取消 Job：`abort(reason)` → 已登记 PID 交给注入的 `killPid` →
+   * 原子落盘 `cancelled` 并释放锁。已终态时幂等返回 `alreadyTerminal: true`。
+   */
+  cancelJob(jobId, options = {}) {
+    const id = trimString(jobId);
+    if (!id || !isSafeJobId(id)) return { ok: false, code: 'INVALID_JOB_ID', jobId: jobId ?? null };
+
+    const record = this.jobs.get(id);
+    if (!record) {
+      const meta = this.#readMeta(id);
+      if (!meta) return { ok: false, code: 'JOB_NOT_FOUND', jobId: id };
+      const snapshot = snapshotFromMeta(meta);
+      if (!snapshot) return { ok: false, code: 'JOB_NOT_FOUND', jobId: id };
+      if (isTerminalStatus(snapshot.status)) {
+        return { ok: true, alreadyTerminal: true, job: snapshot, ...snapshot };
+      }
+      return this.#cancelDetachedJob(id, meta, options);
+    }
+
+    if (record.settled || isTerminalStatus(record.status)) {
+      const snapshot = snapshotFromRecord(record);
+      return { ok: true, alreadyTerminal: true, job: snapshot, ...snapshot };
+    }
+
+    const reason = trimString(options.reason) || 'cancelled';
+    record.cancelReason = reason;
+    try {
+      record.controller.abort(reason);
+    } catch (error) {
+      this.#log('warn', 'abort_failed', { jobId: record.jobId, message: error && error.message });
+    }
+    this.#killAllPids(record);
+    this.#finalize(record, { status: 'cancelled', reason, error: { code: 'CANCELLED', message: reason, name: 'Cancelled' } });
+
+    const job = snapshotFromRecord(record);
+    return { ok: true, alreadyTerminal: false, job, ...job };
+  }
+
+  #cancelDetachedJob(jobId, meta, options) {
+    const reason = trimString(options.reason) || 'cancelled';
+    const record = this.#rehydrateRecord(meta);
+    record.cancelReason = reason;
+    // 跨进程/跨重启遗留的 PID 不属于本流程持有，安全红线要求不按 PID 批量杀进程：
+    // 这里只把磁盘状态收口为 cancelled。
+    this.#finalize(record, {
+      status: 'cancelled',
+      reason,
+      error: { code: 'CANCELLED', message: reason, name: 'Cancelled' },
+    });
+    this.jobs.set(jobId, record);
+    const job = snapshotFromRecord(record);
+    return { ok: true, alreadyTerminal: false, detached: true, job, ...job };
+  }
+
+  /** 运行中绑定物理线程；被其它活跃 Job 占用返回 `THREAD_BUSY`。 */
+  bindThreadId(jobId, threadId) {
+    const id = trimString(jobId);
+    if (!id || !isSafeJobId(id)) return { ok: false, code: 'INVALID_JOB_ID', jobId: jobId ?? null };
+    const record = this.jobs.get(id);
+    if (!record) return { ok: false, code: 'JOB_NOT_FOUND', jobId: id };
+    if (record.settled || isTerminalStatus(record.status)) {
+      return { ok: false, code: 'JOB_TERMINAL', jobId: id, status: record.status };
+    }
+    return this.#bindThread(record, threadId);
+  }
+
+  #bindThread(record, threadId) {
+    const tid = normalizeThreadId(threadId);
+    if (!tid) return { ok: false, code: 'INVALID_ARGUMENT', detail: 'threadId 必须是非空字符串' };
+    if (record.threadId === tid) return { ok: true, jobId: record.jobId, threadId: tid };
+    const key = threadLockKey(record.provider, tid);
+    const busyJobId = this.threadLocks.get(key);
+    if (busyJobId && busyJobId !== record.jobId) {
+      return { ok: false, code: 'THREAD_BUSY', busyJobId, threadId: tid, detail: '同一物理线程已被其它非终态 Job 占用' };
+    }
+    if (record.threadId) {
+      const previousKey = threadLockKey(record.provider, record.threadId);
+      if (this.threadLocks.get(previousKey) === record.jobId) this.threadLocks.delete(previousKey);
+    }
+    record.threadId = tid;
+    this.threadLocks.set(key, record.jobId);
+    record.updatedAt = this.now();
+    this.#persistMetaLight(record);
+    return { ok: true, jobId: record.jobId, threadId: tid };
+  }
+
+  /** 记录一次活动（也可带进度文本），同时重置失速计时器。 */
+  touchActivity(jobId, progressText) {
+    const id = trimString(jobId);
+    if (!id || !isSafeJobId(id)) return { ok: false, code: 'INVALID_JOB_ID', jobId: jobId ?? null };
+    const record = this.jobs.get(id);
+    if (!record) return { ok: false, code: 'JOB_NOT_FOUND', jobId: id };
+    return this.#touchActivity(record, progressText);
+  }
+
+  #touchActivity(record, progressText) {
+    if (record.settled) return { ok: false, code: 'JOB_TERMINAL', jobId: record.jobId };
+    const now = this.now();
+    record.updatedAt = now;
+    if (typeof progressText === 'string') {
+      const text = progressText.slice(0, MAX_PROGRESS_CHARS);
+      if (text !== record.progress) {
+        record.progress = text;
+        this.#persistMetaLight(record);
+      }
+    }
+    this.#armStallTimer(record);
+    return { ok: true, jobId: record.jobId, updatedAt: now };
+  }
+
+  #registerPid(record, pid) {
+    const value = typeof pid === 'number' ? pid : Number(pid);
+    if (!Number.isInteger(value) || value <= 0) return { ok: false, code: 'INVALID_PID', pid };
+    if (record.settled) return { ok: false, code: 'JOB_TERMINAL', jobId: record.jobId };
+    if (!record.pids.includes(value)) {
+      record.pids.push(value);
+      this.#persistMetaLight(record);
+    }
+    if (record.controller.signal.aborted) {
+      this.#killRegisteredPid(record, value);
+      return { ok: false, code: 'JOB_ABORTED', pid: value, jobId: record.jobId };
+    }
+    return { ok: true, pid: value, jobId: record.jobId };
+  }
+
+  #killRegisteredPid(record, pid) {
+    try {
+      this.killPid(pid);
+      return { ok: true, pid };
+    } catch (error) {
+      this.#log('warn', 'kill_pid_failed', { jobId: record.jobId, pid, message: error && error.message });
+      return { ok: false, pid, code: 'KILL_FAILED' };
+    }
+  }
+
+  #killAllPids(record) {
+    const killed = [];
+    for (const pid of [...record.pids]) {
+      const result = this.#killRegisteredPid(record, pid);
+      if (result.ok) killed.push(pid);
+    }
+    return killed;
+  }
+
+  /* ---------------- 重启对账 ---------------- */
+
+  /**
+   * 扫描 `<jobsRoot>/* /meta.json`，把「非当前 bootId 且仍非终态」的 Job 收口为 `orphaned`。
+   * @param {{bootId?: string}} [options]
+   */
+  reconcileOrphanedJobs(options = {}) {
+    const bootId = trimString(options.bootId) || this.bootId;
+    const orphanedIds = [];
+    const scanned = [];
+    const skipped = [];
+
+    for (const meta of this.#scanMeta()) {
+      const jobId = meta.jobId;
+      scanned.push(jobId);
+      const status = String(meta.status ?? '');
+      if (!ACTIVE_STATUS_SET.has(status)) {
+        skipped.push({ jobId, reason: 'terminal', status });
+        continue;
+      }
+      if (trimString(meta.bootId) === bootId) {
+        skipped.push({ jobId, reason: 'current_boot', status });
+        continue;
+      }
+      if (this.jobs.has(jobId)) {
+        skipped.push({ jobId, reason: 'live_in_memory', status });
+        continue;
+      }
+      const record = this.#rehydrateRecord(meta);
+      try {
+        this.#finalize(record, {
+          status: 'orphaned',
+          reason: `boot ${meta.bootId ?? 'unknown'} 未收口`,
+          error: {
+            code: 'ORPHANED_AFTER_RESTART',
+            message: `Job 在 boot ${meta.bootId ?? 'unknown'} 下未进入终态，重启后判定为孤儿`,
+            name: 'OrphanedJob',
+          },
+        });
+        this.jobs.set(jobId, record);
+        orphanedIds.push(jobId);
+      } catch (error) {
+        skipped.push({ jobId, reason: 'finalize_failed', message: error && error.message });
+      }
+    }
+
+    return {
+      ok: true,
+      bootId,
+      orphanedIds,
+      orphanedCount: orphanedIds.length,
+      scannedCount: scanned.length,
+      scanned,
+      skipped,
+    };
+  }
+
+  #rehydrateRecord(meta) {
+    const directory = path.join(this.jobsRoot, meta.jobId);
+    return {
+      jobId: meta.jobId,
+      provider: normalizeToken(meta.provider) || String(meta.provider ?? 'unknown'),
+      action: normalizeToken(meta.action) || String(meta.action ?? 'unknown'),
+      workspaceRoot: typeof meta.workspaceRoot === 'string' ? meta.workspaceRoot : '',
+      normalizedWorkspace:
+        typeof meta.normalizedWorkspace === 'string' && meta.normalizedWorkspace
+          ? meta.normalizedWorkspace
+          : normalizeWorkspaceRoot(meta.workspaceRoot),
+      sessionKey: meta.sessionKey ?? null,
+      effectiveSessionKey: meta.effectiveSessionKey ?? meta.sessionKey ?? null,
+      threadId: meta.threadId ?? null,
+      requestId: meta.requestId ?? null,
+      requestHash: meta.requestHash ?? null,
+      prompt: typeof meta.prompt === 'string' ? meta.prompt : '',
+      metadata: sanitizeMetadata(meta.metadata),
+      budgets: mergeBudgets(meta.budgets),
+      status: String(meta.status ?? 'queued'),
+      statusHistory: Array.isArray(meta.statusHistory) ? meta.statusHistory.map((entry) => ({ ...entry })) : [],
+      createdAt: Number.isFinite(meta.createdAt) ? meta.createdAt : this.now(),
+      updatedAt: Number.isFinite(meta.updatedAt) ? meta.updatedAt : this.now(),
+      startedAt: Number.isFinite(meta.startedAt) ? meta.startedAt : null,
+      finishedAt: Number.isFinite(meta.finishedAt) ? meta.finishedAt : null,
+      durationMs: null,
+      bootId: meta.bootId ?? null,
+      pids: Array.isArray(meta.pids) ? [...meta.pids] : [],
+      progress: meta.progress ?? null,
+      dir: directory,
+      taskPath: path.join(directory, JOB_FILE_NAMES.task),
+      resultPath: typeof meta.resultPath === 'string' ? meta.resultPath : null,
+      metaPath: path.join(directory, JOB_FILE_NAMES.meta),
+      resultBytes: null,
+      error: meta.error ? { ...meta.error } : null,
+      cancelReason: null,
+      notification: null,
+      barrierWarnings: null,
+      settled: false,
+      controller: new AbortController(),
+      run: null,
+      waiters: new Set(),
+      timers: Object.create(null),
+    };
+  }
+
+  /* ---------------- 终态事件 ---------------- */
+
+  /** 确认一个终态事件；重复确认不报错、不改变首次 `acknowledgedAt`。 */
+  ackEvent(eventId) {
+    this.#ensureEventsLoaded();
+    const id = trimString(eventId);
+    if (!id) return { ok: false, code: 'INVALID_ARGUMENT', detail: 'eventId 必须是非空字符串' };
+    const event = this.events.find((candidate) => candidate && candidate.eventId === id);
+    if (!event) return { ok: false, code: 'EVENT_NOT_FOUND', eventId: id };
+    if (event.acknowledgedAt) {
+      return { ok: true, alreadyAcknowledged: true, event: { ...event } };
+    }
+    const now = this.now();
+    event.acknowledgedAt = toIso(now);
+    event.acknowledgedAtMs = now;
+    try {
+      this.#persistEvents();
+    } catch (error) {
+      event.acknowledgedAt = null;
+      event.acknowledgedAtMs = null;
+      return { ok: false, code: 'EVENT_PERSIST_FAILED', eventId: id, detail: String(error && error.message) };
+    }
+    return { ok: true, alreadyAcknowledged: false, event: { ...event } };
+  }
+
+  /** 未确认的终态事件（按 eventSeq 升序）。默认只看未确认。 */
+  getPendingEvents(options = {}) {
+    this.#ensureEventsLoaded();
+    const jobId = trimString(options.jobId);
+    const includeAcknowledged = options.includeAcknowledged === true;
+    const events = this.events
+      .filter((event) => (includeAcknowledged ? true : !event.acknowledgedAt))
+      .filter((event) => (jobId ? event.jobId === jobId : true))
+      .slice()
+      .sort((left, right) => (left.eventSeq ?? 0) - (right.eventSeq ?? 0))
+      .map((event) => ({ ...event }));
+    return arrayResult(events, { events, pendingCount: events.filter((event) => !event.acknowledgedAt).length });
+  }
+
+  #eventsFilePath() {
+    return path.join(this.jobsRoot, EVENTS_FILE_NAME);
+  }
+
+  #ensureEventsLoaded() {
+    if (this.eventsLoaded) return;
+    this.eventsLoaded = true;
+    const parsed = readJsonFile(this.#eventsFilePath());
+    if (!parsed || !Array.isArray(parsed.events)) return;
+    this.events = parsed.events.filter((event) => event && typeof event.eventId === 'string');
+    const maxSeq = this.events.reduce(
+      (max, event) => (Number.isInteger(event.eventSeq) && event.eventSeq > max ? event.eventSeq : max),
+      0,
+    );
+    this.lastEventSeq = Number.isInteger(parsed.lastEventSeq) ? Math.max(parsed.lastEventSeq, maxSeq) : maxSeq;
+  }
+
+  #trimEvents() {
+    if (this.events.length <= MAX_PERSISTED_EVENTS) return;
+    const keep = new Set();
+    for (const event of this.events) {
+      if (!event.acknowledgedAt) keep.add(event); // 未确认事件永不丢弃
+    }
+    const acknowledged = this.events
+      .filter((event) => event.acknowledgedAt)
+      .sort((left, right) => (right.eventSeq ?? 0) - (left.eventSeq ?? 0));
+    for (const event of acknowledged) {
+      if (keep.size >= MAX_PERSISTED_EVENTS) break;
+      keep.add(event);
+    }
+    this.events = this.events.filter((event) => keep.has(event)).sort((a, b) => (a.eventSeq ?? 0) - (b.eventSeq ?? 0));
+  }
+
+  #persistEvents() {
+    this.#trimEvents();
+    atomicWriteJsonSync(this.#eventsFilePath(), {
+      version: EVENTS_FILE_VERSION,
+      lastEventSeq: this.lastEventSeq,
+      events: this.events,
+    });
+  }
+
+  #publishTerminalEvent(record) {
+    this.#ensureEventsLoaded();
+    const now = this.now();
+    const snapshot = snapshotFromRecord(record);
+    const event = {
+      eventId: `evt_${crypto.randomUUID()}`,
+      eventSeq: (this.lastEventSeq += 1),
+      jobId: record.jobId,
+      provider: record.provider,
+      action: record.action,
+      status: record.status,
+      workspaceRoot: record.workspaceRoot,
+      sessionKey: record.effectiveSessionKey ?? null,
+      threadId: record.threadId ?? null,
+      title: formatJobNotification(snapshot),
+      resultPath: record.resultPath ?? null,
+      durationMs: record.durationMs ?? null,
+      error: record.error ? { ...record.error } : null,
+      bootId: this.bootId,
+      deliveredAt: toIso(now),
+      deliveredAtMs: now,
+      acknowledgedAt: null,
+      acknowledgedAtMs: null,
+    };
+    this.events.push(event);
+    this.#persistEvents();
+    return event;
+  }
+
+  /* ---------------- 关闭 ---------------- */
+
+  /** Bridge 退出：取消所有活跃 Job（含进程清理），返回被取消的 jobId 列表。 */
+  shutdownAll(options = {}) {
+    const reason = trimString(options.reason) || 'bridge_shutdown';
+    const cancelledIds = [];
+    const failed = [];
+    for (const [jobId, record] of [...this.jobs.entries()]) {
+      if (record.settled || isTerminalStatus(record.status)) continue;
+      try {
+        const result = this.cancelJob(jobId, { reason });
+        if (result.ok) cancelledIds.push(jobId);
+        else failed.push({ jobId, code: result.code ?? null });
+      } catch (error) {
+        failed.push({ jobId, message: error && error.message });
+      }
+    }
+    for (const record of this.jobs.values()) this.#clearTimers(record);
+    return { ok: true, reason, cancelledIds, count: cancelledIds.length, failed };
+  }
+
+  /* ---------------- 内部：终态屏障 ---------------- */
+
+  /**
+   * 终态屏障。全程同步、无 await：
+   * finalizing → result.md → meta.json 终态字段 → 释放锁 → 终态事件 → 唤醒等待者。
+   */
+  #finalize(record, outcome) {
+    if (record.settled) return null;
+    record.settled = true;
+    this.#clearTimers(record);
+
+    const now = this.now();
+    const startedAt = Number.isFinite(record.startedAt) ? record.startedAt : record.createdAt;
+    const warnings = [];
+
+    // 1) 先切 finalizing：此时还没有任何终态字段落盘
+    record.status = 'finalizing';
+    record.updatedAt = now;
+    record.statusHistory.push({ status: 'finalizing', at: toIso(now), atMs: now });
+
+    // 2) result.md（原子写）
+    const resultText = buildResultText(outcome);
+    const resultPath = path.join(record.dir, JOB_FILE_NAMES.result);
+    record.resultPath = resultPath;
+    record.resultBytes = Buffer.byteLength(resultText, 'utf8');
+    try {
+      atomicWriteFileSync(resultPath, resultText);
+    } catch (error) {
+      warnings.push({ step: 'result_write', code: (error && error.code) ?? 'RESULT_WRITE_FAILED', message: String(error && error.message) });
+    }
+
+    // 3) meta.json 终态字段（原子写）
+    record.status = outcome.status;
+    record.finishedAt = now;
+    record.durationMs = Math.max(0, now - (Number.isFinite(startedAt) ? startedAt : now));
+    record.error = outcome.error ? { ...outcome.error } : null;
+    record.notification = formatJobNotification(record);
+    record.updatedAt = now;
+    record.statusHistory.push({ status: outcome.status, at: toIso(now), atMs: now });
+    if (warnings.length > 0) record.barrierWarnings = warnings;
+    try {
+      atomicWriteJsonSync(record.metaPath, serializeMeta(record));
+    } catch (error) {
+      warnings.push({ step: 'meta_write', code: (error && error.code) ?? 'META_WRITE_FAILED', message: String(error && error.message) });
+    }
+
+    // 4) 释放并发锁（requestId 幂等记录保留）
+    try {
+      this.#releaseLocks(record);
+    } catch (error) {
+      warnings.push({ step: 'release_locks', code: (error && error.code) ?? 'RELEASE_LOCK_FAILED', message: String(error && error.message) });
+    }
+
+    // 5) 终态事件（eventId / eventSeq / deliveredAt）
+    let event = null;
+    try {
+      event = this.#publishTerminalEvent(record);
+      record.eventId = event.eventId;
+      record.eventSeq = event.eventSeq;
+    } catch (error) {
+      warnings.push({ step: 'publish_event', code: (error && error.code) ?? 'PUBLISH_EVENT_FAILED', message: String(error && error.message) });
+    }
+
+    if (warnings.length > 0) record.barrierWarnings = warnings;
+    this.activeJobs.delete(record.jobId);
+
+    // 6) 唤醒等待者：此时 result.md 与 meta.json 都已落盘
+    this.#wakeWaiters(record);
+    return event;
+  }
+
+  #releaseLocks(record) {
+    if (record.effectiveSessionKey) {
+      const key = sessionLockKey(record.provider, record.normalizedWorkspace, record.effectiveSessionKey);
+      if (this.sessionLocks.get(key) === record.jobId) this.sessionLocks.delete(key);
+    }
+    if (record.threadId) {
+      const key = threadLockKey(record.provider, record.threadId);
+      if (this.threadLocks.get(key) === record.jobId) this.threadLocks.delete(key);
+    }
+  }
+
+  #wakeWaiters(record) {
+    const pending = this.waiters.get(record.jobId);
+    this.waiters.delete(record.jobId);
+    if (!pending || pending.size === 0) return;
+    const snapshot = snapshotFromRecord(record);
+    const result = terminalWaitResult(record.status, snapshot);
+    for (const waiter of [...pending]) {
+      try {
+        waiter.finish(result);
+      } catch (error) {
+        this.#log('warn', 'waiter_finish_failed', { jobId: record.jobId, message: error && error.message });
+      }
+    }
+  }
+
+  /* ---------------- 内部：状态与计时器 ---------------- */
+
+  #setStatusInternal(record, status, options = {}) {
+    if (record.settled) return;
+    const now = this.now();
+    if (record.status !== status) {
+      record.status = status;
+      record.statusHistory.push({
+        status,
+        at: toIso(now),
+        atMs: now,
+        ...(options.note ? { note: options.note } : {}),
+      });
+    }
+    record.updatedAt = now;
+    if (status !== 'starting') this.#clearTimer(record, 'submit');
+    // finalizing 不落盘：终态字段由屏障一次性写入，避免中间态被外部读到。
+    if (status !== 'finalizing') this.#persistMetaLight(record);
+  }
+
+  #setStatusFromCallback(record, status) {
+    const next = normalizeToken(status);
+    if (!next) return { ok: false, code: 'INVALID_ARGUMENT', detail: 'status 必须是非空字符串' };
+    if (next === 'finalizing' || isTerminalStatus(next)) {
+      return {
+        ok: false,
+        code: 'TERMINAL_STATUS_RESERVED',
+        status: next,
+        detail: '终态与 finalizing 只能由终态屏障写入',
+      };
+    }
+    if (!CALLBACK_SETTABLE_STATUSES.has(next)) {
+      return { ok: false, code: 'INVALID_TRANSITION', status: next, detail: `run 回调不允许设置 ${next}` };
+    }
+    if (record.settled) return { ok: false, code: 'JOB_TERMINAL', jobId: record.jobId };
+    this.#setStatusInternal(record, next, { note: 'run_callback' });
+    if (next !== 'waiting_input') this.#armStallTimer(record);
+    return { ok: true, jobId: record.jobId, status: next };
+  }
+
+  #persistMetaLight(record) {
+    if (!record.metaPath) return;
+    try {
+      atomicWriteJsonSync(record.metaPath, serializeMeta(record));
+    } catch (error) {
+      this.#log('warn', 'meta_persist_failed', { jobId: record.jobId, message: error && error.message });
+    }
+  }
+
+  #setTimer(record, name, delayMs, callback) {
+    this.#clearTimer(record, name);
+    const timer = setTimeout(() => {
+      record.timers[name] = null;
+      try {
+        callback();
+      } catch (error) {
+        this.#log('warn', 'job_timer_failed', { jobId: record.jobId, name, message: error && error.message });
+      }
+    }, Math.max(0, Math.floor(delayMs)));
+    timer.unref?.();
+    record.timers[name] = timer;
+  }
+
+  #clearTimer(record, name) {
+    const timer = record.timers[name];
+    if (timer) {
+      clearTimeout(timer);
+      record.timers[name] = null;
+    }
+  }
+
+  #clearTimers(record) {
+    for (const name of ['submit', 'stall', 'execution']) this.#clearTimer(record, name);
+  }
+
+  #beginSubmitTimer(record) {
+    const seconds = record.budgets.submitTimeoutSec;
+    if (!(seconds > 0)) return;
+    this.#setTimer(record, 'submit', seconds * 1000, () => {
+      if (record.settled) return;
+      if (record.status !== 'starting' && record.status !== 'queued') return;
+      this.#finalize(record, {
+        status: 'timed_out',
+        reason: 'submit_timeout',
+        error: { code: 'SUBMIT_TIMEOUT', message: `提交阶段超过 ${seconds}s 未进入运行`, name: 'SubmitTimeout' },
+      });
+    });
+  }
+
+  #startExecutionTimer(record) {
+    const seconds = record.budgets.executionTimeoutSec;
+    if (!(seconds > 0)) return;
+    this.#setTimer(record, 'execution', seconds * 1000, () => {
+      if (record.settled) return;
+      this.#finalize(record, {
+        status: 'timed_out',
+        reason: 'execution_timeout',
+        error: { code: 'EXECUTION_TIMEOUT', message: `执行超过 ${seconds}s 预算`, name: 'ExecutionTimeout' },
+      });
+    });
+  }
+
+  #armStallTimer(record) {
+    this.#clearTimer(record, 'stall');
+    const seconds = record.budgets.stallTimeoutSec;
+    if (!(seconds > 0)) return;
+    // 等待人工输入时暂停失速检测：waiting_input 可能合法地长时间无活动。
+    if (record.settled || record.status === 'waiting_input') return;
+    this.#setTimer(record, 'stall', seconds * 1000, () => {
+      if (record.settled) return;
+      this.#finalize(record, {
+        status: 'timed_out',
+        reason: 'stall_timeout',
+        error: { code: 'STALL_TIMEOUT', message: `超过 ${seconds}s 无活动`, name: 'StallTimeout' },
+      });
+    });
+  }
+
+  /* ---------------- 内部：磁盘访问 ---------------- */
+
+  #readMeta(jobId) {
+    if (!isSafeJobId(jobId)) return null;
+    const meta = readJsonFile(path.join(this.jobsRoot, jobId, JOB_FILE_NAMES.meta));
+    if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return null;
+    return { ...meta, jobId: typeof meta.jobId === 'string' && meta.jobId ? meta.jobId : jobId };
+  }
+
+  #scanMeta() {
+    let entries = [];
+    try {
+      entries = fs.readdirSync(this.jobsRoot, { withFileTypes: true });
+    } catch {
+      return [];
+    }
+    const metas = [];
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !isSafeJobId(entry.name)) continue;
+      const meta = this.#readMeta(entry.name);
+      if (meta) metas.push(meta);
+    }
+    return metas;
+  }
+
+  #ensureRequestIndexScanned() {
+    if (this.requestIndexScanned) return;
+    this.requestIndexScanned = true;
+    for (const meta of this.#scanMeta()) {
+      const requestId = typeof meta.requestId === 'string' ? meta.requestId : '';
+      if (!requestId || !meta.jobId) continue;
+      if (!this.requestIndex.has(requestId)) this.requestIndex.set(requestId, meta.jobId);
+    }
+  }
+
+  #lookupRequest(requestId) {
+    this.#ensureRequestIndexScanned();
+    const jobId = this.requestIndex.get(requestId);
+    if (!jobId) return null;
+    const record = this.jobs.get(jobId);
+    if (record) {
+      return { jobId, requestHash: record.requestHash ?? null, record, snapshot: () => snapshotFromRecord(record) };
+    }
+    const meta = this.#readMeta(jobId);
+    if (!meta) return null;
+    return { jobId, requestHash: meta.requestHash ?? null, record: null, snapshot: () => snapshotFromMeta(meta) };
+  }
+
+  #log(level, event, fields = {}) {
+    if (!this.logger) return;
+    const method = typeof this.logger[level] === 'function' ? this.logger[level] : this.logger.log;
+    if (typeof method !== 'function') return;
+    try {
+      method.call(this.logger, { level, event, ...fields, at: toIso(this.now()) });
+    } catch {
+      /* 日志失败不得影响 Job 生命周期 */
+    }
+  }
+}
+
+/* ------------------------------------------------------------------ *
+ * 默认运行时（进程级单例，按 jobsRoot 缓存）
+ * ------------------------------------------------------------------ */
+
+const sharedRuntimes = new Map();
+
+/** 取得（或创建）某个 jobsRoot 的进程级共享运行时；需要注入 `killPid` 时用 `createJobRuntime`。 */
+export function getSharedRuntime(options = {}) {
+  const jobsRoot = resolveJobsRoot(options.jobsRoot);
+  let runtime = sharedRuntimes.get(jobsRoot);
+  if (!runtime) {
+    runtime = new JobRuntime({
+      jobsRoot,
+      bootId: options.bootId,
+      killPid: options.killPid,
+      now: options.now,
+      logger: options.logger,
+    });
+    sharedRuntimes.set(jobsRoot, runtime);
+  }
+  return runtime;
+}
+
+/** 新建独立运行时（单元测试与多实例场景用它注入桩函数）。 */
+export function createJobRuntime(options = {}) {
+  return new JobRuntime(options);
+}
+
+/** 清空共享运行时缓存（测试隔离用）。 */
+export function resetSharedRuntimes() {
+  sharedRuntimes.clear();
+}
+
+/* ---------------- 模块级便捷函数（走共享运行时） ---------------- */
+
+export function submitJob(options = {}) {
+  return getSharedRuntime({ jobsRoot: options.jobsRoot }).submitJob(options);
+}
+
+export function getJob(jobId, options = {}) {
+  return getSharedRuntime({ jobsRoot: options.jobsRoot }).getJob(jobId, options);
+}
+
+export function listJobs(filter = {}) {
+  return getSharedRuntime({ jobsRoot: filter.jobsRoot }).listJobs(filter);
+}
+
+export function waitJob(jobId, options = {}) {
+  return getSharedRuntime({ jobsRoot: options.jobsRoot }).waitJob(jobId, options);
+}
+
+export function cancelJob(jobId, options = {}) {
+  return getSharedRuntime({ jobsRoot: options.jobsRoot }).cancelJob(jobId, options);
+}
+
+export function bindThreadId(jobId, threadId, options = {}) {
+  return getSharedRuntime({ jobsRoot: options.jobsRoot }).bindThreadId(jobId, threadId);
+}
+
+export function touchActivity(jobId, progressText, options = {}) {
+  return getSharedRuntime({ jobsRoot: options.jobsRoot }).touchActivity(jobId, progressText);
+}
+
+export function reconcileOrphanedJobs(options = {}) {
+  return getSharedRuntime({ jobsRoot: options.jobsRoot }).reconcileOrphanedJobs(options);
+}
+
+export function ackEvent(eventId, options = {}) {
+  return getSharedRuntime({ jobsRoot: options.jobsRoot }).ackEvent(eventId);
+}
+
+export function getPendingEvents(options = {}) {
+  return getSharedRuntime({ jobsRoot: options.jobsRoot }).getPendingEvents(options);
+}
+
+export function shutdownAll(options = {}) {
+  return getSharedRuntime({ jobsRoot: options.jobsRoot }).shutdownAll(options);
+}

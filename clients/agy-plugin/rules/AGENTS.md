@@ -44,22 +44,25 @@
 | 工具 | 默认行为要点 | 核心签名 |
 | :--- | :--- | :--- |
 | `dsh_create_session` | 建/复用会话（`cwd` 必填，自动注册工作区；**已知 `cwd` 直接派，失败再查 `tri_status`**） | `dsh_create_session({ cwd, title?, prompt?, sessionId? })` |
-| `dsh_wait` | 等回合或收延迟回复；**非空 `targets` 自动走批量**（≤8 路，共享 deadline） | `dsh_wait({ sessionId?, sinceSeq?, targets?:[{chunkId?,sessionId,sinceSeq?}], mode?:"all", runId?, timeoutSec? })` |
+| `dsh_wait` | 等回合或收延迟回复；**非空 `targets` 自动走批量**（≤8 路，共享 deadline；`returnWhen` 决定收口策略：`all`（默认）/ `any` / `all_or_urgent`） | `dsh_wait({ sessionId?, sinceSeq?, targets?:[{chunkId?,sessionId,sinceSeq?}], mode?:"all", returnWhen?:"all"\|"any"\|"all_or_urgent", runId?, timeoutSec? })` |
 | `dsh_exec` | 宿主执行；**优先 `{file, args, cwd}`**（`file` 传绝对路径），按 `exitCode` 判成败 | `dsh_exec({ file, args?, cwd?, timeoutSec? })` |
 | `bridge_plan_chunks` | 校验分块契约并排波次（单波并发 ≤3） | `bridge_plan_chunks({ chunks:[{chunkId, ownedFiles, readOnlyRefs?, verifyCmd?, dependsOn?}], maxConcurrency? })` |
 | `dsh_context` | 无 `sessionId` 做发现（默认 compact）；带 `sessionId` + `sinceSeq` 增量读 | `dsh_context({ sessionId?, sinceSeq?, compact?, full?, maxMessageChars? })` |
 | `dsh_send_message` | 追发提示（`auto`/`steer`/`queue`），`interrupt:true` 硬打断 | `dsh_send_message({ sessionId?, text, mode?, interrupt? })` |
 | `tri_status` | 桥/构建/驱动在线性与计数；**仅在派发失败或排查异常时调用，勿作每次派发前门禁** | `tri_status({})` |
 | `dsh_cancel_turn` | 取消 DSH 当前运行回合 | `dsh_cancel_turn({ sessionId? })` |
-| `dsh_quote_session` / `dsh_cli_sessions` | 受控摘录引用 / 打开 CLI 会话与配额面板 | |
+| `dsh_quote_session` | 按 Session ID 读 **DSH/AGY/Codex** 任一端的纯对话（`view:"dialogue"`，可按轮切片）或工具证据（`view:"evidence"` + `turn`）；多宿主同 ID 拒绝静默选错 | `dsh_quote_session({ sessionId, provider?: "auto"\|"dsh"\|"agy"\|"codex", view?, fromTurn?, toTurn?, turn?, maxChars? })` |
+| `dsh_cli_sessions` | 打开 CLI 会话与配额面板 | |
 | `dsh_ask` / `dsh_approve` | 阻塞提问 / 敏感操作审批 | |
 | `dsh_notify` | 非阻塞进度与产物推送 | |
 
-长写入等待时，AGY 的 timeoutSec 默认 120、上限 150。超时后按原 sinceSeq 续等。对比同一回合的 phase、lastActivityAt、lastStreamChunkAt 和 streamedChars。计数增长或阶段变化时禁止因静默取消。超过 90 秒无活动且阶段不变才排查，缺少流事件、文件未落盘、lastSeq 不变或 stalled 均不能单独作为取消依据。
+长写入等待时，AGY 的 timeoutSec 默认 120、上限 240。超时后按原 sinceSeq 续等。对比同一回合的 phase、lastActivityAt、lastStreamChunkAt 和 streamedChars。计数增长或阶段变化时禁止因静默取消。超过 90 秒无活动且阶段不变才排查，缺少流事件、文件未落盘、lastSeq 不变或 stalled 均不能单独作为取消依据。
 
-**长写入非阻塞等待（强制）**：派发长任务后**不要原地阻塞**，更禁止用重复游标 `dsh_context` 轮询进度。
-优先 `schedule(DurationSeconds=220)`（220–240s，给 5 分钟 KV cache 过期留足余量），到点后**一次性** `dsh_wait` 收口。
-`dsh_context` 只用来取增量正文：回包出现 `unchanged: true` 说明没有新活动，立即转 `dsh_wait`，不得原地换个体位重试。
+**长写入等待（强制，单段阻塞式）**：派发长任务后**一枪到底**，优先单次阻塞式
+`dsh_wait({ sessionId, sinceSeq, timeoutSec: 210, returnWhen: 'all_or_urgent', waitMode: 'turn_end' })`：
+210s < 240s 上限，理论下限 **1 次推理**即可收口；同批完成合并成一次唤醒，异常 / 审批 / 提问 **秒醒**（不等满 210s）；
+阻塞期间不产生额外推理，**100% 保护 KV Cache 前缀**。
+**不再需要**两段式 `schedule(DurationSeconds=220)` + 到点 `dsh_wait`；也禁止用重复游标 `dsh_context` 轮询进度。
 
 **优先增量游标与摘要**：`dsh_context({ sessionId, sinceSeq })` 只取新增正文；单条回包过大时传 `maxMessageChars`
 取摘要（附 `truncated` / `originalChars`），确需全文再显式 `full: true` 展开。`dsh_wait` 可加 `waitMode: 'turn_end'`
@@ -84,3 +87,5 @@
    - **未知大文件先大纲**：未知大文件（>800 行）或 ≥3 个未知文件，先 1 次 `quick_outline` 再 1 轮并行分段 `read_file`。
    - **广域/重 I/O 外派 DSH**：跨 6+ 文件盲区探索、全盘日志/构建输出/测试日志扫描、批量统计调研，**首轮直接派 DSH** 只回 2–5KB 结论 + 精确 `file:L1-L2` 指针。
    - **写后零整文件重读**：DSH 改完代码后一律由宿主 `dsh_exec` 末尾附 `git diff --stat` / 关键 diff 验收，严禁 AGY 用 `read_file` 整文件重读刚写完的代码。
+   - **单会话对话优先切片**：用户给出 Session ID、要看某会话的「可见输入输出 / 纯对话 / 历史讨论」时，一律 `dsh_quote_session({ sessionId, provider: "auto", view: "dialogue", fromTurn?, toTurn? })`，**禁止直接读原生** `transcript_full.jsonl` / `rollout-*.jsonl`；`provider:"auto"` 撞多宿主会返回 `AMBIGUOUS_SESSION_ID`，按 `candidates` 显式指定宿主即可。
+   - **工具原始日志才用 evidence**：仅在用户追问某轮的工具调用/命令/输出时切 `view: "evidence"` 并给 `turn`（可加 `maxChars` 限长）。

@@ -28,7 +28,10 @@ import { checkPluginCodeFreshness } from './code-freshness.mjs';
 import { ExecTicketManager } from './security-policy.mjs';
 import { ExecEngine } from './exec-engine.mjs';
 import { BridgeStore } from './bridge-store.mjs';
+import { createSessionResolver } from './session-resolver.mjs';
 import { planChunks } from '../orchestration/chunk-planner.mjs';
+import { JobRuntime, TERMINAL_JOB_STATUSES } from './job-runtime.mjs';
+import { ACTIVE_TASK_STATUSES, computeEffectiveWaitBudget, normalizeWaitOutcome } from './wait-contract.mjs';
 
 export const SERVICE_NAME = '@local/dsh-agy-codex';
 export const DEFAULT_BRIDGE_PORT = 47821;
@@ -246,6 +249,8 @@ function extractBearerToken(raw) {
  *   store?: object, ledger?: object, engine?: object,
  *   hostAdapter?: object, codexDriver?: object, agyDriver?: object,
  *   execTicketManager?: object,
+ *   dialogueProviders?: string[], dialogueArchiveRoot?: string,
+ *   agyBrainRoot?: string, codexSessionsRoot?: string, dshSessionsRoot?: string,
  * }} [options]
  * @returns {Promise<object>} server handle
  */
@@ -268,6 +273,24 @@ export async function startUnifiedBridgeServer(options = {}) {
   const codexDriver = opts.codexDriver && typeof opts.codexDriver === 'object' ? opts.codexDriver : null;
   const agyDriver = opts.agyDriver && typeof opts.agyDriver === 'object' ? opts.agyDriver : null;
 
+  // ---- provider-agnostic Session ID resolver (V2 quote) ----
+  // Trimmed by `dialogueProviders` so a dual-end deployment can drop the Codex
+  // surface entirely; a broken resolver must never take the bridge down, so a
+  // failure degrades to the legacy `store.quoteSession` path.
+  let dialogueResolver = null;
+  try {
+    dialogueResolver = createSessionResolver({
+      providers: Array.isArray(opts.dialogueProviders) ? opts.dialogueProviders : undefined,
+      archiveRoot: opts.dialogueArchiveRoot,
+      agyBrainRoot: opts.agyBrainRoot,
+      codexSessionsRoot: opts.codexSessionsRoot,
+      dshSessionsRoot: opts.dshSessionsRoot,
+      bridgeStore: store,
+    });
+  } catch {
+    dialogueResolver = null;
+  }
+
   const configuredWorkspaces = Array.isArray(opts.allowedWorkspaces)
     ? opts.allowedWorkspaces.map((root) => asText(root).trim()).filter(Boolean)
     : [];
@@ -276,6 +299,25 @@ export async function startUnifiedBridgeServer(options = {}) {
     opts.engine && typeof opts.engine === 'object'
       ? opts.engine
       : new ExecEngine({ allowedWorkspaces: configuredWorkspaces });
+
+  // ---- P0-E/P0-F: one shared async Job runtime per bridge ----
+  // `options.jobRuntime` lets the host (and `dsh-tools.mjs`) share a single
+  // lifecycle kernel; `options.jobsRoot` keeps tests isolated on a temp dir.
+  const jobRuntime =
+    opts.jobRuntime && typeof opts.jobRuntime === 'object' && typeof opts.jobRuntime.submitJob === 'function'
+      ? opts.jobRuntime
+      : new JobRuntime({
+          ...(asText(opts.jobsRoot).trim() !== '' ? { jobsRoot: path.resolve(asText(opts.jobsRoot).trim()) } : {}),
+          bootId,
+        });
+
+  // 重启对账：上一个 boot 留下的非终态 Job 收口为 orphaned。对账失败不能拖垮启动。
+  let jobReconcile = null;
+  try {
+    jobReconcile = jobRuntime.reconcileOrphanedJobs({ bootId: jobRuntime.bootId || bootId });
+  } catch (error) {
+    jobReconcile = { ok: false, code: 'RECONCILE_FAILED', error: error && error.message ? String(error.message) : String(error) };
+  }
 
   // ---- six independent secrets, three per client ----
   const usedSecrets = new Set();
@@ -492,9 +534,126 @@ export async function startUnifiedBridgeServer(options = {}) {
     };
   }
 
+  /** @param {unknown} value @param {number} fallback */
+  function toPositiveInt(value, fallback) {
+    const numeric = Number(value);
+    return Number.isInteger(numeric) && numeric > 0 ? numeric : fallback;
+  }
+
+  /**
+   * Detect a V2 dialogue quote request.
+   *
+   * Backward compatibility is absolute: a body carrying only the v0.2 fields
+   * (`sessionId` / `workspaceRoot` / `maxMessages` / `maxBytes` / `sinceSeq`)
+   * returns `null`, so `store.quoteSession` keeps answering with its exact
+   * historical envelope. Any V2 marker (`view`, `provider`, turn slice,
+   * `maxChars`) switches to the provider-agnostic resolver.
+   *
+   * @param {Record<string, any>} payload
+   * @returns {Record<string, any> | null}
+   */
+  function buildDialogueQuoteRequest(payload) {
+    const body = payload && typeof payload === 'object' ? payload : {};
+    const view = asText(body.view).trim().toLowerCase();
+    if (view === 'legacy') return null;
+    const wantsDialogue =
+      view === 'dialogue' ||
+      view === 'evidence' ||
+      asText(body.provider).trim() !== '' ||
+      body.fromTurn !== undefined ||
+      body.toTurn !== undefined ||
+      body.turn !== undefined ||
+      body.maxChars !== undefined;
+    if (!wantsDialogue) return null;
+
+    return {
+      provider: asText(body.provider).trim() || 'auto',
+      view: view === 'dialogue' || view === 'evidence' ? view : 'dialogue',
+      sessionId: asText(body.sessionId).trim(),
+      fromTurn: toPositiveInt(body.fromTurn, undefined),
+      toTurn: toPositiveInt(body.toTurn, undefined),
+      turn: toPositiveInt(body.turn, undefined),
+      maxChars: toPositiveInt(body.maxChars, undefined),
+      force: body.force === true,
+      workspaceRoot: asText(body.workspaceRoot).trim(),
+    };
+  }
+
+  /** @param {Record<string, any>} result */
+  function quoteStatus(result) {
+    if (!result || result.ok !== false) return 200;
+    switch (result.code) {
+      case 'WORKSPACE_SCOPE_DENIED':
+        return 403;
+      case 'SESSION_NOT_FOUND':
+        return 404;
+      case 'AMBIGUOUS_SESSION_ID':
+        return 409;
+      default:
+        return 400;
+    }
+  }
+
   function handleQuote(ctx) {
-    const result = store.quoteSession(withCallerClient(ctx.body, ctx.clientId));
+    const payload = withCallerClient(ctx.body, ctx.clientId);
+    const dialogueRequest = dialogueResolver ? buildDialogueQuoteRequest(payload) : null;
+
+    if (dialogueRequest !== null) {
+      // The server's own workspace registry is authoritative: a caller can
+      // never widen the scope by inventing a `workspaceRoot`.
+      const result = dialogueResolver.quoteSessionDialogue({
+        ...dialogueRequest,
+        allowedWorkspaces: currentWorkspaceRoots(),
+      });
+      return { status: quoteStatus(result), body: result };
+    }
+
+    const result = store.quoteSession(payload);
     return { status: result && result.ok === false ? 400 : 200, body: result };
+  }
+
+  /**
+   * P0-D: attach the unified dual-status + wait-budget view to a store wait
+   * envelope **without touching any existing field**.
+   *
+   * `status` / `running` / `timedOut` / `stalled` / `replyReceived` stay exactly
+   * as the store produced them; `waitStatus` (how the wait call ended) and
+   * `taskStatus` (what the task is really doing) are added beside them.
+   *
+   * @param {object} result store envelope (single target)
+   * @param {object} ctx request context
+   * @param {object} [extra] response fields merged last
+   * @returns {object}
+   */
+  function withWaitContract(result, ctx, extra = {}) {
+    const source = result && typeof result === 'object' ? result : {};
+    const body = ctx.body && typeof ctx.body === 'object' ? ctx.body : {};
+    const caller = asText(body.caller).trim() || ctx.clientId || 'dsh';
+    const budget = computeEffectiveWaitBudget({
+      caller,
+      ...(body.timeoutMs !== undefined ? { requestedWaitMs: body.timeoutMs } : {}),
+      ...(body.timeoutMs === undefined && body.timeoutSec !== undefined
+        ? { requestedWaitSec: body.timeoutSec }
+        : {}),
+    });
+    const outcome = normalizeWaitOutcome({
+      running: source.running === true,
+      hasReply: source.replyReceived === true,
+      stalled: source.stalled === true,
+      timedOut: source.timedOut === true,
+      ...(typeof source.taskStatus === 'string' ? { taskStatus: source.taskStatus } : {}),
+    });
+    return {
+      ...source,
+      waitStatus: outcome.waitStatus,
+      taskStatus: outcome.taskStatus,
+      requestedWaitMs: budget.requestedWaitMs,
+      effectiveWaitMs: budget.effectiveWaitMs,
+      clamped: budget.clamped,
+      clampReason: budget.clampReason,
+      isNormalTimeout: outcome.isNormalTimeout,
+      ...extra,
+    };
   }
 
   async function handleWait(ctx) {
@@ -508,20 +667,64 @@ export async function startUnifiedBridgeServer(options = {}) {
       waitMode: body.waitMode,
       compactUnsettled: body.compactUnsettled,
     });
-    return { status: result && result.ok === false ? 400 : 200, body: result };
+    return {
+      status: result && result.ok === false ? 400 : 200,
+      body: withWaitContract(result, ctx),
+    };
   }
 
   async function handleWaitBatch(ctx) {
     const body = ctx.body;
     // P1-1: same passthrough for the shared-deadline batch route; per-target
     // overrides inside `targets[i]` keep precedence in the store.
+    // V2.1: `returnWhen` is a server-side wake policy -- forward it verbatim so
+    // the store can validate it (400 UNSUPPORTED_RETURN_WHEN) and echo
+    // `returnWhen` / `wakeReason` straight back through the `...source` spread.
     const result = await store.waitBatch({
       ...body,
       clientId: ctx.clientId,
       waitMode: body.waitMode,
       compactUnsettled: body.compactUnsettled,
+      returnWhen: body.returnWhen,
     });
-    return { status: result && result.ok === false ? 400 : 200, body: result };
+
+    // Aggregate view: one shared deadline, so the budget is computed once and
+    // every target carries the same requested/effective pair.
+    const source = result && typeof result === 'object' ? result : {};
+    const summary = source.summary && typeof source.summary === 'object' ? source.summary : null;
+    const results = Array.isArray(source.results) ? source.results : [];
+    const aggregate = summary
+      ? {
+          running: Number(summary.stillRunning) > 0,
+          replyReceived: Number(summary.replyReceived) > 0,
+          stalled: Number(summary.stalled) > 0,
+          timedOut: Number(summary.stillRunning) === 0 && results.length > 0,
+        }
+      : {
+          running: results.some((item) => item && item.running === true),
+          replyReceived: results.some((item) => item && item.replyReceived === true),
+          stalled: results.some((item) => item && item.stalled === true),
+          timedOut: results.some((item) => item && item.timedOut === true),
+        };
+    if (source.ok === false) aggregate.timedOut = false;
+
+    const decorated = withWaitContract(aggregate, ctx, { ok: source.ok });
+    const decoratedResults = results.map((item) => withWaitContract(item, ctx));
+
+    return {
+      status: source.ok === false ? 400 : 200,
+      body: {
+        ...source,
+        ...(Array.isArray(source.results) ? { results: decoratedResults } : {}),
+        waitStatus: decorated.waitStatus,
+        taskStatus: decorated.taskStatus,
+        requestedWaitMs: decorated.requestedWaitMs,
+        effectiveWaitMs: decorated.effectiveWaitMs,
+        clamped: decorated.clamped,
+        clampReason: decorated.clampReason,
+        isNormalTimeout: decorated.isNormalTimeout,
+      },
+    };
   }
 
   function handleNotify(ctx) {
@@ -692,6 +895,329 @@ export async function startUnifiedBridgeServer(options = {}) {
     return false;
   }
 
+  /* ---------------- P0-E / P0-F: async peer job lifecycle ---------------- */
+
+  /**
+   * Unified wait vocabulary for a *task* status. A submitted job is not a
+   * finished wait, so `still_running` (the pre-P0-D marker both clients already
+   * understand) means "keep polling"; terminal states map onto the P0-D set.
+   *
+   * @param {string} taskStatus
+   * @returns {string}
+   */
+  function waitStatusForTask(taskStatus) {
+    const status = asText(taskStatus).trim();
+    if (status === 'completed') return 'completed';
+    if (status === 'cancelled') return 'interrupted';
+    if (status === 'failed') return 'error';
+    if (status === 'orphaned') return 'stalled';
+    if (status === 'timed_out') return 'timeout';
+    if (TERMINAL_JOB_STATUSES.includes(status)) return 'timeout';
+    return 'still_running';
+  }
+
+  /** The workspace a peer Job is anchored to (never invented by the caller). */
+  function peerJobWorkspaceRoot(forwarded) {
+    const payload = forwarded && typeof forwarded === 'object' ? forwarded : {};
+    const explicit = asText(payload.workspaceRoot).trim() || asText(payload.cwd).trim();
+    if (explicit !== '') return explicit;
+    const roots = currentWorkspaceRoots();
+    return roots.length > 0 ? roots[0] : '';
+  }
+
+  /** Idempotency / concurrency violations are 409, everything else 400. */
+  function submitFailureStatus(code) {
+    if (code === 'IDEMPOTENCY_CONFLICT' || code === 'SESSION_BUSY' || code === 'THREAD_BUSY') return 409;
+    return 400;
+  }
+
+  /**
+   * `{ async: true }` peer request: hand the provider turn to the shared
+   * JobRuntime and return a handle immediately. The driver call itself is
+   * identical to the synchronous path — only the lifetime moved.
+   *
+   * @param {object} ctx
+   * @param {'agy'|'codex'} provider
+   * @param {'consult'|'review'} action
+   * @param {object} driver
+   * @param {object} forwarded sandbox-locked payload
+   * @returns {{status: number, body: object}}
+   */
+  function submitPeerJob(ctx, provider, action, driver, forwarded) {
+    const body = ctx.body && typeof ctx.body === 'object' ? ctx.body : {};
+    const workspaceRoot = peerJobWorkspaceRoot(forwarded);
+    if (workspaceRoot === '') {
+      return { status: 403, body: { ok: false, code: 'WORKSPACE_NOT_ALLOWED', provider } };
+    }
+
+    const executionTimeoutSec = Number(forwarded.executionTimeoutSec);
+    const rawStall = forwarded.stallTimeoutSec;
+    const explicitStall =
+      rawStall !== undefined && rawStall !== null && rawStall !== '' && Number.isFinite(Number(rawStall)) && Number(rawStall) >= 0
+        ? Number(rawStall)
+        : null;
+    const budgets = {};
+    if (Number.isFinite(executionTimeoutSec) && executionTimeoutSec > 0) {
+      budgets.executionTimeoutSec = executionTimeoutSec;
+    }
+    if (explicitStall !== null) {
+      budgets.stallTimeoutSec = explicitStall;
+    } else if (provider === 'codex') {
+      budgets.stallTimeoutSec = 240;
+    }
+    const submitted = jobRuntime.submitJob({
+      provider,
+      action,
+      workspaceRoot,
+      sessionKey: asText(forwarded.sessionKey).trim() || asText(body.sessionKey).trim() || undefined,
+      threadId: asText(forwarded.threadId).trim() || undefined,
+      requestId: asText(forwarded.requestId).trim() || undefined,
+      prompt: asText(forwarded.prompt !== undefined ? forwarded.prompt : forwarded.question),
+      metadata: { source: 'bridge_peer_async', clientId: ctx.clientId, action },
+      ...(Object.keys(budgets).length > 0 ? { budgets } : {}),
+      run: async (jobCtx) => {
+        let lastEventCount = 0;
+        const payload = {
+          ...forwarded,
+          signal: jobCtx.signal,
+          jobId: jobCtx.jobId,
+          onProgress: (ev) => {
+            if (!ev || typeof ev !== 'object') return;
+            const count = Number(ev.eventCount);
+            if (Number.isFinite(count) && count > lastEventCount) {
+              lastEventCount = count;
+              jobCtx.touchActivity(`events:${count}`);
+            } else if (typeof ev.stderr === 'string' && ev.stderr.trim() !== '') {
+              jobCtx.touchActivity(ev.stderr.trim().slice(0, 120));
+            } else if (typeof ev.progress === 'string' && ev.progress.trim() !== '') {
+              jobCtx.touchActivity(ev.progress.trim().slice(0, 120));
+            }
+          },
+        };
+        delete payload.async;
+        return driver[action](payload);
+      },
+    });
+
+    if (!submitted || submitted.ok !== true) {
+      const code = asText(submitted && submitted.code) || 'SUBMIT_FAILED';
+      return {
+        status: submitFailureStatus(code),
+        body: {
+          ...(submitted && typeof submitted === 'object' ? submitted : {}),
+          ok: false,
+          provider,
+          code,
+          requestId: asText(submitted && submitted.requestId) || asText(forwarded.requestId) || null,
+          error: asText(submitted && submitted.detail) || asText(submitted && submitted.error) || 'async submit failed',
+        },
+      };
+    }
+
+    const taskStatus = asText(submitted.status) || 'queued';
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        async: true,
+        provider,
+        action,
+        jobId: submitted.jobId,
+        requestId: asText(submitted.requestId) || null,
+        reused: submitted.reused === true,
+        taskStatus,
+        waitStatus: waitStatusForTask(taskStatus),
+        job: submitted.job,
+        resultPath: asText(submitted.resultPath) || null,
+      },
+    };
+  }
+
+  /**
+   * `POST /bridge/peer/<provider>/status` — JobRuntime first (async peer jobs),
+   * then the pre-P0-E in-driver consult jobs so old handles keep resolving.
+   *
+   * @param {{body: Record<string, unknown>}} ctx
+   * @param {'agy'|'codex'} provider
+   * @returns {{status: number, body: object}}
+   */
+  function handlePeerJobStatus(ctx, provider) {
+    const body = ctx.body && typeof ctx.body === 'object' ? ctx.body : {};
+    const jobId = asText(body.jobId).trim();
+    if (jobId === '') {
+      return {
+        status: 400,
+        body: { ok: false, code: 'JOB_ID_REQUIRED', provider, error: 'jobId is required' },
+      };
+    }
+
+    const found = jobRuntime.getJob(jobId);
+    if (found && found.ok === true) {
+      const taskStatus = asText(found.status) || 'queued';
+      return {
+        status: 200,
+        body: { ...found, provider, jobId, taskStatus, waitStatus: waitStatusForTask(taskStatus) },
+      };
+    }
+
+    const driver = provider === 'codex' ? codexDriver : agyDriver;
+    if (driver && typeof driver.getConsultJob === 'function') {
+      let job;
+      try {
+        job = driver.getConsultJob(jobId);
+      } catch (error) {
+        return {
+          status: 500,
+          body: {
+            ok: false,
+            code: asText(error && error.code) || 'CONSULT_JOB_FAILED',
+            provider,
+            jobId,
+            error: error && error.message ? String(error.message) : String(error),
+          },
+        };
+      }
+      if (job && job.ok !== false) return { status: 200, body: job };
+      if (job && asText(job.code) && asText(job.code) !== 'JOB_NOT_FOUND') {
+        return { status: 400, body: job };
+      }
+    }
+
+    return {
+      status: 404,
+      body: { ok: false, code: 'JOB_NOT_FOUND', provider, jobId, error: `unknown job: ${jobId}` },
+    };
+  }
+
+  /**
+   * `POST /bridge/peer/<provider>/wait` — one bounded block on a Job, with the
+   * P0-D budget surfaced. A timeout here never cancels the job.
+   *
+   * @param {{body: Record<string, unknown>, clientId?: string}} ctx
+   * @param {'agy'|'codex'} provider
+   * @returns {Promise<{status: number, body: object}>}
+   */
+  async function handlePeerJobWait(ctx, provider) {
+    const body = ctx.body && typeof ctx.body === 'object' ? ctx.body : {};
+    const jobId = asText(body.jobId).trim();
+    if (jobId === '') {
+      return {
+        status: 400,
+        body: { ok: false, code: 'JOB_ID_REQUIRED', provider, error: 'jobId is required' },
+      };
+    }
+
+    const caller = asText(body.caller).trim() || ctx.clientId || 'dsh';
+    const requestedWaitMs =
+      body.timeoutMs !== undefined ? body.timeoutMs : body.waitTimeoutMs;
+    const budget = computeEffectiveWaitBudget({
+      caller,
+      ...(requestedWaitMs !== undefined && requestedWaitMs !== null
+        ? { requestedWaitMs }
+        : body.timeoutSec !== undefined
+          ? { requestedWaitSec: body.timeoutSec }
+          : {}),
+    });
+
+    let waited;
+    try {
+      waited = await jobRuntime.waitJob(jobId, { timeoutMs: budget.effectiveWaitMs });
+    } catch (error) {
+      return {
+        status: 500,
+        body: {
+          ok: false,
+          code: asText(error && error.code) || 'JOB_WAIT_FAILED',
+          provider,
+          jobId,
+          error: error && error.message ? String(error.message) : String(error),
+        },
+      };
+    }
+
+    if (!waited || waited.ok !== true) {
+      const code = asText(waited && waited.code) || 'JOB_WAIT_FAILED';
+      return {
+        status: code === 'JOB_NOT_FOUND' ? 404 : 400,
+        body: { ...(waited && typeof waited === 'object' ? waited : {}), ok: false, provider, jobId, code },
+      };
+    }
+
+    const taskStatus =
+      asText(waited.taskStatus) ||
+      asText(waited.status) ||
+      asText(waited.job && waited.job.status) ||
+      'unknown';
+    const outcome = normalizeWaitOutcome({
+      running: ACTIVE_TASK_STATUSES.includes(taskStatus),
+      hasReply: taskStatus === 'completed',
+      interrupted: taskStatus === 'cancelled',
+      error: taskStatus === 'failed' ? { code: 'JOB_FAILED' } : null,
+      stalled: taskStatus === 'orphaned',
+      timedOut: asText(waited.waitStatus) === 'timeout',
+      taskStatus,
+    });
+
+    return {
+      status: 200,
+      body: {
+        ...waited,
+        provider,
+        jobId,
+        waitStatus: outcome.waitStatus,
+        taskStatus: outcome.taskStatus,
+        requestedWaitMs: budget.requestedWaitMs,
+        effectiveWaitMs: budget.effectiveWaitMs,
+        clamped: budget.clamped,
+        clampReason: budget.clampReason,
+        isNormalTimeout: outcome.isNormalTimeout,
+      },
+    };
+  }
+
+  /**
+   * `POST /bridge/peer/<provider>/cancel` — abort the job, kill only the PIDs it
+   * registered, persist `cancelled` and release the session/thread locks.
+   *
+   * @param {{body: Record<string, unknown>}} ctx
+   * @param {'agy'|'codex'} provider
+   * @returns {{status: number, body: object}}
+   */
+  function handlePeerJobCancel(ctx, provider) {
+    const body = ctx.body && typeof ctx.body === 'object' ? ctx.body : {};
+    const jobId = asText(body.jobId).trim();
+    if (jobId === '') {
+      return {
+        status: 400,
+        body: { ok: false, code: 'JOB_ID_REQUIRED', provider, error: 'jobId is required' },
+      };
+    }
+
+    const result = jobRuntime.cancelJob(jobId, {
+      reason: asText(body.reason).trim() || `${provider}_peer_cancel`,
+    });
+
+    if (!result || result.ok !== true) {
+      const code = asText(result && result.code) || 'CANCEL_FAILED';
+      return {
+        status: code === 'JOB_NOT_FOUND' ? 404 : 400,
+        body: { ...(result && typeof result === 'object' ? result : {}), ok: false, provider, jobId, code },
+      };
+    }
+
+    const taskStatus = asText(result.status) || 'cancelled';
+    return {
+      status: 200,
+      body: {
+        ...result,
+        provider,
+        jobId,
+        taskStatus,
+        waitStatus: waitStatusForTask(taskStatus),
+      },
+    };
+  }
+
   async function handlePeer(ctx, provider, action) {
     if (hasNonZeroHopDepth(ctx.headers, ctx.body)) {
       return {
@@ -790,6 +1316,12 @@ export async function startUnifiedBridgeServer(options = {}) {
       }
     }
 
+    // P0-E/P0-F: an explicit `async: true` moves this exact turn onto the shared
+    // Job runtime. Omitting the flag keeps the synchronous path byte-for-byte.
+    if (ctx.body && ctx.body.async === true) {
+      return submitPeerJob(ctx, provider, action, driver, forwarded);
+    }
+
     try {
       const result = await driver[action](forwarded);
       if (result && result.ok === false && result.code === 'PEER_UNAVAILABLE') {
@@ -817,7 +1349,7 @@ export async function startUnifiedBridgeServer(options = {}) {
   }
 
   /**
-   * `POST /bridge/peer/codex/status` — poll one async consult job.
+   * `POST /bridge/peer/codex/status` — kept as the codex-facing entry point.
    *
    * Consult-scope only (the route table enforces it): the payload is a job view,
    * never a provider turn, so no zero-hop/sandbox lock is needed here.
@@ -826,54 +1358,7 @@ export async function startUnifiedBridgeServer(options = {}) {
    * @returns {{status: number, body: object}}
    */
   function handlePeerStatus(ctx) {
-    const provider = 'codex';
-    const driver = codexDriver;
-    if (!driver || typeof driver.getConsultJob !== 'function') {
-      return {
-        status: 501,
-        body: {
-          ok: false,
-          code: 'CONSULT_JOB_UNAVAILABLE',
-          provider,
-          error: 'codex driver cannot report consult jobs',
-        },
-      };
-    }
-    const jobId = asText(ctx.body && ctx.body.jobId).trim();
-    if (jobId === '') {
-      return {
-        status: 400,
-        body: { ok: false, code: 'JOB_ID_REQUIRED', provider, error: 'jobId is required' },
-      };
-    }
-    let job;
-    try {
-      job = driver.getConsultJob(jobId);
-    } catch (error) {
-      return {
-        status: 500,
-        body: {
-          ok: false,
-          code: asText(error && error.code) || 'CONSULT_JOB_FAILED',
-          provider,
-          error: error && error.message ? String(error.message) : String(error),
-        },
-      };
-    }
-    if (!job || job.ok === false) {
-      const notFound = !job || job.code === 'JOB_NOT_FOUND';
-      return {
-        status: notFound ? 404 : 400,
-        body: job || {
-          ok: false,
-          code: 'CONSULT_JOB_NOT_FOUND',
-          provider,
-          jobId,
-          error: `unknown consult job: ${jobId}`,
-        },
-      };
-    }
-    return { status: 200, body: job };
+    return handlePeerJobStatus(ctx, 'codex');
   }
 
   function readExecTicket(ctx) {
@@ -1024,6 +1509,15 @@ export async function startUnifiedBridgeServer(options = {}) {
   // P2 async consult handles live on their own consult-scope route, so the
   // existing peer pattern (and every tool name riding on it) stays untouched.
   define('POST', '/bridge/peer/codex/status', 'consult', handlePeerStatus);
+
+  // P0-E/P0-F: one consult-scope lifecycle trio per provider: status / wait /
+  // cancel. They are exact routes, so the `(consult|review)` peer pattern and its
+  // zero-hop lock stay exactly as before.
+  define('POST', '/bridge/peer/codex/wait', 'consult', (ctx) => handlePeerJobWait(ctx, 'codex'));
+  define('POST', '/bridge/peer/codex/cancel', 'consult', (ctx) => handlePeerJobCancel(ctx, 'codex'));
+  define('POST', '/bridge/peer/agy/status', 'consult', (ctx) => handlePeerJobStatus(ctx, 'agy'));
+  define('POST', '/bridge/peer/agy/wait', 'consult', (ctx) => handlePeerJobWait(ctx, 'agy'));
+  define('POST', '/bridge/peer/agy/cancel', 'consult', (ctx) => handlePeerJobCancel(ctx, 'agy'));
 
   async function dispatch(ctx) {
     // 1) Loopback-only: a DNS-rebound page arrives with a foreign Host/Origin.
@@ -1189,6 +1683,11 @@ export async function startUnifiedBridgeServer(options = {}) {
     socket.on('close', () => sockets.delete(socket));
   });
 
+  // Disable Node.js default 300s requestTimeout so long wait/exec/consult
+  // routes are governed by their own explicit per-route timeout budgets.
+  server.requestTimeout = 0;
+  server.headersTimeout = 60_000;
+
   await new Promise((resolve, reject) => {
     const onError = (error) => {
       server.removeListener('listening', onListening);
@@ -1264,6 +1763,9 @@ export async function startUnifiedBridgeServer(options = {}) {
     ticketManager,
     store,
     ledger,
+    /** P0-E/P0-F shared async Job kernel; `dsh-tools.mjs` reuses this instance. */
+    jobRuntime,
+    jobReconcile,
     engine,
     hostAdapter,
     codexDriver,
@@ -1277,6 +1779,19 @@ export async function startUnifiedBridgeServer(options = {}) {
     async close() {
       if (closed) return { ok: true, alreadyClosed: true };
       closed = true;
+
+      // Every non-terminal Job belongs to this process; cancel it and release
+      // the session/thread locks before the transport goes away.
+      let jobShutdown = null;
+      try {
+        jobShutdown = jobRuntime.shutdownAll({ reason: 'bridge_shutdown' });
+      } catch (error) {
+        jobShutdown = {
+          ok: false,
+          code: 'JOB_SHUTDOWN_FAILED',
+          error: error && error.message ? String(error.message) : String(error),
+        };
+      }
       for (const socket of sockets) {
         try {
           socket.destroy();
@@ -1298,7 +1813,7 @@ export async function startUnifiedBridgeServer(options = {}) {
         // grace timer guarantees the promise settles even if one lingers.
         setTimeout(resolve, 1000).unref?.();
       });
-      return { ok: true, closed: true };
+      return { ok: true, closed: true, jobs: jobShutdown };
     },
   };
 

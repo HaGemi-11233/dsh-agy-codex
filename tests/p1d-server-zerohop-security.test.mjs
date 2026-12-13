@@ -1210,18 +1210,24 @@ test('codex_consult jobId polls a job and /bridge/peer/codex/status stays consul
     assert.equal(denied.json.required, 'consult');
     assert.equal(denied.json.granted, 'read');
 
-    // A normal consult still reaches the driver and forwards async/threadId verbatim.
-    const normal = await post('/bridge/peer/codex/consult', discovery.consultSecret, {
+    // P0-E: async:true is managed by JobRuntime and returns a runtime job handle while forwarding threadId.
+    const asyncLaunch = await post('/bridge/peer/codex/consult', discovery.consultSecret, {
       cwd: workspace,
       prompt: 'launch async',
       async: true,
       threadId: 'thread-9',
       hopDepth: 0,
     });
-    assert.equal(normal.status, 200);
-    assert.equal(normal.json.jobId, 'cxj_new');
+    assert.equal(asyncLaunch.status, 200);
+    assert.equal(asyncLaunch.json.ok, true);
+    assert.equal(asyncLaunch.json.async, true);
+    assert.ok(typeof asyncLaunch.json.jobId === 'string' && asyncLaunch.json.jobId.length > 0);
+    const waited = await post('/bridge/peer/codex/wait', discovery.consultSecret, {
+      jobId: asyncLaunch.json.jobId,
+      timeoutSec: 5,
+    });
+    assert.equal(waited.status, 200);
     assert.equal(calls.length, 1);
-    assert.equal(calls[0].options.async, true);
     assert.equal(calls[0].options.threadId, 'thread-9');
     assert.equal(calls[0].options.prompt, 'launch async');
   } finally {

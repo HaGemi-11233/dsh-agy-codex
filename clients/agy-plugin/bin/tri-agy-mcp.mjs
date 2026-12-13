@@ -77,7 +77,7 @@ const TOOLS = [
         approvalId: { type: 'string', description: 'Wait for an apr_* decision.' },
         completionMarker: { type: 'string', description: 'Require this exact last line in the final assistant reply.' },
         sinceSeq: { type: 'number', description: 'Baseline seq.' },
-        timeoutSec: { type: 'number', description: 'Seconds (0-150, default 120; 0 checks now).' },
+        timeoutSec: { type: 'number', description: 'Seconds (0-240, default 120; 0 checks now).' },
         stallTimeoutSec: { type: 'number', description: 'Report stalled after N idle seconds (def 90; 0 off).' },
         messagesMode: { type: 'string', enum: ['final_only', 'all'], description: 'final_only (def) | all.' },
         waitMode: {
@@ -105,6 +105,11 @@ const TOOLS = [
           },
         },
         mode: { type: 'string', enum: ['all'], description: 'Batch mode (only "all").' },
+        returnWhen: {
+          type: 'string',
+          enum: ['all', 'any', 'all_or_urgent'],
+          description: 'Batch wake policy: all (def) | any | all_or_urgent (merge completions, wake immediately on stall/error/ask/approval).',
+        },
         traceId: { type:'string' },
         runId: { type: 'string', description: 'Chunk run id binding the cursor (opt).' },
         chunkId: { type: 'string', description: 'Chunk id inside runId (opt).' },
@@ -164,11 +169,28 @@ const TOOLS = [
   },
   {
     name: 'dsh_quote_session',
-    description: 'Quote a bounded excerpt of a DSH session (@[Quote]) for this conversation.',
+    description:
+      'Read one session by Session ID across DSH / AGY / Codex: pure human-AI dialogue (view="dialogue", optional turn slice) or per-turn tool evidence (view="evidence"). ' +
+      'Use provider="auto" unless you know the host; ambiguous ids are refused rather than guessed. ' +
+      'Legacy v0.2 calls (sessionId + maxMessages/maxBytes/sinceSeq only) keep returning the DSH transcript lines.',
     inputSchema: {
       type: 'object',
       properties: {
-        sessionId: { type: 'string' },
+        sessionId: { type: 'string', description: 'Session ID to read (any of the three hosts).' },
+        provider: {
+          type: 'string',
+          enum: ['auto', 'dsh', 'agy', 'codex'],
+          description: 'Owning host; "auto" probes every host and refuses ambiguous ids.',
+        },
+        view: {
+          type: 'string',
+          enum: ['dialogue', 'evidence', 'legacy'],
+          description: 'dialogue = visible input/output; evidence = raw tool log around one turn; legacy = v0.2 DSH quote.',
+        },
+        fromTurn: { type: 'integer', description: 'First dialogue turn to return (1-based).' },
+        toTurn: { type: 'integer', description: 'Last dialogue turn to return (inclusive).' },
+        turn: { type: 'integer', description: 'Single turn: a dialogue slice here, the evidence window in view="evidence".' },
+        maxChars: { type: 'integer', description: 'Character budget for the returned text (int).' },
         maxMessages: { type: 'number' },
         maxBytes: { type: 'number' },
         sinceSeq: { type: 'number' },
@@ -216,6 +238,10 @@ const TOOLS = [
         cwd: { type: 'string' },
         timeoutSec: { type: 'number', description: 'Seconds (def 120).' },
         async: { type: 'boolean', description: 'Launch and return a jobId immediately instead of blocking.' },
+        requestId: {
+          type: 'string',
+          description: 'Idempotency key: same id + same input reuses one async job; a different payload yields 409 IDEMPOTENCY_CONFLICT.',
+        },
         threadId: { type: 'string', description: 'Reuse one in-flight consult on this thread (same-thread dedupe).' },
         jobId: { type: 'string', description: 'Poll one async consult job; returns its view without spending a turn.' },
         hopDepth: { type: 'number', description: 'Recursion guard; any non-zero value is refused by the server.' },
@@ -234,8 +260,52 @@ const TOOLS = [
         files: { type: 'array', items: { type: 'string' } },
         cwd: { type: 'string' },
         timeoutSec: { type: 'number', description: 'Seconds (def 180).' },
+        async: { type: 'boolean', description: 'Launch the review as a background job and return a jobId immediately.' },
+        requestId: { type: 'string', description: 'Idempotency key for the async review job.' },
+        jobId: { type: 'string', description: 'Return one async review job view instead of starting a new review.' },
         hopDepth: { type: 'number', description: 'Recursion guard; any non-zero value is refused by the server.' },
       },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'codex_status',
+    description:
+      'Report one async Codex consult/review job: the real task status plus waitStatus. A pure handle lookup — it never spends a provider turn.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        jobId: { type: 'string', description: 'Job id returned by codex_consult / codex_review with async: true.' },
+      },
+      required: ['jobId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'codex_wait',
+    description:
+      'Block up to timeoutMs on one async Codex job. A timeout returns waitStatus="timeout" with the job still running and never cancels it; the budget is reported as requestedWaitMs / effectiveWaitMs / clamped / clampReason.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        jobId: { type: 'string', description: 'Job id returned by codex_consult / codex_review with async: true.' },
+        timeoutMs: { type: 'number', description: 'Blocking budget in milliseconds (default 120000, floored at 1000).' },
+        timeoutSec: { type: 'number', description: 'Same budget expressed in seconds.' },
+      },
+      required: ['jobId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'codex_cancel',
+    description: 'Cancel one async Codex job: abort it, kill only its registered PIDs and release its session/thread lock.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        jobId: { type: 'string', description: 'Job id returned by codex_consult / codex_review with async: true.' },
+        reason: { type: 'string', description: 'Optional cancel reason recorded in meta.json.' },
+      },
+      required: ['jobId'],
       additionalProperties: false,
     },
   },
@@ -350,6 +420,9 @@ const ROUTES = Object.freeze({
   dsh_cli_sessions: { scope: 'read', method: 'POST', path: '/bridge/cli-sessions' },
   codex_consult: { scope: 'consult', method: 'POST', path: '/bridge/peer/codex/consult' },
   codex_review: { scope: 'consult', method: 'POST', path: '/bridge/peer/codex/review' },
+  codex_status: { scope: 'consult', method: 'POST', path: '/bridge/peer/codex/status' },
+  codex_wait: { scope: 'consult', method: 'POST', path: '/bridge/peer/codex/wait' },
+  codex_cancel: { scope: 'consult', method: 'POST', path: '/bridge/peer/codex/cancel' },
   bridge_plan_chunks: { scope: 'consult', method: 'POST', path: '/bridge/plan-chunks' },
   dsh_exec: { scope: 'exec', method: 'POST', path: '/bridge/exec' },
   dsh_create_session: { scope: 'exec', method: 'POST', path: '/bridge/session/create' },
@@ -443,6 +516,21 @@ async function dispatchTool(toolName, args) {
   const route = ROUTES[toolName];
   if (!route) {
     return failResult({ tool: toolName, code: 'UNKNOWN_ROUTE', error: `no route is mapped for tool ${toolName}` });
+  }
+
+  // `/bridge/peer/codex/wait` blocks server-side, so the HTTP budget must outlive
+  // the request instead of using the fixed short default.
+  if (toolName === 'codex_wait') {
+    const requested = Number(payload.timeoutMs);
+    const waitMs =
+      Number.isFinite(requested) && requested >= 0 ? Math.min(600_000, Math.floor(requested)) : 120_000;
+    const result = await callBridge(route.path, {
+      scope: route.scope,
+      method: route.method,
+      body: { ...payload, timeoutMs: waitMs },
+      timeoutMs: Math.min(615_000, Math.max(waitMs + 20_000, 20_000)),
+    });
+    return okResult({ ...result, _route: route.path, _scope: route.scope });
   }
 
   // GET 路由不能带 body；其余一律 JSON body。

@@ -39,8 +39,11 @@ const REQUEST_TIMEOUT_MS = 30_000;
 const EXEC_TOOLS = ['dsh_exec', 'dsh_create_session', 'dsh_send_message', 'dsh_cancel_turn'];
 
 const EXPECTED_TOOLS = [
+  'agy_cancel',
   'agy_consult',
   'agy_review',
+  'agy_status',
+  'agy_wait',
   'bridge_plan_chunks',
   'dsh_approve',
   'dsh_ask',
@@ -363,7 +366,7 @@ test('initialize and tools/list advertise all 14 tools over both framings', asyn
 
     const listed = await client.request('tools/list', {});
     const names = listed.message.result.tools.map((tool) => tool.name).sort();
-    assert.equal(names.length, 14, `expected 14 tools, got ${names.length}: ${names.join(', ')}`);
+    assert.equal(names.length, 17, `expected 17 tools, got ${names.length}: ${names.join(', ')}`);
     assert.deepEqual(names, [...EXPECTED_TOOLS].sort());
 
     for (const tool of listed.message.result.tools) {
