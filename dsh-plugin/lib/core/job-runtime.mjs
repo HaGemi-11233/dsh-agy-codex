@@ -960,7 +960,7 @@ export class JobRuntime {
         waiter.timer = setTimeout(() => {
           finish({ ok: true, waitStatus: 'timeout', taskStatus: currentStatus(), job: currentSnapshot() });
         }, Math.max(0, requestedTimeout));
-        waiter.timer.unref?.();
+        // 保持 ref：避免 Node 20 在无其他活跃句柄时把 await waitJob 判为事件循环已排空；finish() 会 clearTimeout。
       }
 
       const signal = options.signal;
