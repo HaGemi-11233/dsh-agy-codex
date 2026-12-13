@@ -68,7 +68,7 @@
 ## 五、纪律与红线（触发即收敛）
 
 1. 收到 `[DSH 转向指令]` / `[DSH 协作指令]`（PreInvocation 注入）必须立即遵从；`[DSH 中止指令]` 立即停止。
-2. 派发给 DSH 的 prompt 强制附加「**写完即停、禁止多轮静态通读自检**」；编译/单测/构建验收一律交宿主 `dsh_exec`。
+2. 派发给 DSH 的 prompt 强制附加「**写完即停、禁止多轮静态通读自检、禁止调用 `ask_user_question`（遇范围冲突或歧义直接书面汇报并结束回合交由主控裁决）**」；编译/单测/构建验收一律交宿主 `dsh_exec`。
 3. 复杂写入/多步命令**合并为单脚本**走 `dsh_exec({file, args, cwd})`，禁止逐条转发琐碎命令（每次都吃全量上下文）。验收优先在 `dsh_exec` 末尾附带 `git diff --stat` / 关键 diff，避免整文件重读。
 4. **跨仓盲搜上限**：查 DSH 宿主根因最多 2 轮 `batch_search`（排除 `backups/`、`payloads/`、`android/`），未命中立即改用 `dsh_ask`。
 5. **轮次、上下文与换仓红线（先到者触发）**：
@@ -79,3 +79,8 @@
    - 沙箱内仅允许：内置文件读写、`node --check`、单进程静态检查、不含 `child_process` 的 `node --test --test-isolation=none <单文件>`。
    - 严禁在沙箱内运行：`npm test`、默认 `node --test`、`npm run build:ui`（`esbuild`）、`npm ci`/`install`、`gate-and-sync.mjs`、`pack-release.mjs`、`doctor.mjs` 及任何含 `spawn`/`execFile` 的测试——均由主控走宿主 `dsh_exec` 收口。
 7. 上游 `RATE_LIMITED`（429）永不重试；`UPSTREAM_ERROR`（5xx）仅零输出时重试 1 次；半流中断绝不重试。
+8. **Read 分流纪律（不阉割原生 `read_file`）**：
+   - **精准小读留 AGY**：已知 1–3 个文件（<30KB）或架构决策必看源码，用免云端审查的原生 `read_file` **同轮并行读完**，禁止单文件串行切碎增加回合。
+   - **未知大文件先大纲**：未知大文件（>800 行）或 ≥3 个未知文件，先 1 次 `quick_outline` 再 1 轮并行分段 `read_file`。
+   - **广域/重 I/O 外派 DSH**：跨 6+ 文件盲区探索、全盘日志/构建输出/测试日志扫描、批量统计调研，**首轮直接派 DSH** 只回 2–5KB 结论 + 精确 `file:L1-L2` 指针。
+   - **写后零整文件重读**：DSH 改完代码后一律由宿主 `dsh_exec` 末尾附 `git diff --stat` / 关键 diff 验收，严禁 AGY 用 `read_file` 整文件重读刚写完的代码。
