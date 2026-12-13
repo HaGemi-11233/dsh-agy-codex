@@ -1,6 +1,6 @@
 {
   "name": "dsh-agy-codex",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Zero-dependency unified DSH x Antigravity x Codex hub with 3-scope secrets, zero-hop peer consult/review, handoff/v2 CAS, and UnifiedLedger.",
   "type": "module",
   "private": true,

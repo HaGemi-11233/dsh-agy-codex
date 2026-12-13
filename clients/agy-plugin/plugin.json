@@ -1,7 +1,7 @@
 {
   "name": "dsh-bridge",
   "displayName": "dsh-bridge",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Zero-dependency thin client for the unified DSH x Antigravity x Codex bridge: three-scope auto-routed MCP tools, PreInvocation steering, and the CLI Sessions MCP App panel.",
   "author": {
     "name": "HaGemi-11233",

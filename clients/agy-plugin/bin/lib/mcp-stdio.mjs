@@ -44,7 +44,7 @@ function skipLeadingWhitespace(buffer) {
 export function startMcpStdioServer(config = {}) {
   const {
     name = 'mcp-stdio-server',
-    version = '0.3.0',
+    version = '0.4.0',
     tools = [],
     resources = [],
     resourceTemplates = [],

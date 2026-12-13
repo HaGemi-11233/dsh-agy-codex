@@ -548,7 +548,7 @@ test('manifests keep the approval ladder and point at the client package', () =>
 
   const plugin = readJson(path.join(CLIENT_DIR, '.codex-plugin', 'plugin.json'));
   assert.equal(plugin.name, 'dsh-agy-codex');
-  assert.equal(plugin.version, '0.3.0');
+  assert.equal(plugin.version, '0.4.0');
   assert.equal(plugin.mcpServers, './.mcp.json');
   assert.equal(plugin.skills, './skills/');
 
