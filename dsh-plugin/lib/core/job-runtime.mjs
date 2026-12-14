@@ -387,6 +387,21 @@ function snapshotFromMeta(meta, options = {}) {
 }
 
 /**
+ * 对外视图选项。
+ *
+ * 默认**不**回传完整 `prompt`：快照里只保留 `promptPreview`（前 200 字）与
+ * `promptSha256`，避免 `submitJob` / `getJob` / `waitJob` 的回包把同一段
+ * prompt 在顶层和 `job` 内各复制一份。只有调用方显式传 `includePrompt: true`
+ * 时才附带原文；落盘的 `meta.json` / `task.md` 始终不受影响。
+ *
+ * @param {object} [options]
+ * @returns {{includePrompt: boolean}}
+ */
+function resolvePromptView(options = {}) {
+  return { includePrompt: Boolean(options && options.includePrompt === true) };
+}
+
+/**
  * 紧凑通知摘要：`[Codex 完成] cxj_001 | 12.3s | <resultPath>`。
  * @param {object} job Job 快照（也接受 `{ job }` 包装）
  */
@@ -622,6 +637,7 @@ export class JobRuntime {
     }
 
     const prompt = options.prompt;
+    const view = resolvePromptView(options);
     const normalizedWorkspace = normalizeWorkspaceRoot(workspaceRoot);
     const sessionKey = normalizeSessionKey(options.sessionKey);
     const effectiveSessionKey = sessionKey; // 逻辑会话锁只在 sessionKey 非空时生效
@@ -642,7 +658,7 @@ export class JobRuntime {
       const existing = this.#lookupRequest(requestId);
       if (existing) {
         if (existing.requestHash === requestHash) {
-          const job = existing.snapshot();
+          const job = existing.snapshot(view);
           return { ok: true, reused: true, job, ...job };
         }
         return {
@@ -753,7 +769,7 @@ export class JobRuntime {
 
     this.#startRun(record);
 
-    const job = snapshotFromRecord(record);
+    const job = snapshotFromRecord(record, view);
     return { ok: true, reused: false, job, ...job };
   }
 
@@ -833,14 +849,15 @@ export class JobRuntime {
   getJob(jobId, options = {}) {
     const id = trimString(jobId);
     if (!id || !isSafeJobId(id)) return { ok: false, code: 'INVALID_JOB_ID', jobId: jobId ?? null };
+    const view = resolvePromptView(options);
     const record = this.jobs.get(id);
     if (record) {
-      const job = snapshotFromRecord(record, options);
+      const job = snapshotFromRecord(record, view);
       return { ok: true, job, ...job };
     }
     const meta = this.#readMeta(id);
     if (!meta) return { ok: false, code: 'JOB_NOT_FOUND', jobId: id };
-    const job = snapshotFromMeta(meta, options);
+    const job = snapshotFromMeta(meta, view);
     return { ok: true, job, ...job };
   }
 
@@ -891,16 +908,17 @@ export class JobRuntime {
     const id = trimString(jobId);
     if (!id || !isSafeJobId(id)) return Promise.resolve({ ok: false, code: 'INVALID_JOB_ID', jobId: jobId ?? null });
 
+    const view = resolvePromptView(options);
     const live = this.jobs.get(id);
     if (live && (live.settled || isTerminalStatus(live.status))) {
-      return Promise.resolve(terminalWaitResult(live.status, snapshotFromRecord(live)));
+      return Promise.resolve(terminalWaitResult(live.status, snapshotFromRecord(live, view)));
     }
 
     let diskMeta = null;
     if (!live) {
       diskMeta = this.#readMeta(id);
       if (!diskMeta) return Promise.resolve({ ok: false, code: 'JOB_NOT_FOUND', jobId: id });
-      const snapshot = snapshotFromMeta(diskMeta);
+      const snapshot = snapshotFromMeta(diskMeta, view);
       if (snapshot && isTerminalStatus(snapshot.status)) {
         return Promise.resolve(terminalWaitResult(snapshot.status, snapshot));
       }
@@ -916,9 +934,9 @@ export class JobRuntime {
 
     const currentSnapshot = () => {
       const record = this.jobs.get(id);
-      if (record) return snapshotFromRecord(record);
+      if (record) return snapshotFromRecord(record, view);
       const meta = this.#readMeta(id);
-      return meta ? snapshotFromMeta(meta) : null;
+      return meta ? snapshotFromMeta(meta, view) : null;
     };
     const currentStatus = () => {
       const record = this.jobs.get(id);
@@ -928,7 +946,7 @@ export class JobRuntime {
     };
 
     return new Promise((resolve) => {
-      const waiter = { finish: null, timer: null, signal: null, onAbort: null };
+      const waiter = { finish: null, timer: null, signal: null, onAbort: null, view };
       let finished = false;
       const finish = (result) => {
         if (finished) return;
@@ -1456,11 +1474,10 @@ export class JobRuntime {
     const pending = this.waiters.get(record.jobId);
     this.waiters.delete(record.jobId);
     if (!pending || pending.size === 0) return;
-    const snapshot = snapshotFromRecord(record);
-    const result = terminalWaitResult(record.status, snapshot);
+    // 每个 waiter 用自己的视图收口：默认不回传完整 prompt，避免等待完成时再复制一份。
     for (const waiter of [...pending]) {
       try {
-        waiter.finish(result);
+        waiter.finish(terminalWaitResult(record.status, snapshotFromRecord(record, waiter.view || {})));
       } catch (error) {
         this.#log('warn', 'waiter_finish_failed', { jobId: record.jobId, message: error && error.message });
       }
@@ -1626,11 +1643,21 @@ export class JobRuntime {
     if (!jobId) return null;
     const record = this.jobs.get(jobId);
     if (record) {
-      return { jobId, requestHash: record.requestHash ?? null, record, snapshot: () => snapshotFromRecord(record) };
+      return {
+        jobId,
+        requestHash: record.requestHash ?? null,
+        record,
+        snapshot: (snapshotOptions = {}) => snapshotFromRecord(record, snapshotOptions),
+      };
     }
     const meta = this.#readMeta(jobId);
     if (!meta) return null;
-    return { jobId, requestHash: meta.requestHash ?? null, record: null, snapshot: () => snapshotFromMeta(meta) };
+    return {
+      jobId,
+      requestHash: meta.requestHash ?? null,
+      record: null,
+      snapshot: (snapshotOptions = {}) => snapshotFromMeta(meta, snapshotOptions),
+    };
   }
 
   #log(level, event, fields = {}) {

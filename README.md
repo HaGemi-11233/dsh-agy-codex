@@ -28,7 +28,7 @@ dsh-agy-codex/
 │   ├── index.js                # 插件入口（bootPlugin、挂载 hostAdapter 生命周期监听与 HTTP 桥）
 │   ├── cordis.patch.yml        # Cordis 挂载补丁（默认 allowedWorkspaces: []）
 │   └── lib/
-│       ├── core/               # bridge-server / bridge-store / dsh-host-adapter / exec-engine / security-policy / unified-ledger
+│       ├── core/               # bridge-server / bridge-store / dsh-host-adapter / exec-engine / security-policy / unified-ledger / dialogue-library
 │       ├── drivers/            # agy & codex 驱动与错误分类
 │       ├── orchestration/      # chunk-planner（多块独占文件与 DAG 校验）
 │       └── tools/              # DSH 侧工具定义
@@ -40,6 +40,7 @@ dsh-agy-codex/
 │   ├── install.mjs             # 可回滚安装与切流脚本（支持 --dry-run）
 │   ├── upgrade.mjs             # 日常原子刷新与跨版本升级脚本（支持无 Codex CLI 时仅刷新 AGY）
 │   ├── doctor.mjs              # 离线自检门禁（12 项检查，含已安装客户端 SHA-256 漂移校验）
+│   ├── sync-dialogue-library.mjs # 离线对话库构建/诊断 CLI（--check-capabilities / --dry-run / --force）
 │   └── gate-and-sync.mjs       # 单测 + 静态扫描 + doctor 一体化门禁
 └── tests/                      # Phase 1 / Phase 2 自动化测试套件（161 tests）
 ```
@@ -79,10 +80,23 @@ npm run install:dry-run
    - `sessionController.prompt(request, abortSignal)` 传入结构化 `content`、唯一 `requestId` 与独立 `AbortSignal`，仅在宿主返回 `accepted: true` 时报告 `transport: "host"`。
    - 会话创建期按宿主签名调用 `permissionPresets.set(agent.session, mode)` 与 `approval.setPolicy(agent, policy)`。
    - 插件启动时挂载 `hostAdapter.attachLifecycleListeners()`，按 `(session, event)` 双参数监听 `session/event`：跟踪 `turn/start` / `turn/end` 运行态，过滤 `reasoning` / `thinking` 块，将 `assistant/message` 写入 `BridgeStore` 并实时唤醒 `dsh_wait`。
+4. **三端对话库与默认稀疏回传**
+   - `dsh_dialogue_library`（read 域）提供 `list` / `search` / `status`，支持 `query`、`providers`、`scope`、`limit`、`cursor`、`jobId`、`verbose`；回包行与 `dsh_quote_session` 入参同构，构成 `list → search → quote` **零转换闭环**，翻页只用 `cursor`。
+   - `dsh_dialogue_sync`（exec 域）触发**异步**后台增量同步并立即返回 `202 + jobId`，支持 `providers`、`sinceMs`、`limit`、`concurrency`；MCP 侧**不暴露 `force`**，全量重建仅限离线 CLI `node scripts/sync-dialogue-library.mjs --force`。
+   - `dsh_cli_sessions` 附带受鉴权过滤的轻量 `hostSessions` 摘要（`sessionId` / `workspaceRoot` / `title` / `running` / `updatedAt`），不隐式触发全量同步。
+   - 所有桥接工具与 HTTP 响应**默认稀疏**：省略零值、空数组与冗余诊断字段并输出紧凑 JSON，显著降低 Token 开销；排查时显式传 `verbose: true`（或 `DSH_BRIDGE_VERBOSE_RESPONSE=1`）展开全量字段。
+   - 工作区鉴权：`scope: "current" | "allowed" | "all"`（默认 `current`），可见面 = 服务白名单 ∩ 调用方授权 ∩ `scope`；`all` 需服务与调用方开关同时为真，缺省失败关闭且零本机绝对路径泄露。白名单环境变量 `DSH_BRIDGE_DIALOGUE_ALLOW_ROOTS`。
+   - 离线 CLI：`node scripts/sync-dialogue-library.mjs [--check-capabilities] [--dry-run] [--providers dsh,agy,codex] [--limit N] [--since 7d] [--force] [--json]`；无 zstd 解码器时显式返回 `degraded` + `ZSTD_DECODER_UNAVAILABLE` + `retryable: true`，能力恢复后增量同步自动重试。
 
 ---
 
 ## 变更记录（版本里程碑）
+
+- **对话库与稀疏回传（Wave 3 增量）**
+  - 三端对话库 MCP 契约：`dsh_dialogue_library`（`list`/`search`/`status`，`query`/`providers`/`scope`/`limit`/`cursor`/`jobId`/`verbose`）与 `dsh_dialogue_sync`（异步增量同步，`202 + jobId`，不暴露 `force`）；`dsh_cli_sessions` 增补轻量 `hostSessions` 摘要。
+  - 默认稀疏回传：省略零值、空数组与冗余诊断字段并输出紧凑 JSON，`verbose: true` 显式展开全量字段。
+  - 工作区鉴权：`DSH_BRIDGE_DIALOGUE_ALLOW_ROOTS` 白名单 + `scope`（`current`/`allowed`/`all`），缺省失败关闭、零本机绝对路径泄露。
+  - 离线 CLI `scripts/sync-dialogue-library.mjs`：`--check-capabilities` / `--dry-run` / `--providers` / `--limit` / `--since` / `--force` / `--json`；无 zstd 解码器时返回 `degraded` + `ZSTD_DECODER_UNAVAILABLE` + `retryable: true`，能力恢复后增量同步自动重试。
 
 - **`v0.3.0`**（当前版本，161/161 单测全绿 · Doctor 12/12）
   - **协议减税与长写入等待**：`dsh_wait` 新增 `waitMode: "turn_end"`（会话仍在输出时重置静默基线，仅进度冻结才 `stalled`）与 `compactUnsettled` 未就绪瘦身；`dsh_context` 新增按 `(clientId, sessionId)` LRU-256 游标去重（`unchanged: true`）、`maxMessageChars` 摘要截断与 `full: true` 全文展开。

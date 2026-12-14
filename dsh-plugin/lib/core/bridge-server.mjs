@@ -29,8 +29,11 @@ import { ExecTicketManager } from './security-policy.mjs';
 import { ExecEngine } from './exec-engine.mjs';
 import { BridgeStore } from './bridge-store.mjs';
 import { createSessionResolver } from './session-resolver.mjs';
+import { createDialogueLibrary } from './dialogue-library.mjs';
+import { createDialogueSyncScheduler } from './dialogue-sync-scheduler.mjs';
+import { compactResponse, isVerboseResponse } from './sparse-response.mjs';
 import { planChunks } from '../orchestration/chunk-planner.mjs';
-import { JobRuntime, TERMINAL_JOB_STATUSES } from './job-runtime.mjs';
+import { DEFAULT_JOB_BUDGETS, JobRuntime, TERMINAL_JOB_STATUSES } from './job-runtime.mjs';
 import { ACTIVE_TASK_STATUSES, computeEffectiveWaitBudget, normalizeWaitOutcome } from './wait-contract.mjs';
 
 export const SERVICE_NAME = '@local/dsh-agy-codex';
@@ -67,6 +70,61 @@ function asText(value) {
   if (value === null || value === undefined) return '';
   if (typeof value === 'number' || typeof value === 'boolean') return String(value);
   return '';
+}
+
+/* ------------------------------------------------------------------ *
+ * HTTP query/body coercion
+ *
+ * A `GET` only ever carries strings, so every dialogue route parses its own
+ * inputs instead of trusting the transport. Each helper answers `undefined` for
+ * "the caller said nothing", which is what keeps a bare `?providers=` from
+ * being misread as an explicit empty filter.
+ * ------------------------------------------------------------------ */
+
+/** Trimmed non-empty text, or `undefined` when absent. @param {unknown} value */
+function asOptionalText(value) {
+  const text = asText(value).trim();
+  return text === '' ? undefined : text;
+}
+
+/** A finite number from a JSON number or a query-string value. @param {unknown} value */
+function asOptionalNumber(value) {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : undefined;
+  const text = asText(value).trim();
+  if (text === '') return undefined;
+  const numeric = Number(text);
+  return Number.isFinite(numeric) ? numeric : undefined;
+}
+
+/** Strict boolean, so the string `"false"` never becomes truthy. @param {unknown} value */
+function asOptionalBoolean(value) {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') return value !== 0;
+  const text = asText(value).trim().toLowerCase();
+  if (text === '') return undefined;
+  if (text === 'true' || text === '1' || text === 'yes') return true;
+  if (text === 'false' || text === '0' || text === 'no') return false;
+  return undefined;
+}
+
+/**
+ * A list from a JSON array or a comma/whitespace separated query value.
+ * An empty result is `undefined`: "no filter" must never collapse into
+ * "filter everything out".
+ *
+ * @param {unknown} value
+ * @returns {string[] | undefined}
+ */
+function asOptionalList(value) {
+  const parts = Array.isArray(value) ? value : [value];
+  const list = [];
+  for (const part of parts) {
+    for (const piece of asText(part).split(/[,\s]+/)) {
+      const text = piece.trim();
+      if (text !== '' && !list.includes(text)) list.push(text);
+    }
+  }
+  return list.length > 0 ? list : undefined;
 }
 
 /** @param {string} text */
@@ -250,6 +308,8 @@ function extractBearerToken(raw) {
  *   hostAdapter?: object, codexDriver?: object, agyDriver?: object,
  *   execTicketManager?: object,
  *   dialogueProviders?: string[], dialogueArchiveRoot?: string,
+ *   dialogueProduct?: 'tri'|'dual', dialoguePollIntervalMs?: number,
+ *   dialogueLibrary?: object, dialogueSyncScheduler?: object,
  *   agyBrainRoot?: string, codexSessionsRoot?: string, dshSessionsRoot?: string,
  * }} [options]
  * @returns {Promise<object>} server handle
@@ -289,6 +349,51 @@ export async function startUnifiedBridgeServer(options = {}) {
     });
   } catch {
     dialogueResolver = null;
+  }
+
+  // ---- Wave 3: dialogue library + sync scheduler ----
+  // Both are injectable (`options.dialogueLibrary` / `options.dialogueSyncScheduler`)
+  // so a host or a test can drive them without a real archive; otherwise they are
+  // built from the current store/env. Construction failure degrades the dialogue
+  // routes to an explicit 503 instead of taking the whole bridge down — the same
+  // rule `dialogueResolver` follows above.
+  let dialogueLibrary = null;
+  if (opts.dialogueLibrary && typeof opts.dialogueLibrary === 'object') {
+    dialogueLibrary = opts.dialogueLibrary;
+  } else {
+    const archiveRoot = asText(opts.dialogueArchiveRoot).trim();
+    const product = asText(opts.dialogueProduct).trim();
+    try {
+      dialogueLibrary = createDialogueLibrary({
+        ...(Array.isArray(opts.dialogueProviders) ? { providers: opts.dialogueProviders } : {}),
+        ...(product === '' ? {} : { product }),
+        ...(archiveRoot === '' ? {} : { archiveRoot: path.resolve(archiveRoot) }),
+      });
+    } catch {
+      dialogueLibrary = null;
+    }
+  }
+
+  // A scheduler built here owns no timer until `startPeriodic()` is called, so an
+  // idle bridge leaks nothing; `close()` still disposes it to be explicit.
+  let dialogueSyncScheduler = null;
+  if (opts.dialogueSyncScheduler && typeof opts.dialogueSyncScheduler === 'object') {
+    dialogueSyncScheduler = opts.dialogueSyncScheduler;
+  } else {
+    const library = dialogueLibrary;
+    const pollIntervalMs = Number(opts.dialoguePollIntervalMs);
+    try {
+      dialogueSyncScheduler = createDialogueSyncScheduler({
+        syncFn: (runOptions) =>
+          library && typeof library.sync === 'function'
+            ? library.sync(runOptions)
+            : { ok: false, code: 'LIBRARY_UNAVAILABLE', error: 'dialogue library is not available' },
+        ...(Array.isArray(opts.dialogueProviders) ? { defaultProviders: opts.dialogueProviders } : {}),
+        ...(Number.isFinite(pollIntervalMs) && pollIntervalMs >= 0 ? { pollIntervalMs } : {}),
+      });
+    } catch {
+      dialogueSyncScheduler = null;
+    }
   }
 
   const configuredWorkspaces = Array.isArray(opts.allowedWorkspaces)
@@ -391,6 +496,17 @@ export async function startUnifiedBridgeServer(options = {}) {
       /* a disposed store simply contributes no roots */
     }
     return roots;
+  }
+
+  /**
+   * Roots the deployment registered: what the store holds plus the explicitly
+   * allowed workspaces. This is the service side of the dialogue workspace
+   * policy — an HTTP caller can narrow it with `callerRoots`, never widen it.
+   *
+   * @returns {string[]}
+   */
+  function registeredWorkspaceRoots() {
+    return currentWorkspaceRoots();
   }
 
   async function probeDriver(driver, provider) {
@@ -594,14 +710,14 @@ export async function startUnifiedBridgeServer(options = {}) {
     }
   }
 
-  function handleQuote(ctx) {
+  async function handleQuote(ctx) {
     const payload = withCallerClient(ctx.body, ctx.clientId);
     const dialogueRequest = dialogueResolver ? buildDialogueQuoteRequest(payload) : null;
 
     if (dialogueRequest !== null) {
       // The server's own workspace registry is authoritative: a caller can
       // never widen the scope by inventing a `workspaceRoot`.
-      const result = dialogueResolver.quoteSessionDialogue({
+      const result = await dialogueResolver.quoteSessionDialogue({
         ...dialogueRequest,
         allowedWorkspaces: currentWorkspaceRoots(),
       });
@@ -863,6 +979,31 @@ export async function startUnifiedBridgeServer(options = {}) {
       }
     }
 
+    // Wave 3: a light, authorization-filtered dialogue summary. This is index-only
+    // (`getHostSessionsSummary` never syncs, exports or probes a decoder), so the
+    // route stays a pure read and cannot trigger background work.
+    let hostSessionsSummary = null;
+    if (dialogueLibrary && typeof dialogueLibrary.getHostSessionsSummary === 'function') {
+      const registeredRoots = registeredWorkspaceRoots();
+      const summaryParams = {
+        scope: asOptionalText(source.scope) || 'current',
+        registeredRoots,
+        env: process.env,
+      };
+      const summaryWorkspace =
+        asOptionalText(source.currentWorkspace) || workspaceRoot || registeredRoots[0] || '';
+      if (summaryWorkspace !== '') summaryParams.currentWorkspace = summaryWorkspace;
+      try {
+        hostSessionsSummary = await dialogueLibrary.getHostSessionsSummary(summaryParams);
+      } catch (error) {
+        hostSessionsSummary = {
+          ok: false,
+          code: 'LIBRARY_SUMMARY_FAILED',
+          error: error && error.message ? String(error.message) : String(error),
+        };
+      }
+    }
+
     const [agy, codex] = await Promise.all([
       probeDriver(agyDriver, 'agy'),
       probeDriver(codexDriver, 'codex'),
@@ -876,9 +1017,232 @@ export async function startUnifiedBridgeServer(options = {}) {
         totalSessions: listed.totalSessions,
         replay,
         hostSessions: replay && Array.isArray(replay.hostSessions) ? replay.hostSessions : null,
+        hostSessionsSummary,
         quotas: readQuotaSnapshot(),
         drivers: { agy, codex },
       },
+    };
+  }
+
+  /* ---------------- Wave 3: dialogue library HTTP surface ---------------- */
+
+  /**
+   * A missing library/scheduler is a deployment fact, not a client error: say so
+   * explicitly instead of fabricating an empty success.
+   *
+   * @param {'list'|'search'|'status'|'sync'} surface
+   * @returns {{status: number, body: object}}
+   */
+  function dialogueUnavailable(surface) {
+    const sync = surface === 'sync';
+    return {
+      status: 503,
+      body: {
+        ok: false,
+        code: sync ? 'SCHEDULER_UNAVAILABLE' : 'LIBRARY_UNAVAILABLE',
+        error: sync ? 'dialogue sync scheduler is not available' : 'dialogue library is not available',
+      },
+    };
+  }
+
+  /** @param {string} surface @param {unknown} error */
+  function dialogueFailure(surface, error) {
+    return {
+      status: 500,
+      body: {
+        ok: false,
+        code: `LIBRARY_${surface.toUpperCase()}_FAILED`,
+        error: error && error.message ? String(error.message) : String(error),
+      },
+    };
+  }
+
+  /** A refused cursor is the caller's fault; every other `ok:false` is ours. */
+  function libraryFailureStatus(payload) {
+    const record = payload && typeof payload === 'object' ? payload : {};
+    return asText(record.code) === 'INVALID_CURSOR' ? 400 : 500;
+  }
+
+  /**
+   * Route params: the query string for a `GET`, the JSON body for a `POST`, with
+   * the body winning when a `POST` carries both.
+   *
+   * @param {object} ctx
+   * @returns {Record<string, unknown>}
+   */
+  function dialogueParams(ctx) {
+    const query = ctx && ctx.query && typeof ctx.query === 'object' ? ctx.query : {};
+    const body = ctx && ctx.body && typeof ctx.body === 'object' && !Array.isArray(ctx.body) ? ctx.body : {};
+    return { ...query, ...body };
+  }
+
+  /** Copy one already-normalized optional filter into the request bag. */
+  function putFilter(target, key, value) {
+    if (value !== undefined) target[key] = value;
+  }
+
+  /**
+   * Workspace-policy inputs shared by every library call.
+   *
+   * `registeredRoots` is always the server's own list and `env` is the process
+   * environment, so an HTTP caller can only narrow its own view.
+   *
+   * @param {Record<string, unknown>} params
+   * @returns {Record<string, unknown>}
+   */
+  function dialoguePolicyOptions(params) {
+    /** @type {Record<string, unknown>} */
+    const options = { registeredRoots: registeredWorkspaceRoots(), env: process.env };
+    const scope = asOptionalText(params.scope);
+    const currentWorkspace = asOptionalText(params.currentWorkspace);
+    const callerRoots = asOptionalList(params.callerRoots);
+    if (scope !== undefined) options.scope = scope;
+    else if (currentWorkspace === undefined) options.scope = 'allowed';
+    if (currentWorkspace !== undefined) options.currentWorkspace = currentWorkspace;
+    if (callerRoots !== undefined) options.callerRoots = callerRoots;
+    return options;
+  }
+
+  /**
+   * Sparse by default (六向回传稀疏模式); `verbose: true` — or
+   * `DSH_BRIDGE_VERBOSE_RESPONSE=1` — returns the untouched payload.
+   *
+   * @param {unknown} body
+   * @param {Record<string, unknown>} params
+   * @returns {unknown}
+   */
+  function shapeLibraryBody(body, params) {
+    const verbose = isVerboseResponse({ verbose: asOptionalBoolean(params.verbose) === true, env: process.env });
+    return compactResponse(body, { verbose });
+  }
+
+  /** `GET` / `POST /bridge/dialogue-library/list` */
+  async function handleDialogueList(ctx) {
+    if (!dialogueLibrary) return dialogueUnavailable('list');
+    const params = dialogueParams(ctx);
+    const request = dialoguePolicyOptions(params);
+    putFilter(request, 'providers', asOptionalList(params.providers));
+    putFilter(request, 'status', asOptionalList(params.status));
+    putFilter(request, 'searchableOnly', asOptionalBoolean(params.searchableOnly));
+    putFilter(request, 'sinceMs', asOptionalNumber(params.sinceMs));
+    putFilter(request, 'untilMs', asOptionalNumber(params.untilMs));
+    putFilter(request, 'limit', asOptionalNumber(params.limit));
+    putFilter(request, 'cursor', asOptionalText(params.cursor));
+
+    let result;
+    try {
+      result = await dialogueLibrary.list(request);
+    } catch (error) {
+      return dialogueFailure('list', error);
+    }
+    const payload = result && typeof result === 'object' ? result : {};
+    return {
+      status: payload.ok === false ? libraryFailureStatus(payload) : 200,
+      body: shapeLibraryBody(payload, params),
+    };
+  }
+
+  /** `GET` / `POST /bridge/dialogue-library/search` */
+  async function handleDialogueSearch(ctx) {
+    if (!dialogueLibrary) return dialogueUnavailable('search');
+    const params = dialogueParams(ctx);
+    const request = dialoguePolicyOptions(params);
+    putFilter(request, 'query', asOptionalText(params.query));
+    putFilter(request, 'providers', asOptionalList(params.providers));
+    putFilter(request, 'sessionIds', asOptionalList(params.sessionIds));
+    putFilter(request, 'role', asOptionalText(params.role));
+    putFilter(request, 'sinceMs', asOptionalNumber(params.sinceMs));
+    putFilter(request, 'untilMs', asOptionalNumber(params.untilMs));
+    putFilter(request, 'limit', asOptionalNumber(params.limit));
+    putFilter(request, 'cursor', asOptionalText(params.cursor));
+    putFilter(request, 'maxMatchesPerSession', asOptionalNumber(params.maxMatchesPerSession));
+    putFilter(request, 'caseSensitive', asOptionalBoolean(params.caseSensitive));
+
+    let result;
+    try {
+      result = await dialogueLibrary.search(request);
+    } catch (error) {
+      return dialogueFailure('search', error);
+    }
+    const payload = result && typeof result === 'object' ? result : {};
+    return {
+      status: payload.ok === false ? libraryFailureStatus(payload) : 200,
+      body: shapeLibraryBody(payload, params),
+    };
+  }
+
+  /** `GET /bridge/dialogue-library/status` */
+  async function handleDialogueStatus(ctx) {
+    if (!dialogueLibrary) return dialogueUnavailable('status');
+    const params = dialogueParams(ctx);
+    const jobId = asOptionalText(params.jobId);
+
+    let libraryStatus;
+    try {
+      libraryStatus = await dialogueLibrary.status(dialoguePolicyOptions(params));
+    } catch (error) {
+      return dialogueFailure('status', error);
+    }
+
+    const schedulerStatus =
+      dialogueSyncScheduler && typeof dialogueSyncScheduler.getStatus === 'function'
+        ? dialogueSyncScheduler.getStatus()
+        : null;
+    const job =
+      jobId !== undefined && dialogueSyncScheduler && typeof dialogueSyncScheduler.getJob === 'function'
+        ? dialogueSyncScheduler.getJob(jobId)
+        : null;
+
+    const payload = {
+      ...(libraryStatus && typeof libraryStatus === 'object' ? libraryStatus : {}),
+      scheduler: schedulerStatus,
+      ...(jobId === undefined ? {} : { job }),
+    };
+    return { status: 200, body: shapeLibraryBody(payload, params) };
+  }
+
+  /**
+   * `POST /bridge/dialogue-library/sync` — `exec` scope only.
+   *
+   * A sync writes the archive, so it is gated behind `exec` and re-checked here
+   * rather than trusted to the route table alone.
+   */
+  function handleDialogueSync(ctx) {
+    if (!scopeSatisfies(ctx.scope, 'exec')) {
+      return {
+        status: 403,
+        body: {
+          ok: false,
+          code: 'INSUFFICIENT_SCOPE',
+          error: `POST /bridge/dialogue-library/sync needs the "exec" scope, caller holds "${ctx.scope}"`,
+          required: 'exec',
+          granted: ctx.scope,
+        },
+      };
+    }
+    if (!dialogueSyncScheduler) return dialogueUnavailable('sync');
+
+    const params = dialogueParams(ctx);
+    // `force` is recorded, never honoured: it is normalized to a strict boolean
+    // and the scheduler drops it for every `api` trigger, so an HTTP caller can
+    // never widen a run. Every other field is an explicit opt-in.
+    const envelope = dialogueSyncScheduler.triggerSync({
+      providers: asOptionalList(params.providers),
+      sinceMs: asOptionalNumber(params.sinceMs),
+      limit: asOptionalNumber(params.limit),
+      concurrency: asOptionalNumber(params.concurrency),
+      force: asOptionalBoolean(params.force) === true,
+      trigger: 'api',
+    });
+
+    const record = envelope && typeof envelope === 'object' ? envelope : {};
+    const statusCode = asOptionalNumber(record.statusCode);
+    return {
+      status: statusCode !== undefined ? statusCode : 202,
+      body: shapeLibraryBody(
+        { ...record, ok: record.ok !== false, accepted: record.accepted === true },
+        params,
+      ),
     };
   }
 
@@ -925,6 +1289,40 @@ export async function startUnifiedBridgeServer(options = {}) {
     return roots.length > 0 ? roots[0] : '';
   }
 
+  /**
+   * Peer Job 响应的顶层兼容视图。
+   *
+   * 不再 `{ ...found }` 盲展开：`found` 是 `{ ok, job, ...job }`，盲展开会把
+   * `job` 里的重字段（`statusHistory`、`metadata`、`budgets` …）在顶层与 `job`
+   * 内各放一份。这里只保留调用方与现有测试依赖的兼容字段；`job` 由调用方
+   * 单独挂在响应上（其中已剥离完整 `prompt`，只留 `promptPreview`）。
+   *
+   * @param {object} found `jobRuntime.getJob` / `waitJob` 的返回值
+   * @returns {object}
+   */
+  function peerJobTopLevel(found) {
+    const job = found && typeof found.job === 'object' && found.job ? found.job : {};
+    const pick = (key, fallback = null) => (job[key] === undefined ? fallback : job[key]);
+    return {
+      ok: true,
+      jobId: pick('jobId'),
+      requestId: pick('requestId'),
+      status: pick('status', 'queued'),
+      settled: pick('settled', false),
+      // 摘要字段随顶层一起保留，方便调用方不解析 `job` 也能识别是哪一个 prompt；
+      // 完整 `prompt` 一律不回传。
+      promptPreview: pick('promptPreview'),
+      promptSha256: pick('promptSha256'),
+      createdAt: pick('createdAt'),
+      taskPath: pick('taskPath'),
+      resultPath: pick('resultPath'),
+      resultBytes: pick('resultBytes'),
+      durationMs: pick('durationMs'),
+      error: pick('error'),
+      notification: pick('notification'),
+    };
+  }
+
   /** Idempotency / concurrency violations are 409, everything else 400. */
   function submitFailureStatus(code) {
     if (code === 'IDEMPOTENCY_CONFLICT' || code === 'SESSION_BUSY' || code === 'THREAD_BUSY') return 409;
@@ -965,6 +1363,14 @@ export async function startUnifiedBridgeServer(options = {}) {
     } else if (provider === 'codex') {
       budgets.stallTimeoutSec = 240;
     }
+
+    // 异步 Job 的执行预算必须与同步默认值解耦：`codex consult` 的同步默认超时
+    // 只有 120s，若原样透传给异步跑，深度思考会被强行掐断。调用方没显式给
+    // `timeoutSec` / `timeoutMs` 时，改用 JobRuntime 的执行预算（默认 900s）。
+    const effectiveExecutionTimeoutSec =
+      budgets.executionTimeoutSec ?? DEFAULT_JOB_BUDGETS.executionTimeoutSec;
+    const hasExplicitTimeout = (value) =>
+      value !== undefined && value !== null && value !== '' && Number.isFinite(Number(value)) && Number(value) > 0;
     const submitted = jobRuntime.submitJob({
       provider,
       action,
@@ -974,6 +1380,8 @@ export async function startUnifiedBridgeServer(options = {}) {
       requestId: asText(forwarded.requestId).trim() || undefined,
       prompt: asText(forwarded.prompt !== undefined ? forwarded.prompt : forwarded.question),
       metadata: { source: 'bridge_peer_async', clientId: ctx.clientId, action },
+      // 回包只带 promptPreview / promptSha256；落盘 task.md / meta.json 仍保留原文。
+      includePrompt: false,
       ...(Object.keys(budgets).length > 0 ? { budgets } : {}),
       run: async (jobCtx) => {
         let lastEventCount = 0;
@@ -995,6 +1403,9 @@ export async function startUnifiedBridgeServer(options = {}) {
           },
         };
         delete payload.async;
+        if (!hasExplicitTimeout(payload.timeoutSec) && !hasExplicitTimeout(payload.timeoutMs)) {
+          payload.timeoutSec = effectiveExecutionTimeoutSec;
+        }
         return driver[action](payload);
       },
     });
@@ -1051,12 +1462,19 @@ export async function startUnifiedBridgeServer(options = {}) {
       };
     }
 
-    const found = jobRuntime.getJob(jobId);
+    const found = jobRuntime.getJob(jobId, { includePrompt: false });
     if (found && found.ok === true) {
       const taskStatus = asText(found.status) || 'queued';
       return {
         status: 200,
-        body: { ...found, provider, jobId, taskStatus, waitStatus: waitStatusForTask(taskStatus) },
+        body: {
+          ...peerJobTopLevel(found),
+          provider,
+          jobId,
+          taskStatus,
+          waitStatus: waitStatusForTask(taskStatus),
+          job: found.job ?? null,
+        },
       };
     }
 
@@ -1121,7 +1539,10 @@ export async function startUnifiedBridgeServer(options = {}) {
 
     let waited;
     try {
-      waited = await jobRuntime.waitJob(jobId, { timeoutMs: budget.effectiveWaitMs });
+      waited = await jobRuntime.waitJob(jobId, {
+        timeoutMs: budget.effectiveWaitMs,
+        includePrompt: false,
+      });
     } catch (error) {
       return {
         status: 500,
@@ -1161,9 +1582,10 @@ export async function startUnifiedBridgeServer(options = {}) {
     return {
       status: 200,
       body: {
-        ...waited,
+        ...peerJobTopLevel(waited),
         provider,
         jobId,
+        job: waited.job ?? null,
         waitStatus: outcome.waitStatus,
         taskStatus: outcome.taskStatus,
         requestedWaitMs: budget.requestedWaitMs,
@@ -1497,6 +1919,15 @@ export async function startUnifiedBridgeServer(options = {}) {
   define('GET', '/bridge/cli-sessions', 'read', handleCliSessions);
   define('POST', '/bridge/cli-sessions', 'read', handleCliSessions);
 
+  // Wave 3: dialogue library. Reads are `read`; a sync mutates the archive, so it
+  // is `exec` (and the handler re-checks the scope itself).
+  define('GET', '/bridge/dialogue-library/list', 'read', handleDialogueList);
+  define('POST', '/bridge/dialogue-library/list', 'read', handleDialogueList);
+  define('GET', '/bridge/dialogue-library/search', 'read', handleDialogueSearch);
+  define('POST', '/bridge/dialogue-library/search', 'read', handleDialogueSearch);
+  define('GET', '/bridge/dialogue-library/status', 'read', handleDialogueStatus);
+  define('POST', '/bridge/dialogue-library/sync', 'exec', handleDialogueSync);
+
   define('POST', '/bridge/plan-chunks', 'consult', handlePlanChunks);
 
   define('POST', '/bridge/exec', 'exec', handleExec);
@@ -1766,6 +2197,8 @@ export async function startUnifiedBridgeServer(options = {}) {
     /** P0-E/P0-F shared async Job kernel; `dsh-tools.mjs` reuses this instance. */
     jobRuntime,
     jobReconcile,
+    dialogueLibrary,
+    dialogueSyncScheduler,
     engine,
     hostAdapter,
     codexDriver,
@@ -1807,13 +2240,34 @@ export async function startUnifiedBridgeServer(options = {}) {
           /* the file may already be gone */
         }
       }
+      // Wave 3: release the dialogue sweep timer and let an in-flight sync round
+      // settle. `dispose()` stops the timer synchronously, so the leak is closed
+      // even if the bounded grace below elapses first.
+      let dialogueShutdown = null;
+      try {
+        const disposal = dialogueSyncScheduler
+          ? Promise.resolve(dialogueSyncScheduler.dispose())
+          : Promise.resolve(true);
+        dialogueShutdown = await Promise.race([
+          disposal,
+          new Promise((resolve) => {
+            setTimeout(() => resolve('timeout'), 5000).unref?.();
+          }),
+        ]);
+      } catch (error) {
+        dialogueShutdown = {
+          ok: false,
+          code: 'DIALOGUE_SHUTDOWN_FAILED',
+          error: error && error.message ? String(error.message) : String(error),
+        };
+      }
       await new Promise((resolve) => {
         server.close(() => resolve());
         // close() waits for in-flight sockets that we just destroyed; a short
         // grace timer guarantees the promise settles even if one lingers.
         setTimeout(resolve, 1000).unref?.();
       });
-      return { ok: true, closed: true, jobs: jobShutdown };
+      return { ok: true, closed: true, jobs: jobShutdown, dialogue: dialogueShutdown };
     },
   };
 

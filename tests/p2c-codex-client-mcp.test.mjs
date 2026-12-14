@@ -2,7 +2,7 @@
  * P2-C: thin Codex MCP client for the unified DSH x AGY x Codex bridge.
  *
  * Exercises the real stdio process against a real in-memory bridge server:
- *   1. initialize + tools/list advertise the full 14-tool catalogue, over both
+ *   1. initialize + tools/list advertise the full 19-tool catalogue, over both
  *      NDJSON and Content-Length framing.
  *   2. tri_status authenticates with the read secret and reports clientId=codex.
  *   3. Zero-hop agy_consult round-trips; hopDepth=1 is refused server-side with
@@ -21,6 +21,7 @@ import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -36,7 +37,7 @@ const PLUGIN_ROOT = path.join(ROOT, 'dsh-plugin');
 
 const REQUEST_TIMEOUT_MS = 30_000;
 
-const EXEC_TOOLS = ['dsh_exec', 'dsh_create_session', 'dsh_send_message', 'dsh_cancel_turn'];
+const EXEC_TOOLS = ['dsh_exec', 'dsh_create_session', 'dsh_send_message', 'dsh_cancel_turn', 'dsh_dialogue_sync'];
 
 const EXPECTED_TOOLS = [
   'agy_cancel',
@@ -50,6 +51,8 @@ const EXPECTED_TOOLS = [
   'dsh_cancel_turn',
   'dsh_context',
   'dsh_create_session',
+  'dsh_dialogue_library',
+  'dsh_dialogue_sync',
   'dsh_exec',
   'dsh_notify',
   'dsh_quote_session',
@@ -349,7 +352,7 @@ function parseErrorResult(result) {
  * 1. Handshake: 14 tools, both framings
  * ------------------------------------------------------------------ */
 
-test('initialize and tools/list advertise all 14 tools over both framings', async () => {
+test('initialize and tools/list advertise all 19 tools over both framings', async () => {
   const h = await harness();
   const client = startClient({ DSH_CODEX_CLIENT_FILE: h.codexDiscoveryFile });
 
@@ -366,7 +369,7 @@ test('initialize and tools/list advertise all 14 tools over both framings', asyn
 
     const listed = await client.request('tools/list', {});
     const names = listed.message.result.tools.map((tool) => tool.name).sort();
-    assert.equal(names.length, 17, `expected 17 tools, got ${names.length}: ${names.join(', ')}`);
+    assert.equal(names.length, 19, `expected 19 tools, got ${names.length}: ${names.join(', ')}`);
     assert.deepEqual(names, [...EXPECTED_TOOLS].sort());
 
     for (const tool of listed.message.result.tools) {
@@ -692,4 +695,452 @@ test('the codex client advertises the alias and refinement knobs on existing too
   } finally {
     await client.close();
   }
+});
+
+/* ------------------------------------------------------------------ *
+ * 8. Dialogue library + sync (Wave 3 / Chunk 3B)
+ *
+ * The host-side `/bridge/dialogue-library/*` routes ship in a different chunk,
+ * so these tests pin the client contract against a tiny stand-in bridge:
+ * method, path (including the status query), which secret header, and what the
+ * body is allowed to contain.
+ * ------------------------------------------------------------------ */
+
+/** Three mutually exclusive test secrets shaped like a real discovery file. */
+const DIALOGUE_SECRETS = Object.freeze({
+  read: 'a'.repeat(64),
+  consult: 'c'.repeat(64),
+  exec: 'b'.repeat(64),
+});
+
+/**
+ * Dialogue body used by the `/bridge/quote` stand-in.
+ *
+ * Kept well under `MAX_RESULT_CHARS` (24 000) so the `HTTP <status>\n<JSON>`
+ * envelope is never truncated by the client's own output guard.
+ */
+const CODEX_DIALOGUE_TEXT = Array.from({ length: 6 }, (_, index) => {
+  const turn = index + 1;
+  return [
+    `## Turn ${turn}`,
+    `**User** — codex 第 ${turn} 轮问题：quote 回包为什么要摘掉 turns？`,
+    `**Assistant** — codex 第 ${turn} 轮回答：turns 是逐轮偏移元数据，text 里已有同样内容。`,
+    `- 细节 ${turn}.1：HTTP <status>\\n<JSON> 的序列化形态不能变。`,
+    `- 细节 ${turn}.2：verbose:true 时 turns 必须原样回来。`,
+  ].join('\n');
+}).join('\n\n');
+
+/**
+ * The `view="dialogue"` success payload the real host bridge returns.
+ *
+ * @param {any} body
+ */
+function buildDialogueQuote(body) {
+  return {
+    ok: true,
+    provider: body?.provider ?? 'codex',
+    sessionId: body?.sessionId ?? 'codex-session-1',
+    view: 'dialogue',
+    title: 'fixture dialogue',
+    totalTurns: 4,
+    returnedRange: { fromTurn: 1, toTurn: 4 },
+    turn: body?.turn ?? 3,
+    maxChars: 40_000,
+    dialoguePath: '.dsh/dialogue/codex/codex-session-1.md',
+    manifestPath: '.dsh/dialogue/codex/codex-session-1.manifest.json',
+    truncated: false,
+    text: CODEX_DIALOGUE_TEXT,
+    turns: [
+      { turn: 1, role: 'user', startLine: 1, endLine: 7 },
+      { turn: 2, role: 'assistant', startLine: 8, endLine: 14 },
+      { turn: 3, role: 'user', startLine: 15, endLine: 21 },
+      { turn: 4, role: 'assistant', startLine: 22, endLine: 28 },
+    ],
+    nextLine: 29,
+    nextTurn: 5,
+    traceId: 'trace-quote',
+    _timing: { ms: 7 },
+  };
+}
+
+/**
+ * Minimal stand-in bridge for the dialogue-library routes.
+ *
+ * @returns {Promise<{port: number, calls: any[], close: () => Promise<void>}>}
+ */
+async function startDialogueMockBridge() {
+  const calls = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      let body = null;
+      try {
+        body = raw === '' ? null : JSON.parse(raw);
+      } catch {
+        body = { __raw: raw };
+      }
+      const url = new URL(req.url, 'http://127.0.0.1');
+      calls.push({
+        method: req.method,
+        pathname: url.pathname,
+        query: Object.fromEntries(url.searchParams.entries()),
+        secret: req.headers['x-bridge-secret'],
+        body,
+      });
+
+      const send = (status, payload) => {
+        res.writeHead(status, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(payload));
+      };
+
+      if (url.pathname === '/bridge/dialogue-library/list') {
+        send(200, {
+          ok: true,
+          items: [
+            {
+              provider: 'codex',
+              sessionId: 'codex-session-1',
+              title: 'fixture dialogue',
+              turnCount: 4,
+              status: 'ok',
+              searchable: true,
+            },
+          ],
+          total: 1,
+          byProvider: { codex: 1 },
+          nextCursor: null,
+          truncated: false,
+          degraded: false,
+          traceId: 'trace-library',
+          _timing: { ms: 2 },
+        });
+        return;
+      }
+      if (url.pathname === '/bridge/dialogue-library/search') {
+        send(200, {
+          ok: true,
+          query: body?.query ?? null,
+          hits: [{ provider: 'codex', sessionId: 'codex-session-1', turn: 3, role: 'assistant' }],
+          matchedTotal: 1,
+          traceId: 'trace-search',
+        });
+        return;
+      }
+      if (url.pathname === '/bridge/dialogue-library/status') {
+        send(200, { ok: true, total: 1, byProvider: { codex: 1 }, searchableCount: 1, traceId: 'trace-status' });
+        return;
+      }
+      if (url.pathname === '/bridge/dialogue-library/sync') {
+        send(202, { ok: true, jobId: 'job-dialogue-sync-1', status: 'queued' });
+        return;
+      }
+      if (url.pathname === '/bridge/quote') {
+        send(200, buildDialogueQuote(body));
+        return;
+      }
+      send(404, { ok: false, code: 'NOT_FOUND', error: `mock bridge has no route ${url.pathname}` });
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return {
+    port: server.address().port,
+    calls,
+    close: () => new Promise((resolve) => server.close(resolve)),
+  };
+}
+
+/**
+ * Boot the real client against the stand-in bridge and tear everything down.
+ *
+ * @param {(context: {client: any, calls: any[]}) => Promise<void>} fn
+ * @param {Record<string, string>} [extraEnv]
+ */
+async function withDialogueClient(fn, extraEnv = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-p2c-dialogue-'));
+  const bridge = await startDialogueMockBridge();
+  const discoveryFile = path.join(dir, 'dsh-codex-client.json');
+  fs.writeFileSync(
+    discoveryFile,
+    JSON.stringify({
+      clientId: 'codex',
+      host: '127.0.0.1',
+      port: bridge.port,
+      readSecret: DIALOGUE_SECRETS.read,
+      consultSecret: DIALOGUE_SECRETS.consult,
+      execSecret: DIALOGUE_SECRETS.exec,
+    }),
+    'utf8',
+  );
+
+  const client = startClient({
+    DSH_CODEX_CLIENT_FILE: discoveryFile,
+    // 默认稀疏：外层环境若开着 verbose，会让「默认摘 turns」的断言失去意义。
+    DSH_BRIDGE_VERBOSE_RESPONSE: '',
+    ...extraEnv,
+  });
+  try {
+    const init = await client.request('initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {},
+      clientInfo: { name: 'p2c-dialogue-harness', version: '1.0.0' },
+    });
+    assert.ok(init.message.result, `initialize failed: ${JSON.stringify(init.message)}`);
+    await fn({ client, calls: bridge.calls });
+  } finally {
+    await client.close();
+    await bridge.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('dialogue tools are advertised: read library, exec sync, and a force-free sync schema', async () => {
+  const h = await harness();
+  const client = startClient({ DSH_CODEX_CLIENT_FILE: h.codexDiscoveryFile });
+
+  try {
+    const listed = await client.request('tools/list', {});
+    const tools = listed.message.result.tools;
+    const library = tools.find((tool) => tool.name === 'dsh_dialogue_library');
+    const sync = tools.find((tool) => tool.name === 'dsh_dialogue_sync');
+    assert.ok(library, 'dsh_dialogue_library must be advertised');
+    assert.ok(sync, 'dsh_dialogue_sync must be advertised');
+
+    const libraryProps = library.inputSchema.properties;
+    assert.deepEqual(libraryProps.action.enum, ['list', 'search', 'status']);
+    assert.deepEqual(libraryProps.scope.enum, ['current', 'allowed', 'all']);
+    assert.deepEqual(libraryProps.role.enum, ['user', 'assistant']);
+    for (const key of [
+      'query',
+      'providers',
+      'status',
+      'searchableOnly',
+      'sessionIds',
+      'sinceMs',
+      'untilMs',
+      'limit',
+      'cursor',
+      'jobId',
+      'currentWorkspace',
+      'verbose',
+    ]) {
+      assert.ok(libraryProps[key], `dsh_dialogue_library.${key} must be advertised`);
+    }
+    assert.equal(libraryProps.providers.type, 'array');
+    assert.equal(libraryProps.verbose.default, false, 'verbose must default to false (sparse)');
+
+    const syncProps = sync.inputSchema.properties;
+    for (const key of ['providers', 'sinceMs', 'limit', 'concurrency', 'verbose']) {
+      assert.ok(syncProps[key], `dsh_dialogue_sync.${key} must be advertised`);
+    }
+    assert.equal(syncProps.force, undefined, 'dsh_dialogue_sync must never expose force');
+    assert.ok(!JSON.stringify(sync.inputSchema).includes('force'), 'the sync schema must not mention force at all');
+  } finally {
+    await client.close();
+  }
+});
+
+test('dsh_dialogue_library routes list/search/status under the read secret only', async () => {
+  await withDialogueClient(async ({ client, calls }) => {
+    const listed = parseBridgeResult(await callTool(client, 'dsh_dialogue_library', {}));
+    assert.equal(listed.status, 200);
+    const listCall = calls.at(-1);
+    assert.equal(listCall.method, 'POST');
+    assert.equal(listCall.pathname, '/bridge/dialogue-library/list');
+    assert.equal(listCall.secret, DIALOGUE_SECRETS.read, 'list must use the read secret');
+    assert.equal(listCall.body.action, undefined, 'action is a routing discriminator and must never be forwarded');
+
+    const searched = parseBridgeResult(
+      await callTool(client, 'dsh_dialogue_library', {
+        action: 'search',
+        query: 'bridge contract',
+        providers: ['codex'],
+        limit: 5,
+      }),
+    );
+    assert.equal(searched.status, 200);
+    const searchCall = calls.at(-1);
+    assert.equal(searchCall.method, 'POST');
+    assert.equal(searchCall.pathname, '/bridge/dialogue-library/search');
+    assert.equal(searchCall.secret, DIALOGUE_SECRETS.read);
+    assert.equal(searchCall.body.query, 'bridge contract');
+    assert.deepEqual(searchCall.body.providers, ['codex']);
+    assert.equal(searchCall.body.limit, 5);
+    assert.equal(searchCall.body.action, undefined);
+
+    const status = parseBridgeResult(
+      await callTool(client, 'dsh_dialogue_library', {
+        action: 'status',
+        scope: 'all',
+        currentWorkspace: '/tmp/ws',
+        jobId: 'job-dialogue-sync-1',
+        verbose: true,
+      }),
+    );
+    assert.equal(status.status, 200);
+    const statusCall = calls.at(-1);
+    assert.equal(statusCall.method, 'GET');
+    assert.equal(statusCall.pathname, '/bridge/dialogue-library/status');
+    assert.equal(statusCall.secret, DIALOGUE_SECRETS.read);
+    assert.deepEqual(statusCall.query, {
+      scope: 'all',
+      currentWorkspace: '/tmp/ws',
+      jobId: 'job-dialogue-sync-1',
+      verbose: 'true',
+    });
+    assert.equal(statusCall.body, null, 'a GET status call must never carry a body');
+    // verbose:true 的回包保持全量（内部噪声字段仍在）。
+    assert.equal(status.body.traceId, 'trace-status');
+  });
+});
+
+test('dsh_dialogue_library rejects a search without a query before touching the bridge', async () => {
+  await withDialogueClient(async ({ client, calls }) => {
+    const before = calls.length;
+    const rejected = await callTool(client, 'dsh_dialogue_library', { action: 'search' });
+    assert.equal(rejected.isError, true, 'a query-less search must fail closed');
+    assert.match(String(rejected.content[0].text), /QUERY_REQUIRED/);
+    assert.equal(calls.length, before, 'a rejected search must not reach the bridge');
+  });
+});
+
+test('dsh_dialogue_sync rides the exec secret, answers 202 + jobId and never forwards force', async () => {
+  await withDialogueClient(async ({ client, calls }) => {
+    const synced = parseBridgeResult(
+      await callTool(client, 'dsh_dialogue_sync', {
+        providers: ['codex'],
+        limit: 10,
+        concurrency: 2,
+        force: true,
+      }),
+    );
+    assert.equal(synced.status, 202, 'the sync contract is 202 Accepted');
+    const syncCall = calls.at(-1);
+    assert.equal(syncCall.method, 'POST');
+    assert.equal(syncCall.pathname, '/bridge/dialogue-library/sync');
+    assert.equal(syncCall.secret, DIALOGUE_SECRETS.exec, 'sync must use the exec secret');
+    assert.equal(syncCall.body.force, undefined, 'force must never reach the bridge');
+    assert.deepEqual(syncCall.body.providers, ['codex']);
+    assert.equal(syncCall.body.limit, 10);
+    assert.equal(syncCall.body.concurrency, 2);
+    assert.equal(synced.body.jobId, 'job-dialogue-sync-1');
+  });
+});
+
+test('list -> search -> dsh_quote_session keeps provider/sessionId/turn aligned and sparse by default', async () => {
+  await withDialogueClient(async ({ client, calls }) => {
+    const sparse = parseBridgeResult(await callTool(client, 'dsh_dialogue_library', {}));
+    const entry = sparse.body.items[0];
+    assert.equal(entry.provider, 'codex');
+    assert.equal(entry.sessionId, 'codex-session-1');
+    assert.equal(sparse.body.traceId, undefined, 'traceId is internal noise and must be dropped');
+    assert.equal(sparse.body._timing, undefined, '_timing is internal noise and must be dropped');
+
+    const verbose = parseBridgeResult(await callTool(client, 'dsh_dialogue_library', { verbose: true }));
+    assert.equal(verbose.body.traceId, 'trace-library', 'verbose:true must return the full payload');
+    assert.deepEqual(verbose.body._timing, { ms: 2 });
+
+    const searched = parseBridgeResult(
+      await callTool(client, 'dsh_dialogue_library', { action: 'search', query: 'fixture' }),
+    );
+    const hit = searched.body.hits[0];
+    assert.ok(hit, 'the search must return at least one hit');
+
+    // 零转换：命中项的字段名与值原样喂给 dsh_quote_session。
+    const quoted = parseBridgeResult(
+      await callTool(client, 'dsh_quote_session', {
+        provider: hit.provider,
+        sessionId: hit.sessionId,
+        turn: hit.turn,
+      }),
+    );
+    const quoteCall = calls.find((call) => call.pathname === '/bridge/quote');
+    assert.ok(quoteCall, 'dsh_quote_session must reach /bridge/quote');
+    assert.equal(quoteCall.body.provider, 'codex', 'provider must round-trip unchanged');
+    assert.equal(quoteCall.body.sessionId, 'codex-session-1', 'sessionId must round-trip unchanged');
+    assert.equal(quoteCall.body.turn, 3, 'turn must round-trip unchanged');
+    assert.equal(quoted.body.provider, 'codex');
+    assert.equal(quoted.body.sessionId, 'codex-session-1');
+    assert.equal(quoted.body.turn, 3);
+  });
+});
+
+/* ------------------------------------------------------------------ *
+ * 9. dsh_quote_session dialogue：保留 text，默认摘掉 turns
+ *
+ * 硬约束：`HTTP <status>\n<JSON>` 这个信封完全不变——所以下面的断言全部
+ * 复用**未修改**的 `parseBridgeResult()`，它一通过就说明契约没被破坏。
+ * ------------------------------------------------------------------ */
+
+test('dialogue quote keeps text, drops turns, and keeps the HTTP <status>\\n<JSON> envelope', async () => {
+  await withDialogueClient(async ({ client, calls }) => {
+    const quoted = await callTool(client, 'dsh_quote_session', {
+      provider: 'codex',
+      sessionId: 'codex-session-1',
+      turn: 3,
+    });
+
+    // 原解析器零改动通过：状态行 + 单行 JSON body。
+    const { status, body, text } = parseBridgeResult(quoted);
+    assert.equal(status, 200);
+    assert.match(text, /^HTTP 200\n\{/, 'the envelope must stay HTTP <status>\\n<JSON>');
+    assert.ok(body, 'the body after the newline must be parseable JSON');
+
+    const quoteCall = calls.find((call) => call.pathname === '/bridge/quote');
+    assert.ok(quoteCall, 'dsh_quote_session must reach /bridge/quote');
+    assert.equal(quoteCall.body.view, undefined, 'view is never invented client-side');
+
+    // 正文保留，逐字原样。
+    assert.equal(body.text, CODEX_DIALOGUE_TEXT, 'the dialogue text must survive intact');
+    assert.equal(body.view, 'dialogue');
+    assert.equal(body.provider, 'codex');
+    assert.equal(body.sessionId, 'codex-session-1');
+    assert.equal(body.turn, 3);
+
+    // turns 默认被摘掉，续读元信息保留。
+    assert.equal(Object.prototype.hasOwnProperty.call(body, 'turns'), false, 'turns must be dropped by default');
+    assert.equal(body.nextLine, 29);
+    assert.equal(body.nextTurn, 5);
+    assert.equal(body.dialoguePath, '.dsh/dialogue/codex/codex-session-1.md');
+    assert.equal(body.traceId, undefined, 'sparse compaction still drops internal noise');
+  });
+});
+
+test('verbose: true restores the turns array on the same envelope', async () => {
+  await withDialogueClient(async ({ client }) => {
+    const quoted = await callTool(client, 'dsh_quote_session', {
+      provider: 'codex',
+      sessionId: 'codex-session-1',
+      turn: 3,
+      verbose: true,
+    });
+
+    const { status, body, text } = parseBridgeResult(quoted);
+    assert.equal(status, 200);
+    assert.match(text, /^HTTP 200\n\{/);
+    assert.equal(body.turns.length, 4, 'verbose:true must restore the turns array');
+    assert.equal(body.turns[0].turn, 1);
+    assert.equal(body.text, CODEX_DIALOGUE_TEXT, 'verbose must still carry the text');
+  });
+});
+
+test('DSH_BRIDGE_VERBOSE_RESPONSE=1 also restores turns without touching the envelope', async () => {
+  await withDialogueClient(
+    async ({ client }) => {
+      const quoted = await callTool(client, 'dsh_quote_session', {
+        provider: 'codex',
+        sessionId: 'codex-session-1',
+        turn: 3,
+      });
+
+      const { status, body, text } = parseBridgeResult(quoted);
+      assert.equal(status, 200);
+      assert.match(text, /^HTTP 200\n\{/);
+      assert.equal(body.turns.length, 4, 'the env switch must restore turns');
+      assert.equal(body.text, CODEX_DIALOGUE_TEXT);
+    },
+    { DSH_BRIDGE_VERBOSE_RESPONSE: '1' },
+  );
 });

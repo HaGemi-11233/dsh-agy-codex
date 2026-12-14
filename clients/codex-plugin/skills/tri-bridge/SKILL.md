@@ -11,9 +11,9 @@ description: Codex 侧使用三方统一桥（DSH x Antigravity x Codex）的规
 
 | 域 | 工具 | 密钥 | 是否需要审批 |
 | --- | --- | --- | --- |
-| read | `tri_status`、`dsh_context`、`dsh_quote_session`、`dsh_wait`、`dsh_notify`、`dsh_ask`、`dsh_approve` | `readSecret` | 否 |
+| read | `tri_status`、`dsh_context`、`dsh_quote_session`、`dsh_dialogue_library`、`dsh_wait`、`dsh_notify`、`dsh_ask`、`dsh_approve` | `readSecret` | 否 |
 | consult | `agy_consult`、`agy_review`、`bridge_plan_chunks` | `consultSecret` | 否 |
-| exec | `dsh_exec`、`dsh_create_session`、`dsh_send_message`、`dsh_cancel_turn` | `execSecret` | **每次调用都弹审批** |
+| exec | `dsh_exec`、`dsh_create_session`、`dsh_send_message`、`dsh_cancel_turn`、`dsh_dialogue_sync` | `execSecret` | **每次调用都弹审批** |
 
 特权工具在 `.mcp.json` 里显式配置了 `"approval_mode": "prompt"`，其余工具走 `"default_tools_approval_mode": "approve"` 免弹窗。**不要为了减少弹窗把多次执行合并成一次**：一次审批对应一件事。
 
@@ -58,6 +58,14 @@ dsh_cancel_turn({ sessionId, reason? })         → 只取消本桥拥有的在�
 
 `text` 是唯一正式字段；`message` / `prompt` 仅为兼容旧调用的别名（优先级 `text > message > prompt`）。
 
+### 对话库：`dsh_dialogue_library` / `dsh_dialogue_sync`
+
+- `dsh_dialogue_library` 是只读检索：`action: "list" | "search" | "status"`，可带 `query`、`providers`、`scope`、`limit`、`cursor`、`jobId`、`verbose`。
+- **零转换闭环**：`list` / `search` 返回的行与 `dsh_quote_session({ sessionId, provider })` 的入参同构，直接串接即可，**不要**在中间做字段改写，也不要先整篇读原始 `transcript_full.jsonl` / `rollout-*.jsonl` 再筛。
+- 翻页只用 `cursor`；`limit` 是页大小，不要靠反复加大 `limit` 重取同一批。
+- `dsh_dialogue_sync` 属 exec 域，触发**异步后台增量同步**：立刻返回 `202 + jobId`，随后用 `dsh_dialogue_library({ action: "status", jobId })` 或 `dsh_wait({ jobId })` 收敛，不要空转轮询。
+- 服务端**不暴露 `force`**：全量重建只能离线执行 `node scripts/sync-dialogue-library.mjs --force`，不要试图绕桥强行全量。
+
 ## 5. 等待与回执
 
 - 长写入时比较同一回合的 phase、lastActivityAt、lastStreamChunkAt 和 streamedChars。计数增长或阶段变化时继续等待，超过 90 秒无活动且阶段不变才排查。不要仅凭 lastSeq 不变、未落盘或等待超时取消。
@@ -95,3 +103,7 @@ dsh_cancel_turn({ sessionId, reason? })         → 只取消本桥拥有的在�
 - 审查或验收代码变更时优先基于 `git diff --stat` 与关键 diff 片段，避免无差别整文件重读。
 - 用户给 Session ID 要看某会话的「可见输入输出 / 纯对话 / 历史讨论」时，首选 `dsh_quote_session({ sessionId, provider: "auto", view: "dialogue", fromTurn?, toTurn? })`，**禁止直接读原生** `transcript_full.jsonl` / `rollout-*.jsonl`；多宿主同 ID 会返回 `AMBIGUOUS_SESSION_ID`，按 `candidates` 显式指定宿主。
 - 仅当用户追问某轮的工具原始日志时切 `view: "evidence"` 并给 `turn`；旧版 `startSeq`/`endSeq`/`maxBytes` 调用保持可用（服务端仍走旧路径）。
+- 优先用 `dsh_dialogue_library` 的 `search` 定位，再 `dsh_quote_session` 取原文；不要为了找一段对话而把整份会话日志读进上下文。
+- **稀疏回传是默认**：桥接工具与 HTTP 响应默认省略零值、空数组与冗余诊断字段并输出紧凑 JSON；只有排查异常才显式传 `verbose: true`（HTTP 侧亦可用 `DSH_BRIDGE_VERBOSE_RESPONSE=1`），不要为"看清结构"常态打开。
+- `scope: "current" | "allowed" | "all"`（默认 `current`）决定可见工作区：可见面 = 服务白名单 ∩ 调用方授权 ∩ `scope`；`all` 需服务与调用方开关同时为真，否则失败关闭，且响应不含本机绝对路径。白名单：`DSH_BRIDGE_DIALOGUE_ALLOW_ROOTS`。
+- 无 zstd 解码器时对话库返回 `degraded` + `ZSTD_DECODER_UNAVAILABLE` + `retryable: true`：不是空库、也不是永久失败，能力恢复后增量同步自动重试；离线自检用 `node scripts/sync-dialogue-library.mjs --check-capabilities`（可加 `--dry-run` / `--json`）。

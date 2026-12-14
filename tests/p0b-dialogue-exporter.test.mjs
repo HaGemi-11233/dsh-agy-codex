@@ -1,28 +1,39 @@
 /**
- * P0-B dialogue exporter test suite (Wave 1 / C2-dialogue-exporter).
+ * P0-B dialogue exporter test suite (Wave 1 / Chunk 1B).
  *
  * Covers the contracts that make the archived dialogue trustworthy:
  *   - AGY JSONL noise filtering (`SYSTEM_MESSAGE`, empty `PLANNER_RESPONSE`,
  *     `tool_calls`, malformed lines);
  *   - Codex extraction, host-injection exclusion and streaming/duplicate merge;
  *   - DSH extraction plus live appends beyond `CONTEXT_MESSAGE_LIMIT = 50`;
- *   - mtime/size cache reuse and deterministic refresh;
+ *   - streaming `.jsonl.zstd` export and offset-exact slicing of the result;
+ *   - AGY multi-file `sourcePaths` sets plus fingerprint-driven re-export;
+ *   - `ZSTD_DECODER_UNAVAILABLE` degradation that never blanks an archive;
+ *   - `status` / `reasonCode` / `retryable` for an oversized or aborted source;
+ *   - `withSessionLock` + `atomicWriteFile` under concurrent export/append;
+ *   - `exporterVersion` / `sourceFormat` / `sourceFingerprint` on disk, with
+ *     legacy `schemaVersion: 1` manifests still readable;
+ *   - mtime/size/hash cache reuse and deterministic refresh;
  *   - offset-exact slicing when a body literally contains `## User · 2`;
  *   - provider trimming via `createDialogueExporter({ providers: [...] })`;
  *   - bounded `extractEvidenceForTurn` output.
  *
- * Everything runs in `os.tmpdir()`; no child process, no network, no model.
+ * `node:test` + `node:assert/strict` only, Node.js >= 20, no npm dependency,
+ * no child process, no network, no model. Fixtures live in `os.tmpdir()`.
  */
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { Transform } from 'node:stream';
 
 import {
   ARCHIVE_DIR_ENV,
   DEFAULT_EVIDENCE_MAX_CHARS,
+  DEFAULT_SLICE_MAX_CHARS,
   DIALOGUE_FILE,
+  EXPORTER_VERSION,
   MANIFEST_FILE,
   SCHEMA_VERSION,
   appendDshDialogueTurn,
@@ -35,9 +46,12 @@ import {
   readDialogueSlice,
   renderDialogueMarkdown,
   resolveArchiveRoot,
+  resolveDialogueLockPath,
   resolveSessionPaths,
   safeSessionId,
 } from '../dsh-plugin/lib/core/dialogue-exporter.mjs';
+
+import { computeSourceFingerprint, detectSourceFormat } from '../dsh-plugin/lib/core/dialogue-source-reader.mjs';
 
 const sandboxRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'p0b-dialogue-'));
 let caseCounter = 0;
@@ -53,6 +67,28 @@ function newRoot() {
 /** Join JSON records into a JSONL transcript. */
 function jsonl(records) {
   return `${records.map((record) => JSON.stringify(record)).join('\n')}\n`;
+}
+
+/** Sorted directory listing of one archived session. */
+function archiveFiles(sessionPaths) {
+  return fs.readdirSync(sessionPaths.dir).sort();
+}
+
+/**
+ * Native-tier zstd stand-in: the "decompressor" is a passthrough `Transform`,
+ * so a fixture holding plain JSONL bytes exercises the whole `.jsonl.zstd`
+ * streaming pipeline without needing a real zstd binary on the host.
+ */
+function passthroughZlib() {
+  return {
+    createZstdDecompress() {
+      return new Transform({
+        transform(chunk, encoding, callback) {
+          callback(null, chunk);
+        },
+      });
+    },
+  };
 }
 
 after(() => {
@@ -225,12 +261,12 @@ test('extractDshDialogue keeps public roles only (array and JSONL input)', () =>
   assert.deepEqual(fromJsonl.turns.map((turn) => turn.content), ['人类', '回答']);
 });
 
-test('appendDshDialogueTurn keeps every turn past CONTEXT_MESSAGE_LIMIT (50)', () => {
+test('appendDshDialogueTurn keeps every turn past CONTEXT_MESSAGE_LIMIT (50)', async () => {
   const archiveRoot = newRoot();
   const workspaceRoot = 'E:/repo';
 
   for (let index = 0; index < 30; index += 1) {
-    const user = appendDshDialogueTurn({
+    const user = await appendDshDialogueTurn({
       archiveRoot,
       sessionId: 'long',
       title: '长会话',
@@ -241,7 +277,7 @@ test('appendDshDialogueTurn keeps every turn past CONTEXT_MESSAGE_LIMIT (50)', (
     });
     assert.equal(user.ok, true);
     assert.equal(user.appended, true);
-    const assistant = appendDshDialogueTurn({
+    const assistant = await appendDshDialogueTurn({
       archiveRoot,
       sessionId: 'long',
       title: '长会话',
@@ -262,6 +298,9 @@ test('appendDshDialogueTurn keeps every turn past CONTEXT_MESSAGE_LIMIT (50)', (
   assert.equal(manifest.lastSourceSeq, 59);
   assert.equal(manifest.workspaceRoot, workspaceRoot);
   assert.equal(manifest.title, '长会话');
+  // Every manifest written by this exporter is tagged, still on schema 1.
+  assert.equal(manifest.schemaVersion, SCHEMA_VERSION);
+  assert.equal(manifest.exporterVersion, EXPORTER_VERSION);
   // 60 > 55: nothing was window-trimmed.
   assert.match(fs.readFileSync(paths.dialoguePath, 'utf8'), /回答 29/);
 
@@ -272,7 +311,7 @@ test('appendDshDialogueTurn keeps every turn past CONTEXT_MESSAGE_LIMIT (50)', (
   assert.equal(lastTurn.totalTurns, 60);
 
   // Repeating the last seq is an idempotent no-op.
-  const duplicate = appendDshDialogueTurn({
+  const duplicate = await appendDshDialogueTurn({
     archiveRoot,
     sessionId: 'long',
     role: 'assistant',
@@ -286,15 +325,15 @@ test('appendDshDialogueTurn keeps every turn past CONTEXT_MESSAGE_LIMIT (50)', (
   assert.equal(afterDuplicate.turnCount, 60);
 
   // Internal roles and empty bodies are rejected.
-  assert.equal(appendDshDialogueTurn({ archiveRoot, sessionId: 'long', role: 'system', content: 'x' }).ok, false);
-  assert.equal(appendDshDialogueTurn({ archiveRoot, sessionId: 'long', role: 'user', content: '   ' }).ok, false);
+  assert.equal((await appendDshDialogueTurn({ archiveRoot, sessionId: 'long', role: 'system', content: 'x' })).ok, false);
+  assert.equal((await appendDshDialogueTurn({ archiveRoot, sessionId: 'long', role: 'user', content: '   ' })).ok, false);
 });
 
 // ---------------------------------------------------------------------------
 // Cache reuse + refresh
 // ---------------------------------------------------------------------------
 
-test('exportDialogue reuses an unchanged archive and refreshes after the source grows', () => {
+test('exportDialogue reuses an unchanged archive and refreshes after the source grows', async () => {
   const archiveRoot = newRoot();
   const sourcePath = path.join(archiveRoot, 'agy-transcript.jsonl');
   fs.writeFileSync(
@@ -305,7 +344,7 @@ test('exportDialogue reuses an unchanged archive and refreshes after the source 
     ]),
   );
 
-  const first = exportDialogue({
+  const first = await exportDialogue({
     provider: 'agy',
     sessionId: 'cache-1',
     sourcePath,
@@ -316,6 +355,7 @@ test('exportDialogue reuses an unchanged archive and refreshes after the source 
   assert.equal(first.ok, true);
   assert.equal(first.reused, false);
   assert.equal(first.turnCount, 2);
+  assert.equal(first.status, 'ok');
 
   const manifest = first.manifest;
   for (const key of [
@@ -338,20 +378,28 @@ test('exportDialogue reuses an unchanged archive and refreshes after the source 
   ]) {
     assert.ok(key in manifest, `manifest missing field: ${key}`);
   }
+  // New, additive metadata.
+  for (const key of ['exporterVersion', 'sourceFormat', 'sourceFingerprint', 'sourcePaths', 'firstTurnAt', 'lastTurnAt']) {
+    assert.ok(key in manifest, `manifest missing field: ${key}`);
+  }
   assert.equal(manifest.schemaVersion, SCHEMA_VERSION);
+  assert.equal(manifest.exporterVersion, EXPORTER_VERSION);
   assert.equal(manifest.provider, 'agy');
   assert.equal(manifest.sessionId, 'cache-1');
   assert.equal(manifest.title, '缓存测试');
   assert.equal(manifest.complete, true);
   assert.equal(manifest.sourceAvailable, true);
   assert.equal(manifest.sourceSize, fs.statSync(sourcePath).size);
+  assert.equal(manifest.sourceFormat, detectSourceFormat(sourcePath));
+  assert.equal(manifest.sourceFingerprint, computeSourceFingerprint([sourcePath]));
+  assert.deepEqual(manifest.sourcePaths, [path.resolve(sourcePath)]);
   assert.equal(manifest.dialoguePath, first.dialoguePath);
   assert.ok(Array.isArray(manifest.turnOffsets) && manifest.turnOffsets.length === 2);
 
   // Unchanged source: no rewrite at all.
   const dialogueBefore = fs.readFileSync(first.dialoguePath, 'utf8');
   const manifestBefore = fs.readFileSync(first.manifestPath, 'utf8');
-  const second = exportDialogue({ provider: 'agy', sessionId: 'cache-1', sourcePath, archiveRoot });
+  const second = await exportDialogue({ provider: 'agy', sessionId: 'cache-1', sourcePath, archiveRoot });
   assert.equal(second.ok, true);
   assert.equal(second.reused, true);
   assert.equal(fs.readFileSync(first.dialoguePath, 'utf8'), dialogueBefore);
@@ -362,30 +410,373 @@ test('exportDialogue reuses an unchanged archive and refreshes after the source 
     sourcePath,
     jsonl([{ step_index: 2, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_REQUEST>第二问</USER_REQUEST>' }]),
   );
-  const third = exportDialogue({ provider: 'agy', sessionId: 'cache-1', sourcePath, archiveRoot });
+  const third = await exportDialogue({ provider: 'agy', sessionId: 'cache-1', sourcePath, archiveRoot });
   assert.equal(third.ok, true);
   assert.equal(third.reused, false);
   assert.equal(third.turnCount, 3);
   assert.match(fs.readFileSync(third.dialoguePath, 'utf8'), /第二问/);
+  assert.notEqual(third.manifest.sourceFingerprint, manifest.sourceFingerprint);
 
   // `force` always re-extracts, even when the source is unchanged.
-  const forced = exportDialogue({ provider: 'agy', sessionId: 'cache-1', sourcePath, archiveRoot, force: true });
+  const forced = await exportDialogue({ provider: 'agy', sessionId: 'cache-1', sourcePath, archiveRoot, force: true });
   assert.equal(forced.ok, true);
   assert.equal(forced.reused, false);
 
   // Missing source degrades to the cached archive instead of losing it.
   fs.rmSync(sourcePath);
-  const degraded = exportDialogue({ provider: 'agy', sessionId: 'cache-1', sourcePath, archiveRoot });
+  const degraded = await exportDialogue({ provider: 'agy', sessionId: 'cache-1', sourcePath, archiveRoot });
   assert.equal(degraded.ok, true);
   assert.equal(degraded.reused, true);
   assert.equal(degraded.reason, 'SOURCE_MISSING');
+  assert.equal(degraded.reasonCode, 'SOURCE_NOT_FOUND');
+  assert.equal(degraded.turnCount, 3);
+  assert.equal(fs.readFileSync(first.dialoguePath, 'utf8').includes('第二问'), true);
+});
+
+// ---------------------------------------------------------------------------
+// Compressed sources (.jsonl.zstd)
+// ---------------------------------------------------------------------------
+
+test('exportDialogue streams a .jsonl.zstd source and slices it byte-exactly', async () => {
+  const archiveRoot = newRoot();
+  const sourcePath = path.join(archiveRoot, 'transcript-1.jsonl.zstd');
+  fs.writeFileSync(
+    sourcePath,
+    jsonl([
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_REQUEST>压缩问题</USER_REQUEST>' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', content: '压缩回答\n\n```js\nconst a = 1;\n```' },
+    ]),
+  );
+
+  const exported = await exportDialogue({
+    provider: 'agy',
+    sessionId: 'zstd-1',
+    sourcePath,
+    archiveRoot,
+    title: '压缩源',
+    disableCli: true,
+    zlibModule: passthroughZlib(),
+  });
+
+  assert.equal(exported.ok, true);
+  assert.equal(exported.status, 'ok');
+  assert.equal(exported.turnCount, 2);
+  assert.equal(exported.sourceFormat, 'jsonl.zstd');
+  assert.equal(exported.manifest.sourceFormat, detectSourceFormat(sourcePath));
+  assert.equal(exported.manifest.sourceFingerprint, computeSourceFingerprint([sourcePath]));
+  assert.equal(exported.manifest.exporterVersion, EXPORTER_VERSION);
+  assert.equal(exported.sourceLineCount, 2);
+
+  const slice = readDialogueSlice({ archiveRoot, provider: 'agy', sessionId: 'zstd-1', turn: 2, maxChars: 100_000 });
+  assert.equal(slice.ok, true);
+  assert.equal(slice.totalTurns, 2);
+  assert.match(slice.text, /## AGY · 2/);
+  assert.match(slice.text, /const a = 1;/);
+
+  // Same fingerprint -> the archive is reused without touching the decoder.
+  const dialogueBefore = fs.readFileSync(exported.dialoguePath, 'utf8');
+  const reused = await exportDialogue({
+    provider: 'agy',
+    sessionId: 'zstd-1',
+    sourcePath,
+    archiveRoot,
+    disableCli: true,
+    zlibModule: passthroughZlib(),
+  });
+  assert.equal(reused.ok, true);
+  assert.equal(reused.reused, true);
+  assert.equal(fs.readFileSync(exported.dialoguePath, 'utf8'), dialogueBefore);
+});
+
+// ---------------------------------------------------------------------------
+// AGY multi-file source sets
+// ---------------------------------------------------------------------------
+
+test('exportDialogue reads an AGY sourcePaths set and re-exports when the fingerprint changes', async () => {
+  const archiveRoot = newRoot();
+  const setDir = path.join(archiveRoot, 'transcripts');
+  fs.mkdirSync(setDir, { recursive: true });
+  const firstPath = path.join(setDir, 'transcript-1.jsonl');
+  const secondPath = path.join(setDir, 'transcript-2.jsonl');
+
+  // The first file deliberately has no trailing newline: the reader must not
+  // glue its last line onto the first line of the next file.
+  fs.writeFileSync(
+    firstPath,
+    JSON.stringify({
+      step_index: 0,
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      content: '<USER_REQUEST>集合问题</USER_REQUEST>',
+    }),
+  );
+  fs.writeFileSync(
+    secondPath,
+    jsonl([{ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', content: '集合回答' }]),
+  );
+
+  const first = await exportDialogue({
+    provider: 'agy',
+    sessionId: 'agy-set',
+    archiveRoot,
+    sourcePaths: [firstPath, secondPath],
+  });
+  assert.equal(first.ok, true);
+  assert.equal(first.turnCount, 2);
+  assert.deepEqual(first.manifest.sourcePaths, [path.resolve(firstPath), path.resolve(secondPath)]);
+  assert.equal(first.manifest.sourcePath, path.resolve(firstPath));
+  assert.equal(first.manifest.sourceFormat, 'jsonl');
+  assert.equal(first.manifest.sourceFingerprint, computeSourceFingerprint([firstPath, secondPath]));
+  assert.equal(first.manifest.title, 'agy session agy-set');
+  // Both files contributed a turn: no gluing, no lost record.
+  assert.match(fs.readFileSync(first.dialoguePath, 'utf8'), /集合问题/);
+  assert.match(fs.readFileSync(first.dialoguePath, 'utf8'), /集合回答/);
+
+  // Enumeration order is not identity: the reversed set reuses the archive.
+  const reordered = await exportDialogue({
+    provider: 'agy',
+    sessionId: 'agy-set',
+    archiveRoot,
+    sourcePaths: [secondPath, firstPath],
+  });
+  assert.equal(reordered.ok, true);
+  assert.equal(reordered.reused, true);
+
+  // Growing the second transcript changes the set fingerprint -> re-export.
+  fs.appendFileSync(
+    secondPath,
+    jsonl([{ step_index: 2, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_REQUEST>追问</USER_REQUEST>' }]),
+  );
+  const grown = await exportDialogue({
+    provider: 'agy',
+    sessionId: 'agy-set',
+    archiveRoot,
+    sourcePaths: [firstPath, secondPath],
+  });
+  assert.equal(grown.ok, true);
+  assert.equal(grown.reused, false);
+  assert.equal(grown.turnCount, 3);
+  assert.notEqual(grown.manifest.sourceFingerprint, first.manifest.sourceFingerprint);
+
+  const slice = readDialogueSlice({
+    archiveRoot,
+    provider: 'agy',
+    sessionId: 'agy-set',
+    fromTurn: 2,
+    toTurn: 3,
+    maxChars: 100_000,
+  });
+  assert.equal(slice.ok, true);
+  assert.match(slice.text, /集合回答/);
+  assert.match(slice.text, /追问/);
+});
+
+// ---------------------------------------------------------------------------
+// Degradation: no decoder, no empty archive
+// ---------------------------------------------------------------------------
+
+test('a missing zstd decoder degrades instead of writing an empty dialogue', async () => {
+  const archiveRoot = newRoot();
+  const sourcePath = path.join(archiveRoot, 'transcript.jsonl.zstd');
+  const transcript = jsonl([
+    { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_REQUEST>解码问题</USER_REQUEST>' },
+    { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', content: '解码回答' },
+  ]);
+  fs.writeFileSync(sourcePath, transcript);
+
+  const paths = resolveSessionPaths({ archiveRoot, provider: 'agy', sessionId: 'no-decoder' });
+  const degraded = await exportDialogue({
+    provider: 'agy',
+    sessionId: 'no-decoder',
+    sourcePath,
+    archiveRoot,
+    disableNative: true,
+    disableCli: true,
+  });
+  assert.equal(degraded.ok, false);
+  assert.equal(degraded.status, 'degraded');
+  assert.equal(degraded.reasonCode, 'ZSTD_DECODER_UNAVAILABLE');
+  assert.equal(degraded.retryable, true);
+  assert.equal(degraded.written, false);
+  // Nothing at all: never a truncated or empty `dialogue.md`.
+  assert.equal(fs.existsSync(paths.dialoguePath), false);
+  assert.equal(fs.existsSync(paths.manifestPath), false);
+
+  // With a decoder the archive is built.
+  const healthy = await exportDialogue({
+    provider: 'agy',
+    sessionId: 'no-decoder',
+    sourcePath,
+    archiveRoot,
+    disableCli: true,
+    zlibModule: passthroughZlib(),
+  });
+  assert.equal(healthy.ok, true);
+  const goodDialogue = fs.readFileSync(healthy.dialoguePath, 'utf8');
+  assert.ok(goodDialogue.length > 0);
+
+  // Losing the decoder must serve that archive back untouched.
+  const lost = await exportDialogue({
+    provider: 'agy',
+    sessionId: 'no-decoder',
+    sourcePath,
+    archiveRoot,
+    disableNative: true,
+    disableCli: true,
+    force: true,
+  });
+  assert.equal(lost.ok, true);
+  assert.equal(lost.reused, true);
+  assert.equal(lost.degraded, true);
+  assert.equal(lost.reasonCode, 'ZSTD_DECODER_UNAVAILABLE');
+  assert.equal(lost.status, 'degraded');
+  assert.equal(lost.retryable, true);
+  assert.equal(lost.turnCount, 2);
+  assert.equal(fs.readFileSync(healthy.dialoguePath, 'utf8'), goodDialogue);
+  assert.equal(JSON.parse(fs.readFileSync(healthy.manifestPath, 'utf8')).turnCount, 2);
+  assert.deepEqual(archiveFiles(paths), [DIALOGUE_FILE, MANIFEST_FILE].sort());
+});
+
+test('source failures carry status/reasonCode/retryable and never write partial artifacts', async () => {
+  const archiveRoot = newRoot();
+  const sourcePath = path.join(archiveRoot, 'big.jsonl');
+  fs.writeFileSync(
+    sourcePath,
+    jsonl([
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_REQUEST>超限问题</USER_REQUEST>' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', content: '超限回答' },
+    ]),
+  );
+
+  const tooLarge = await exportDialogue({
+    provider: 'agy',
+    sessionId: 'too-large',
+    sourcePath,
+    archiveRoot,
+    maxBytes: 16,
+  });
+  assert.equal(tooLarge.ok, false);
+  assert.equal(tooLarge.status, 'error');
+  assert.equal(tooLarge.reasonCode, 'SOURCE_TOO_LARGE');
+  assert.equal(tooLarge.retryable, false);
+  const tooLargePaths = resolveSessionPaths({ archiveRoot, provider: 'agy', sessionId: 'too-large' });
+  assert.equal(fs.existsSync(tooLargePaths.dialoguePath), false);
+  assert.equal(fs.existsSync(tooLargePaths.manifestPath), false);
+
+  const aborted = await exportDialogue({
+    provider: 'agy',
+    sessionId: 'aborted',
+    sourcePath,
+    archiveRoot,
+    signal: AbortSignal.abort(),
+  });
+  assert.equal(aborted.ok, false);
+  assert.equal(aborted.reasonCode, 'SOURCE_ABORTED');
+  assert.equal(aborted.status, 'error');
+  assert.equal(aborted.retryable, true);
+
+  const notFile = await exportDialogue({
+    provider: 'agy',
+    sessionId: 'not-a-file',
+    sourcePath: archiveRoot,
+    archiveRoot,
+  });
+  assert.equal(notFile.ok, false);
+  assert.equal(notFile.error, 'SOURCE_NOT_FILE');
+
+  const missing = await exportDialogue({
+    provider: 'agy',
+    sessionId: 'missing',
+    sourcePath: path.join(archiveRoot, 'nope.jsonl'),
+    archiveRoot,
+  });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.error, 'SOURCE_MISSING');
+  assert.equal(missing.reasonCode, 'SOURCE_NOT_FOUND');
+  assert.equal(missing.retryable, true);
+});
+
+// ---------------------------------------------------------------------------
+// Session lock: concurrency safety
+// ---------------------------------------------------------------------------
+
+test('withSessionLock serialises concurrent exports and appends without corrupting the archive', async () => {
+  const archiveRoot = newRoot();
+  const exportPaths = resolveSessionPaths({ archiveRoot, provider: 'dsh', sessionId: 'race' });
+
+  // Both artifacts of one session must share one lock, which lives outside the
+  // session directory.
+  const lockPath = resolveDialogueLockPath({ archiveRoot, provider: 'dsh', sessionId: 'race' });
+  assert.equal(lockPath, path.join(path.resolve(archiveRoot), 'dsh', 'locks', 'race.lock'));
+  assert.notEqual(path.dirname(lockPath), path.dirname(exportPaths.dialoguePath));
+
+  // Concurrent full exports of DIFFERENT content for the same session.
+  const exports = await Promise.all(
+    [0, 1, 2, 3, 4, 5].map((index) =>
+      exportDialogue({
+        provider: 'dsh',
+        sessionId: 'race',
+        archiveRoot,
+        force: true,
+        messages: [
+          { role: 'user', content: `并发问题 ${index}` },
+          { role: 'assistant', content: `并发回答 ${index}` },
+        ],
+      }),
+    ),
+  );
+  for (const result of exports) assert.equal(result.ok, true);
+
+  // The survives-on-disk archive is one consistent pair: every manifest offset
+  // must map onto the heading it claims, never onto another writer's bytes.
+  const manifest = JSON.parse(fs.readFileSync(exportPaths.manifestPath, 'utf8'));
+  const bytes = fs.readFileSync(exportPaths.dialoguePath);
+  assert.equal(manifest.turnCount, 2);
+  assert.equal(manifest.turnOffsets.length, 2);
+  for (const offset of manifest.turnOffsets) {
+    const slice = bytes.subarray(offset.startByte, offset.endByte).toString('utf8');
+    assert.ok(
+      slice.startsWith(`## ${offset.heading} · ${offset.turn}\n`),
+      `offset pair must match the dialogue on disk (turn ${offset.turn})`,
+    );
+  }
+  // No temp file, no partial artifact, no lock left behind.
+  assert.deepEqual(archiveFiles(exportPaths), [DIALOGUE_FILE, MANIFEST_FILE].sort());
+  assert.equal(fs.existsSync(lockPath), false);
+
+  // Concurrent appends must compose instead of losing updates.
+  const appendPaths = resolveSessionPaths({ archiveRoot, provider: 'dsh', sessionId: 'race-append' });
+  const appends = await Promise.all(
+    [0, 1, 2, 3, 4, 5, 6, 7].map((seq) =>
+      appendDshDialogueTurn({
+        archiveRoot,
+        provider: 'dsh',
+        sessionId: 'race-append',
+        role: seq % 2 === 0 ? 'user' : 'assistant',
+        content: `增量 ${seq}`,
+        seq,
+      }),
+    ),
+  );
+  for (const result of appends) assert.equal(result.ok, true);
+  for (const result of appends) assert.equal(result.appended, true);
+
+  const after = JSON.parse(fs.readFileSync(appendPaths.manifestPath, 'utf8'));
+  assert.equal(after.turnCount, 8);
+  assert.equal(after.messageCount, 8);
+  assert.equal(after.lastSourceSeq, 7);
+  const whole = readDialogueSlice({ archiveRoot, provider: 'dsh', sessionId: 'race-append', maxChars: 100_000 });
+  assert.equal(whole.ok, true);
+  assert.equal(whole.totalTurns, 8);
+  for (const seq of [0, 1, 2, 3, 4, 5, 6, 7]) assert.match(whole.text, new RegExp(`增量 ${seq}`));
+  assert.deepEqual(archiveFiles(appendPaths), [DIALOGUE_FILE, MANIFEST_FILE].sort());
 });
 
 // ---------------------------------------------------------------------------
 // Offset-exact slicing
 // ---------------------------------------------------------------------------
 
-test('turnOffsets slicing never mis-slices a body containing "## User · 2"', () => {
+test('turnOffsets slicing never mis-slices a body containing "## User · 2"', async () => {
   const archiveRoot = newRoot();
   const turns = [
     { role: 'user', content: '第一轮问题' },
@@ -394,7 +785,7 @@ test('turnOffsets slicing never mis-slices a body containing "## User · 2"', ()
     { role: 'assistant', content: '真正的第四轮答案' },
   ];
 
-  const exported = exportDialogue({
+  const exported = await exportDialogue({
     provider: 'dsh',
     sessionId: 'literal',
     archiveRoot,
@@ -459,22 +850,125 @@ test('turnOffsets slicing never mis-slices a body containing "## User · 2"', ()
 });
 
 // ---------------------------------------------------------------------------
+// Legacy manifest compatibility
+// ---------------------------------------------------------------------------
+
+test('a pre-integration schemaVersion 1 manifest stays readable and is upgraded on refresh', async () => {
+  const archiveRoot = newRoot();
+  const sessionId = 'legacy-1';
+  const paths = resolveSessionPaths({ archiveRoot, provider: 'agy', sessionId });
+  fs.mkdirSync(paths.dir, { recursive: true });
+
+  const rendered = renderDialogueMarkdown({
+    provider: 'agy',
+    sessionId,
+    title: '旧档',
+    turns: [
+      { role: 'user', content: '旧问题' },
+      { role: 'assistant', content: '旧回答' },
+    ],
+  });
+  fs.writeFileSync(paths.dialoguePath, rendered.markdown, 'utf8');
+
+  // Exactly the field set the previous exporter produced: no exporterVersion,
+  // no sourceFormat, no sourceFingerprint.
+  const legacyManifest = {
+    schemaVersion: 1,
+    provider: 'agy',
+    providerLabel: 'AGY',
+    sessionId,
+    title: '旧档',
+    workspaceRoot: null,
+    sourcePath: null,
+    dialoguePath: paths.dialoguePath,
+    messageCount: 2,
+    turnCount: 2,
+    lastSourceSeq: 0,
+    sourceMtimeMs: null,
+    sourceSize: null,
+    sourceHash: null,
+    complete: true,
+    sourceAvailable: false,
+    turnOffsets: rendered.turnOffsets.map((offset) => ({
+      turn: offset.turn,
+      role: offset.role,
+      heading: offset.heading,
+      startLine: offset.startLine,
+      endLine: offset.endLine,
+      startByte: offset.startByte,
+      endByte: offset.endByte,
+    })),
+    updatedAt: new Date().toISOString(),
+  };
+  fs.writeFileSync(paths.manifestPath, `${JSON.stringify(legacyManifest, null, 2)}\n`, 'utf8');
+
+  // Read APIs are untouched by the newer fields being absent.
+  const slice = readDialogueSlice({ archiveRoot, provider: 'agy', sessionId, turn: 2, maxChars: 100_000 });
+  assert.equal(slice.ok, true);
+  assert.match(slice.text, /旧回答/);
+  const viaManifest = readDialogueSlice({
+    dialoguePath: paths.dialoguePath,
+    manifest: legacyManifest,
+    turn: 1,
+    maxChars: 100_000,
+  });
+  assert.equal(viaManifest.ok, true);
+  assert.deepEqual(viaManifest.returnedRange, { fromTurn: 1, toTurn: 1 });
+
+  // A refresh upgrades the metadata without dropping a single legacy field.
+  const refreshed = await exportDialogue({
+    provider: 'agy',
+    sessionId,
+    archiveRoot,
+    force: true,
+    messages: [{ role: 'user', content: '新问题' }],
+  });
+  assert.equal(refreshed.ok, true);
+  const upgraded = JSON.parse(fs.readFileSync(paths.manifestPath, 'utf8'));
+  assert.equal(upgraded.schemaVersion, 1);
+  assert.equal(upgraded.exporterVersion, EXPORTER_VERSION);
+  for (const key of [
+    'providerLabel',
+    'workspaceRoot',
+    'sourcePath',
+    'dialoguePath',
+    'messageCount',
+    'turnCount',
+    'lastSourceSeq',
+    'sourceMtimeMs',
+    'sourceSize',
+    'sourceHash',
+    'complete',
+    'sourceAvailable',
+    'turnOffsets',
+    'updatedAt',
+  ]) {
+    assert.ok(key in upgraded, `legacy field lost: ${key}`);
+  }
+  assert.equal(upgraded.turnCount, 1);
+  assert.equal(upgraded.sourceFormat, null);
+  assert.equal(upgraded.sourcePaths, null);
+  assert.equal(typeof upgraded.sourceFingerprint, 'string');
+});
+
+// ---------------------------------------------------------------------------
 // Provider trimming
 // ---------------------------------------------------------------------------
 
-test('createDialogueExporter trims providers and stays usable for a dual-end bridge', () => {
+test('createDialogueExporter trims providers and stays usable for a dual-end bridge', async () => {
   const archiveRoot = newRoot();
   const dual = createDialogueExporter({ providers: ['dsh', 'agy'], archiveRoot });
   assert.deepEqual(dual.providers, ['dsh', 'agy']);
+  assert.equal(dual.exporterVersion, EXPORTER_VERSION);
   assert.equal(dual.hasProvider('dsh'), true);
   assert.equal(dual.hasProvider('agy'), true);
   assert.equal(dual.hasProvider('codex'), false);
 
-  const rejected = dual.exportDialogue({ provider: 'codex', sessionId: 'dual-1', rawText: '{}' });
+  const rejected = await dual.exportDialogue({ provider: 'codex', sessionId: 'dual-1', rawText: '{}' });
   assert.equal(rejected.ok, false);
   assert.equal(rejected.error, 'UNKNOWN_PROVIDER');
 
-  const agyExported = dual.exportDialogue({
+  const agyExported = await dual.exportDialogue({
     provider: 'agy',
     sessionId: 'dual-1',
     title: '双端',
@@ -487,12 +981,16 @@ test('createDialogueExporter trims providers and stays usable for a dual-end bri
   assert.equal(agyExported.turnCount, 2);
 
   // DSH append + slice still work inside the trimmed set.
-  const appended = dual.appendDshDialogueTurn({ sessionId: 'dual-1', role: 'user', content: '增量消息', seq: 10 });
+  const appended = await dual.appendDshDialogueTurn({ sessionId: 'dual-1', role: 'user', content: '增量消息', seq: 10 });
   assert.equal(appended.ok, true);
   assert.equal(appended.appended, true);
   const slice = dual.readDialogueSlice({ provider: 'dsh', sessionId: 'dual-1', turn: 1, maxChars: 1_000 });
   assert.equal(slice.ok, true);
   assert.match(slice.text, /增量消息/);
+  assert.equal(
+    dual.resolveDialogueLockPath({ provider: 'dsh', sessionId: 'dual-1' }),
+    resolveDialogueLockPath({ archiveRoot, provider: 'dsh', sessionId: 'dual-1' }),
+  );
 
   // Unknown names fail fast rather than silently degrading.
   assert.throws(() => createDialogueExporter({ providers: ['nope'] }), /UNKNOWN_PROVIDER/);
@@ -501,6 +999,10 @@ test('createDialogueExporter trims providers and stays usable for a dual-end bri
   const moduleSource = fs.readFileSync(new URL('../dsh-plugin/lib/core/dialogue-exporter.mjs', import.meta.url), 'utf8');
   assert.equal(/codex-driver|codex-bin|lib\/drivers/.test(moduleSource), false);
   assert.match(moduleSource, /from 'node:fs'/);
+  // The whole source pipeline and both lock primitives are the shared modules.
+  assert.match(moduleSource, /from '\.\/dialogue-source-reader\.mjs'/);
+  assert.match(moduleSource, /from '\.\/dialogue-lock\.mjs'/);
+  assert.equal(/renameSync/.test(moduleSource), false);
 });
 
 // ---------------------------------------------------------------------------
@@ -575,11 +1077,15 @@ test('archive root precedence and safeSessionId block path traversal', () => {
   assert.equal(paths.manifestPath, path.join(paths.dir, MANIFEST_FILE));
   // The resolved directory stays inside the archive root.
   assert.ok(paths.dir.startsWith(path.resolve(archiveRoot) + path.sep));
+  // A hostile session id can never escape the lock directory either.
+  const lockPath = resolveDialogueLockPath({ archiveRoot, provider: 'agy', sessionId: '../../etc/passwd' });
+  assert.ok(lockPath.startsWith(path.join(path.resolve(archiveRoot), 'agy', 'locks') + path.sep));
+  assert.equal(lockPath.includes('..'), false);
 });
 
-test('archives land atomically and leave no temp files behind', () => {
+test('archives land atomically and leave no temp files behind', async () => {
   const archiveRoot = newRoot();
-  const exported = exportDialogue({
+  const exported = await exportDialogue({
     provider: 'agy',
     sessionId: 'atomic',
     archiveRoot,
@@ -606,6 +1112,183 @@ test('archives land atomically and leave no temp files behind', () => {
     assert.ok(offset.endLine >= offset.startLine);
   }
   // Calling again must not leave stale temp files either.
-  exportDialogue({ provider: 'agy', sessionId: 'atomic', archiveRoot, force: true, rawText: dialogue });
+  await exportDialogue({ provider: 'agy', sessionId: 'atomic', archiveRoot, force: true, rawText: dialogue });
   assert.deepEqual(fs.readdirSync(directory).sort(), [DIALOGUE_FILE, MANIFEST_FILE].sort());
+});
+
+// ---------------------------------------------------------------------------
+// Truncated slices: the exact `nextLine` / `nextTurn` resume point
+// ---------------------------------------------------------------------------
+
+/** `fromLine..toLine` of a markdown document as text, line terminators included. */
+function documentText(lines, fromLine, toLine) {
+  return `${lines.slice(fromLine - 1, toLine).join('\n')}\n`;
+}
+
+/** One turn's exact document text, decoded from its manifest byte range. */
+function turnText(bytes, offset) {
+  return bytes.subarray(offset.startByte, offset.endByte).toString('utf8');
+}
+
+test('a truncated slice reports the exact nextLine / nextTurn to resume from', () => {
+  const archiveRoot = newRoot();
+  const sessionId = 'cursor-exact';
+  const paths = resolveSessionPaths({ archiveRoot, provider: 'dsh', sessionId });
+  fs.mkdirSync(paths.dir, { recursive: true });
+
+  const rendered = renderDialogueMarkdown({
+    provider: 'dsh',
+    sessionId,
+    title: '续读',
+    turns: [
+      { role: 'user', content: '第一轮问题' },
+      { role: 'assistant', content: '第二轮回答很长' },
+      { role: 'user', content: '🙂emoji 与中文' },
+      { role: 'assistant', content: '第四轮答案' },
+    ],
+  });
+  fs.writeFileSync(paths.dialoguePath, rendered.markdown, 'utf8');
+
+  const offsets = rendered.turnOffsets;
+  assert.deepEqual(
+    offsets.map((offset) => [offset.startLine, offset.endLine]),
+    [
+      [3, 4],
+      [6, 7],
+      [9, 10],
+      [12, 13],
+    ],
+  );
+
+  const manifest = { provider: 'dsh', sessionId, title: '续读', turnOffsets: offsets };
+  const read = (maxChars) => readDialogueSlice({ dialoguePath: paths.dialoguePath, manifest, maxChars });
+
+  const bytes = fs.readFileSync(paths.dialoguePath);
+  const parts = offsets.map((offset) => turnText(bytes, offset));
+  const docLines = rendered.markdown.split('\n');
+
+  // Contract 1: the joined text is exactly the document text of those lines.
+  const full = read(1_000_000);
+  assert.equal(full.ok, true);
+  assert.equal(full.truncated, false);
+  assert.equal(full.text, parts.join('\n'));
+  assert.equal(full.text, documentText(docLines, offsets[0].startLine, offsets[3].endLine));
+
+  // Contract 2: an untruncated slice carries no resume point at all.
+  assert.equal(Object.hasOwn(full, 'nextLine'), false);
+  assert.equal(Object.hasOwn(full, 'nextTurn'), false);
+  assert.equal('nextLine' in full, false);
+  assert.equal('nextTurn' in full, false);
+  // Exactly as many characters as the text is a complete answer, not a cut.
+  const exact = read(full.text.length);
+  assert.equal(exact.truncated, false);
+  assert.equal(Object.hasOwn(exact, 'nextLine'), false);
+  assert.equal(Object.hasOwn(exact, 'nextTurn'), false);
+
+  // Contract 3: a cut inside a body names that line and that turn again.
+  const bodyCut = parts[0].length + 1 + parts[1].indexOf('\n') + 1 + 3;
+  const inBody = read(bodyCut);
+  assert.equal(inBody.truncated, true);
+  assert.equal(inBody.text.length, bodyCut);
+  assert.equal(inBody.nextTurn, 2);
+  assert.equal(inBody.nextLine, offsets[1].startLine + 1);
+  assert.equal(inBody.text.endsWith('第二轮'), true);
+  assert.equal(docLines[inBody.nextLine - 1], '第二轮回答很长');
+
+  // Contract 4: a cut right after a whole line does not re-read that line.
+  const afterHeading = parts[0].length + 1 + parts[1].indexOf('\n') + 1;
+  const atHeadingEnd = read(afterHeading);
+  assert.equal(atHeadingEnd.nextTurn, 2);
+  assert.equal(atHeadingEnd.nextLine, offsets[1].startLine + 1);
+  assert.equal(atHeadingEnd.text.endsWith('\n'), true);
+  assert.equal(docLines[atHeadingEnd.nextLine - 1], '第二轮回答很长');
+
+  // Contract 5: a cut exactly between two turns names the next turn, never
+  // `returnedRange.toTurn + 1`; the first line not returned in full is the
+  // blank separator line, so nothing is skipped on the way to turn 3.
+  const betweenTurns = parts[0].length + 1 + parts[1].length;
+  const atTurnEnd = read(betweenTurns);
+  assert.equal(atTurnEnd.truncated, true);
+  assert.equal(atTurnEnd.nextTurn, offsets[2].turn);
+  assert.equal(atTurnEnd.nextLine, offsets[1].startLine + 2);
+  assert.equal(docLines[atTurnEnd.nextLine - 1], '');
+  assert.equal(atTurnEnd.text.endsWith('\n'), true);
+
+  // Contract 6: a cut between an emoji's two code units still names the
+  // emoji's own line, so a resume can never start inside the character.
+  const splitEmoji = parts[0].length + 1 + parts[1].length + 1 + parts[2].indexOf('🙂') + 1;
+  const atEmoji = read(splitEmoji);
+  assert.equal(atEmoji.text.length, splitEmoji);
+  assert.equal(atEmoji.text.charCodeAt(atEmoji.text.length - 1), 0xd83d);
+  assert.equal(atEmoji.nextTurn, 3);
+  assert.equal(atEmoji.nextLine, offsets[2].startLine + 1);
+  assert.equal(docLines[atEmoji.nextLine - 1], '🙂emoji 与中文');
+
+  // Contract 7: at every single cut point the tail is a suffix of the document
+  // text from `nextLine` (nothing skipped) and at most the partially returned
+  // line is re-read; both cursors only move forward.
+  let previousLine = 0;
+  let previousTurn = 0;
+  for (let limit = 1; limit < full.text.length; limit += 1) {
+    const slice = read(limit);
+    assert.equal(slice.truncated, true, `limit ${limit}`);
+    assert.equal(slice.text.length, limit, `limit ${limit}`);
+    assert.equal(Number.isInteger(slice.nextLine), true, `limit ${limit}`);
+    assert.equal(Number.isInteger(slice.nextTurn), true, `limit ${limit}`);
+    assert.ok(slice.nextLine >= 1, `limit ${limit}`);
+    assert.ok(slice.nextTurn >= 1 && slice.nextTurn <= offsets.length, `limit ${limit}`);
+    assert.ok(slice.nextLine >= previousLine, `limit ${limit}: nextLine must advance`);
+    assert.ok(slice.nextTurn >= previousTurn, `limit ${limit}: nextTurn must advance`);
+    previousLine = slice.nextLine;
+    previousTurn = slice.nextTurn;
+
+    const tail = full.text.slice(limit);
+    const resumeText = documentText(docLines, slice.nextLine, offsets[3].endLine);
+    assert.ok(resumeText.endsWith(tail), `limit ${limit}: the tail must survive from nextLine`);
+    const reRead = resumeText.length - tail.length;
+    assert.ok(reRead >= 0, `limit ${limit}`);
+    assert.ok(
+      reRead <= docLines[slice.nextLine - 1].length + 1,
+      `limit ${limit}: re-read at most the partially returned line`,
+    );
+  }
+});
+
+test('the default 12k budget truncates and still reports a resume point', () => {
+  const archiveRoot = newRoot();
+  const sessionId = 'cursor-default';
+  const paths = resolveSessionPaths({ archiveRoot, provider: 'dsh', sessionId });
+  fs.mkdirSync(paths.dir, { recursive: true });
+
+  const rendered = renderDialogueMarkdown({
+    provider: 'dsh',
+    sessionId,
+    title: '长文',
+    turns: [{ role: 'user', content: '字'.repeat(13_000) }],
+  });
+  fs.writeFileSync(paths.dialoguePath, rendered.markdown, 'utf8');
+
+  const read = (maxChars) =>
+    readDialogueSlice({
+      dialoguePath: paths.dialoguePath,
+      manifest: { provider: 'dsh', sessionId, turnOffsets: rendered.turnOffsets },
+      maxChars,
+    });
+
+  assert.equal(DEFAULT_SLICE_MAX_CHARS, 12_000);
+  const slice = readDialogueSlice({
+    dialoguePath: paths.dialoguePath,
+    manifest: { provider: 'dsh', sessionId, turnOffsets: rendered.turnOffsets },
+  });
+  assert.equal(slice.ok, true);
+  assert.equal(slice.maxChars, 12_000);
+  assert.equal(slice.truncated, true);
+  assert.equal(slice.text.length, 12_000);
+  // One turn only: the cut turn is named again (`1`), never `2`.
+  assert.equal(slice.nextTurn, 1);
+  assert.equal(slice.nextLine, rendered.turnOffsets[0].startLine + 1);
+
+  const docLines = rendered.markdown.split('\n');
+  const tail = read(1_000_000).text.slice(slice.text.length);
+  assert.ok(documentText(docLines, slice.nextLine, rendered.lineCount).endsWith(tail));
 });

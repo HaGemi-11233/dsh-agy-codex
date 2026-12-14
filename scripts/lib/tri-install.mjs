@@ -695,6 +695,7 @@ export const AGY_CLIENT_KEY_FILES = Object.freeze([
   'rules/AGENTS.md',
   'bin/tri-agy-mcp.mjs',
   'bin/lib/bridge-client.mjs',
+  'bin/lib/sparse-response.mjs',
   'mcp_config.json',
 ]);
 
@@ -703,6 +704,7 @@ export const CODEX_CLIENT_KEY_FILES = Object.freeze([
   'skills/tri-bridge/SKILL.md',
   'bin/tri-codex-mcp.mjs',
   'bin/lib/wait-timeout.mjs',
+  'bin/lib/sparse-response.mjs',
   '.mcp.json',
 ]);
 

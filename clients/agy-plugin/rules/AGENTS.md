@@ -24,9 +24,9 @@
 
 | 域 | 密钥来源字段 | 工具 |
 | :--- | :--- | :--- |
-| read | `readSecret` | `tri_status`、`dsh_context`、`dsh_wait`、`dsh_notify`、`dsh_ask`、`dsh_approve`、`dsh_quote_session`、`dsh_cli_sessions` |
+| read | `readSecret` | `tri_status`、`dsh_context`、`dsh_wait`、`dsh_notify`、`dsh_ask`、`dsh_approve`、`dsh_quote_session`、`dsh_dialogue_library`、`dsh_cli_sessions` |
 | consult | `consultSecret` | `codex_consult`、`codex_review`、`bridge_plan_chunks` |
-| exec | `execSecret` | `dsh_exec`、`dsh_create_session`、`dsh_send_message`、`dsh_cancel_turn` |
+| exec | `execSecret` | `dsh_exec`、`dsh_create_session`、`dsh_send_message`、`dsh_cancel_turn`、`dsh_dialogue_sync` |
 
 - 发现文件：`$DSH_AGY_CLIENT_FILE` → `$DSH_BRIDGE_DSH_HOME/dsh-agy-client.json` → `~/.dsh/dsh-agy-client.json`。
 - **密钥不进对话、不进日志、不进任何 prompt**；不要把发现文件内容粘给模型。
@@ -52,7 +52,9 @@
 | `tri_status` | 桥/构建/驱动在线性与计数；**仅在派发失败或排查异常时调用，勿作每次派发前门禁** | `tri_status({})` |
 | `dsh_cancel_turn` | 取消 DSH 当前运行回合 | `dsh_cancel_turn({ sessionId? })` |
 | `dsh_quote_session` | 按 Session ID 读 **DSH/AGY/Codex** 任一端的纯对话（`view:"dialogue"`，可按轮切片）或工具证据（`view:"evidence"` + `turn`）；多宿主同 ID 拒绝静默选错 | `dsh_quote_session({ sessionId, provider?: "auto"\|"dsh"\|"agy"\|"codex", view?, fromTurn?, toTurn?, turn?, maxChars? })` |
-| `dsh_cli_sessions` | 打开 CLI 会话与配额面板 | |
+| `dsh_dialogue_library` | 三端对话库只读检索；`list → search → dsh_quote_session` **零转换闭环**；翻页只用 `cursor` | `dsh_dialogue_library({ action: "list"\|"search"\|"status", query?, providers?, scope?: "current"\|"allowed"\|"all", limit?, cursor?, jobId?, verbose? })` |
+| `dsh_dialogue_sync` | 触发**异步**后台增量同步（立即 `202 + jobId`）；**不暴露 `force`** | `dsh_dialogue_sync({ providers?, sinceMs?, limit?, concurrency? })` |
+| `dsh_cli_sessions` | 打开 CLI 会话与配额面板；附带受鉴权过滤的轻量 `hostSessions` 摘要（不隐式触发全量同步） | |
 | `dsh_ask` / `dsh_approve` | 阻塞提问 / 敏感操作审批 | |
 | `dsh_notify` | 非阻塞进度与产物推送 | |
 
@@ -67,6 +69,19 @@
 **优先增量游标与摘要**：`dsh_context({ sessionId, sinceSeq })` 只取新增正文；单条回包过大时传 `maxMessageChars`
 取摘要（附 `truncated` / `originalChars`），确需全文再显式 `full: true` 展开。`dsh_wait` 可加 `waitMode: 'turn_end'`
 （回合仍在跑时只有内容冻结才算 stall）与 `compactUnsettled`（默认 true，未定局的空占位不占回包）。
+
+**对话库闭环（先查索引，再取原文）**：`dsh_dialogue_library({ action: "list" })` 浏览 → `search` 带 `query` 命中 →
+把命中行的 `sessionId` / `provider` **原样**交给 `dsh_quote_session`。三者的字段同构，**禁止**中间手搓格式转换或先整篇读原始
+`transcript_full.jsonl` / `rollout-*.jsonl` 再筛。`status` 只看索引概况（含 `degraded` 计数），`jobId` 用于收敛一次同步作业。
+
+**稀疏回传（默认，排查才展开）**：所有桥接工具与 HTTP 响应默认省略零值、空数组与冗余诊断字段并输出紧凑 JSON；
+确需全量字段时显式传 `verbose: true`（HTTP 侧亦可用 `DSH_BRIDGE_VERBOSE_RESPONSE=1`）。**不要**为"看清结构"常态打开 verbose。
+
+**工作区鉴权与离线 CLI**：`scope: "current" | "allowed" | "all"`（默认 `current`），可见面 = 服务白名单 ∩ 调用方授权 ∩ `scope`；
+`scope: "all"` 需服务开关与调用方开关**同时**为真，否则失败关闭；缺省不泄露任何本机绝对路径。白名单：
+`DSH_BRIDGE_DIALOGUE_ALLOW_ROOTS`（工作区根列表）。全量重建**只允许离线**执行（MCP 不暴露 `force`）：
+`node scripts/sync-dialogue-library.mjs [--check-capabilities] [--dry-run] [--providers dsh,agy,codex] [--limit N] [--since 7d] [--force] [--json]`。
+无 zstd 解码器时结果是 `degraded` + `ZSTD_DECODER_UNAVAILABLE` + `retryable: true`——既不是空库也不是永久失败，能力恢复后增量同步自动重试。
 
 ## 五、纪律与红线（触发即收敛）
 

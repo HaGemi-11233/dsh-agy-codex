@@ -1,0 +1,575 @@
+#!/usr/bin/env node
+/**
+ * p1：薄客户端回包稀疏化（`clients/*-plugin/bin/lib/sparse-response.mjs`）。
+ *
+ * 覆盖五个契约面：
+ *   1. AGY 与 Codex 两份模块是**字节级同构**且行为一致（复制部署不许漂移）；
+ *   2. 正常态大幅瘦身：默认否定布尔、零计、null/空串/空数组、内部诊断与预算字段；
+ *   3. 超时/Stall 态保留 `timedOut: true`、`running: true` 与预算字段；
+ *   4. 错误态保守裁剪：排障字段一个不丢，只掉 null 噪声与 `_timing`；
+ *   5. `verbose: true` 与 `DSH_BRIDGE_VERBOSE_RESPONSE=1` 都还原完整回包。
+ *
+ * 纯函数模块，本测试只 import + 读源码，不 spawn 任何进程。
+ */
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+import {
+  VERBOSE_RESPONSE_ENV as AGY_ENV_NAME,
+  compactResponse as agyCompact,
+  isVerboseResponse as agyIsVerbose,
+} from '../clients/agy-plugin/bin/lib/sparse-response.mjs';
+import * as codexSparse from '../clients/codex-plugin/bin/lib/sparse-response.mjs';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(HERE, '..');
+const AGY_MODULE = path.join(REPO_ROOT, 'clients', 'agy-plugin', 'bin', 'lib', 'sparse-response.mjs');
+const CODEX_MODULE = path.join(REPO_ROOT, 'clients', 'codex-plugin', 'bin', 'lib', 'sparse-response.mjs');
+
+const codexCompact = codexSparse.compactResponse;
+const codexIsVerbose = codexSparse.isVerboseResponse;
+
+/* ------------------------------------------------------------------ *
+ * 夹具
+ * ------------------------------------------------------------------ */
+
+/**
+ * 一个「正常成功回包」的极端样本：塞满所有可裁剪噪声，同时保留可观测业务字段。
+ * @returns {Record<string, any>}
+ */
+function normalPayload() {
+  return {
+    ok: true,
+    service: '@local/dsh-agy-codex',
+    bootId: 'boot-1',
+    status: 'completed',
+    waitStatus: 'completed',
+    taskStatus: 'completed',
+    // 默认否定布尔：全 false ⇒ 全裁
+    stalled: false,
+    timedOut: false,
+    degraded: false,
+    reused: false,
+    clamped: false,
+    truncated: false,
+    compacted: false,
+    isNormalTimeout: false,
+    duplicate: false,
+    queued: false,
+    running: false,
+    replyReceived: false,
+    promptSent: false,
+    accepted: false,
+    // 零值计数 ⇒ 全裁
+    pendingApprovalsCount: 0,
+    pendingAsksCount: 0,
+    omittedIntermediateCount: 0,
+    omittedCount: 0,
+    // null / 空串 / 空数组噪声
+    ask: null,
+    approval: null,
+    activeToolName: null,
+    error: null,
+    reason: null,
+    clampReason: '',
+    wakeReason: null,
+    code: '',
+    workspaceId: '',
+    threadOrConvId: '',
+    taskId: '',
+    stderr: '',
+    notes: [],
+    promptNotes: [],
+    warnings: [],
+    errors: [],
+    // 内部诊断元数据
+    _timing: { totalMs: 12, queueMs: 1 },
+    _route: '/bridge/wait',
+    _scope: 'read',
+    traceId: 'trace-1',
+    sinceSeqUsed: 3,
+    sinceSeqSource: 'cursor',
+    messagesMode: 'final_only',
+    roles: ['user'],
+    hostMethod: 'turn_end',
+    promptTransport: 'stdin',
+    transport: 'http',
+    method: 'POST',
+    source: 'wait',
+    waitMode: 'legacy',
+    // 预算/耗时冗余（未 clamped/timedOut ⇒ 裁）
+    requestedWaitMs: 30_000,
+    effectiveWaitMs: 1_200,
+    stallTimeoutMs: 90_000,
+    timeoutMs: 30_000,
+    maxConcurrency: 2,
+    elapsedMs: 1_200,
+    // 永不按零裁剪的数值
+    exitCode: 0,
+    nextSeq: 12,
+    lastSeq: 9,
+    messageCount: 2,
+    total: 5,
+    // 业务正文
+    stdout: '',
+    messages: [
+      { seq: 1, role: 'assistant', text: 'hello', meta: { source: 'final', final: true } },
+      { seq: 2, role: 'user', text: 'hi', meta: { source: 'user', model: 'x', tokens: 3 } },
+    ],
+    results: [
+      {
+        chunkId: 'alpha',
+        ok: true,
+        _timing: { ms: 3 },
+        stalled: false,
+        pendingAsksCount: 0,
+        ask: null,
+        session: { ok: true, sessionId: 'session-1', reused: false, _route: '/x', ask: null, pendingAsksCount: 0 },
+      },
+    ],
+  };
+}
+
+/** 所有正常态必须消失的键。 */
+const NORMAL_TRIMMED_KEYS = [
+  'stalled',
+  'timedOut',
+  'degraded',
+  'reused',
+  'clamped',
+  'truncated',
+  'compacted',
+  'isNormalTimeout',
+  'duplicate',
+  'queued',
+  'running',
+  'replyReceived',
+  'promptSent',
+  'accepted',
+  'pendingApprovalsCount',
+  'pendingAsksCount',
+  'omittedIntermediateCount',
+  'omittedCount',
+  'ask',
+  'approval',
+  'activeToolName',
+  'error',
+  'reason',
+  'clampReason',
+  'wakeReason',
+  'code',
+  'workspaceId',
+  'threadOrConvId',
+  'taskId',
+  'stderr',
+  'notes',
+  'promptNotes',
+  'warnings',
+  'errors',
+  '_timing',
+  '_route',
+  '_scope',
+  'traceId',
+  'sinceSeqUsed',
+  'sinceSeqSource',
+  'messagesMode',
+  'roles',
+  'hostMethod',
+  'promptTransport',
+  'transport',
+  'method',
+  'source',
+  'waitMode',
+  'requestedWaitMs',
+  'effectiveWaitMs',
+  'stallTimeoutMs',
+  'timeoutMs',
+  'maxConcurrency',
+  'elapsedMs',
+  'waitStatus',
+  'taskStatus',
+];
+
+/** 递归冻结，用来证明「纯函数不修改入参」。 */
+function deepFreeze(value) {
+  if (value && typeof value === 'object') {
+    for (const key of Object.keys(value)) deepFreeze(value[key]);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+/* ------------------------------------------------------------------ *
+ * 1. 两个薄客户端同名模块必须完全同构
+ * ------------------------------------------------------------------ */
+
+test('both clients ship a byte-identical sparse module', () => {
+  const agy = readFileSync(AGY_MODULE, 'utf8');
+  const codex = readFileSync(CODEX_MODULE, 'utf8');
+  assert.equal(agy, codex, 'the two thin clients must be copy-deployable copies of the same module');
+});
+
+test('both modules expose the same surface', () => {
+  assert.equal(AGY_ENV_NAME, 'DSH_BRIDGE_VERBOSE_RESPONSE');
+  assert.equal(codexSparse.VERBOSE_RESPONSE_ENV, AGY_ENV_NAME);
+  assert.equal(typeof agyIsVerbose, 'function');
+  assert.equal(typeof codexIsVerbose, 'function');
+  assert.equal(typeof agyCompact, 'function');
+  assert.equal(typeof codexCompact, 'function');
+});
+
+test('the two modules agree on every fixture and every mode', () => {
+  const fixtures = [
+    normalPayload(),
+    { ok: true, timedOut: true, running: true, requestedWaitMs: 1_000, elapsedMs: 1_002, messages: [] },
+    { ok: false, code: 'X', status: 500, error: 'boom', stderr: 'trace', body: { nested: { ok: false, ask: null } } },
+    { ok: true, results: [{ ok: false, code: 'BAD' }, { ok: true, stalled: false }] },
+    {},
+    [],
+    'plain',
+    42,
+    null,
+  ];
+  const modes = [
+    undefined,
+    { verbose: false },
+    { verbose: true },
+    { env: { [AGY_ENV_NAME]: '1' } },
+    { env: { [AGY_ENV_NAME]: 'true' } },
+    { env: { [AGY_ENV_NAME]: '0' } },
+    { env: {} },
+  ];
+
+  for (const fixture of fixtures) {
+    for (const mode of modes) {
+      const agy = agyCompact(fixture, mode);
+      const codex = codexCompact(fixture, mode);
+      assert.deepEqual(codex, agy, `modules disagree for mode ${JSON.stringify(mode)}`);
+      assert.equal(JSON.stringify(codex), JSON.stringify(agy), 'key order must also match');
+    }
+  }
+});
+
+test('verbose detection is shared and tolerant', () => {
+  for (const raw of ['1', 'true', 'TRUE', ' true ']) {
+    assert.equal(agyIsVerbose({ env: { [AGY_ENV_NAME]: raw } }), true, `${raw} must enable verbose`);
+    assert.equal(codexIsVerbose({ env: { [AGY_ENV_NAME]: raw } }), true, `${raw} must enable verbose (codex)`);
+  }
+  for (const raw of ['', '0', 'false', 'yes', undefined]) {
+    assert.equal(agyIsVerbose({ env: { [AGY_ENV_NAME]: raw } }), false, `${String(raw)} must not enable verbose`);
+    assert.equal(codexIsVerbose({ env: { [AGY_ENV_NAME]: raw } }), false);
+  }
+  assert.equal(agyIsVerbose({ verbose: true, env: {} }), true);
+  assert.equal(agyIsVerbose({ verbose: 'true' }), false, 'only the literal boolean true is an opt-in');
+});
+
+/* ------------------------------------------------------------------ *
+ * 2. 正常态：大幅瘦身但业务语义无损
+ * ------------------------------------------------------------------ */
+
+test('normal payload is heavily slimmed', () => {
+  const source = normalPayload();
+  const compacted = agyCompact(source);
+
+  for (const key of NORMAL_TRIMMED_KEYS) {
+    assert.equal(key in compacted, false, `${key} must be trimmed from a normal payload`);
+  }
+
+  // 业务字段与「永不按零裁剪」的数值必须原样保留。
+  assert.equal(compacted.ok, true, 'ok is never trimmed');
+  assert.equal(compacted.service, '@local/dsh-agy-codex');
+  assert.equal(compacted.bootId, 'boot-1');
+  assert.equal(compacted.status, 'completed');
+  assert.equal(compacted.exitCode, 0);
+  assert.equal(compacted.nextSeq, 12);
+  assert.equal(compacted.lastSeq, 9);
+  assert.equal(compacted.messageCount, 2);
+  assert.equal(compacted.total, 5);
+  assert.equal(compacted.stdout, '', 'empty stdout is not on the noise list and stays');
+
+  const before = JSON.stringify(source).length;
+  const after = JSON.stringify(compacted).length;
+  assert.ok(after * 3 < before, `expected at least a 3x reduction, got ${before} -> ${after} chars`);
+});
+
+test('non-default values always survive', () => {
+  const compacted = agyCompact({
+    ok: true,
+    timedOut: false, // 只有 false 才裁
+    running: true,
+    stalled: true,
+    pendingAsksCount: 3,
+    omittedCount: 7,
+    reason: 'kept because it is meaningful',
+    code: 'STILL_HERE',
+    notes: ['keep me'],
+    warnings: ['warn'],
+    session: { ok: true, reused: true, threadOrConvId: 'thread-9', pendingApprovalsCount: 1 },
+  });
+
+  assert.equal(compacted.running, true);
+  assert.equal(compacted.stalled, true);
+  assert.equal(compacted.timedOut, undefined);
+  assert.equal(compacted.pendingAsksCount, 3);
+  assert.equal(compacted.omittedCount, 7);
+  assert.equal(compacted.reason, 'kept because it is meaningful');
+  assert.equal(compacted.code, 'STILL_HERE');
+  assert.deepEqual(compacted.notes, ['keep me']);
+  assert.deepEqual(compacted.warnings, ['warn']);
+  assert.deepEqual(compacted.session, { ok: true, reused: true, threadOrConvId: 'thread-9', pendingApprovalsCount: 1 });
+});
+
+test('nested results/session never leak internal metadata', () => {
+  const compacted = agyCompact(normalPayload());
+
+  assert.equal(Array.isArray(compacted.results), true);
+  const [first] = compacted.results;
+  assert.equal(first.chunkId, 'alpha');
+  assert.equal(first.ok, true);
+  assert.equal('_timing' in first, false, 'nested results[] must be slimmed too');
+  assert.equal('stalled' in first, false);
+  assert.equal('pendingAsksCount' in first, false);
+  assert.equal('ask' in first, false);
+  assert.deepEqual(first.session, { ok: true, sessionId: 'session-1' }, 'nested session keeps only real data');
+});
+
+test('messages[] drop routine meta but keep meaningful meta', () => {
+  const compacted = agyCompact(normalPayload());
+
+  assert.equal(compacted.messages.length, 2);
+  assert.equal('meta' in compacted.messages[0], false, 'meta with only source/final is noise');
+  assert.deepEqual(compacted.messages[1].meta, { model: 'x', tokens: 3 }, 'non-routine meta survives');
+  assert.equal(compacted.messages[0].text, 'hello');
+});
+
+/* ------------------------------------------------------------------ *
+ * 3. 超时 / 停滞态：这是排障信息，预算字段必须留下
+ * ------------------------------------------------------------------ */
+
+test('timeout state keeps timedOut/running and the budget fields', () => {
+  const payload = {
+    ok: true,
+    timedOut: true,
+    running: true,
+    stalled: true,
+    status: 'timeout',
+    waitStatus: 'timeout',
+    taskStatus: 'timeout',
+    requestedWaitMs: 30_000,
+    effectiveWaitMs: 30_000,
+    stallTimeoutMs: 90_000,
+    timeoutMs: 30_000,
+    maxConcurrency: 2,
+    elapsedMs: 30_005,
+    wakeReason: 'timeout',
+    clamped: true,
+    clampReason: 'cap',
+    messages: [],
+    nextSeq: 7,
+    messageCount: 0,
+    exitCode: 0,
+    _timing: { ms: 1 },
+  };
+
+  const compacted = agyCompact(payload);
+
+  assert.equal(compacted.ok, true);
+  assert.equal(compacted.timedOut, true, 'a real timeout must stay visible');
+  assert.equal(compacted.running, true, 'a still-running turn must stay visible');
+  assert.equal(compacted.stalled, true);
+  assert.equal(compacted.clamped, true);
+  assert.equal(compacted.clampReason, 'cap');
+  assert.equal(compacted.wakeReason, 'timeout');
+  assert.equal(compacted.requestedWaitMs, 30_000, 'budget fields survive a displaced wait');
+  assert.equal(compacted.effectiveWaitMs, 30_000);
+  assert.equal(compacted.stallTimeoutMs, 90_000);
+  assert.equal(compacted.timeoutMs, 30_000);
+  assert.equal(compacted.maxConcurrency, 2);
+  assert.equal(compacted.elapsedMs, 30_005);
+  // 零值仍只裁「噪声计数」，语义计数保留。
+  assert.equal(compacted.messageCount, 0);
+  assert.equal(compacted.exitCode, 0);
+  assert.deepEqual(compacted.messages, [], 'an empty messages[] is semantics, not noise');
+  // 内部元数据无论如何都不回传。
+  assert.equal('_timing' in compacted, false);
+  // waitStatus/taskStatus 与 status 相同 ⇒ 重复信息。
+  assert.equal('waitStatus' in compacted, false);
+  assert.equal('taskStatus' in compacted, false);
+});
+
+/* ------------------------------------------------------------------ *
+ * 4. 错误态：保守裁剪，排障字段一个不丢
+ * ------------------------------------------------------------------ */
+
+test('error payload keeps every troubleshooting field', () => {
+  const payload = {
+    ok: false,
+    code: 'RECURSIVE_CONSULT_DENIED',
+    status: 403,
+    error: 'hopDepth != 0 is refused',
+    reason: 'hopDepth',
+    exitCode: 1,
+    stdout: '',
+    stderr: '',
+    body: { ok: false, code: 'RECURSIVE_CONSULT_DENIED', detail: 'nested', ask: null, _timing: { ms: 3 }, notes: [] },
+    candidates: ['a', 'b'],
+    ask: null,
+    approval: null,
+    activeToolName: null,
+    _timing: { ms: 1 },
+    notes: [],
+    warnings: [],
+    errors: [],
+  };
+
+  const compacted = agyCompact(payload);
+
+  assert.equal(compacted.ok, false);
+  assert.equal(compacted.code, 'RECURSIVE_CONSULT_DENIED');
+  assert.equal(compacted.status, 403);
+  assert.equal(compacted.error, 'hopDepth != 0 is refused');
+  assert.equal(compacted.reason, 'hopDepth');
+  assert.equal(compacted.exitCode, 1);
+  assert.equal(compacted.stdout, '');
+  assert.equal(compacted.stderr, '');
+  assert.deepEqual(compacted.candidates, ['a', 'b']);
+  assert.deepEqual(compacted.notes, [], 'error state is conservative: empty arrays stay');
+  assert.deepEqual(compacted.warnings, []);
+  assert.deepEqual(compacted.errors, []);
+  // 根对象只掉 null 噪声与内部计时。
+  assert.equal('ask' in compacted, false);
+  assert.equal('approval' in compacted, false);
+  assert.equal('activeToolName' in compacted, false);
+  assert.equal('_timing' in compacted, false);
+  assert.equal(compacted.body.detail, 'nested');
+  // 错误姿态按每个对象自身的 `ok` 判定：`body` 也是 `ok: false` ⇒ 同样保守，空数组保留。
+  assert.deepEqual(compacted.body.notes, [], 'a nested error body stays conservative too');
+  assert.equal('ask' in compacted.body, false);
+  assert.equal('_timing' in compacted.body, false);
+});
+
+test('an errored child stays verbose even inside a successful batch', () => {
+  const compacted = agyCompact({
+    ok: true,
+    stalled: false,
+    results: [
+      { chunkId: 'bad', ok: false, exitCode: 1, stderr: 'boom', reason: 'crash', notes: [], ask: null },
+      { chunkId: 'good', ok: true, stalled: false, ask: null },
+    ],
+  });
+
+  const [bad, good] = compacted.results;
+  assert.equal(bad.ok, false);
+  assert.equal(bad.stderr, 'boom', 'a failed chunk keeps its stderr');
+  assert.equal(bad.reason, 'crash');
+  assert.deepEqual(bad.notes, []);
+  assert.equal('ask' in bad, false);
+  assert.deepEqual(good, { chunkId: 'good', ok: true }, 'the successful chunk stays sparse');
+});
+
+/* ------------------------------------------------------------------ *
+ * 5. verbose：两个开关都还原完整回包
+ * ------------------------------------------------------------------ */
+
+test('verbose:true returns the payload untouched', () => {
+  const payload = normalPayload();
+  assert.equal(agyCompact(payload, { verbose: true }), payload, 'verbose must return the same reference');
+  assert.equal(codexCompact(payload, { verbose: true }), payload);
+  assert.deepEqual(agyCompact(payload, { verbose: true }), payload);
+});
+
+test(`${'DSH_BRIDGE_VERBOSE_RESPONSE'}=1 restores the full payload`, () => {
+  const payload = normalPayload();
+  const previous = process.env[AGY_ENV_NAME];
+  try {
+    for (const raw of ['1', 'true']) {
+      process.env[AGY_ENV_NAME] = raw;
+      assert.equal(agyIsVerbose(), true, `env=${raw} must enable verbose`);
+      assert.deepEqual(agyCompact(payload), payload, `env=${raw} must restore the full payload`);
+      assert.deepEqual(codexCompact(payload), payload, `env=${raw} must restore the full payload (codex)`);
+    }
+
+    process.env[AGY_ENV_NAME] = '0';
+    assert.equal(agyIsVerbose(), false);
+    assert.ok(JSON.stringify(agyCompact(payload)).length < JSON.stringify(payload).length);
+
+    delete process.env[AGY_ENV_NAME];
+    assert.equal(agyIsVerbose(), false);
+  } finally {
+    if (previous === undefined) delete process.env[AGY_ENV_NAME];
+    else process.env[AGY_ENV_NAME] = previous;
+  }
+});
+
+/* ------------------------------------------------------------------ *
+ * 6. 与宿主侧 S1（dsh-plugin/lib/core/sparse-response.mjs）规则一致
+ * ------------------------------------------------------------------ */
+
+const CORE_MODULE = path.join(REPO_ROOT, 'dsh-plugin', 'lib', 'core', 'sparse-response.mjs');
+
+test('the clients mirror the host S1 rule set when it is present', async (t) => {
+  if (!existsSync(CORE_MODULE)) {
+    t.skip('dsh-plugin/lib/core/sparse-response.mjs (S1) is absent from this checkout');
+    return;
+  }
+  const core = await import(pathToFileURL(CORE_MODULE).href);
+
+  const fixtures = [
+    normalPayload(),
+    {
+      ok: true,
+      timedOut: true,
+      running: true,
+      status: 'timeout',
+      waitStatus: 'timeout',
+      requestedWaitMs: 30_000,
+      elapsedMs: 30_001,
+      messages: [],
+    },
+    {
+      ok: false,
+      code: 'RECURSIVE_CONSULT_DENIED',
+      status: 403,
+      error: 'denied',
+      stderr: '',
+      body: { detail: 'nested', notes: [], ask: null, _timing: { ms: 1 } },
+      ask: null,
+      _timing: { ms: 2 },
+    },
+    { ok: true, stalled: false, results: [{ ok: false, code: 'BAD', notes: [] }, { ok: true, ask: null }] },
+  ];
+  const modes = [undefined, { verbose: true }, { env: { [AGY_ENV_NAME]: '1' } }, { env: { [AGY_ENV_NAME]: '0' } }];
+
+  assert.equal(core.VERBOSE_RESPONSE_ENV, AGY_ENV_NAME);
+
+  for (const fixture of fixtures) {
+    for (const mode of modes) {
+      const expected = core.compactResponse(fixture, mode);
+      assert.deepEqual(agyCompact(fixture, mode), expected, 'the agy module must mirror the S1 rule set');
+      assert.deepEqual(codexCompact(fixture, mode), expected, 'the codex module must mirror the S1 rule set');
+    }
+  }
+});
+
+/* ------------------------------------------------------------------ *
+ * 7. 纯函数：不改入参
+ * ------------------------------------------------------------------ */
+
+test('compaction never mutates its input', () => {
+  const source = normalPayload();
+  const snapshot = JSON.stringify(source);
+  deepFreeze(source); // 严格模式下任何写入都会抛错
+
+  const compacted = agyCompact(source);
+  assert.equal(JSON.stringify(source), snapshot, 'the input must be byte-identical after compaction');
+  assert.notEqual(compacted, source, 'sparse mode must build a new tree');
+
+  const errored = deepFreeze({ ok: false, code: 'X', body: { nested: [1, 2, 3] }, ask: null });
+  const compactedError = codexCompact(errored);
+  assert.deepEqual(compactedError, { ok: false, code: 'X', body: { nested: [1, 2, 3] } });
+  assert.deepEqual(errored.body.nested, [1, 2, 3]);
+});

@@ -28,6 +28,9 @@
         },
         "dsh_cancel_turn": {
           "approval_mode": "prompt"
+        },
+        "dsh_dialogue_sync": {
+          "approval_mode": "prompt"
         }
       }
     }

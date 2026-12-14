@@ -15,10 +15,10 @@
  *
  * Scope routing (read < consult < exec):
  *   - readSecret    -> dsh_context, dsh_quote_session, dsh_wait, dsh_notify,
- *                      dsh_ask, dsh_approve, tri_status
+ *                      dsh_ask, dsh_approve, dsh_dialogue_library, tri_status
  *   - consultSecret -> agy_consult, agy_review, bridge_plan_chunks (zero hop)
  *   - execSecret    -> dsh_exec, dsh_create_session, dsh_send_message,
- *                      dsh_cancel_turn
+ *                      dsh_cancel_turn, dsh_dialogue_sync
  *
  * Secrets never reach stdout, stderr or any tool result: only HTTP status codes
  * and the bridge's JSON body are surfaced. The four exec tools are additionally
@@ -32,6 +32,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { isWaitRoute, waitOptions } from './lib/wait-timeout.mjs';
+import { compactResponse, isVerboseResponse } from './lib/sparse-response.mjs';
 
 const SERVER_NAME = 'tri-codex-bridge';
 const SERVER_VERSION = '0.4.0';
@@ -463,9 +464,122 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: 'dsh_dialogue_library',
+    scope: 'read',
+    method: (args) => (dialogueLibraryAction(args) === 'status' ? 'GET' : 'POST'),
+    route: (args, options) => dialogueLibraryRoute(args, options),
+    timeoutMs: READ_TIMEOUT_MS,
+    title: 'Dialogue library (list / search / status)',
+    description:
+      'Archive-first dialogue library: list indexed sessions, search archived dialogue, or read index/sync status. ' +
+      'Entries carry provider / sessionId / turnCount, so a hit feeds dsh_quote_session with zero field renaming. Read-only, no approval prompt.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: { type: 'string', enum: ['list', 'search', 'status'], description: 'list (def) | search | status.' },
+        query: { type: 'string', description: 'Search text (required for action="search").' },
+        providers: { type: 'array', items: { type: 'string' }, description: 'Restrict to these provider ids.' },
+        scope: {
+          type: 'string',
+          enum: ['current', 'allowed', 'all'],
+          description: 'Workspace policy scope: current (def) | allowed | all.',
+        },
+        status: { type: 'string', description: 'Filter entries by library status.' },
+        searchableOnly: { type: 'boolean', description: 'Keep only entries that can be searched.' },
+        role: { type: 'string', enum: ['user', 'assistant'], description: 'Restrict hits to one dialogue role.' },
+        sessionIds: { type: 'array', items: { type: 'string' }, description: 'Restrict to these session ids.' },
+        sinceMs: { type: 'number', description: 'Lower time bound (epoch ms).' },
+        untilMs: { type: 'number', description: 'Upper time bound (epoch ms).' },
+        limit: { type: 'number', description: 'Page size (def 20, max 100).' },
+        cursor: { type: 'string', description: 'Opaque pagination cursor returned by the previous page.' },
+        jobId: { type: 'string', description: 'action="status": report one sync job id.' },
+        currentWorkspace: { type: 'string', description: 'Workspace root used by scope="current".' },
+        verbose: { type: 'boolean', default: false, description: 'Return the full unsimplified payload (def false: sparse).' },
+      },
+    },
+  },
+  {
+    name: 'dsh_dialogue_sync',
+    scope: 'exec',
+    method: 'POST',
+    route: '/bridge/dialogue-library/sync',
+    timeoutMs: EXEC_TIMEOUT_MS,
+    title: 'Sync the dialogue library',
+    description:
+      'Start one dialogue-library archive sync and get 202 + jobId back for polling. Requires the exec secret and user approval. ' +
+      'There is deliberately no force knob: a model cannot escalate a sync into a rebuild.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        providers: { type: 'array', items: { type: 'string' }, description: 'Providers to sync (def: every enabled one).' },
+        sinceMs: { type: 'number', description: 'Only sync turns at/after this epoch ms.' },
+        limit: { type: 'number', description: 'Max sessions per provider.' },
+        concurrency: { type: 'number', description: 'Provider workers (def 2).' },
+        verbose: { type: 'boolean', default: false, description: 'Return the full unsimplified payload (def false: sparse).' },
+      },
+    },
+  },
 ];
 
+/*
+ * 每个工具都接受同一个可选开关 `verbose`：`true` 时回包保持完整、不做稀疏裁剪。
+ * 它只在客户端被消费，下发 HTTP 桥之前一定会被剥掉，所以不需要后端 schema 认识它。
+ */
+for (const tool of TOOLS) {
+  const properties = tool.inputSchema?.properties;
+  if (properties && !properties.verbose) {
+    properties.verbose = {
+      type: 'boolean',
+      description: 'Return the full unsimplified bridge payload (def false: sparse).',
+    };
+  }
+}
+
 const TOOL_BY_NAME = new Map(TOOLS.map((tool) => [tool.name, tool]));
+
+/* ------------------------------------------------------------------ *
+ * Dialogue-library routing
+ *
+ * One tool, three endpoints: `action` decides where the call goes and is
+ * never forwarded as a business field. `status` is a GET, so its filters
+ * ride the query string instead of a body.
+ * ------------------------------------------------------------------ */
+
+/** The three `dsh_dialogue_library` actions; anything else means `list`. */
+const DIALOGUE_ACTIONS = Object.freeze(['list', 'search', 'status']);
+
+/** @param {Record<string, unknown>} args */
+function dialogueLibraryAction(args) {
+  const raw = args && typeof args.action === 'string' ? args.action.trim().toLowerCase() : '';
+  return DIALOGUE_ACTIONS.includes(raw) ? raw : 'list';
+}
+
+/**
+ * Build `dsh_dialogue_library`'s route, including the status query string.
+ *
+ * @param {Record<string, unknown>} args
+ * @param {{ verbose?: boolean }} [options]
+ * @returns {string}
+ */
+function dialogueLibraryRoute(args, options = {}) {
+  const action = dialogueLibraryAction(args);
+  if (action === 'search') return '/bridge/dialogue-library/search';
+  if (action !== 'status') return '/bridge/dialogue-library/list';
+
+  const pairs = [];
+  const add = (key, value) => {
+    if (value === undefined || value === null || value === '') return;
+    pairs.push(`${encodeURIComponent(key)}=${encodeURIComponent(String(value))}`);
+  };
+  add('scope', args.scope);
+  add('currentWorkspace', args.currentWorkspace);
+  add('jobId', args.jobId);
+  if (options.verbose === true) pairs.push('verbose=true');
+  return `/bridge/dialogue-library/status${pairs.length === 0 ? '' : `?${pairs.join('&')}`}`;
+}
 
 /* ------------------------------------------------------------------ *
  * Discovery file
@@ -647,6 +761,35 @@ function textResult(text, isError = false) {
 }
 
 /**
+ * `dsh_quote_session` 的 dialogue 成功回包：默认摘掉 `turns` 数组。
+ *
+ * `turns` 是逐轮偏移元数据，正文（`text`）里已经有同样的对话内容，默认再带一份
+ * 纯属重复 token。这里只做一件事：从**已稀疏化**的 payload 里删掉 `turns`，
+ * `text` 与其余字段（含 `nextLine` / `nextTurn`）全部保留。
+ *
+ * 硬约束：`HTTP <status>\n<JSON>` 的序列化形态完全不变——本函数只返回新的
+ * payload 对象，绝不把回包降级成纯文本。
+ *
+ * `verbose: true` 或 `DSH_BRIDGE_VERBOSE_RESPONSE=1` 时原样返回，保留 `turns`。
+ *
+ * @param {unknown} payload 已稀疏化的桥回包
+ * @param {{ tool?: string, verbose?: boolean }} [options]
+ * @returns {unknown}
+ */
+function compactQuotePayload(payload, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  if (opts.tool !== 'dsh_quote_session') return payload;
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return payload;
+  if (payload.ok === false) return payload;
+  if (payload.view !== 'dialogue') return payload;
+  if (isVerboseResponse({ verbose: opts.verbose === true })) return payload;
+  if (!Object.prototype.hasOwnProperty.call(payload, 'turns')) return payload;
+
+  const { turns: _turns, ...rest } = payload;
+  return rest;
+}
+
+/**
  * Run one bridge tool call. Every failure is converted into an MCP tool result
  * with `isError: true`; secrets are never echoed into that text.
  *
@@ -673,26 +816,43 @@ async function callTool(name, args) {
     return textResult(error && error.message ? error.message : String(error), true);
   }
 
-  const routePath = typeof spec.route === 'function' ? spec.route(args) : spec.route;
+  // `verbose` 是纯客户端开关：摘掉之后再下发，桥端 schema 不认识它。
+  const callArgs = args && typeof args === 'object' ? { ...args } : {};
+  const verbose = callArgs.verbose === true;
+  delete callArgs.verbose;
+
+  const routePath = typeof spec.route === 'function' ? spec.route(callArgs, { verbose }) : spec.route;
+  const method = typeof spec.method === 'function' ? spec.method(callArgs) : spec.method;
+
+  // `action` 只是路由判别符，桥端三个端点都不认识它；契约外字段一律不下发。
+  if (name === 'dsh_dialogue_library') {
+    if (dialogueLibraryAction(callArgs) === 'search' && !(typeof callArgs.query === 'string' && callArgs.query.trim() !== '')) {
+      return textResult('QUERY_REQUIRED: action="search" requires a non-empty query', true);
+    }
+    delete callArgs.action;
+  }
+  // 纵深防御：即使有人在 schema 之外硬塞 `force`，也不允许它抵达 sync 端点。
+  if (name === 'dsh_dialogue_sync') delete callArgs.force;
+
   // `/bridge/wait*` 在服务端阻塞到 `turn/end`，固定 READ_TIMEOUT_MS 会误报 BRIDGE_TIMEOUT。
   // `/bridge/peer/<p>/wait` 同理：HTTP 预算必须比服务端的等待预算更长。
-  let payload = args;
+  let payload = callArgs;
   let timeoutMs = spec.timeoutMs;
   if (isWaitRoute(routePath)) {
-    const resolved = waitOptions(args);
+    const resolved = waitOptions(callArgs);
     payload = resolved.payload;
     timeoutMs = resolved.httpMs;
   } else if (spec.jobWait === true) {
-    const requested = Number(args.timeoutMs);
+    const requested = Number(callArgs.timeoutMs);
     const waitMs =
       Number.isFinite(requested) && requested >= 0 ? Math.min(600_000, Math.floor(requested)) : 120_000;
-    payload = { ...args, timeoutMs: waitMs };
+    payload = { ...callArgs, timeoutMs: waitMs };
     timeoutMs = Math.min(615_000, Math.max(waitMs + 20_000, 20_000));
   }
 
   let response;
   try {
-    response = await requestBridge(discovery.baseUrl, spec.method, routePath, secret, payload, timeoutMs);
+    response = await requestBridge(discovery.baseUrl, method, routePath, secret, payload, timeoutMs);
   } catch (error) {
     return textResult(`BRIDGE_UNREACHABLE: ${error && error.message ? error.message : String(error)}`, true);
   }
@@ -701,13 +861,16 @@ async function callTool(name, args) {
   let bodyOk = true;
   try {
     const parsed = JSON.parse(response.text);
-    pretty = JSON.stringify(parsed);
+    // 稀疏化只影响「回给模型的那份」：状态码与 ok 判定仍按原始 body 计算。
+    const sparse = compactResponse(parsed, { verbose });
+    pretty = JSON.stringify(compactQuotePayload(sparse, { tool: name, verbose }));
     if (parsed && typeof parsed === 'object' && parsed.ok === false) bodyOk = false;
   } catch {
     /* non-JSON body: surface the raw text */
   }
 
-  const isError = response.status !== 200 || !bodyOk;
+  // 2xx is success: the dialogue-library sync answers 202 + jobId by contract.
+  const isError = response.status < 200 || response.status >= 300 || !bodyOk;
   return textResult(`HTTP ${response.status}\n${pretty}`, isError);
 }
 

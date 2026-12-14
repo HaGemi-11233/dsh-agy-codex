@@ -821,19 +821,41 @@ export class BridgeStore {
     }
     const text = asText(record.text);
     if (text.trim() === '') return;
-    try {
-      appendDshDialogueTurn({
-        ...(this.dialogueArchiveRoot ? { archiveRoot: this.dialogueArchiveRoot } : {}),
-        provider: 'dsh',
-        sessionId: session.sessionId,
-        title: session.title,
-        workspaceRoot: session.workspaceRoot,
-        role,
-        content: text,
-        seq: record.seq,
+    const payload = {
+      ...(this.dialogueArchiveRoot ? { archiveRoot: this.dialogueArchiveRoot } : {}),
+      provider: 'dsh',
+      sessionId: session.sessionId,
+      title: session.title,
+      workspaceRoot: session.workspaceRoot,
+      role,
+      content: text,
+      seq: record.seq,
+    };
+    if (!this._dialogueExportQueues) {
+      this._dialogueExportQueues = new Map();
+    }
+    const prev = this._dialogueExportQueues.get(session.sessionId) || Promise.resolve();
+    const next = prev
+      .then(() => appendDshDialogueTurn(payload))
+      .catch(() => {
+        /* archiving is advisory: a failed write must never surface */
+      })
+      .finally(() => {
+        if (this._dialogueExportQueues?.get(session.sessionId) === next) {
+          this._dialogueExportQueues.delete(session.sessionId);
+        }
       });
-    } catch {
-      /* archiving is advisory: a failed write must never surface */
+    this._dialogueExportQueues.set(session.sessionId, next);
+  }
+
+  /**
+   * Wait for all in-flight advisory dialogue exports to settle.
+   * Useful for deterministic shutdown and tests.
+   */
+  async flushDialogueExports() {
+    if (!this._dialogueExportQueues || this._dialogueExportQueues.size === 0) return;
+    while (this._dialogueExportQueues.size > 0) {
+      await Promise.allSettled([...this._dialogueExportQueues.values()]);
     }
   }
 

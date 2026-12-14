@@ -46,8 +46,10 @@ import {
   submitJob,
   waitJob,
 } from '../dsh-plugin/lib/core/job-runtime.mjs';
+import { startUnifiedBridgeServer } from '../dsh-plugin/lib/core/bridge-server.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const PLUGIN_ROOT = path.join(ROOT, 'dsh-plugin');
 const MODULE_PATH = path.join(ROOT, 'dsh-plugin', 'lib', 'core', 'job-runtime.mjs');
 const MODULE_SOURCE = fs.readFileSync(MODULE_PATH, 'utf8');
 
@@ -900,4 +902,186 @@ test('shutdownAll 取消全部活跃 Job；共享运行时按 jobsRoot 缓存', 
   }
 
   gate.resolve('done');
+});
+
+/* ------------------------------------------------------------------ *
+ * 9. 回包瘦身：默认不再把完整 prompt 复制进响应
+ * ------------------------------------------------------------------ */
+
+test('submitJob/getJob/waitJob 默认剥离完整 prompt，只保留 promptPreview + promptSha256', async () => {
+  const { jobsRoot, workspaceRoot } = tempJobsRoot('prompt-view');
+  const runtime = createJobRuntime({ jobsRoot, bootId: 'boot-prompt-view' });
+  const prompt = `深度思考任务 ${'payload-'.repeat(80)}`;
+  const gate = makeGate();
+
+  const submitted = runtime.submitJob({
+    provider: 'codex',
+    action: 'consult',
+    workspaceRoot,
+    prompt,
+    budgets: { executionTimeoutSec: 60 },
+    run: gatedRun(gate),
+  });
+
+  assert.equal(submitted.ok, true, JSON.stringify(submitted));
+  // 顶层与 job 内都不带完整 prompt；摘要字段两边都在。
+  assert.equal(submitted.prompt, undefined);
+  assert.equal(submitted.job.prompt, undefined);
+  assert.equal(submitted.promptPreview, prompt.slice(0, 200));
+  assert.equal(submitted.job.promptPreview, prompt.slice(0, 200));
+  assert.equal(submitted.promptSha256.length, 64);
+  assert.equal(submitted.promptSha256, submitted.job.promptSha256);
+
+  // 瘦身只发生在外发视图：落盘的 task.md / meta.json 仍是逐字节原文。
+  const jobDirectory = path.join(jobsRoot, submitted.jobId);
+  assert.equal(fs.readFileSync(path.join(jobDirectory, 'task.md'), 'utf8'), prompt);
+  assert.equal(readMeta(jobsRoot, submitted.jobId).prompt, prompt);
+
+  // getJob：默认瘦身，显式 includePrompt: true 才附带全文。
+  const got = runtime.getJob(submitted.jobId);
+  assert.equal(got.prompt, undefined);
+  assert.equal(got.job.prompt, undefined);
+  assert.equal(got.promptPreview, prompt.slice(0, 200));
+
+  const full = runtime.getJob(submitted.jobId, { includePrompt: true });
+  assert.equal(full.prompt, prompt);
+  assert.equal(full.job.prompt, prompt);
+  assert.equal(full.promptPreview, undefined);
+
+  // waitJob 的「等待中完成」路径（#wakeWaiters 收口）同样不复制完整 prompt。
+  const pendingWait = runtime.waitJob(submitted.jobId, { timeoutMs: 5_000 });
+  gate.resolve({ ok: true, text: 'all done' });
+  const waited = await pendingWait;
+  assert.equal(waited.ok, true, JSON.stringify(waited));
+  assert.equal(waited.waitStatus, 'completed');
+  assert.equal(waited.prompt, undefined);
+  assert.equal(waited.job.prompt, undefined);
+  assert.equal(waited.promptPreview, prompt.slice(0, 200));
+  assert.equal(waited.promptSha256.length, 64);
+
+  // 终态后再次 waitJob 走 terminalWaitResult 分支，行为一致。
+  const reWaited = await runtime.waitJob(submitted.jobId, { timeoutMs: 100 });
+  assert.equal(reWaited.waitStatus, 'completed');
+  assert.equal(reWaited.prompt, undefined);
+  assert.equal(reWaited.job.prompt, undefined);
+});
+
+/* ------------------------------------------------------------------ *
+ * 10. async 执行预算与同步默认 120s 解耦
+ * ------------------------------------------------------------------ */
+
+/** @type {object[]} */
+const bridgeHarnesses = [];
+
+after(async () => {
+  for (const harness of bridgeHarnesses.reverse()) {
+    try {
+      await harness.server.close();
+    } catch {
+      /* a closed bridge is not a failure */
+    }
+  }
+  bridgeHarnesses.length = 0;
+});
+
+test('async peer Job 未传 timeoutSec 时 driver 收到执行预算 900s，而不是同步默认 120s', async () => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'p0ef-slim-timeout-'));
+  sandboxes.push(sandbox);
+  const workspace = path.join(sandbox, 'workspace');
+  fs.mkdirSync(workspace, { recursive: true });
+
+  /** @type {Array<{action: string, options: any}>} */
+  const calls = [];
+  const codexDriver = {
+    async consult(options) {
+      calls.push({ action: 'consult', options });
+      return { ok: true, provider: 'codex', text: 'consulted' };
+    },
+    getConsultJob() {
+      return { ok: false, code: 'JOB_NOT_FOUND' };
+    },
+  };
+  const agyDriver = { async consult() { return { ok: true, provider: 'agy', text: 'agy' }; } };
+
+  const server = await startUnifiedBridgeServer({
+    pluginRoot: PLUGIN_ROOT,
+    host: '127.0.0.1',
+    port: 0,
+    discoveryDir: path.join(sandbox, 'discovery'),
+    allowedWorkspaces: [workspace],
+    jobsRoot: path.join(sandbox, 'jobs'),
+    agyDriver,
+    codexDriver,
+  });
+  bridgeHarnesses.push({ server, sandbox });
+  server.store.registerWorkspace(workspace);
+
+  const discovery = JSON.parse(fs.readFileSync(path.join(sandbox, 'discovery', 'dsh-agy-client.json'), 'utf8'));
+  const secret = discovery.consultSecret;
+
+  const post = async (route, body) => {
+    const response = await fetch(`${server.url}${route}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${secret}` },
+      body: JSON.stringify(body ?? {}),
+      signal: AbortSignal.timeout(30_000),
+    });
+    const text = await response.text();
+    let json = null;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      json = null;
+    }
+    return { status: response.status, json, text };
+  };
+
+  const prompt = `异步深度思考 ${'think-'.repeat(120)}`;
+  const submitted = await post('/bridge/peer/codex/consult', { async: true, cwd: workspace, prompt });
+  assert.equal(submitted.status, 200, submitted.text);
+  assert.equal(calls.length, 1);
+  assert.equal(
+    calls[0].options.timeoutSec,
+    DEFAULT_JOB_BUDGETS.executionTimeoutSec,
+    'async 提交必须拿到执行预算，而不是 codex consult 的同步默认 120s',
+  );
+  assert.notEqual(calls[0].options.timeoutSec, 120);
+
+  // 调用方显式给 timeoutSec 时，默认值不得覆盖它。
+  const explicit = await post('/bridge/peer/codex/consult', {
+    async: true,
+    cwd: workspace,
+    prompt: 'explicit budget',
+    timeoutSec: 30,
+  });
+  assert.equal(explicit.status, 200, explicit.text);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].options.timeoutSec, 30);
+
+  // 回包瘦身：提交 / status / wait 三个视图都不含完整 prompt。
+  const jobId = submitted.json.jobId;
+  assert.equal(submitted.json.prompt, undefined);
+  assert.equal(submitted.json.job.prompt, undefined);
+  assert.equal(submitted.json.job.promptPreview, prompt.slice(0, 200));
+  assert.equal(submitted.json.job.promptSha256.length, 64);
+
+  const status = await post('/bridge/peer/codex/status', { jobId });
+  assert.equal(status.status, 200, status.text);
+  assert.equal(status.json.prompt, undefined);
+  assert.equal(status.json.job.prompt, undefined);
+  assert.equal(status.json.promptPreview, prompt.slice(0, 200));
+  // 顶层不再盲展开 job 的重字段（statusHistory 只留在 job 内）。
+  assert.equal(status.json.statusHistory, undefined);
+  assert.equal(Array.isArray(status.json.job.statusHistory), true);
+
+  const waited = await post('/bridge/peer/codex/wait', { jobId, timeoutMs: 5_000 });
+  assert.equal(waited.status, 200, waited.text);
+  assert.equal(waited.json.prompt, undefined);
+  assert.equal(waited.json.job.prompt, undefined);
+  assert.equal(waited.json.promptPreview, prompt.slice(0, 200));
+  assert.equal(waited.json.taskStatus, 'completed');
+  assert.equal(typeof waited.json.resultPath, 'string');
+
+  // 落盘 meta.json 仍保留完整 prompt。
+  assert.equal(readMeta(path.join(sandbox, 'jobs'), jobId).prompt, prompt);
 });

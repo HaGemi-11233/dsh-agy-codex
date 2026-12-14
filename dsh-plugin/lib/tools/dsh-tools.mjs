@@ -20,6 +20,7 @@
 import { planChunks } from '../orchestration/chunk-planner.mjs';
 import { assertWorkspaceScopedPath } from '../core/security-policy.mjs';
 import { JobRuntime, TERMINAL_JOB_STATUSES } from '../core/job-runtime.mjs';
+import { compactResponse, isVerboseResponse } from '../core/sparse-response.mjs';
 import { ACTIVE_TASK_STATUSES, computeEffectiveWaitBudget, normalizeWaitOutcome } from '../core/wait-contract.mjs';
 
 export const TOOL_NAMES = Object.freeze({
@@ -167,6 +168,22 @@ function renderData(value) {
   }
 }
 
+/**
+ * Compact renderer for the sparse posture: one line of JSON, no pretty-print
+ * indentation. The verbose posture keeps the legacy pretty rendering.
+ *
+ * @param {unknown} value
+ * @returns {string}
+ */
+function renderCompact(value) {
+  if (typeof value === 'string') return truncateChars(value);
+  try {
+    return truncateChars(JSON.stringify(value ?? ''));
+  } catch {
+    return truncateChars(String(value ?? ''));
+  }
+}
+
 /** Cordis renderer: `(args, value) => content blocks`. */
 function renderToolOutput(_args, value) {
   return [{ type: 'text', text: renderData(value) }];
@@ -178,9 +195,22 @@ function toToolResult(value) {
   return { text: renderData(data), data };
 }
 
+/** Same envelope as {@link toToolResult}, but with compact (single-line) text. */
+function toSparseToolResult(value) {
+  const data = value && typeof value === 'object' && !Array.isArray(value) ? value : { value };
+  return { text: renderCompact(data), data };
+}
+
 /**
  * Attach the live-Cordis half of the contract while leaving `handler` untouched,
  * so the very same definition serves both the host and the p1d style unit tests.
+ *
+ * `execute()` is the DSH-model-facing exit: by default it renders the sparsely
+ * compacted payload (see `core/sparse-response.mjs`) as single-line JSON. Passing
+ * `{ verbose: true }` — or exporting `DSH_BRIDGE_VERBOSE_RESPONSE=1` — restores the
+ * full payload with the legacy pretty rendering. `verbose` is transport-level and
+ * is stripped before the handler runs, so no tool ever rejects it as an unknown
+ * parameter. `handler()` itself keeps returning the raw result object.
  *
  * @template {object} T
  * @param {T} definition
@@ -190,7 +220,18 @@ function withCordisShape(definition) {
   const definition_ = /** @type {any} */ (definition);
   const run = definition_.handler;
   definition_.output = { schema: OUT_SCHEMA, render: renderToolOutput };
-  definition_.execute = async (args = {}) => toToolResult(await run(asObject(args)));
+  definition_.execute = async (args = {}) => {
+    const requested = asObject(args);
+    const verboseRequested = requested.verbose === true;
+    let input = requested;
+    if (Object.prototype.hasOwnProperty.call(requested, 'verbose')) {
+      input = { ...requested };
+      delete input.verbose;
+    }
+    const result = await run(input);
+    if (isVerboseResponse({ verbose: verboseRequested })) return toToolResult(result);
+    return toSparseToolResult(compactResponse(result, { verbose: false }));
+  };
   return definition;
 }
 

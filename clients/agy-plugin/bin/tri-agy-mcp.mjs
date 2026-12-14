@@ -9,9 +9,10 @@
  *
  * 三域自动路由（契约 §3）：
  *   read    → dsh_context / dsh_wait / dsh_notify / dsh_ask / dsh_approve /
- *             dsh_quote_session / dsh_cli_sessions / tri_status
+ *             dsh_quote_session / dsh_cli_sessions / dsh_dialogue_library / tri_status
  *   consult → codex_consult / codex_review / bridge_plan_chunks   （零 DSH LLM 跳数直连）
- *   exec    → dsh_exec / dsh_create_session / dsh_send_message / dsh_cancel_turn
+ *   exec    → dsh_exec / dsh_create_session / dsh_send_message / dsh_cancel_turn /
+ *             dsh_dialogue_sync
  *
  * 模型永远看不到密钥，也选不了域：域由工具名决定，密钥由发现文件提供。
  */
@@ -22,6 +23,7 @@ import { fileURLToPath } from 'node:url';
 
 import { callBridge, readClientDiscovery, waitOptions } from './lib/bridge-client.mjs';
 import { startMcpStdioServer } from './lib/mcp-stdio.mjs';
+import { compactResponse, isVerboseResponse } from './lib/sparse-response.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -33,7 +35,7 @@ const APP_HTML_PATH = resolve(__dirname, '..', 'ui', 'cli-sessions.html');
 const MAX_TEXT_CHARS = 12_000;
 
 /* ------------------------------------------------------------------ *
- * 工具表（15 个：8 read + 3 consult + 4 exec）
+ * 工具表（20 个：9 read + 6 consult + 5 exec）
  * ------------------------------------------------------------------ */
 
 const TOOLS = [
@@ -172,7 +174,9 @@ const TOOLS = [
     description:
       'Read one session by Session ID across DSH / AGY / Codex: pure human-AI dialogue (view="dialogue", optional turn slice) or per-turn tool evidence (view="evidence"). ' +
       'Use provider="auto" unless you know the host; ambiguous ids are refused rather than guessed. ' +
-      'Legacy v0.2 calls (sessionId + maxMessages/maxBytes/sinceSeq only) keep returning the DSH transcript lines.',
+      'Legacy v0.2 calls (sessionId + maxMessages/maxBytes/sinceSeq only) keep returning the DSH transcript lines. ' +
+      'Successful dialogue reads return the full text once in the content block plus slim metadata in structuredContent; ' +
+      'set verbose: true to restore the complete structuredContent including text and turns.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -195,6 +199,10 @@ const TOOLS = [
         maxBytes: { type: 'number' },
         sinceSeq: { type: 'number' },
         workspaceRoot: { type: 'string', description: 'Cross-workspace guard (opt).' },
+        verbose: {
+          type: 'boolean',
+          description: 'Return the full unsimplified structuredContent (incl. text/turns) for a dialogue read (def false).',
+        },
       },
       required: ['sessionId'],
       additionalProperties: false,
@@ -222,6 +230,54 @@ const TOOLS = [
           { type: 'global', title: 'CLI 会话 (DSH)' },
         ],
       },
+    },
+  },
+  {
+    name: 'dsh_dialogue_library',
+    description:
+      'Archive-first dialogue library: list indexed sessions, search archived dialogue, or read index/sync status. ' +
+      'Entries carry provider / sessionId / turnCount, so a hit feeds dsh_quote_session with zero field renaming. Read scope.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'search', 'status'], description: 'list (def) | search | status.' },
+        query: { type: 'string', description: 'Search text (required for action="search").' },
+        providers: { type: 'array', items: { type: 'string' }, description: 'Restrict to these provider ids.' },
+        scope: {
+          type: 'string',
+          enum: ['current', 'allowed', 'all'],
+          description: 'Workspace policy scope: current (def) | allowed | all.',
+        },
+        status: { type: 'string', description: 'Filter entries by library status.' },
+        searchableOnly: { type: 'boolean', description: 'Keep only entries that can be searched.' },
+        role: { type: 'string', enum: ['user', 'assistant'], description: 'Restrict hits to one dialogue role.' },
+        sessionIds: { type: 'array', items: { type: 'string' }, description: 'Restrict to these session ids.' },
+        sinceMs: { type: 'number', description: 'Lower time bound (epoch ms).' },
+        untilMs: { type: 'number', description: 'Upper time bound (epoch ms).' },
+        limit: { type: 'number', description: 'Page size (def 20, max 100).' },
+        cursor: { type: 'string', description: 'Opaque pagination cursor returned by the previous page.' },
+        jobId: { type: 'string', description: 'action="status": report one sync job id.' },
+        currentWorkspace: { type: 'string', description: 'Workspace root used by scope="current".' },
+        verbose: { type: 'boolean', default: false, description: 'Return the full unsimplified payload (def false: sparse).' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dsh_dialogue_sync',
+    description:
+      'Start one dialogue-library archive sync and get 202 + jobId back for polling. Exec scope. ' +
+      'There is deliberately no force knob: a model cannot escalate a sync into a rebuild.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        providers: { type: 'array', items: { type: 'string' }, description: 'Providers to sync (def: every enabled one).' },
+        sinceMs: { type: 'number', description: 'Only sync turns at/after this epoch ms.' },
+        limit: { type: 'number', description: 'Max sessions per provider.' },
+        concurrency: { type: 'number', description: 'Provider workers (def 2).' },
+        verbose: { type: 'boolean', default: false, description: 'Return the full unsimplified payload (def false: sparse).' },
+      },
+      additionalProperties: false,
     },
   },
   {
@@ -406,6 +462,20 @@ const TOOLS = [
   },
 ];
 
+/*
+ * 每个工具都接受同一个可选开关 `verbose`：`true` 时回包保持完整、不做稀疏裁剪。
+ * 它只在客户端被消费，下发 HTTP 桥之前一定会被剥掉，所以不需要后端 schema 认识它。
+ */
+for (const tool of TOOLS) {
+  const properties = tool.inputSchema?.properties;
+  if (properties && !properties.verbose) {
+    properties.verbose = {
+      type: 'boolean',
+      description: 'Return the full unsimplified bridge payload (def false: sparse).',
+    };
+  }
+}
+
 /**
  * 工具 → 路由表。`scope` 决定注入哪把密钥，是唯一的事实来源。
  * dsh_wait 因为要在 wait / wait-batch 之间二选一，单独分支处理。
@@ -418,6 +488,10 @@ const ROUTES = Object.freeze({
   dsh_approve: { scope: 'read', method: 'POST', path: '/bridge/approve' },
   dsh_quote_session: { scope: 'read', method: 'POST', path: '/bridge/quote' },
   dsh_cli_sessions: { scope: 'read', method: 'POST', path: '/bridge/cli-sessions' },
+  // `dsh_dialogue_library` 的真实 method/path 依 `action` 而定，dispatchTool 里单独分支；
+  // 这里登记 list 作为默认，同时保留 `_route` 溯源。
+  dsh_dialogue_library: { scope: 'read', method: 'POST', path: '/bridge/dialogue-library/list' },
+  dsh_dialogue_sync: { scope: 'exec', method: 'POST', path: '/bridge/dialogue-library/sync' },
   codex_consult: { scope: 'consult', method: 'POST', path: '/bridge/peer/codex/consult' },
   codex_review: { scope: 'consult', method: 'POST', path: '/bridge/peer/codex/review' },
   codex_status: { scope: 'consult', method: 'POST', path: '/bridge/peer/codex/status' },
@@ -434,11 +508,12 @@ const ROUTES = Object.freeze({
  * 结果整形
  * ------------------------------------------------------------------ */
 
-/** 正文限长：结构化 payload 原样返回，文本版只做摘要展示。 */
+/** 正文限长：稀疏后的 payload 已经很小，仍保留硬上限防止个别回包撑爆上下文。 */
 function renderText(payload) {
   let text;
   try {
-    text = JSON.stringify(payload, null, 2);
+    // 紧凑 JSON：`null, 2` 的缩进在模型上下文里是纯 token 成本。
+    text = JSON.stringify(payload);
   } catch {
     text = String(payload);
   }
@@ -446,12 +521,128 @@ function renderText(payload) {
   return `${text.slice(0, MAX_TEXT_CHARS)}\n…（正文已截断，完整数据见 structuredContent）`;
 }
 
-/** 成功回包：structuredContent 保留完整 JSON，content 给模型一行可读正文。 */
+/**
+ * 成功回包：`payload` 必须**已经稀疏化**（`compactResponse`），structuredContent
+ * 与 content 共用同一份稀疏结果，text 用紧凑 JSON 省 token。
+ *
+ * 注意 `_route`/`_scope` 是客户端自己的路由溯源，稀疏规则把这类内部元数据当噪声
+ * 省略，所以调用方要在压缩之后再把它们挂回去，避免被裁掉（p2b 有回归断言）。
+ */
 function okResult(payload, text) {
   return {
     content: [{ type: 'text', text: typeof text === 'string' ? text : renderText(payload) }],
     structuredContent: payload && typeof payload === 'object' ? payload : { value: payload },
   };
+}
+
+/**
+ * 把「可能是 undefined / 非数字」的元信息收敛成可安全拼接的数值。
+ *
+ * @param {unknown} value
+ * @returns {number|null}
+ */
+function asFiniteNumber(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+/** @param {unknown} value @returns {string|null} */
+function nonEmptyString(value) {
+  return typeof value === 'string' && value !== '' ? value : null;
+}
+
+/**
+ * `dsh_quote_session` dialogue 回包的极简头：`[provider] sessionId · dialogue · turns a–b of N`。
+ * 缺字段时逐段省略，绝不把 `undefined` 拼进正文。
+ *
+ * @param {Record<string, unknown>} result
+ * @returns {string}
+ */
+function quoteHeaderLine(result) {
+  const provider = nonEmptyString(result.provider) ?? 'unknown';
+  const sessionId = nonEmptyString(result.sessionId);
+  const label = sessionId === null ? `[${provider}] · dialogue` : `[${provider}] ${sessionId} · dialogue`;
+  const range = result.returnedRange && typeof result.returnedRange === 'object' ? result.returnedRange : null;
+  const fromTurn = range ? asFiniteNumber(range.fromTurn) : null;
+  const toTurn = range ? asFiniteNumber(range.toTurn) : null;
+  const singleTurn = asFiniteNumber(result.turn);
+  const totalTurns = asFiniteNumber(result.totalTurns);
+  const ofTotal = totalTurns === null ? '' : ` of ${totalTurns}`;
+
+  if (fromTurn !== null && toTurn !== null) return `${label} · turns ${fromTurn}–${toTurn}${ofTotal}`;
+  if (singleTurn !== null) return `${label} · turn ${singleTurn}${ofTotal}`;
+  if (fromTurn !== null) return `${label} · from turn ${fromTurn}${ofTotal}`;
+  return label;
+}
+
+/**
+ * 截断续读提示。只用桥回包给的 `nextLine` / `nextTurn`，绝不按 `returnedRange.toTurn + 1` 猜。
+ *
+ * @param {Record<string, unknown>} result
+ * @returns {string}
+ */
+function quoteContinueHint(result) {
+  const dialoguePath = nonEmptyString(result.dialoguePath);
+  const nextLine = asFiniteNumber(result.nextLine);
+  const nextTurn = asFiniteNumber(result.nextTurn);
+  const provider = nonEmptyString(result.provider);
+  const sessionId = nonEmptyString(result.sessionId);
+
+  /** @type {string[]} */
+  const hints = [];
+  if (dialoguePath !== null && nextLine !== null) {
+    hints.push(`read_file(${JSON.stringify(dialoguePath)}, StartLine=${nextLine})`);
+  }
+  if (nextTurn !== null) {
+    const fields = [];
+    if (provider !== null) fields.push(`provider: ${JSON.stringify(provider)}`);
+    if (sessionId !== null) fields.push(`sessionId: ${JSON.stringify(sessionId)}`);
+    fields.push(`fromTurn: ${nextTurn}`);
+    hints.push(`dsh_quote_session({ ${fields.join(', ')} })`);
+  }
+
+  if (hints.length === 0) return '…（正文已截断）';
+  if (hints.length === 1) return `…（正文已截断）\n续读：${hints[0]}`;
+  return `…（正文已截断）\n续读：${hints[0]}\n或：${hints[1]}`;
+}
+
+/**
+ * `dsh_quote_session` 的 dialogue 成功回包：正文只发一份。
+ *
+ * 只接管「`ok !== false` + `view === 'dialogue'` + `text` 是字符串」这一形态：
+ *   - `content[0].text` 是极简头 + 原样正文，不走 `renderText()` 的
+ *     `MAX_TEXT_CHARS` 二次截断，也不 `JSON.stringify`、不 `trim`；
+ *   - `structuredContent` 默认按黑名单剔掉 `text` / `turns`（正文已在 content 里），
+ *     其余业务字段与 `_route` / `_scope` 全部保留；
+ *   - `verbose`（含 `DSH_BRIDGE_VERBOSE_RESPONSE=1`）恢复完整 `structuredContent`，
+ *     正文仍走本函数的极简形态。
+ *
+ * 其它形态（evidence / legacy / 错误 / 无 `text` 的旧版回包）一律返回 `null`，
+ * 由调用方回落到原有的 `okResult()` 行为。
+ *
+ * @param {Record<string, unknown>} result 已稀疏化并挂回 `_route`/`_scope` 的回包
+ * @param {{ verbose?: boolean }} [options]
+ * @returns {{content: Array<{type: string, text: string}>, structuredContent: Record<string, unknown>}|null}
+ */
+function renderQuoteResult(result, options = {}) {
+  if (!result || typeof result !== 'object') return null;
+  if (result.ok === false) return null;
+  if (result.view !== 'dialogue') return null;
+  if (typeof result.text !== 'string') return null;
+
+  const head = [quoteHeaderLine(result)];
+  const dialoguePath = nonEmptyString(result.dialoguePath);
+  if (dialoguePath !== null) head.push(dialoguePath);
+
+  const body = `${head.join('\n')}\n\n${result.text}`;
+  const text = result.truncated === true ? `${body}\n\n${quoteContinueHint(result)}` : body;
+
+  const full = options && options.verbose === true;
+  if (full) {
+    return { content: [{ type: 'text', text }], structuredContent: result };
+  }
+  // 黑名单：只摘 `text` / `turns`，其余业务字段（含 verbose 判定之外的 nextLine/nextTurn）全留。
+  const { text: _text, turns: _turns, ...metadata } = result;
+  return { content: [{ type: 'text', text }], structuredContent: metadata };
 }
 
 /**
@@ -492,8 +683,49 @@ function askTimeoutMs(payload) {
   return Math.min(315_000, seconds * 1000 + 10_000);
 }
 
+/** `dsh_dialogue_library` 的三个动作；未知/缺省一律按 `list`（与契约「list 或未传」一致）。 */
+const DIALOGUE_ACTIONS = Object.freeze(['list', 'search', 'status']);
+
+/** @param {Record<string, unknown>} payload */
+function dialogueLibraryAction(payload) {
+  const raw = typeof payload.action === 'string' ? payload.action.trim().toLowerCase() : '';
+  return DIALOGUE_ACTIONS.includes(raw) ? raw : 'list';
+}
+
+/**
+ * `GET /bridge/dialogue-library/status` 的 query：只有 `scope` / `currentWorkspace` /
+ * `jobId` / `verbose` 上路径，其余字段对 status 无意义，不下发。
+ *
+ * `verbose` 已在 dispatchTool 开头从 payload 剥掉（它决定稀疏化），这里用原始布尔单独带上，
+ * 让桥端也能看到调用方明确要求了完整回包。
+ *
+ * @param {Record<string, unknown>} payload
+ * @param {boolean} verbose
+ * @returns {string} 不含前导 `?` 的 query；无参数时为空串。
+ */
+function dialogueLibraryStatusQuery(payload, verbose) {
+  const pairs = [];
+  const add = (key, value) => {
+    if (value === undefined || value === null || value === '') return;
+    pairs.push(`${encodeURIComponent(key)}=${encodeURIComponent(String(value))}`);
+  };
+  add('scope', payload.scope);
+  add('currentWorkspace', payload.currentWorkspace);
+  add('jobId', payload.jobId);
+  if (verbose === true) pairs.push('verbose=true');
+  return pairs.join('&');
+}
+
 async function dispatchTool(toolName, args) {
   const payload = args && typeof args === 'object' ? { ...args } : {};
+  // `verbose` 是纯客户端开关：先摘掉，绝不下发给 HTTP 桥（后端 schema 会拒绝多余字段）。
+  const verbose = payload.verbose === true;
+  delete payload.verbose;
+  // 回包姿态：显式 `verbose: true` 或 `DSH_BRIDGE_VERBOSE_RESPONSE=1`（与稀疏模块同一判定）。
+  const fullResponse = isVerboseResponse({ verbose });
+
+  // `dsh_dialogue_sync` 严禁携带 force：schema 根本不暴露它，客户端再剥一次（纵深防御）。
+  if (toolName === 'dsh_dialogue_sync') delete payload.force;
 
   if (toolName === 'dsh_wait') {
     const targets = Array.isArray(payload.targets)
@@ -510,7 +742,41 @@ async function dispatchTool(toolName, args) {
       body: wait.payload,
       timeoutMs: wait.httpMs,
     });
-    return okResult({ ...result, _route: isBatch ? '/bridge/wait-batch' : '/bridge/wait' });
+    const sparse = compactResponse(result, { verbose });
+    return okResult({ ...sparse, _route: isBatch ? '/bridge/wait-batch' : '/bridge/wait' });
+  }
+
+  // `dsh_dialogue_library` 一个工具对应三个端点：`action` 是路由判别符，绝不下发。
+  if (toolName === 'dsh_dialogue_library') {
+    const action = dialogueLibraryAction(payload);
+    delete payload.action;
+
+    if (action === 'search' && !(typeof payload.query === 'string' && payload.query.trim() !== '')) {
+      return failResult({
+        tool: toolName,
+        code: 'QUERY_REQUIRED',
+        error: 'action="search" requires a non-empty query',
+      });
+    }
+
+    if (action === 'status') {
+      const query = dialogueLibraryStatusQuery(payload, verbose);
+      const routePath = `/bridge/dialogue-library/status${query === '' ? '' : `?${query}`}`;
+      const result = await callBridge(routePath, { scope: 'read', method: 'GET', timeoutMs: 10_000 });
+      const sparse = compactResponse(result, { verbose });
+      return okResult({ ...sparse, _route: '/bridge/dialogue-library/status', _scope: 'read' });
+    }
+
+    const routePath =
+      action === 'search' ? '/bridge/dialogue-library/search' : '/bridge/dialogue-library/list';
+    const result = await callBridge(routePath, {
+      scope: 'read',
+      method: 'POST',
+      body: payload,
+      timeoutMs: 25_000,
+    });
+    const sparse = compactResponse(result, { verbose });
+    return okResult({ ...sparse, _route: routePath, _scope: 'read' });
   }
 
   const route = ROUTES[toolName];
@@ -530,14 +796,29 @@ async function dispatchTool(toolName, args) {
       body: { ...payload, timeoutMs: waitMs },
       timeoutMs: Math.min(615_000, Math.max(waitMs + 20_000, 20_000)),
     });
-    return okResult({ ...result, _route: route.path, _scope: route.scope });
+    const sparse = compactResponse(result, { verbose });
+    return okResult({ ...sparse, _route: route.path, _scope: route.scope });
   }
 
   // GET 路由不能带 body；其余一律 JSON body。
+  //
+  // `async: true` 时执行预算归服务端 JobRuntime 管：`submitPeerJob` 只有在调用方
+  // 没给显式 `timeoutSec`/`timeoutMs` 时才使用 JobRuntime 默认预算（900s），所以
+  // 客户端绝不能把同步默认的 120/180 回填进 body——那会把异步执行预算压回 120s。
+  // 只有调用方显式传了正数 `timeoutSec` 才透传；同步调用保持原有默认逻辑不变。
+  const isAsyncPeerCall =
+    (toolName === 'codex_consult' || toolName === 'codex_review') && payload.async === true;
   if (toolName === 'codex_consult' || toolName === 'codex_review') {
     const fallback = toolName === 'codex_consult' ? 120 : 180;
-    payload.timeoutSec = Number.isFinite(payload.timeoutSec) && payload.timeoutSec > 0
-      ? Math.ceil(Math.min(600, payload.timeoutSec)) : fallback;
+    const explicit = Number.isFinite(payload.timeoutSec) && payload.timeoutSec > 0;
+    if (explicit) {
+      payload.timeoutSec = Math.ceil(Math.min(600, payload.timeoutSec));
+    } else if (isAsyncPeerCall) {
+      // 交给服务端决定预算：不留下一个会被当成“显式值”的 timeoutSec。
+      delete payload.timeoutSec;
+    } else {
+      payload.timeoutSec = fallback;
+    }
   }
   const timeoutMs =
     toolName === 'dsh_exec'
@@ -545,7 +826,10 @@ async function dispatchTool(toolName, args) {
       : toolName === 'dsh_ask' || toolName === 'dsh_approve'
         ? askTimeoutMs(payload)
         : toolName === 'codex_consult' || toolName === 'codex_review'
-          ? payload.timeoutSec * 1000 + 15_000
+          ? isAsyncPeerCall
+            // 异步提交秒级返回 jobId：HTTP 预算只需覆盖提交，不必按 120/900s 阻塞。
+            ? Math.max(15_000, 30_000)
+            : payload.timeoutSec * 1000 + 15_000
           : toolName === 'tri_status' || toolName === 'dsh_quote_session'
             ? 10_000
             : 25_000;
@@ -556,7 +840,15 @@ async function dispatchTool(toolName, args) {
     body: route.method === 'GET' ? undefined : payload,
     timeoutMs,
   });
-  return okResult({ ...result, _route: route.path, _scope: route.scope });
+  const sparse = compactResponse(result, { verbose });
+  // `dsh_quote_session` 的 dialogue 成功回包只发一份正文（见 renderQuoteResult）；
+  // evidence / legacy / 错误 / 无 text 回包返回 null，继续走 okResult()。
+  const merged = { ...sparse, _route: route.path, _scope: route.scope };
+  if (toolName === 'dsh_quote_session') {
+    const quoted = renderQuoteResult(merged, { verbose: fullResponse });
+    if (quoted !== null) return quoted;
+  }
+  return okResult(merged);
 }
 
 /** 把抛出的桥错误转成结构化失败回包。 */

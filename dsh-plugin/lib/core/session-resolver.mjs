@@ -33,6 +33,20 @@ import {
   resolveArchiveRoot,
   resolveSessionPaths,
 } from './dialogue-exporter.mjs';
+import { createDefaultProviderRegistry } from './dialogue-provider-registry.mjs';
+import {
+  detectSourceFormat,
+  readSourceHead,
+  readSourceText as readSourceTextUnified,
+} from './dialogue-source-reader.mjs';
+import {
+  ALLOW_ROOTS_ENV,
+  POLICY_CODES,
+  WORKSPACE_SCOPES,
+  isSessionAllowed,
+  parseAllowRoots,
+  resolveEffectiveRoots,
+} from './dialogue-workspace-policy.mjs';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -48,11 +62,16 @@ export const CODEX_HOME_ENV = 'DSH_BRIDGE_CODEX_HOME';
 export const DSH_HOME_ENV = 'DSH_BRIDGE_DSH_HOME';
 
 const DEFAULT_VIEW = 'dialogue';
+
+/** Scope a call gets when it never asks for one (frozen policy default). */
+export const DEFAULT_WORKSPACE_SCOPE = 'current';
+/** The single authorization code every refused dialogue read answers with. */
+export const WORKSPACE_SCOPE_DENIED_CODE = 'WORKSPACE_SCOPE_DENIED';
+
+export { ALLOW_ROOTS_ENV, POLICY_CODES, WORKSPACE_SCOPES };
 /** A session id is one path segment; nothing else may reach the filesystem. */
 const SESSION_ID_PATTERN = /^[A-Za-z0-9._-]+$/;
 const MAX_SESSION_ID_LENGTH = 120;
-/** Refuse to load a runaway transcript into memory for evidence extraction. */
-const MAX_SOURCE_BYTES = 64 * 1024 * 1024;
 /** Only the head of a transcript is inspected for its `cwd`. */
 const WORKSPACE_PEEK_BYTES = 128 * 1024;
 /** Bounded Codex rollout scan: `sessions/YYYY/MM/DD/rollout-*.jsonl`. */
@@ -198,23 +217,6 @@ function readHead(filePath, maxBytes = WORKSPACE_PEEK_BYTES) {
 }
 
 /**
- * Load a whole transcript for evidence extraction.
- *
- * @param {string} filePath
- * @returns {{ ok: true, text: string } | { ok: false, reason: string }}
- */
-function readSourceText(filePath) {
-  try {
-    const stat = fs.statSync(filePath);
-    if (!stat.isFile()) return { ok: false, reason: 'SOURCE_NOT_FILE' };
-    if (stat.size > MAX_SOURCE_BYTES) return { ok: false, reason: 'SOURCE_TOO_LARGE' };
-    return { ok: true, text: fs.readFileSync(filePath, 'utf8') };
-  } catch {
-    return { ok: false, reason: 'SOURCE_UNREADABLE' };
-  }
-}
-
-/**
  * Sniff the owning workspace out of a transcript head. Providers spell it
  * differently (`<cwd>` for Codex, an escaped `"cwd"` in AGY metadata), and it
  * is only ever used for the scope gate -- never as authoritative metadata.
@@ -327,6 +329,46 @@ export function defaultAgyBrainRoot() {
   return path.join(homeOverride(AGY_HOME_ENV, path.join(os.homedir(), '.gemini')), 'antigravity', 'brain');
 }
 
+/**
+ * Every brain-root layout an `agyBrainRoot` or `DSH_BRIDGE_AGY_HOME` may name.
+ *
+ * The historical reader treated the env var as `~/.gemini` and joined
+ * `antigravity/brain`, while chunk 0D treats it as `~/.gemini/antigravity` and
+ * joins `brain`. Both conventions are accepted, and a value that already *is*
+ * the brain directory keeps working, so one machine can host either layout.
+ *
+ * @param {{ agyBrainRoot?: string, brainRoot?: string, agyHome?: string }} [options]
+ * @returns {string[]} ordered candidates, never empty
+ */
+export function resolveAgyBrainRoots(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const explicit = asText(opts.agyBrainRoot).trim() || asText(opts.brainRoot).trim();
+  if (explicit !== '') {
+    const base = path.resolve(explicit);
+    return [path.join(base, 'antigravity', 'brain'), path.join(base, 'brain'), base];
+  }
+  const direct = asText(opts.agyHome).trim();
+  const home = direct !== ''
+    ? path.resolve(direct)
+    : homeOverride(AGY_HOME_ENV, path.join(os.homedir(), '.gemini'));
+  return [path.join(home, 'antigravity', 'brain'), path.join(home, 'brain'), home];
+}
+
+/**
+ * The first candidate that exists on disk, else the first candidate, so a
+ * missing install still answers one stable, never-throwing path.
+ *
+ * @param {{ agyBrainRoot?: string, brainRoot?: string, agyHome?: string }} [options]
+ * @returns {string}
+ */
+export function resolveAgyBrainRoot(options = {}) {
+  const candidates = resolveAgyBrainRoots(options);
+  for (const candidate of candidates) {
+    if (isDirectory(candidate)) return candidate;
+  }
+  return candidates[0];
+}
+
 /** Codex rollout files live under `sessions/YYYY/MM/DD/`. */
 export function defaultCodexSessionsRoot() {
   return path.join(homeOverride(CODEX_HOME_ENV, path.join(os.homedir(), '.codex')), 'sessions');
@@ -373,7 +415,7 @@ function makeContext(config = {}) {
     hasProvider: has,
     archiveRoot: resolveArchiveRoot(opts.archiveRoot),
     agyBrainRoot: has('agy')
-      ? path.resolve(asText(opts.agyBrainRoot).trim() || defaultAgyBrainRoot())
+      ? resolveAgyBrainRoot({ agyBrainRoot: opts.agyBrainRoot, agyHome: opts.agyHome })
       : null,
     codexSessionsRoot: has('codex')
       ? path.resolve(asText(opts.codexSessionsRoot).trim() || defaultCodexSessionsRoot())
@@ -382,6 +424,9 @@ function makeContext(config = {}) {
       ? path.resolve(asText(opts.dshSessionsRoot).trim() || defaultDshSessionsRoot())
       : null,
     bridgeStore: opts.bridgeStore && typeof opts.bridgeStore === 'object' ? opts.bridgeStore : null,
+    maxEntries: toPositiveInt(opts.maxEntries, undefined),
+    /** Lazily built `dialogue-provider-registry` instance (async mainline). */
+    registry: null,
   };
 }
 
@@ -423,7 +468,12 @@ function lookupAgy(context, sessionId) {
   if (!context.agyBrainRoot) return [];
   const logsDir = path.join(context.agyBrainRoot, sessionId, '.system_generated', 'logs');
   let livePath = null;
-  for (const name of ['transcript_full.jsonl', 'transcript.jsonl']) {
+  for (const name of [
+    'transcript_full.jsonl',
+    'transcript.jsonl',
+    'transcript_full.jsonl.zstd',
+    'transcript.jsonl.zstd',
+  ]) {
     const candidate = path.join(logsDir, name);
     if (isFile(candidate)) {
       livePath = candidate;
@@ -595,7 +645,9 @@ function lookupDsh(context, sessionId) {
     const direct = [
       path.join(context.dshSessionsRoot, `${sessionId}.jsonl`),
       path.join(context.dshSessionsRoot, `${sessionId}.json`),
+      path.join(context.dshSessionsRoot, `${sessionId}.jsonl.zstd`),
       path.join(context.dshSessionsRoot, sessionId, 'session.jsonl'),
+      path.join(context.dshSessionsRoot, sessionId, 'session.v4.jsonl.zstd'),
     ];
     for (const candidate of direct) {
       if (isFile(candidate)) {
@@ -735,7 +787,145 @@ function contextWithRoots(context, options) {
     next.dshSessionsRoot = path.resolve(pick(opts.dshSessionsRoot));
   }
   if (opts.bridgeStore && typeof opts.bridgeStore === 'object') next.bridgeStore = opts.bridgeStore;
+  // A per-call root override must never reuse a registry bound to other roots.
+  next.registry = null;
   return next;
+}
+
+// ---------------------------------------------------------------------------
+// Workspace policy layer (`dialogue-workspace-policy.mjs`)
+// ---------------------------------------------------------------------------
+
+/**
+ * Option keys that switch the frozen policy layer on.
+ *
+ * A call that names none of them keeps the historical
+ * `allowedWorkspaces`/`workspaceRoot` contract byte for byte, so an operator
+ * setting `DSH_BRIDGE_DIALOGUE_ALLOW_ROOTS` can never silently change the
+ * answer of an existing call.
+ */
+const POLICY_OPTION_KEYS = Object.freeze([
+  'scope',
+  'allowRoots',
+  'callerRoots',
+  'registeredWorkspaces',
+  'registeredRoots',
+  'workspaceRoots',
+  'cwd',
+  'allowAllEnabled',
+  'callerAllowAll',
+]);
+
+/**
+ * There is deliberately no `bypassWorkspaceCheck`: a caller either names a
+ * policy option or stays on the historical contract.
+ *
+ * @param {Record<string, any>} opts
+ * @returns {boolean}
+ */
+function policyRequested(opts) {
+  for (const key of POLICY_OPTION_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(opts, key)) return true;
+  }
+  return false;
+}
+
+/** @param {Record<string, any>} opts @returns {string[]} */
+function registeredRootList(opts) {
+  for (const key of ['registeredWorkspaces', 'registeredRoots', 'workspaceRoots']) {
+    const value = opts[key];
+    if (Array.isArray(value)) return value.slice();
+    if (typeof value === 'string' && value.trim() !== '') return [value];
+  }
+  return [];
+}
+
+/**
+ * Build the frozen `visible = serviceAllowed ∩ callerAuthorized ∩ scope` view.
+ *
+ * The service side is `registeredWorkspaces` / `registeredRoots` /
+ * `workspaceRoots` plus the operator whitelist (`allowRoots`, else
+ * `DSH_BRIDGE_DIALOGUE_ALLOW_ROOTS`); `callerRoots` narrows further and `scope`
+ * selects the slice. `cwd` (or the caller's `workspaceRoot`) is the current
+ * workspace.
+ *
+ * @param {Record<string, any>} opts
+ * @returns {ReturnType<typeof resolveEffectiveRoots>}
+ */
+function buildPolicyContext(opts) {
+  const options = opts && typeof opts === 'object' ? opts : {};
+  const env = options.env === undefined ? process.env : options.env;
+  const registeredRoots = registeredRootList(options);
+  const currentWorkspace = asText(options.cwd).trim() || asText(options.workspaceRoot).trim();
+  const scope = options.scope === undefined ? DEFAULT_WORKSPACE_SCOPE : options.scope;
+
+  const allowRootsPresent = options.allowRoots !== undefined
+    ? parseAllowRoots(options.allowRoots).length > 0
+    : parseAllowRoots(env ? env[ALLOW_ROOTS_ENV] : '').length > 0;
+
+  // `scope: 'current'` with no service roots at all still means "my own
+  // workspace": registering the caller's cwd cannot widen the result, because a
+  // current scope always intersects down to exactly that root. When a whitelist
+  // exists it stays authoritative, so a cwd can never bypass it.
+  if (
+    registeredRoots.length === 0
+    && allowRootsPresent !== true
+    && String(scope).trim().toLowerCase() === 'current'
+    && currentWorkspace !== ''
+  ) {
+    registeredRoots.push(currentWorkspace);
+  }
+
+  /** @type {Record<string, any>} */
+  const request = { registeredRoots, scope, currentWorkspace, env };
+  if (options.allowRoots !== undefined) request.allowRoots = options.allowRoots;
+  if (options.callerRoots !== undefined) request.callerRoots = options.callerRoots;
+  if (options.allowAllEnabled !== undefined) request.allowAllEnabled = options.allowAllEnabled;
+  if (options.callerAllowAll !== undefined) request.callerAllowAll = options.callerAllowAll;
+  return resolveEffectiveRoots(request);
+}
+
+/**
+ * Refuse one candidate the policy cannot see. `null` means "allowed", so the
+ * historical success envelope stays untouched.
+ *
+ * @param {SessionCandidate} candidate
+ * @param {ReturnType<typeof buildPolicyContext> | null} policy
+ * @param {string} sessionId
+ * @param {string} claimed
+ * @returns {Record<string, any> | null}
+ */
+function policyGate(candidate, policy, sessionId, claimed) {
+  if (policy === null) return null;
+
+  if (policy.code === POLICY_CODES.INVALID_SCOPE) {
+    return {
+      ok: false,
+      code: POLICY_CODES.INVALID_SCOPE,
+      policyCode: POLICY_CODES.INVALID_SCOPE,
+      error: `scope must be one of ${WORKSPACE_SCOPES.join(' | ')}`,
+      sessionId,
+      scope: policy.scope,
+    };
+  }
+
+  const verdict = isSessionAllowed({ workspaceRoot: candidate.workspaceRoot }, policy);
+  if (verdict.allowed === true) return null;
+
+  const policyCode = verdict.code || POLICY_CODES.WORKSPACE_SCOPE_DENIED;
+  return {
+    ok: false,
+    code: WORKSPACE_SCOPE_DENIED_CODE,
+    policyCode,
+    error: `session ${sessionId} is outside the requested workspace scope (${policy.scope})`,
+    sessionId,
+    provider: candidate.provider,
+    reason: policyCode === POLICY_CODES.WORKSPACE_SCOPE_ALL_DENIED ? 'ALL_SCOPE_DENIED' : 'NOT_IN_ALLOWED',
+    scope: policy.scope,
+    sessionWorkspaceRoot: candidate.workspaceRoot,
+    requestedWorkspaceRoot: claimed === '' ? null : claimed,
+    allowedWorkspaces: Array.isArray(policy.effectiveRoots) ? policy.effectiveRoots.slice() : [],
+  };
 }
 
 /**
@@ -753,47 +943,40 @@ function workspaceVerdict(candidate, allowed, claimed) {
 }
 
 /**
- * @param {ReturnType<typeof makeContext>} context
- * @param {Record<string, any>} options
+ * Descriptor-only fields a registry-backed candidate may expose.
+ *
+ * @param {Record<string, any>} candidate
  * @returns {Record<string, any>}
  */
-function resolveSessionWith(context, options = {}) {
-  const opts = options && typeof options === 'object' ? options : {};
-  const effective = contextWithRoots(context, opts);
-  const sessionId = asText(opts.sessionId).trim();
-  if (sessionId === '') {
-    return { ok: false, code: 'SESSION_ID_REQUIRED', error: 'sessionId is required' };
+function sourceExtras(candidate) {
+  /** @type {Record<string, any>} */
+  const out = {};
+  for (const key of ['sourceFormat', 'sourcePaths', 'sourceSize', 'sourceMtimeMs', 'sourceFingerprint']) {
+    if (candidate[key] !== undefined) out[key] = candidate[key];
   }
-  if (!isValidSessionId(sessionId)) {
-    return {
-      ok: false,
-      code: 'INVALID_SESSION_ID',
-      error: `sessionId must be a single [A-Za-z0-9._-] segment: ${sessionId}`,
-      sessionId,
-    };
-  }
+  return out;
+}
 
-  const requested = normalizeProviderOption(opts.provider, effective.providers);
-  if (requested.ok !== true) return requested;
-
-  /** @type {SessionCandidate[]} */
-  const candidates = [];
-  for (const provider of requested.providers) {
-    const lookup = PROVIDER_LOOKUPS[provider];
-    if (!lookup) continue;
-    for (const candidate of lookup(effective, sessionId)) {
-      if (candidate) candidates.push(candidate);
-    }
-  }
-
+/**
+ * Shared tail of every resolution: ambiguity, workspace authorization, policy
+ * authorization and the success envelope.
+ *
+ * @param {ReturnType<typeof makeContext>} context
+ * @param {string[]} providers
+ * @param {SessionCandidate[]} candidates
+ * @param {Record<string, any>} opts
+ * @param {string} sessionId
+ * @returns {Record<string, any>}
+ */
+function finalizeResolution(context, providers, candidates, opts, sessionId) {
   if (candidates.length === 0) {
     return {
       ok: false,
       code: 'SESSION_NOT_FOUND',
       error: `session not found on any enabled provider: ${sessionId}`,
       sessionId,
-      providers: requested.providers,
-      archiveRoot: effective.archiveRoot,
+      providers,
+      archiveRoot: context.archiveRoot,
     };
   }
   if (candidates.length > 1) {
@@ -807,6 +990,7 @@ function resolveSessionWith(context, options = {}) {
   }
 
   const candidate = candidates[0];
+  const extras = sourceExtras(candidate);
   const allowed = Array.isArray(opts.allowedWorkspaces)
     ? opts.allowedWorkspaces.map((root) => asText(root).trim()).filter((root) => root !== '')
     : [];
@@ -815,7 +999,7 @@ function resolveSessionWith(context, options = {}) {
   if (verdict.allowed !== true) {
     return {
       ok: false,
-      code: 'WORKSPACE_SCOPE_DENIED',
+      code: WORKSPACE_SCOPE_DENIED_CODE,
       error: `session ${sessionId} does not belong to an allowed workspace`,
       sessionId,
       provider: candidate.provider,
@@ -823,8 +1007,13 @@ function resolveSessionWith(context, options = {}) {
       sessionWorkspaceRoot: candidate.workspaceRoot,
       requestedWorkspaceRoot: claimed === '' ? null : claimed,
       allowedWorkspaces: allowed,
+      ...extras,
     };
   }
+
+  const policy = policyRequested(opts) ? buildPolicyContext(opts) : null;
+  const denied = policyGate(candidate, policy, sessionId, claimed);
+  if (denied !== null) return { ...denied, ...extras };
 
   return {
     ok: true,
@@ -842,6 +1031,13 @@ function resolveSessionWith(context, options = {}) {
     archiveDir: candidate.archive.dir,
     manifest: candidate.manifest,
     storeSession: candidate.storeSession,
+    ...extras,
+    ...(policy === null
+      ? {}
+      : {
+          scope: policy.scope,
+          policy: { scope: policy.scope, code: policy.code, allowAll: policy.allowAll === true },
+        }),
   };
 }
 
@@ -857,40 +1053,52 @@ function resolveSessionWith(context, options = {}) {
  * @param {Record<string, any>} options
  * @returns {Record<string, any>}
  */
-function ensureDialogue(context, resolved, options) {
+async function ensureDialogue(context, resolved, options) {
   const provider = resolved.provider;
   const sessionId = resolved.sessionId;
   const archiveRoot = context.archiveRoot;
   const force = options.force === true;
   const title = asText(options.title).trim() || undefined;
   const workspaceRoot = asText(resolved.workspaceRoot).trim() || undefined;
+  const sourcePath = asText(resolved.sourcePath).trim() || undefined;
+  const declaredPaths = Array.isArray(resolved.sourcePaths)
+    ? resolved.sourcePaths.map((entry) => asText(entry).trim()).filter((entry) => entry !== '')
+    : [];
+  const sourceFormat = asText(resolved.sourceFormat).trim() || undefined;
 
   // In-memory DSH session: fold the store's own messages (already trimmed to
   // CONTEXT_MESSAGE_LIMIT) into the archive through the DSH extractor.
   if (resolved.storeSession && typeof resolved.storeSession === 'object') {
     const rawText = serializeDshMessages(resolved.storeSession.messages);
     if (rawText !== '[]') {
-      const exported = exportDialogue({
+      const exported = await exportDialogue({
         provider,
         sessionId,
         rawText,
         archiveRoot,
         title,
         workspaceRoot,
+        ...decoderOptionsFrom(options),
         force,
       });
       if (exported.ok === true) return exported;
     }
   }
 
-  if (resolved.sourcePath) {
-    const exported = exportDialogue({
+  if (sourcePath !== undefined || declaredPaths.length > 0) {
+    // `exportDialogue` owns the source pipeline: plain JSON/JSONL and
+    // `.jsonl.zstd` are both streamed through `dialogue-source-reader.mjs`
+    // there, so this resolver never reads transcript bytes itself.
+    const exported = await exportDialogue({
       provider,
       sessionId,
-      sourcePath: resolved.sourcePath,
+      sourcePath,
+      sourcePaths: declaredPaths.length > 0 ? declaredPaths : undefined,
+      sourceFormat,
       archiveRoot,
       title,
       workspaceRoot,
+      ...decoderOptionsFrom(options),
       force,
     });
     if (exported.ok === true) return exported;
@@ -930,21 +1138,6 @@ function ensureDialogue(context, resolved, options) {
   };
 }
 
-/**
- * Raw transcript text for `view: 'evidence'`.
- *
- * @param {Record<string, any>} resolved
- * @returns {{ ok: true, text: string } | { ok: false, reason: string }}
- */
-function loadRawText(resolved) {
-  if (resolved.storeSession && typeof resolved.storeSession === 'object') {
-    const rawText = serializeDshMessages(resolved.storeSession.messages);
-    if (rawText !== '[]') return { ok: true, text: rawText };
-  }
-  if (resolved.sourcePath) return readSourceText(resolved.sourcePath);
-  return { ok: false, reason: 'SOURCE_UNAVAILABLE' };
-}
-
 /** @param {unknown} view @returns {'dialogue'|'evidence'|null} */
 function normalizeView(view) {
   const text = asText(view).trim().toLowerCase();
@@ -958,7 +1151,7 @@ function normalizeView(view) {
  * @param {Record<string, any>} options
  * @returns {Record<string, any>}
  */
-function quoteSessionDialogueWith(context, options = {}) {
+async function quoteSessionDialogueWith(context, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   const view = normalizeView(opts.view);
   if (view === null) {
@@ -971,7 +1164,7 @@ function quoteSessionDialogueWith(context, options = {}) {
   }
 
   const effective = contextWithRoots(context, opts);
-  const resolved = resolveSessionWith(effective, opts);
+  const resolved = await resolveSessionWith(effective, opts);
   if (resolved.ok !== true) return { ...resolved, view };
 
   const provider = resolved.provider;
@@ -979,7 +1172,7 @@ function quoteSessionDialogueWith(context, options = {}) {
 
   let exported;
   try {
-    exported = ensureDialogue(effective, resolved, opts);
+    exported = await ensureDialogue(effective, resolved, opts);
   } catch (error) {
     return {
       ok: false,
@@ -991,10 +1184,18 @@ function quoteSessionDialogueWith(context, options = {}) {
     };
   }
   if (exported.ok !== true) {
+    // `exportDialogue` already speaks the frozen `{reasonCode,status,retryable}`
+    // triple: a `.jsonl.zstd` source without a decoder lands here as
+    // `ZSTD_DECODER_UNAVAILABLE` with `status: 'degraded'`.
+    const status = asText(exported.status).trim();
+    const reasonCode = asText(exported.reasonCode).trim();
     return {
       ok: false,
-      code: exported.error || 'EXPORT_FAILED',
-      error: exported.detail || exported.error || 'dialogue export failed',
+      code: exported.error || reasonCode || 'EXPORT_FAILED',
+      ...(reasonCode === '' ? {} : { reasonCode }),
+      ...(status === '' ? {} : { status, degraded: status === 'degraded' }),
+      retryable: exported.retryable === true,
+      error: exported.detail || exported.error || reasonCode || 'dialogue export failed',
       provider,
       sessionId,
       view,
@@ -1003,6 +1204,54 @@ function quoteSessionDialogueWith(context, options = {}) {
     };
   }
 
+  const evidenceRaw = view === 'evidence'
+    ? await loadRawTextAsync(provider, resolved, opts)
+    : null;
+  return buildQuoteEnvelope(effective, resolved, exported, view, opts, evidenceRaw);
+}
+
+/**
+ * Descriptor provenance for a quote envelope. Empty for the historical
+ * lookups, so their envelopes keep exactly the same keys.
+ *
+ * @param {Record<string, any>} resolved
+ * @returns {Record<string, any>}
+ */
+function quoteSourceExtras(resolved) {
+  const extras = {};
+  if (resolved && resolved.policy && typeof resolved.policy === 'object') {
+    extras.policy = resolved.policy;
+  }
+  const paths = Array.isArray(resolved.sourcePaths)
+    ? resolved.sourcePaths.map((entry) => asText(entry).trim()).filter((entry) => entry !== '')
+    : [];
+  if (paths.length > 0) {
+    extras.sourceFormat = asText(resolved.sourceFormat) || detectSourceFormat(paths[0]);
+    extras.sourcePaths = paths;
+  }
+  return extras;
+}
+
+/**
+ * Shared quote tail: turn counts, the evidence window and the dialogue slice.
+ *
+ * `rawText` carries the transcript already read through
+ * `dialogue-source-reader.mjs` (the async mainline, including `.jsonl.zstd`);
+ * the synchronous path passes its own bounded read, so both views answer from
+ * one code path.
+ *
+ * @param {ReturnType<typeof makeContext>} effective
+ * @param {Record<string, any>} resolved
+ * @param {Record<string, any>} exported
+ * @param {'dialogue'|'evidence'} view
+ * @param {Record<string, any>} options
+ * @param {{ ok: true, text: string } | { ok: false, reason: string } | null} rawText
+ * @returns {Record<string, any>}
+ */
+function buildQuoteEnvelope(effective, resolved, exported, view, options, rawText) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const provider = resolved.provider;
+  const sessionId = resolved.sessionId;
   const manifest = toObj(exported.manifest) || {};
   const title = asText(resolved.title) || asText(manifest.title);
   const workspaceRoot = asText(resolved.workspaceRoot) || asText(manifest.workspaceRoot);
@@ -1017,7 +1266,7 @@ function quoteSessionDialogueWith(context, options = {}) {
     : turnCount;
 
   if (view === 'evidence') {
-    const raw = loadRawText(resolved);
+    const raw = rawText || { ok: false, reason: 'SOURCE_UNAVAILABLE' };
     if (raw.ok !== true) {
       return {
         ok: false,
@@ -1058,6 +1307,7 @@ function quoteSessionDialogueWith(context, options = {}) {
       view: 'evidence',
       title,
       workspaceRoot: workspaceRoot || null,
+      ...quoteSourceExtras(resolved),
       dialoguePath: exported.dialoguePath,
       manifestPath: exported.manifestPath,
       reused: exported.reused === true,
@@ -1109,6 +1359,7 @@ function quoteSessionDialogueWith(context, options = {}) {
     view: 'dialogue',
     title,
     workspaceRoot: workspaceRoot || null,
+    ...quoteSourceExtras(resolved),
     dialoguePath: exported.dialoguePath,
     manifestPath: exported.manifestPath,
     reused: exported.reused === true,
@@ -1119,9 +1370,318 @@ function quoteSessionDialogueWith(context, options = {}) {
     returnedRange: slice.returnedRange,
     truncated: slice.truncated === true,
     maxChars: slice.maxChars,
+    // Resume point from the exporter, passed through untouched; a slice that
+    // returned everything carries neither field (never `null`/`undefined`).
+    ...(slice.nextLine === undefined ? {} : { nextLine: slice.nextLine }),
+    ...(slice.nextTurn === undefined ? {} : { nextTurn: slice.nextTurn }),
     turns: slice.turns,
     text: slice.text,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Async mainline: provider registry + one source-reading pipeline
+// ---------------------------------------------------------------------------
+
+/** Reader/decoder seams a caller may inject (never a policy bypass). */
+const READER_OPTION_KEYS = Object.freeze([
+  'zlibModule',
+  'zstdBin',
+  'zstdRuntime',
+  'execPath',
+  'zstdOptions',
+  'disableNative',
+  'disableCli',
+  'maxConcurrency',
+  'maxBytes',
+  'maxLineBytes',
+  'timeoutMs',
+  'signal',
+]);
+
+/**
+ * @param {Record<string, any>} opts
+ * @returns {Record<string, any>}
+ */
+function decoderOptionsFrom(opts) {
+  const options = opts && typeof opts === 'object' ? opts : {};
+  /** @type {Record<string, any>} */
+  const out = {};
+  if (options.zstd && typeof options.zstd === 'object' && !Array.isArray(options.zstd)) {
+    Object.assign(out, options.zstd);
+  }
+  for (const key of READER_OPTION_KEYS) {
+    if (options[key] !== undefined) out[key] = options[key];
+  }
+  return out;
+}
+
+/**
+ * One registry per effective context, built from the roots this resolver was
+ * trimmed to. A provider removed by `createSessionResolver({ providers })` is
+ * never even constructed here.
+ *
+ * @param {ReturnType<typeof makeContext>} context
+ * @returns {ReturnType<typeof createDefaultProviderRegistry> | null}
+ */
+function registryFor(context) {
+  if (context.registry && typeof context.registry.resolveById === 'function') return context.registry;
+  /** @type {Record<string, any>} */
+  const config = { providers: [...context.providers], peekWorkspace: true };
+  if (context.maxEntries !== undefined) config.maxEntries = context.maxEntries;
+  if (context.agyBrainRoot) config.brainRoot = context.agyBrainRoot;
+  if (context.codexSessionsRoot) config.sessionsRoot = context.codexSessionsRoot;
+  if (context.dshSessionsRoot) {
+    const base = path.basename(context.dshSessionsRoot).toLowerCase();
+    config.dshHome = base === 'sessions' ? path.dirname(context.dshSessionsRoot) : context.dshSessionsRoot;
+  }
+
+  /** @type {ReturnType<typeof createDefaultProviderRegistry> | null} */
+  let registry = null;
+  try {
+    registry = createDefaultProviderRegistry(config);
+  } catch {
+    // A hostile/partial layout must degrade to the historical lookups, never
+    // make resolution throw.
+    registry = null;
+  }
+  context.registry = registry;
+  return registry;
+}
+
+/**
+ * Sniff a source's owning workspace through the shared reader (so a
+ * `.jsonl.zstd` head decodes exactly like a plain one).
+ *
+ * @param {string} provider
+ * @param {string} sessionId
+ * @param {string} sourcePath
+ * @param {Record<string, any>} opts
+ * @returns {Promise<string>}
+ */
+async function peekWorkspaceRootAsync(provider, sessionId, sourcePath, opts) {
+  const text = asText(sourcePath).trim();
+  if (text === '') return '';
+  try {
+    const head = await readSourceHead(
+      { provider, sessionId, sourcePath: text, sourceFormat: detectSourceFormat(text) },
+      { ...decoderOptionsFrom(opts), maxLines: 32 },
+    );
+    return peekWorkspaceRootFromText(asText(head && head.text));
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Describe one provider's candidate asynchronously.
+ *
+ * The injected registry answers first (multi-file sets, `.jsonl.zstd`,
+ * fingerprints); the historical per-provider lookup stays as a parity fallback,
+ * so a custom root shape or an archive-only session cannot regress.
+ *
+ * @param {ReturnType<typeof makeContext>} context
+ * @param {string} provider
+ * @param {string} sessionId
+ * @param {Record<string, any>} opts
+ * @returns {Promise<SessionCandidate | null>}
+ */
+async function describeCandidateAsync(context, provider, sessionId, opts) {
+  const archive = resolveSessionPaths({
+    archiveRoot: context.archiveRoot,
+    provider,
+    sessionId,
+  });
+  const manifest = readManifest(archive.manifestPath);
+  const archived = manifest !== null && isFile(archive.dialoguePath);
+  const storeSession = provider === 'dsh' ? probeStoreSession(context.bridgeStore, sessionId) : null;
+
+  /** @type {Record<string, any> | null} */
+  let descriptor = null;
+  const registry = registryFor(context);
+  if (registry) {
+    try {
+      const hit = await registry.resolveById(sessionId, { provider });
+      if (hit && hit.ok === true && hit.descriptor) descriptor = hit.descriptor;
+    } catch {
+      descriptor = null;
+    }
+  }
+
+  if (descriptor === null && !archived && storeSession === null) {
+    const lookup = PROVIDER_LOOKUPS[provider];
+    const fallback = typeof lookup === 'function' ? lookup(context, sessionId) : [];
+    if (fallback.length > 0) return fallback[0];
+  }
+  if (descriptor === null && !archived && storeSession === null) return null;
+
+  const declared = descriptor && Array.isArray(descriptor.sourcePaths)
+    ? descriptor.sourcePaths.map((entry) => asText(entry).trim()).filter((entry) => entry !== '')
+    : [];
+  const primary = asText(descriptor && descriptor.sourcePath).trim();
+  const sourcePaths = declared.length > 0 ? declared : (primary === '' ? [] : [primary]);
+  const manifestRoot = asText(manifest && manifest.workspaceRoot).trim();
+  const storeRoot = asText(storeSession && storeSession.workspaceRoot).trim();
+  const storeMessages = storeSession && Array.isArray(storeSession.messages) ? storeSession.messages : null;
+
+  let workspaceRoot = asText(descriptor && descriptor.workspaceRoot).trim() || manifestRoot || storeRoot;
+  if (workspaceRoot === '' && primary !== '') {
+    workspaceRoot = await peekWorkspaceRootAsync(provider, sessionId, primary, opts);
+  }
+
+  const descriptorFormat = asText(descriptor && descriptor.sourceFormat);
+  const sourceFormat = descriptorFormat || (primary === '' ? undefined : detectSourceFormat(primary));
+
+  return {
+    provider,
+    sessionId,
+    source: storeSession !== null ? 'store' : primary !== '' ? 'live' : 'archive',
+    sourcePath: primary === '' ? null : primary,
+    archived,
+    workspaceRoot: workspaceRoot === '' ? null : workspaceRoot,
+    title: asText(storeSession && storeSession.title) || asText(manifest && manifest.title),
+    turnCount: manifest && Array.isArray(manifest.turnOffsets) ? manifest.turnOffsets.length : 0,
+    messageCount:
+      storeMessages !== null
+        ? storeMessages.length
+        : manifest && Number.isFinite(Number(manifest.messageCount))
+          ? Number(manifest.messageCount)
+          : manifest && Array.isArray(manifest.turnOffsets)
+            ? manifest.turnOffsets.length
+            : 0,
+    manifest,
+    archive,
+    storeSession,
+    sourceFormat,
+    sourcePaths: sourcePaths.length > 0 ? sourcePaths : undefined,
+    sourceSize:
+      descriptor && Number.isFinite(Number(descriptor.sourceSize)) ? Number(descriptor.sourceSize) : undefined,
+    sourceMtimeMs:
+      descriptor && Number.isFinite(Number(descriptor.sourceMtimeMs))
+        ? Number(descriptor.sourceMtimeMs)
+        : undefined,
+    sourceFingerprint: asText(descriptor && descriptor.sourceFingerprint) || undefined,
+  };
+}
+
+/**
+ * Resolve a Session ID through the provider registry (async mainline).
+ *
+ * Same contract as the synchronous `resolveSession`: `auto` probes every
+ * enabled host, two owners are `AMBIGUOUS_SESSION_ID`, and a refused workspace
+ * is `WORKSPACE_SCOPE_DENIED`.
+ *
+ * @param {ReturnType<typeof makeContext>} context
+ * @param {Record<string, any>} [options]
+ * @returns {Promise<Record<string, any>>}
+ */
+async function resolveSessionWith(context, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const effective = contextWithRoots(context, opts);
+  const sessionId = asText(opts.sessionId).trim();
+  if (sessionId === '') {
+    return { ok: false, code: 'SESSION_ID_REQUIRED', error: 'sessionId is required' };
+  }
+  if (!isValidSessionId(sessionId)) {
+    return {
+      ok: false,
+      code: 'INVALID_SESSION_ID',
+      error: `sessionId must be a single [A-Za-z0-9._-] segment: ${sessionId}`,
+      sessionId,
+    };
+  }
+
+  const requested = normalizeProviderOption(opts.provider, effective.providers);
+  if (requested.ok !== true) return requested;
+
+  /** @type {SessionCandidate[]} */
+  const candidates = [];
+  /** @type {Array<{ provider: string, message: string }>} */
+  const errors = [];
+
+  for (const provider of requested.providers) {
+    try {
+      const candidate = await describeCandidateAsync(effective, provider, sessionId, opts);
+      if (candidate) candidates.push(candidate);
+    } catch (error) {
+      errors.push({
+        provider,
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  if (candidates.length === 0 && errors.length > 0) {
+    return {
+      ok: false,
+      code: 'RESOLVE_FAILED',
+      error: `could not probe ${errors.length} provider(s) for session ${sessionId}`,
+      sessionId,
+      providers: requested.providers,
+      errors,
+    };
+  }
+
+  return finalizeResolution(effective, requested.providers, candidates, opts, sessionId);
+}
+
+/**
+ * Raw transcript for `view: 'evidence'`: the one `dialogue-source-reader`
+ * pipeline, so plain `json`/`jsonl` and `.jsonl.zstd` files share a road.
+ *
+ * @param {string} provider
+ * @param {Record<string, any>} resolved
+ * @param {Record<string, any>} options
+ * @returns {Promise<Record<string, any>>}
+ */
+async function loadRawTextAsync(provider, resolved, options) {
+  if (resolved.storeSession && typeof resolved.storeSession === 'object') {
+    const storeText = serializeDshMessages(resolved.storeSession.messages);
+    if (storeText !== '[]') return { ok: true, text: storeText, source: 'store' };
+  }
+
+  const declared = Array.isArray(resolved.sourcePaths)
+    ? resolved.sourcePaths.map((entry) => asText(entry).trim()).filter((entry) => entry !== '')
+    : [];
+  const primary = asText(resolved.sourcePath).trim();
+  const paths = declared.length > 0 ? declared : (primary === '' ? [] : [primary]);
+  if (paths.length === 0) {
+    return {
+      ok: false,
+      code: 'SOURCE_UNAVAILABLE',
+      reasonCode: 'SOURCE_UNAVAILABLE',
+      status: 'error',
+      retryable: false,
+      reason: 'SOURCE_UNAVAILABLE',
+      paths,
+    };
+  }
+
+  /** @type {Record<string, any>} */
+  const descriptor = {
+    provider,
+    sessionId: resolved.sessionId,
+    sourceFormat: asText(resolved.sourceFormat) || detectSourceFormat(paths[0]),
+  };
+  if (declared.length > 0) descriptor.sourcePaths = declared;
+  else descriptor.sourcePath = primary;
+
+  try {
+    const text = await readSourceTextUnified(descriptor, decoderOptionsFrom(options));
+    return { ok: true, text, source: 'source' };
+  } catch (error) {
+    const code = error && typeof error.code === 'string' ? error.code : 'SOURCE_READ_FAILED';
+    return {
+      ok: false,
+      code,
+      reasonCode: error && typeof error.reasonCode === 'string' ? error.reasonCode : code,
+      status: error && typeof error.status === 'string' ? error.status : 'error',
+      retryable: error ? error.retryable === true : false,
+      reason: code,
+      paths,
+      message: error instanceof Error ? error.message : String(error),
+    };
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1146,6 +1706,8 @@ function quoteSessionDialogueWith(context, options = {}) {
  */
 export function createSessionResolver(config = {}) {
   const context = makeContext(config);
+  const resolve = (options = {}) => resolveSessionWith(context, options);
+  const quote = (options = {}) => quoteSessionDialogueWith(context, options);
   return {
     providers: [...context.providers],
     archiveRoot: context.archiveRoot,
@@ -1153,17 +1715,28 @@ export function createSessionResolver(config = {}) {
     codexSessionsRoot: context.codexSessionsRoot,
     dshSessionsRoot: context.dshSessionsRoot,
     hasProvider: (provider) => context.hasProvider(asText(provider).trim().toLowerCase()),
-    /** @param {Record<string, any>} [options] */
-    resolveSession: (options = {}) => resolveSessionWith(context, options),
-    /** @param {Record<string, any>} [options] */
-    quoteSessionDialogue: (options = {}) => quoteSessionDialogueWith(context, options),
+    /** @param {Record<string, any>} [options] @returns {Promise<Record<string, any>>} */
+    resolveSession: resolve,
+    /** `resolveSessionAsync` is the same function, kept for existing callers. */
+    resolveSessionAsync: resolve,
+    /** @param {Record<string, any>} [options] @returns {Promise<Record<string, any>>} */
+    quoteSessionDialogue: quote,
+    /** `quoteSessionDialogueAsync` is the same function, kept for compatibility. */
+    quoteSessionDialogueAsync: quote,
+    /** The frozen policy view for these options (no session involved). */
+    resolveWorkspaceScope: (options = {}) => buildPolicyContext(options),
   };
 }
 
 /**
  * Module-level convenience: resolve on every built-in provider.
  *
+ * The one pipeline: the provider registry enumerates, and every transcript
+ * (plain `json`/`jsonl` or `.jsonl.zstd`) is read by `dialogue-source-reader`
+ * inside the async `exportDialogue`.
+ *
  * @param {Record<string, any>} [options]
+ * @returns {Promise<Record<string, any>>}
  */
 export function resolveSession(options = {}) {
   return resolveSessionWith(makeContext({ providers: RESOLVER_PROVIDERS }), options);
@@ -1173,20 +1746,36 @@ export function resolveSession(options = {}) {
  * Module-level convenience: quote on every built-in provider.
  *
  * @param {Record<string, any>} [options]
+ * @returns {Promise<Record<string, any>>}
  */
 export function quoteSessionDialogue(options = {}) {
   return quoteSessionDialogueWith(makeContext({ providers: RESOLVER_PROVIDERS }), options);
 }
 
+/** Backward-compatible aliases of the one async pipeline. */
+export {
+  quoteSessionDialogue as quoteSessionDialogueAsync,
+  resolveSession as resolveSessionAsync,
+};
+
 export default {
   RESOLVER_PROVIDERS,
   QUOTE_VIEWS,
+  DEFAULT_WORKSPACE_SCOPE,
+  WORKSPACE_SCOPE_DENIED_CODE,
+  WORKSPACE_SCOPES,
+  ALLOW_ROOTS_ENV,
+  POLICY_CODES,
   createSessionResolver,
   resolveSession,
+  resolveSessionAsync: resolveSession,
   quoteSessionDialogue,
+  quoteSessionDialogueAsync: quoteSessionDialogue,
   normalizeWorkspacePath,
   isSameWorkspace,
   defaultAgyBrainRoot,
+  resolveAgyBrainRoot,
+  resolveAgyBrainRoots,
   defaultCodexSessionsRoot,
   defaultDshSessionsRoot,
 };
