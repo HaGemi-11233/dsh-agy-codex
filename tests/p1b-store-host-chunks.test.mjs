@@ -17,7 +17,9 @@
  *      未变返回 `unchanged: true` 极简回包，进度变化或显式 `compact: false` / `full: true`
  *      时退回全量；
  *   8. P1-1 `waitMode: 'turn_end'` 在活动仍增长时自动续等（不提前 stall），以及未就绪
- *      回包的 `compactUnsettled` 瘦身不丢核心字段。
+ *      回包的 `compactUnsettled` 瘦身不丢核心字段；
+ *   9. #2 `waiting_for_user`：提问工具快照/50ms 防抖、连续等待、流式候选、无名工具、
+ *      回答后继续、取消/关闭/释放、独立 askId/approvalId、批量 all/urgent 与 compact 两态。
  *
  * 只用内置模块（`node:test`、`node:assert/strict`、`node:fs`、`node:os`、`node:path`），
  * 工作区路径全部落在 `os.tmpdir()` 下，不依赖也不写入任何真实工程目录。
@@ -33,9 +35,16 @@ import {
   BridgeStore,
   COMPACT_SESSION_LIMIT,
   MAX_BATCH_TARGETS,
+  matchUserQuestionTool,
+  resolveUserQuestionToolNames,
   sanitizeUntrustedText,
   wrapUntrustedPayload,
 } from '../dsh-plugin/lib/core/bridge-store.mjs';
+import {
+  createProgressSink,
+  progressSnapshot,
+  updateProgress,
+} from '../dsh-plugin/lib/core/host-progress.mjs';
 import { DshHostAdapter, createHostAdapter } from '../dsh-plugin/lib/core/dsh-host-adapter.mjs';
 import { CHUNK_PLAN_CODES, planChunks } from '../dsh-plugin/lib/orchestration/chunk-planner.mjs';
 
@@ -1257,4 +1266,357 @@ test('an unsettled wait envelope is slimmed without losing core fields', async (
   assert.equal(batch.waitMode,'turn_end');
   assert.equal(batch.summary.replyReceived,1);
   assert.equal(batch.results[0].compacted,undefined);
+});
+
+// ---------------------------------------------------------------------------
+// #2：DSH 等待用户问题（waiting_for_user）
+//
+// 口径：严格 `running && phase === 'running_tool' && 工具名命中`；快照立即，
+// 长等约 50ms 防抖；流式候选不触发；无名工具不残留；独立 askId/approvalId
+// 保持 inbox 语义；批量把 waiting 单列成桶并保留 all / urgent 差异。
+// ---------------------------------------------------------------------------
+
+function startRunningSession(store, options = {}) {
+  const { sessionId } = store.createSession({ workspaceRoot: wsA, clientId: 'agy', ...options });
+  store.noteSessionActivity(sessionId, true);
+  return sessionId;
+}
+
+function assertWaiting(result, toolName = 'ask_user_question') {
+  assert.equal(result.ok, true);
+  assert.equal(result.status, 'waiting_for_user');
+  assert.equal(result.blockedOnUserQuestion, true);
+  assert.equal(result.running, true);
+  assert.equal(result.timedOut, false);
+  assert.equal(result.stalled, false);
+  assert.equal(result.replyReceived, false);
+  assert.equal(result.activeToolName, toolName);
+  assert.equal(result.warning?.code, 'DSH_WAITING_FOR_USER');
+  assert.equal(typeof result.warning?.message, 'string');
+  // 不伪造 askId：桥内没有这条 ask，任何 ask 字段只能是空占位。
+  assert.equal(result.ask ?? null, null);
+  assert.equal('askId' in result, false);
+}
+
+test('host-progress clears a stale question tool when a new tool phase has no name', () => {
+  const session = { running: true, progress: { streamedChars: 0 } };
+  updateProgress(session, 'running_tool', 'ask_user_question', 0);
+  assert.equal(session.progress.activeToolName, 'ask_user_question');
+
+  // 新工具调用缺名：旧实现会沿用 ask_user_question，必须置空。
+  updateProgress(session, 'running_tool', undefined, 0);
+  assert.equal(session.progress.activeToolName, null);
+  assert.equal(progressSnapshot(session).activeToolName, null);
+
+  // streaming_tool_call 也不继承上一个工具名。
+  updateProgress(session, 'streaming_tool_call', 'ask_user_question', 0);
+  updateProgress(session, 'streaming_tool_call', null, 0);
+  assert.equal(session.progress.activeToolName, null);
+
+  // 退出工具阶段（tool/result、step/start 等映射）一律清空。
+  for (const phase of ['thinking', 'streaming_text', 'idle']) {
+    updateProgress(session, 'running_tool', 'ask_user_question', 0);
+    updateProgress(session, phase, undefined, 0);
+    assert.equal(session.progress.activeToolName, null, `phase=${phase} 后不得残留工具名`);
+  }
+});
+
+test('progress sink maps tool/call without retaining a stale question tool', (t) => {
+  const store = freshStore(t);
+  const sessionId = startRunningSession(store);
+  const sink = createProgressSink(store);
+  const activeToolName = () => store.getSession(sessionId).progress.activeToolName;
+
+  sink.event(sessionId, 'tool/call', { name: 'ask_user_question' });
+  assert.equal(activeToolName(), 'ask_user_question');
+  sink.event(sessionId, 'tool/call', {});
+  assert.equal(activeToolName(), null);
+  sink.event(sessionId, 'tool/call', { name: 'ask_user_question' });
+  sink.event(sessionId, 'tool/result', {});
+  assert.equal(activeToolName(), null);
+  sink.event(sessionId, 'tool/call', { name: 'ask_user_question' });
+  sink.event(sessionId, 'step/start', {});
+  assert.equal(activeToolName(), null);
+});
+
+test('waiting_for_user snapshot is immediate, fabricates no ask and advances no cursor', async (t) => {
+  const store = freshStore(t);
+  const sessionId = startRunningSession(store);
+  store.noteProgress(sessionId, 'running_tool', 'ask_user_question');
+
+  const startedAt = Date.now();
+  const result = await store.waitForActivity({
+    sessionId, runId: 'run-1', chunkId: 'chunk-1', clientId: 'agy', timeoutMs: 5_000,
+  });
+  const elapsed = Date.now() - startedAt;
+  assertWaiting(result);
+  assert.ok(elapsed < 250, `snapshot must not burn the budget: ${elapsed}ms`);
+
+  // 游标不推进：sinceSeq / nextSeq 保持原值，run-store 里没有写入口。
+  assert.equal(result.sinceSeqUsed, 0);
+  assert.equal(result.nextSeq, 0);
+  const cursorKey = JSON.stringify(['agy', 'run-1', 'chunk-1']);
+  assert.equal(store.getSession(sessionId).waitCursors?.get(cursorKey), undefined);
+  // 等待结束不自动取消，也不残留 parked waiter。
+  assert.equal(store.getSession(sessionId).running, true);
+  assert.equal(store.getCounts().waiters, 0);
+});
+
+test('a wait that enters the question tool mid-flight closes after the ~50ms debounce', async (t) => {
+  const store = freshStore(t);
+  const sessionId = startRunningSession(store);
+  store.noteProgress(sessionId, 'thinking');
+
+  const triggerAt = 25;
+  const timer = setTimeout(
+    () => store.noteProgress(sessionId, 'running_tool', 'ask_user_question'),
+    triggerAt,
+  );
+  t.after(() => clearTimeout(timer));
+
+  const startedAt = Date.now();
+  const result = await store.waitForActivity({ sessionId, timeoutMs: 2_000 });
+  const elapsed = Date.now() - startedAt;
+  assertWaiting(result);
+  assert.ok(elapsed >= triggerAt, `must not close before the tool appears: ${elapsed}ms`);
+  assert.ok(elapsed < triggerAt + 400, `debounce must close promptly, got ${elapsed}ms`);
+  assert.equal(store.getCounts().waiters, 0);
+});
+
+test('leaving the question tool before the debounce cancels the early close', async (t) => {
+  const store = freshStore(t);
+  const sessionId = startRunningSession(store);
+  store.noteProgress(sessionId, 'thinking');
+
+  const pending = store.waitForActivity({ sessionId, timeoutMs: 90 });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  store.noteProgress(sessionId, 'running_tool', 'ask_user_question');
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  // 工具回答前的退出（tool/result → thinking）：定向唤醒必须清掉防抖。
+  store.noteProgress(sessionId, 'thinking');
+
+  const result = await pending;
+  assert.notEqual(result.status, 'waiting_for_user');
+  assert.equal(result.blockedOnUserQuestion, undefined);
+  assert.equal(result.timedOut, true);
+  assert.equal(store.getCounts().waiters, 0);
+});
+
+test('streaming_tool_call is only a candidate; running_tool decides and an unnamed tool clears it', async (t) => {
+  const store = freshStore(t);
+  const sessionId = startRunningSession(store);
+
+  store.noteProgress(sessionId, 'streaming_tool_call', 'ask_user_question');
+  const streamed = await store.waitForActivity({ sessionId, timeoutMs: 0 });
+  assert.equal(streamed.status, 'still_running');
+  assert.equal(streamed.blockedOnUserQuestion, undefined);
+  assert.equal(streamed.timedOut, true);
+  // 候选名可以作为快照返回，但绝不能触发提前收口。
+  assert.equal(streamed.activeToolName, 'ask_user_question');
+
+  store.noteProgress(sessionId, 'running_tool', 'ask_user_question');
+  assertWaiting(await store.waitForActivity({ sessionId, timeoutMs: 0 }));
+
+  // 新工具调用缺名：旧名清空，之后不得再误报等待。
+  store.noteProgress(sessionId, 'running_tool');
+  assert.equal(store.getSession(sessionId).progress.activeToolName, null);
+  const unnamed = await store.waitForActivity({ sessionId, timeoutMs: 0 });
+  assert.equal(unnamed.status, 'still_running');
+  assert.equal(unnamed.blockedOnUserQuestion, undefined);
+});
+
+test('per-token progress never broadcasts; only a question-tool transition wakes waiters', (t) => {
+  const store = freshStore(t);
+  const sessionId = startRunningSession(store);
+  let signals = 0;
+  const off = store.onSessionActivity(() => { signals += 1; });
+  t.after(off);
+
+  for (let index = 0; index < 20; index += 1) {
+    store.noteProgress(sessionId, 'streaming_text', null, 1);
+  }
+  assert.equal(signals, 0, 'streaming deltas must not broadcast');
+  store.noteProgress(sessionId, 'running_tool', 'ask_user_question');
+  assert.equal(signals, 0, 'the targeted progress wake must not become a global signal');
+
+  // 真正的转写行仍走全局 signal，证明广播通道没有被误伤。
+  store.appendMessage(sessionId, { role: 'assistant', text: 'line' });
+  assert.equal(signals, 1);
+});
+
+test('consecutive waits keep returning waiting_for_user until the answer arrives', async (t) => {
+  const store = freshStore(t);
+  const sessionId = startRunningSession(store);
+  store.noteProgress(sessionId, 'running_tool', 'ask_user_question');
+
+  assertWaiting(await store.waitForActivity({ sessionId, timeoutMs: 2_000 }));
+  assertWaiting(await store.waitForActivity({ sessionId, timeoutMs: 2_000 }));
+
+  // 用户回答：工具退出、终态消息落库、回合结束 → 下一次等待正常完成。
+  store.noteProgress(sessionId, 'thinking');
+  store.appendMessage(sessionId, { role: 'assistant', text: 'answer after question', meta: { final: true } });
+  store.noteSessionActivity(sessionId, false);
+
+  const done = await store.waitForActivity({ sessionId, sinceSeq: 0, timeoutMs: 1_000 });
+  assert.equal(done.status, 'completed');
+  assert.equal(done.replyReceived, true);
+  assert.equal(done.blockedOnUserQuestion, undefined);
+  assert.deepEqual(done.messages.map((message) => message.text), ['answer after question']);
+  assert.equal(store.getCounts().waiters, 0);
+});
+
+test('cancel, turn close and dispose clear a parked wait without a waiting ghost', async (t) => {
+  // 取消：等待先挂起，随后在防抖窗口内取消 → 工具状态失效、按普通 timeout 收口。
+  const store = freshStore(t);
+  const sessionId = startRunningSession(store);
+  store.noteProgress(sessionId, 'thinking');
+  const cancelledPending = store.waitForActivity({ sessionId, timeoutMs: 120 });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  store.noteProgress(sessionId, 'running_tool', 'ask_user_question');
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  store.cancelSessionTurn(sessionId, 'user aborted');
+  const cancelled = await cancelledPending;
+  assert.notEqual(cancelled.status, 'waiting_for_user');
+  assert.equal(cancelled.running, false);
+  assert.equal(cancelled.blockedOnUserQuestion, undefined);
+  assert.equal(store.getCounts().waiters, 0);
+
+  // 显式关闭：防抖窗口内回答 + turn/end 同时到达，等待正常 completed。
+  const closedId = startRunningSession(store);
+  store.noteProgress(closedId, 'thinking');
+  const closedPending = store.waitForActivity({ sessionId: closedId, timeoutMs: 120 });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  store.noteProgress(closedId, 'running_tool', 'ask_user_question');
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  store.appendMessage(closedId, { role: 'assistant', text: 'closed answer', meta: { final: true } });
+  store.noteSessionActivity(closedId, false);
+  const closed = await closedPending;
+  assert.equal(closed.status, 'completed');
+  assert.equal(closed.replyReceived, true);
+
+  // dispose：防抖中停机 → 立刻解除 parked waiter，不得误报 waiting_for_user。
+  const disposal = new BridgeStore();
+  t.after(() => disposal.dispose());
+  const disposalId = startRunningSession(disposal);
+  disposal.noteProgress(disposalId, 'thinking');
+  const disposalPending = disposal.waitForActivity({ sessionId: disposalId, timeoutMs: 5_000 });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  disposal.noteProgress(disposalId, 'running_tool', 'ask_user_question');
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const disposeStartedAt = Date.now();
+  disposal.dispose();
+  const disposed = await disposalPending;
+  assert.ok(Date.now() - disposeStartedAt < 300, 'dispose must unblock the waiter');
+  assert.notEqual(disposed.status, 'waiting_for_user');
+});
+
+test('independent askId / approvalId waits keep inbox semantics while a question tool is active', async (t) => {
+  const store = freshStore(t);
+  const sessionId = startRunningSession(store);
+  store.noteProgress(sessionId, 'running_tool', 'ask_user_question');
+
+  const ask = store.createAsk({ sessionId, question: 'peer ask?' });
+  const openAsk = await store.waitForActivity({ askId: ask.askId, sessionId, timeoutMs: 60 });
+  assert.notEqual(openAsk.status, 'waiting_for_user');
+  assert.equal(openAsk.replyReceived, false);
+  assert.equal(openAsk.ask.status, 'pending');
+
+  assert.equal(store.replyAsk(ask.askId, 'yes').ok, true);
+  const answered = await store.waitForActivity({ askId: ask.askId, sessionId, timeoutMs: 300 });
+  assert.equal(answered.replyReceived, true);
+  assert.equal(answered.status, 'completed');
+  assert.equal(answered.ask.status, 'answered');
+  assert.equal(answered.ask.answer, 'yes');
+
+  const approval = store.createApproval({ sessionId, action: 'deploy', detail: 'needs a human' });
+  const openApproval = await store.waitForActivity({ approvalId: approval.approvalId, sessionId, timeoutMs: 60 });
+  assert.notEqual(openApproval.status, 'waiting_for_user');
+  assert.equal(openApproval.approval.status, 'pending');
+  assert.equal(store.resolveApproval(approval.approvalId, 'deny', 'no').ok, true);
+  const resolved = await store.waitForActivity({ approvalId: approval.approvalId, sessionId, timeoutMs: 300 });
+  assert.equal(resolved.replyReceived, true);
+  assert.equal(resolved.status, 'completed');
+  assert.notEqual(resolved.approval.status, 'pending');
+  // 独立 inbox 等待结束时，提问工具仍在跑，但两者互不污染。
+  assert.equal(store.getSession(sessionId).running, true);
+});
+
+test('batch all waits out siblings while all_or_urgent wakes on a user question', async (t) => {
+  const store = freshStore(t);
+  const blocked = startRunningSession(store);
+  const worker = startRunningSession(store);
+  store.noteProgress(blocked, 'running_tool', 'ask_user_question');
+
+  const all = await store.waitBatch({
+    targets: [blocked, worker], timeoutMs: 150, returnWhen: 'all',
+  });
+  assert.equal(all.ok, true);
+  assert.equal(all.summary.total, 2);
+  assert.equal(all.summary.waitingForUser, 1);
+  assert.equal(all.summary.stillRunning, 1);
+  assert.equal(all.summary.timeout, 0);
+  assert.equal(all.wakeReason, 'waiting_for_user');
+  assertWaiting(all.results[0]);
+  assert.equal(all.results[1].status, 'still_running');
+  assert.ok(all.elapsedMs >= 100, `all must await the sibling deadline: ${all.elapsedMs}ms`);
+
+  const blockedEarly = startRunningSession(store);
+  const workerEarly = startRunningSession(store);
+  store.noteProgress(blockedEarly, 'running_tool', 'ask_user_question');
+  const early = await store.waitBatch({
+    targets: [blockedEarly, workerEarly], timeoutMs: 5_000, returnWhen: 'all_or_urgent',
+  });
+  assert.equal(early.summary.waitingForUser, 1);
+  assert.equal(early.summary.stillRunning, 1);
+  assert.equal(early.wakeReason, 'urgent_user_question');
+  assertWaiting(early.results[0]);
+  assert.ok(early.elapsedMs < 1_500, `urgent wake must not burn the deadline: ${early.elapsedMs}ms`);
+  const partition = early.summary.replyReceived + early.summary.stillRunning + early.summary.stalled
+    + early.summary.timeout + early.summary.failed + early.summary.waitingForUser;
+  assert.equal(partition, early.summary.total);
+});
+
+test('waiting_for_user survives both compact postures without losing the warning', async (t) => {
+  const store = freshStore(t);
+  const sessionId = startRunningSession(store);
+  store.noteProgress(sessionId, 'running_tool', 'ask_user_question');
+
+  const slim = await store.waitForActivity({ sessionId, timeoutMs: 0 });
+  assertWaiting(slim);
+  assert.equal(slim.compacted, true);
+  assert.equal('ask' in slim, false);
+  assert.equal('omittedIntermediateCount' in slim, false);
+
+  const full = await store.waitForActivity({ sessionId, timeoutMs: 0, compactUnsettled: false });
+  assertWaiting(full);
+  assert.equal(full.compacted, undefined);
+  assert.equal(full.ask, null);
+  assert.equal(full.omittedIntermediateCount, 0);
+  assert.ok(JSON.stringify(slim).length < JSON.stringify(full).length, '瘦身必须真的更小');
+});
+
+test('the question tool set is configurable and suffix-matched; an explicit [] disables it', async (t) => {
+  const defaults = resolveUserQuestionToolNames({});
+  assert.equal(matchUserQuestionTool('ASK_USER_QUESTION', defaults), 'ask_user_question');
+  assert.equal(matchUserQuestionTool('  dsh:Ask_User_Question  ', defaults), 'dsh:ask_user_question');
+  assert.equal(matchUserQuestionTool('tools.ask_user_question', defaults), 'tools.ask_user_question');
+  assert.equal(matchUserQuestionTool('ask_user_question_extra', defaults), '');
+  assert.equal(matchUserQuestionTool('', defaults), '');
+
+  const custom = new BridgeStore({ userQuestionToolNames: ['request_user_input'] });
+  t.after(() => custom.dispose());
+  const customId = startRunningSession(custom);
+  custom.noteProgress(customId, 'running_tool', 'dsh:request_user_input');
+  assertWaiting(
+    await custom.waitForActivity({ sessionId: customId, timeoutMs: 0 }),
+    'dsh:request_user_input',
+  );
+
+  const off = new BridgeStore({ userQuestionToolNames: [] });
+  t.after(() => off.dispose());
+  const offId = startRunningSession(off);
+  off.noteProgress(offId, 'running_tool', 'ask_user_question');
+  const plain = await off.waitForActivity({ sessionId: offId, timeoutMs: 0 });
+  assert.equal(plain.status, 'still_running');
+  assert.equal(plain.blockedOnUserQuestion, undefined);
 });

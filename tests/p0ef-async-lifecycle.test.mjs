@@ -11,7 +11,9 @@
  *   4. `peer/<p>/cancel` 取消任务并释放会话锁；
  *   5. `dsh-tools` 的 `agy_run({async:true})` → `agy_status` → `agy_wait` →
  *      `agy_cancel` 全链路；
- *   6. 双端 MCP 工具表与路由域（`consult`，不落 `read`/`exec`）。
+ *   6. 双端 MCP 工具表与路由域（`consult`，不落 `read`/`exec`）；
+ *   7. #2 `waiting_for_user` 经 `/bridge/wait` 原样透出、批量 urgent 早醒且
+ *      `taskStatus=waiting_input`（不误判 completed/timeout/stalled）。
  *
  * 纪律：**不 spawn 任何真实子进程**；每个用例在 `fs.mkdtempSync` 的独立目录里
  * 启动自己的桥（独立 `jobsRoot`），`after` 统一 close + 清理。
@@ -238,10 +240,10 @@ test('/bridge/wait 透出统一 waitStatus/taskStatus 与预算字段，旧字�
     assert.ok(WAIT_STATUSES.includes(item.waitStatus), 'per-target waitStatus must be surfaced');
     assert.ok(TASK_STATUSES.includes(item.taskStatus), 'per-target taskStatus must be surfaced');
   }
-  // 旧字段仍在。
+  // 旧字段仍在；`waitingForUser` 是 #2 新增的独立分桶（提问既不是完成也不是超时）。
   assert.deepEqual(
     Object.keys(batch.json.summary).sort(),
-    ['failed', 'replyReceived', 'stalled', 'stillRunning', 'timeout', 'total'],
+    ['failed', 'replyReceived', 'stalled', 'stillRunning', 'timeout', 'total', 'waitingForUser'],
   );
 });
 
@@ -624,4 +626,75 @@ test('codex async consult 默认 stallTimeoutSec=240、支持显式覆盖并透�
   assert.equal(custom.status, 200, custom.text);
   assert.equal(custom.json.job.budgets.stallTimeoutSec, 360);
   h.codex.release('custom stall done');
+});
+
+/* ------------------------------------------------------------------ *
+ * #2：/bridge/wait 与 /bridge/wait-batch 的 waiting_for_user 透传
+ * ------------------------------------------------------------------ */
+
+test('#2 /bridge/wait 返回 waiting_for_user，批量 urgent 早醒且保留稀疏契约', async () => {
+  const h = await startHarness();
+  const secret = h.discovery.agy.readSecret;
+  const blocked = h.server.store.createSession({
+    workspaceRoot: h.workspace,
+    clientId: 'agy',
+    threadOrConvId: 'waiting-conv',
+  });
+  assert.equal(blocked.ok, true);
+  h.server.store.noteSessionActivity(blocked.sessionId, true);
+  h.server.store.noteProgress(blocked.sessionId, 'running_tool', 'ask_user_question');
+
+  const single = await h.post('/bridge/wait', secret, { sessionId: blocked.sessionId, timeoutMs: 5_000 });
+  assert.equal(single.status, 200, single.text);
+  const body = single.json;
+  assert.equal(body.status, 'waiting_for_user');
+  assert.equal(body.blockedOnUserQuestion, true);
+  assert.equal(body.running, true);
+  assert.equal(body.timedOut, false);
+  assert.equal(body.replyReceived, false);
+  assert.equal(body.activeToolName, 'ask_user_question');
+  assert.equal(body.warning.code, 'DSH_WAITING_FOR_USER');
+  assert.equal(typeof body.warning.message, 'string');
+  // 不伪造 askId；派生契约把「等人回答」标成 waiting_input 而不是正常超时。
+  assert.equal(body.ask ?? null, null);
+  assert.equal('askId' in body, false);
+  assert.equal(body.taskStatus, 'waiting_input');
+  assert.equal(body.isNormalTimeout, false);
+  assert.notEqual(body.waitStatus, 'completed');
+  assert.notEqual(body.waitStatus, 'stalled');
+
+  // 批量：另一路纯 running；all_or_urgent 必须因提问立即早醒。
+  const worker = h.server.store.createSession({
+    workspaceRoot: h.workspace,
+    clientId: 'codex',
+    threadOrConvId: 'waiting-worker',
+  });
+  assert.equal(worker.ok, true);
+  h.server.store.noteSessionActivity(worker.sessionId, true);
+
+  const startedAt = Date.now();
+  const batch = await h.post('/bridge/wait-batch', secret, {
+    targets: [{ sessionId: blocked.sessionId }, { sessionId: worker.sessionId }],
+    timeoutMs: 5_000,
+    returnWhen: 'all_or_urgent',
+  });
+  assert.equal(batch.status, 200, batch.text);
+  assert.equal(batch.json.wakeReason, 'urgent_user_question');
+  assert.equal(batch.json.summary.total, 2);
+  assert.equal(batch.json.summary.waitingForUser, 1);
+  assert.equal(batch.json.blockedOnUserQuestion, true);
+  assert.equal(batch.json.taskStatus, 'waiting_input');
+  assert.equal(batch.json.isNormalTimeout, false);
+  assert.ok(Date.now() - startedAt < 1_500, 'urgent wake must not burn the shared deadline');
+
+  const first = batch.json.results[0];
+  assert.equal(first.status, 'waiting_for_user');
+  assert.equal(first.blockedOnUserQuestion, true);
+  assert.equal(first.running, true);
+  assert.equal(first.timedOut, false);
+  assert.equal(first.replyReceived, false);
+  assert.equal(first.activeToolName, 'ask_user_question');
+  assert.equal(first.warning.code, 'DSH_WAITING_FOR_USER');
+  assert.equal(first.taskStatus, 'waiting_input');
+  assert.equal(first.isNormalTimeout, false);
 });

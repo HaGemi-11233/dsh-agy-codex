@@ -55,9 +55,10 @@ export function updateProgress(session, phase, name, chars) {
   if (!session?.running) return;
   const progress = session.progress ??= { streamedChars: 0 };
   const tool = phase === 'streaming_tool_call' || phase === 'running_tool';
-  progress.activeToolName = tool
-    ? (typeof name === 'string' && /^[\w.:/-]{1,128}$/.test(name) ? name : progress.activeToolName ?? null)
-    : null;
+  // A new tool phase without a usable name must clear the previous tool instead
+  // of inheriting it: a stale `ask_user_question` would otherwise keep every
+  // later waits looking like a human-blocking turn.
+  progress.activeToolName = tool && typeof name === 'string' && /^[\w.:/-]{1,128}$/.test(name) ? name : null;
   progress.phase = phase;
   session.lastEventAt = Date.now();
   if (chars !== null) {

@@ -752,13 +752,19 @@ export async function startUnifiedBridgeServer(options = {}) {
         ? { requestedWaitSec: body.timeoutSec }
         : {}),
     });
-    const outcome = normalizeWaitOutcome({
-      running: source.running === true,
-      hasReply: source.replyReceived === true,
-      stalled: source.stalled === true,
-      timedOut: source.timedOut === true,
-      ...(typeof source.taskStatus === 'string' ? { taskStatus: source.taskStatus } : {}),
-    });
+    // `waiting_for_user` is not a finished wait: it is still running, blocked on
+    // a human. Keep it out of the completed/timeout/stalled buckets and expose
+    // the true task state (`waiting_input`) without touching legacy fields.
+    const waitingInput = source.blockedOnUserQuestion === true || source.status === 'waiting_for_user';
+    const outcome = waitingInput
+      ? { waitStatus: 'timeout', taskStatus: 'waiting_input', isNormalTimeout: false }
+      : normalizeWaitOutcome({
+          running: source.running === true,
+          hasReply: source.replyReceived === true,
+          stalled: source.stalled === true,
+          timedOut: source.timedOut === true,
+          ...(typeof source.taskStatus === 'string' ? { taskStatus: source.taskStatus } : {}),
+        });
     return {
       ...source,
       waitStatus: outcome.waitStatus,
@@ -809,18 +815,29 @@ export async function startUnifiedBridgeServer(options = {}) {
     const source = result && typeof result === 'object' ? result : {};
     const summary = source.summary && typeof source.summary === 'object' ? source.summary : null;
     const results = Array.isArray(source.results) ? source.results : [];
+    const waitingForUserCount = Number(summary?.waitingForUser) || 0;
+    const blockedResults = results.some(
+      (item) => item && (item.blockedOnUserQuestion === true || item.status === 'waiting_for_user'),
+    );
     const aggregate = summary
       ? {
-          running: Number(summary.stillRunning) > 0,
+          // A blocked target is still running (and still needs the human), so a
+          // batch made only of waiting targets must not look like a timeout.
+          running: Number(summary.stillRunning) > 0 || waitingForUserCount > 0,
           replyReceived: Number(summary.replyReceived) > 0,
           stalled: Number(summary.stalled) > 0,
-          timedOut: Number(summary.stillRunning) === 0 && results.length > 0,
+          timedOut:
+            Number(summary.stillRunning) === 0 &&
+            waitingForUserCount === 0 &&
+            results.length > 0,
+          ...(waitingForUserCount > 0 ? { blockedOnUserQuestion: true } : {}),
         }
       : {
           running: results.some((item) => item && item.running === true),
           replyReceived: results.some((item) => item && item.replyReceived === true),
           stalled: results.some((item) => item && item.stalled === true),
           timedOut: results.some((item) => item && item.timedOut === true),
+          ...(blockedResults ? { blockedOnUserQuestion: true } : {}),
         };
     if (source.ok === false) aggregate.timedOut = false;
 
@@ -832,6 +849,9 @@ export async function startUnifiedBridgeServer(options = {}) {
       body: {
         ...source,
         ...(Array.isArray(source.results) ? { results: decoratedResults } : {}),
+        // Aggregate-level flag: a batch that contains a blocked target is not a
+        // timeout just because every other target finished.
+        ...(waitingForUserCount > 0 ? { blockedOnUserQuestion: true } : {}),
         waitStatus: decorated.waitStatus,
         taskStatus: decorated.taskStatus,
         requestedWaitMs: decorated.requestedWaitMs,

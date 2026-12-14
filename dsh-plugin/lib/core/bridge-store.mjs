@@ -63,6 +63,21 @@ export const BATCH_RETURN_WHEN = Object.freeze(['all', 'any', 'all_or_urgent']);
 const RETURN_WHEN_MODES = new Set(BATCH_RETURN_WHEN);
 export const MAX_BATCH_CONCURRENCY = 8;
 
+/**
+ * Host tools that park the DSH turn on a human answer. Hitting one of these is
+ * not a stall, a timeout or a completion: the wait reports `waiting_for_user`
+ * and the caller decides when to resume. Extend with
+ * `DSH_BRIDGE_USER_QUESTION_TOOLS` (comma separated) or the constructor's
+ * `userQuestionToolNames`; an explicit empty array disables detection.
+ */
+export const DEFAULT_USER_QUESTION_TOOL_NAMES = Object.freeze(['ask_user_question']);
+/** Debounce before a long wait closes on a freshly entered question tool. */
+export const DEFAULT_USER_QUESTION_DEBOUNCE_MS = 50;
+export const WAITING_FOR_USER_MESSAGE =
+  'DSH 会话正在等待用户回答提问（ask_user_question），请切换至 DSH 完成回答后继续等待，或调用 dsh_cancel_turn 取消。';
+const USER_QUESTION_TOOLS_ENV = 'DSH_BRIDGE_USER_QUESTION_TOOLS';
+const USER_QUESTION_DEBOUNCE_ENV = 'DSH_BRIDGE_USER_QUESTION_DEBOUNCE_MS';
+
 export const DEFAULT_WAIT_MS = 240_000;
 export const DEFAULT_STALL_MS = 90_000;
 export const MAX_WAIT_MS = 600_000;
@@ -255,6 +270,92 @@ function progressSignature(session) {
   ]);
 }
 
+function normalizeUserQuestionToolKey(name) {
+  return typeof name === 'string' ? name.trim().toLowerCase() : '';
+}
+
+/**
+ * Resolve the user-question tool set: explicit constructor option first, then
+ * `DSH_BRIDGE_USER_QUESTION_TOOLS`, then the DSH host default.
+ * An explicit array (including `[]`) always wins, so tests can turn detection
+ * off without depending on the ambient environment.
+ *
+ * @param {{ userQuestionToolNames?: string[]|string }} [config]
+ * @returns {Set<string>}
+ */
+export function resolveUserQuestionToolNames(config = {}) {
+  const opts = config && typeof config === 'object' ? config : {};
+  const explicit = opts.userQuestionToolNames;
+  if (Array.isArray(explicit)) {
+    return new Set(explicit.map(normalizeUserQuestionToolKey).filter(Boolean));
+  }
+  if (typeof explicit === 'string') {
+    return new Set(explicit.split(',').map(normalizeUserQuestionToolKey).filter(Boolean));
+  }
+  const envRaw = asText(process.env && process.env[USER_QUESTION_TOOLS_ENV]);
+  if (envRaw.trim() !== '') {
+    return new Set(envRaw.split(',').map(normalizeUserQuestionToolKey).filter(Boolean));
+  }
+  return new Set(DEFAULT_USER_QUESTION_TOOL_NAMES.map(normalizeUserQuestionToolKey));
+}
+
+/**
+ * Resolve the long-wait debounce. `0` is legal (close immediately); invalid
+ * input falls back to the 50 ms default.
+ *
+ * @param {{ userQuestionDebounceMs?: number|string }} [config]
+ * @returns {number}
+ */
+export function resolveUserQuestionDebounceMs(config = {}) {
+  const opts = config && typeof config === 'object' ? config : {};
+  const raw = opts.userQuestionDebounceMs ?? (process.env && process.env[USER_QUESTION_DEBOUNCE_ENV]);
+  const num = Number(raw);
+  if (Number.isFinite(num) && num >= 0) return Math.min(120_000, Math.floor(num));
+  return DEFAULT_USER_QUESTION_DEBOUNCE_MS;
+}
+
+/**
+ * Name match is exact, or a complete `:` / `.` separated suffix
+ * (`dsh:ask_user_question`, `tools.ask_user_question`); a longer name such as
+ * `ask_user_question_extra` must not match.
+ *
+ * @param {unknown} name
+ * @param {Set<string>|null|undefined} toolSet
+ * @returns {string} the normalised matched name, or `''`
+ */
+export function matchUserQuestionTool(name, toolSet) {
+  const key = normalizeUserQuestionToolKey(name);
+  if (key === '' || !toolSet || toolSet.size === 0) return '';
+  if (toolSet.has(key)) return key;
+  for (const candidate of toolSet) {
+    if (key.length > candidate.length && (key.endsWith(`:${candidate}`) || key.endsWith(`.${candidate}`))) {
+      return key;
+    }
+  }
+  return '';
+}
+
+/**
+ * The frozen `waiting_for_user` envelope fields. No askId is fabricated: the
+ * DSH ask_user_question has no bridge inbox record, and pretending otherwise
+ * would let a peer answer the wrong question.
+ *
+ * @param {unknown} activeToolName
+ * @returns {object}
+ */
+export function waitingForUserFields(activeToolName) {
+  const normalized = normalizeUserQuestionToolKey(activeToolName);
+  return {
+    status: 'waiting_for_user',
+    blockedOnUserQuestion: true,
+    running: true,
+    timedOut: false,
+    replyReceived: false,
+    ...(normalized ? { activeToolName: normalized } : {}),
+    warning: { code: 'DSH_WAITING_FOR_USER', message: WAITING_FOR_USER_MESSAGE },
+  };
+}
+
 /**
  * Neutralise control characters and forged boundary tags in external text.
  * @param {unknown} raw
@@ -320,6 +421,8 @@ export class BridgeStore {
    *   maxAuditBytes?: number,
    *   dialogueExport?: boolean,
    *   dialogueArchiveRoot?: string,
+   *   userQuestionToolNames?: string[]|string,
+   *   userQuestionDebounceMs?: number|string,
    * }} [options]
    */
   constructor(options = {}) {
@@ -352,8 +455,12 @@ export class BridgeStore {
     this.asks = new Map();
     /** @type {Map<string, object>} approvalId -> approval record */
     this.approvals = new Map();
-    /** @type {Set<{ resolve: Function, timer: any }>} parked waiters */
+    /** @type {Set<{ resolve: Function, timer: any, sessionId: string }>} parked waiters */
     this.waiters = new Set();
+    /** User-question tools whose `running_tool` phase means "waiting for a human". */
+    this.userQuestionTools = resolveUserQuestionToolNames(opts);
+    /** Debounce (ms) applied to a long wait that enters a user-question tool. */
+    this.userQuestionDebounceMs = resolveUserQuestionDebounceMs(opts);
     /** @type {Set<Function>} session activity listeners */
     this.sessionListeners = new Set();
     this.lastSignalAt = Date.now();
@@ -705,9 +812,32 @@ export class BridgeStore {
   noteProgress(id, phase, name, chars = null) {
     const session = this.sessions.get(id);
     if (!session?.running) return;
+    const before = this.#userQuestionState(session);
     updateProgress(session, phase, name, chars);
     const activity = this.activity.get(id);
     if (activity) activity.lastEventAt = session.lastEventAt;
+    // Never broadcast per token: only entering / leaving a user-question tool
+    // (or switching between two of them) wakes the waiters parked on this
+    // session. Streaming deltas keep the park timer untouched.
+    const after = this.#userQuestionState(session);
+    if (before.active !== after.active || (after.active && before.name !== after.name)) {
+      this.#wakeSessionWaiters(id);
+    }
+  }
+
+  /**
+   * Is the session currently parked on a user-question tool?
+   * Strictly `running === true` + `phase === 'running_tool'` + a name match;
+   * `streaming_tool_call` is only a candidate and never triggers.
+   *
+   * @param {object|null} session
+   * @returns {{ active: boolean, name: string|null }}
+   */
+  #userQuestionState(session) {
+    if (!session || session.running !== true) return { active: false, name: null };
+    if (session.progress?.phase !== 'running_tool') return { active: false, name: null };
+    const name = matchUserQuestionTool(session.progress.activeToolName, this.userQuestionTools);
+    return name === '' ? { active: false, name: null } : { active: true, name };
   }
 
   notePublicText(id, text) {
@@ -1341,12 +1471,13 @@ export class BridgeStore {
    *
    * @param {number} ms
    * @param {AbortSignal|null} [signal]
+   * @param {string} [sessionId] targeted progress wake scope
    */
-  #park(ms, signal = null) {
+  #park(ms, signal = null, sessionId = '') {
     if (this.disposed) return Promise.resolve();
     if (signal && signal.aborted === true) return Promise.resolve();
     return new Promise((resolve) => {
-      const waiter = { resolve: null, timer: null };
+      const waiter = { resolve: null, timer: null, sessionId: asText(sessionId).trim() };
       let onAbort = null;
       const finish = () => {
         if (waiter.timer) {
@@ -1379,6 +1510,26 @@ export class BridgeStore {
       try {
         if (waiter.timer) clearTimeout(waiter.timer);
         waiter.timer = null;
+        waiter.resolve();
+      } catch {
+        /* a broken waiter must never break the store */
+      }
+    }
+  }
+
+  /**
+   * Resolve only the waiters parked on one session. A progress event for
+   * session A must not wake a wait on session B, and it must never escalate
+   * into the global broadcast used by transcript / lifecycle signals.
+   *
+   * @param {string} sessionId
+   */
+  #wakeSessionWaiters(sessionId) {
+    const id = asText(sessionId).trim();
+    if (id === '' || this.waiters.size === 0) return;
+    for (const waiter of [...this.waiters]) {
+      if (waiter.sessionId !== id) continue;
+      try {
         waiter.resolve();
       } catch {
         /* a broken waiter must never break the store */
@@ -1425,6 +1576,14 @@ export class BridgeStore {
    * `compactUnsettled` (default `true`) drops redundant empty fields (`ask: null`,
    * `approval: null`, `omittedIntermediateCount: 0`) from a still-running, reply-less
    * envelope. Core fields plus the progress snapshot are always kept.
+   *
+   * A still-running turn parked on a user-question tool (`ask_user_question` by
+   * default, configurable) settles as `status: 'waiting_for_user'` with
+   * `blockedOnUserQuestion: true`, `running: true`, `timedOut: false` and
+   * `replyReceived: false`. The snapshot is immediate; entering the tool while
+   * already waiting closes after a ~50 ms debounce. No askId is fabricated, the
+   * cursor does not advance and the turn is never auto-cancelled. Asking for an
+   * inbox `askId` / `approvalId` keeps its original semantics.
    *
    * @param {{ sessionId?: string, sinceSeq?: number, timeoutMs?: number,
    *           stallTimeoutMs?: number, messagesMode?: string, roles?: string[],
@@ -1486,6 +1645,20 @@ export class BridgeStore {
     const waitingOnInbox = askId !== '' || approvalId !== '';
     const waitForTurnEnd = opts.waitForTurnEnd !== false;
     const startedAt = Date.now();
+    // A user-question tool is a host-level block, so it only applies to a
+    // session wait: an independent askId/approvalId keeps its original
+    // inbox semantics and must never be re-classified as waiting_for_user.
+    const blockedState = () => (waitingOnInbox ? { active: false, name: null } : this.#userQuestionState(session));
+    let waitingForUser = false;
+    let waitingTool = '';
+    // Snapshot path: already parked on the tool at call time -> return at once.
+    if (!waitingOnInbox) {
+      const initialBlocked = blockedState();
+      if (initialBlocked.active) {
+        waitingForUser = true;
+        waitingTool = initialBlocked.name;
+      }
+    }
     const askSettled = () => (askId !== '' ? (this.asks.get(askId) || {}).status !== 'pending' : false);
     const approvalSettled = () =>
       approvalId !== '' ? (this.approvals.get(approvalId) || {}).status !== 'pending' : false;
@@ -1541,16 +1714,44 @@ export class BridgeStore {
     const turnEndFence = () => waitMode === 'turn_end' && !waitingOnInbox && session !== null && session.running === true;
     let fenceSignature = turnEndFence() ? progressSignature(session) : '';
     let fenceSince = startedAt;
+    // Long wait: a freshly entered question tool closes after a short debounce
+    // (~50 ms) instead of being mistaken for a stall or burning the deadline.
+    // The debounce is a normal park timer, so every exit path clears it.
+    let blockedSince = null;
     for (;;) {
+      if (waitingForUser) break;
       if (met()) break;
-      if (session && session.running === true) sawRunning = true;
-      // A sibling target went urgent: hand back the current snapshot at once.
-      // This is a deliberate early stop, so `timedOut` must stay false.
+      // A sibling target went urgent (or the store is shutting down): hand back
+      // the current snapshot at once. This is a deliberate early stop, so
+      // `timedOut` must stay false, and it must cut a debounce short too.
       if (signal && signal.aborted === true) break;
       if (this.disposed) {
         timedOut = true;
         break;
       }
+      if (session && session.running === true) sawRunning = true;
+      const blocked = blockedState();
+      if (blocked.active) {
+        const blockedNow = Date.now();
+        if (blockedSince === null) blockedSince = blockedNow;
+        waitingTool = blocked.name;
+        const debounceLeft = this.userQuestionDebounceMs - (blockedNow - blockedSince);
+        if (debounceLeft <= 0) {
+          waitingForUser = true;
+          break;
+        }
+        // Never park past the caller's remaining budget: a tiny wait returns the
+        // true blocked snapshot at its own deadline instead of overrunning it.
+        const remainingBudget = timeoutMs - (blockedNow - startedAt);
+        if (remainingBudget <= 0) {
+          waitingForUser = true;
+          break;
+        }
+        await this.#park(Math.max(1, Math.min(debounceLeft, remainingBudget)), signal, sessionId);
+        continue;
+      }
+      blockedSince = null;
+      waitingTool = '';
       const now = Date.now();
       const elapsed = now - startedAt;
       if (elapsed >= timeoutMs) {
@@ -1581,25 +1782,39 @@ export class BridgeStore {
       const remainingStall = stallTimeoutMs > 0
         ? Math.min(remainingTotal, Math.max(1, stallTimeoutMs - silencedMs))
         : remainingTotal;
-      await this.#park(Math.max(1, Math.min(remainingTotal, remainingStall)), signal);
+      await this.#park(Math.max(1, Math.min(remainingTotal, remainingStall)), signal, sessionId);
     }
 
+    // A deadline / sibling-abort exit can land while the tool is still active:
+    // report the human-blocking state, never a timeout, as long as the turn is
+    // still parked on the question tool.
+    const finalBlocked = blockedState();
+    if (!this.disposed && !waitingForUser && finalBlocked.active) {
+      waitingForUser = true;
+      waitingTool = finalBlocked.name;
+    }
+    // A disposed store can never be "waiting for a human": report the ordinary
+    // timeout so shutdown does not look like a user-blocking pause.
+    const waiting = waitingForUser && !waitingOnInbox && !this.disposed;
     const matched = collect();
     const collapseFinal = !waitingOnInbox && messagesMode === 'final_only' && matched.length > 1;
     const omittedIntermediateCount = collapseFinal ? matched.length - 1 : 0;
     const messages = collapseFinal ? [matched[matched.length - 1]] : matched;
     const running = session ? session.running === true : false;
-    // Every return path (met / timeout / stall) must describe the *current* turn.
+    // Every return path (met / timeout / stall / waiting_for_user) must describe
+    // the *current* turn.
     const snapshot = session ? progressSnapshot(session) : null;
     const marker = !waitingOnInbox && asText(opts.completionMarker).trim();
-    const markerFound = !running && messages.at(-1)?.role === 'assistant' && messages.at(-1).text.trim().split(/\r?\n/).at(-1).trim() === marker;
-    const replyReceived = waitingOnInbox
-      ? askId !== ''
-        ? askSettled()
-        : approvalSettled()
-      : !running && messages.length > 0 && (!marker || markerFound);
+    const markerFound = !waiting && !running && messages.at(-1)?.role === 'assistant' && messages.at(-1).text.trim().split(/\r?\n/).at(-1).trim() === marker;
+    const replyReceived = waiting
+      ? false
+      : waitingOnInbox
+        ? askId !== ''
+          ? askSettled()
+          : approvalSettled()
+        : !running && messages.length > 0 && (!marker || markerFound);
 
-    if (cursorKey) {
+    if (cursorKey && !waiting) {
       // A still-running snapshot must not consume a reply before turn/end.
       const cursors = session.waitCursors ??= new Map();
       cursors.set(cursorKey, Math.max(cursors.get(cursorKey) ?? 0, replyReceived ? session.lastSeq : sinceSeq));
@@ -1613,8 +1828,10 @@ export class BridgeStore {
       ...(chunkId ? {chunkId} : {}),
       ...(marker ? { markerFound: Boolean(markerFound) } : {}),
       ...(waitMode === 'turn_end' ? { waitMode } : {}),
-      status: marker && !running && messages.length && !markerFound
-        ? 'incomplete' : waitStatus(running && !waitingOnInbox, replyReceived, stalled),
+      status: waiting
+        ? 'waiting_for_user'
+        : marker && !running && messages.length && !markerFound
+          ? 'incomplete' : waitStatus(running && !waitingOnInbox, replyReceived, stalled),
       sinceSeqUsed: sinceSeq,
       nextSeq: session?.lastSeq ?? 0,
       _timing: {traceId, totalMs: Date.now() - startedAt, sinceSeqUsed: sinceSeq,
@@ -1622,13 +1839,14 @@ export class BridgeStore {
       sinceSeq,
       lastSeq: session ? session.lastSeq : 0,
       ...(snapshot || {}),
+      ...(waiting ? waitingForUserFields(waitingTool) : {}),
       messages,
       omittedIntermediateCount,
       messagesMode,
       roles,
       replyReceived,
-      timedOut,
-      stalled,
+      timedOut: waiting ? false : timedOut,
+      stalled: waiting ? false : stalled,
       running,
       ask: askId !== '' ? this.getAsk(askId) : null,
       approval: approvalId !== '' ? this.getApproval(approvalId) : null,
@@ -1656,6 +1874,9 @@ export class BridgeStore {
   /**
    * Wait for up to `MAX_BATCH_TARGETS` sessions on **one shared deadline**.
    * Results are returned in `targets` order; `summary` buckets are exhaustive.
+   * `summary.waitingForUser` is its own bucket (never counted as completed,
+   * timeout or stalled); `returnWhen: 'all_or_urgent'` / `'any'` wake early with
+   * `wakeReason: 'urgent_user_question'` when one target parks on a question.
    *
    * @param {{ targets?: (string|object)[], timeoutMs?: number, stallTimeoutMs?: number,
    *           maxConcurrency?: number, messagesMode?: string, waitMode?: string,
@@ -1672,7 +1893,15 @@ export class BridgeStore {
     // V2.1 wake policy. `all` is the default and keeps the legacy contract.
     const requestedReturnWhen = asText(opts.returnWhen).trim().toLowerCase();
     const returnWhen = requestedReturnWhen === '' ? 'all' : requestedReturnWhen;
-    const emptySummary = { total: targets.length, replyReceived: 0, stillRunning: 0, stalled: 0, timeout: 0, failed: 0 };
+    const emptySummary = {
+      total: targets.length,
+      replyReceived: 0,
+      stillRunning: 0,
+      stalled: 0,
+      timeout: 0,
+      failed: 0,
+      waitingForUser: 0,
+    };
 
     if (opts.mode && opts.mode !== 'all') {
       return {ok:false, code:'UNSUPPORTED_MODE', error:'Only batch mode all is supported'};
@@ -1722,6 +1951,11 @@ export class BridgeStore {
     let wakeReason = null;
     const urgentReasonFor = (result) => {
       if (!result || typeof result !== 'object' || result.failed === true) return 'urgent_error';
+      // A human-blocking question is urgent for the same reason a pending
+      // approval is: no automatic progress can happen until the user answers.
+      if (result.blockedOnUserQuestion === true || result.status === 'waiting_for_user') {
+        return 'urgent_user_question';
+      }
       if (Number(result.pendingApprovalsCount) > 0) return 'urgent_approval';
       if (Number(result.pendingAsksCount) > 0) return 'urgent_ask';
       if (result.stalled === true) return 'urgent_stalled';
@@ -1804,7 +2038,11 @@ export class BridgeStore {
     const summary = { ...emptySummary, total: finalResults.length };
     for (const result of finalResults) {
       if (result.failed === true) summary.failed += 1;
-      else if (result.replyReceived === true) summary.replyReceived += 1;
+      // A human-blocking question is neither a completion, a timeout nor a
+      // stall: keep it in its own bucket so the partition stays exhaustive.
+      else if (result.blockedOnUserQuestion === true || result.status === 'waiting_for_user') {
+        summary.waitingForUser += 1;
+      } else if (result.replyReceived === true) summary.replyReceived += 1;
       else if (result.status === 'incomplete') summary.failed += 1;
       else if (result.stalled === true) summary.stalled += 1;
       else if (result.running === true) summary.stillRunning += 1;
@@ -1812,10 +2050,16 @@ export class BridgeStore {
     }
 
     // No early wake fired: the batch either finished every target or hit the
-    // shared deadline / stall.
+    // shared deadline / stall. A blocked target still needs the human, so make
+    // that visible even when `returnWhen: 'all'` never aborted the siblings.
     const allCompleted = finalResults.length > 0
       && finalResults.every((result) => result && result.replyReceived === true);
-    if (wakeReason === null) wakeReason = allCompleted ? 'all_completed' : 'deadline';
+    if (wakeReason === null) {
+      if (allCompleted) wakeReason = 'all_completed';
+      else if (summary.waitingForUser > 0) {
+        wakeReason = earlyWake ? 'urgent_user_question' : 'waiting_for_user';
+      } else wakeReason = 'deadline';
+    }
 
     return {
       ok: true,

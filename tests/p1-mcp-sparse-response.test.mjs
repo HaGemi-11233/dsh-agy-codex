@@ -540,6 +540,23 @@ test('the clients mirror the host S1 rule set when it is present', async (t) => 
       ask: null,
       _timing: { ms: 2 },
     },
+    // #2：等人回答的信封：稀疏可以裁掉否定布尔，但绝不能裁掉阻塞语义。
+    {
+      ok: true,
+      status: 'waiting_for_user',
+      blockedOnUserQuestion: true,
+      running: true,
+      timedOut: false,
+      replyReceived: false,
+      activeToolName: 'ask_user_question',
+      warning: { code: 'DSH_WAITING_FOR_USER', message: 'waiting for the human' },
+      waitStatus: 'timeout',
+      taskStatus: 'waiting_input',
+      isNormalTimeout: false,
+      ask: null,
+      approval: null,
+      messages: [],
+    },
     { ok: true, stalled: false, results: [{ ok: false, code: 'BAD', notes: [] }, { ok: true, ask: null }] },
   ];
   const modes = [undefined, { verbose: true }, { env: { [AGY_ENV_NAME]: '1' } }, { env: { [AGY_ENV_NAME]: '0' } }];
@@ -552,6 +569,62 @@ test('the clients mirror the host S1 rule set when it is present', async (t) => 
       assert.deepEqual(agyCompact(fixture, mode), expected, 'the agy module must mirror the S1 rule set');
       assert.deepEqual(codexCompact(fixture, mode), expected, 'the codex module must mirror the S1 rule set');
     }
+  }
+});
+
+/* ------------------------------------------------------------------ *
+ * 6b. #2：waiting_for_user 经 MCP 稀疏出口后阻塞语义必须存活
+ * ------------------------------------------------------------------ */
+
+test('waiting_for_user survives the MCP sparse exit in all three copies', async (t) => {
+  if (!existsSync(CORE_MODULE)) {
+    t.skip('dsh-plugin/lib/core/sparse-response.mjs (S1) is absent from this checkout');
+    return;
+  }
+  const core = await import(pathToFileURL(CORE_MODULE).href);
+  const payload = {
+    ok: true,
+    status: 'waiting_for_user',
+    blockedOnUserQuestion: true,
+    running: true,
+    timedOut: false,
+    replyReceived: false,
+    activeToolName: 'ask_user_question',
+    warning: { code: 'DSH_WAITING_FOR_USER', message: 'waiting for the human' },
+    waitStatus: 'timeout',
+    taskStatus: 'waiting_input',
+    isNormalTimeout: false,
+    ask: null,
+    approval: null,
+    messages: [],
+    traceId: 'trace-1',
+  };
+
+  const variants = [
+    ['agy', agyCompact],
+    ['codex', codexCompact],
+    ['core', core.compactResponse],
+  ];
+  for (const [label, compact] of variants) {
+    const sparse = compact(payload);
+    assert.equal(sparse.status, 'waiting_for_user', `${label}: status must survive`);
+    assert.equal(sparse.blockedOnUserQuestion, true, `${label}: blocked flag must survive`);
+    assert.equal(sparse.running, true, `${label}: running must survive`);
+    assert.equal(sparse.activeToolName, 'ask_user_question', `${label}: active tool must survive`);
+    assert.equal(sparse.warning.code, 'DSH_WAITING_FOR_USER', `${label}: warning code must survive`);
+    assert.equal(typeof sparse.warning.message, 'string', `${label}: warning text must survive`);
+    assert.equal(sparse.taskStatus, 'waiting_input', `${label}: taskStatus must distinguish the block`);
+    assert.equal(sparse.waitStatus, 'timeout', `${label}: the diverging waitStatus is kept`);
+    // 默认否定布尔按稀疏政策省略，但绝不能变成 true；verbose 恢复完整信封。
+    assert.equal(sparse.timedOut, undefined, `${label}: false noise may be trimmed`);
+    assert.equal(sparse.isNormalTimeout, undefined);
+    assert.equal('ask' in sparse, false, `${label}: no ask placeholder`);
+    assert.equal('askId' in sparse, false, `${label}: no fabricated askId`);
+
+    const full = compact(payload, { verbose: true });
+    assert.equal(full.timedOut, false, `${label}: verbose restores timedOut:false`);
+    assert.equal(full.replyReceived, false, `${label}: verbose restores replyReceived:false`);
+    assert.equal(full.blockedOnUserQuestion, true);
   }
 });
 
