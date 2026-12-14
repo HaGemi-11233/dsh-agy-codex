@@ -3,7 +3,7 @@
  *
  * 覆盖契约 §1–§6：
  *   1. 0 运行时外部依赖：客户端所有 import 只能是 `node:` 内置或客户端目录内的相对路径。
- *   2. 无缝接管命名：plugin.json name=dsh-bridge / version=0.4.0，mcp_config 指向 tri-agy-mcp.mjs。
+ *   2. 无缝接管命名：plugin.json name=dsh-bridge / version=0.5.0，mcp_config 指向 tri-agy-mcp.mjs。
  *   3. 三域密钥自动路由：read / consult / exec 各自命中正确路由，越域 403。
  *   4. stdio JSON-RPC：initialize + tools/list（15 个工具）+ NDJSON / Content-Length 双帧兼容。
  *   5. zero-hop：codex_consult 正常往返；hopDepth:1 被服务端 403 RECURSIVE_CONSULT_DENIED。
@@ -303,7 +303,7 @@ after(async () => {
 test('initialize handshake identifies the thin client and echoes the protocol version', () => {
   assert.equal(fixture.initResult.protocolVersion, '2025-06-18');
   assert.equal(fixture.initResult.serverInfo.name, 'dsh-bridge-tri-agy-mcp');
-  assert.equal(fixture.initResult.serverInfo.version, '0.4.0');
+  assert.equal(fixture.initResult.serverInfo.version, '0.5.0');
   assert.equal(fixture.initResult.capabilities.tools?.listChanged, false);
   // 面板资源存在 ⇒ 必须声明 resources 能力。
   assert.ok(fixture.initResult.capabilities.resources, 'resources capability must be declared');
@@ -626,7 +626,7 @@ test('the client is self-contained: node: builtins or in-tree relative imports o
 test('the manifests keep the seamless dsh-bridge takeover naming', () => {
   const plugin = JSON.parse(fs.readFileSync(path.join(CLIENT_ROOT, 'plugin.json'), 'utf8'));
   assert.equal(plugin.name, 'dsh-bridge');
-  assert.equal(plugin.version, '0.4.0');
+  assert.equal(plugin.version, '0.5.0');
 
   const mcpConfig = JSON.parse(fs.readFileSync(path.join(CLIENT_ROOT, 'mcp_config.json'), 'utf8'));
   assert.deepEqual(Object.keys(mcpConfig.mcpServers), ['dsh']);
