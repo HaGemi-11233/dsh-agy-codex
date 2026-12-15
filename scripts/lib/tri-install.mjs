@@ -41,7 +41,7 @@ export const DEP_NAME = '@local/dsh-agy-codex';
 /** The two legacy bridge dependencies the cutover retires. */
 export const LEGACY_DEPS = Object.freeze(['@local/dsh-agy-bridge', '@local/dsh-codex-bridge']);
 
-export const BRIDGE_VERSION = '0.5.0';
+export const BRIDGE_VERSION = '0.5.1';
 export const NODE_MIN_MAJOR = 22;
 export const AGY_PLUGIN_DIR_NAME = 'dsh-bridge';
 export const SNAPSHOT_DIR_NAME = 'tri-cutover-latest';
@@ -333,7 +333,7 @@ export function removeDirLink(linkPath, { dryRun = false } = {}) {
  * Versions
  * ------------------------------------------------------------------ */
 
-/** Read the four manifests that must all agree on `0.5.0`. */
+/** Read the four manifests that must all agree on `0.5.1`. */
 export function readBridgeVersions() {
   const read = (file) => {
     const result = readJsonSafe(file);
@@ -878,7 +878,7 @@ export function runCutover(options = {}) {
     return {
       ...result,
       code: 'VERSION_MISMATCH',
-      error: `四处版本未对齐 0.5.0：${JSON.stringify(result.versions)}`,
+      error: `四处版本未对齐 0.5.1：${JSON.stringify(result.versions)}`,
     };
   }
 

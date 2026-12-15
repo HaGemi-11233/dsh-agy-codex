@@ -1,6 +1,6 @@
 # DSH 三端桥接规则（AGY 视角）
 
-本插件（`dsh-bridge` 0.5.0）是统一桥的 AGY 侧**薄客户端**：MCP 工具名统一挂在 `dsh` server 下，
+本插件（`dsh-bridge` 0.5.1）是统一桥的 AGY 侧**薄客户端**：MCP 工具名统一挂在 `dsh` server 下，
 参数细节以工具 schema 为准。**禁止**为了确认调用方式去翻 DSH 宿主源码——读 schema 一轮即可。
 
 ## 一、三方分工红线（违反即收敛）

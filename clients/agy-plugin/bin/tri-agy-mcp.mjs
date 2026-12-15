@@ -898,7 +898,7 @@ function readAppHtml() {
 
 startMcpStdioServer({
   name: 'dsh-bridge-tri-agy-mcp',
-  version: '0.5.0',
+  version: '0.5.1',
   tools: TOOLS,
   async listResources() {
     const discovery = readClientDiscovery();

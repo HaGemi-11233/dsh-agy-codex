@@ -62,7 +62,7 @@ const HELP = `用法:
 
 阶段:
   1. 全量单测（node --test tests/*.test.mjs，含 p1a…p2d）
-  2. 风控静态扫描（本机绝对路径 / 凭据字面量 / 外部运行时依赖 / 版本对齐 0.5.0）
+  2. 风控静态扫描（本机绝对路径 / 凭据字面量 / 外部运行时依赖 / 版本对齐 0.5.1）
   3. node scripts/doctor.mjs --json 全绿
   4. AGY 客户端同步（仅当本机 <agyHome>/config/plugins/dsh-bridge 已存在）
 
