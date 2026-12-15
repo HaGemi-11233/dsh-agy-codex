@@ -860,6 +860,166 @@ test('async consult returns a job handle that settles to the final result', asyn
   assert.equal(spawnCount, 1, 'the deduped async call must not spawn a second child');
 });
 
+// ---------------------------------------------------------------------------
+// Dynamic binary resolution + ENOENT self-heal
+// ---------------------------------------------------------------------------
+
+test('cached codex executable path is re-resolved after the file disappears', async () => {
+  const firstBin = path.join(sandboxRoot, 'heal-cached-first.mjs');
+  const secondBin = path.join(sandboxRoot, 'heal-cached-second.mjs');
+  fs.writeFileSync(firstBin, '// first\n', 'utf8');
+  fs.writeFileSync(secondBin, '// second\n', 'utf8');
+  let probeCalls = 0;
+
+  const driver = new CodexDriver({
+    allowedWorkspaces: [nonGitRoot],
+    heartbeatIntervalMs: 0,
+    probeFn: () => {
+      probeCalls += 1;
+      return {
+        available: true,
+        provider: 'codex',
+        binPath: probeCalls === 1 ? firstBin : secondBin,
+        version: 'test',
+      };
+    },
+  });
+
+  const first = await driver.probe();
+  assert.equal(first.available, true);
+  assert.equal(first.binPath, firstBin);
+  assert.equal(probeCalls, 1);
+
+  const cached = await driver.probe();
+  assert.equal(cached.binPath, firstBin);
+  assert.equal(probeCalls, 1, 'a still-existing cached path must stay cached');
+
+  fs.rmSync(firstBin, { force: true });
+  const healed = await driver.probe();
+  assert.equal(healed.available, true);
+  assert.equal(healed.binPath, secondBin);
+  assert.equal(probeCalls, 2, 'a disappeared cached path must be cleared and re-resolved');
+});
+
+test('spawn ENOENT with a valid cwd clears cache, re-resolves and retries once', async () => {
+  const staleBin = path.join(sandboxRoot, 'heal-spawn-stale.mjs');
+  const freshBin = path.join(sandboxRoot, 'heal-spawn-fresh.mjs');
+  fs.writeFileSync(staleBin, '// stale\n', 'utf8');
+  fs.writeFileSync(freshBin, '// fresh\n', 'utf8');
+  let probeCalls = 0;
+  const spawnPaths = [];
+
+  const driver = new CodexDriver({
+    allowedWorkspaces: [nonGitRoot],
+    heartbeatIntervalMs: 0,
+    probeFn: () => {
+      probeCalls += 1;
+      return {
+        available: true,
+        provider: 'codex',
+        binPath: probeCalls === 1 ? staleBin : freshBin,
+        version: 'test',
+      };
+    },
+    spawnFn: (binPath) => {
+      spawnPaths.push(binPath);
+      if (binPath === staleBin) {
+        // Simulate the WindowsApps package upgrade removing the old version
+        // after the probe cached it but before spawn runs.
+        fs.rmSync(staleBin, { force: true });
+        const error = new Error(`spawn ${staleBin} ENOENT`);
+        error.code = 'ENOENT';
+        throw error;
+      }
+      return {
+        stdout: `${JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'HEALED' } })}\n`,
+        exitCode: 0,
+      };
+    },
+  });
+
+  const result = await driver.consult({ cwd: nonGitRoot, prompt: 'ping' });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.code, 'OK');
+  assert.equal(result.text, 'HEALED');
+  assert.equal(result.attempts, 2);
+  assert.equal(probeCalls, 2, 'ENOENT must force a fresh resolution');
+  assert.deepEqual(spawnPaths, [staleBin, freshBin], 'the retry must use the newly resolved binary');
+});
+
+test('spawn ENOENT with a missing cwd fails without re-probing or retrying', async () => {
+  const bin = path.join(sandboxRoot, 'heal-cwd-missing-binary.mjs');
+  const missingCwd = path.join(sandboxRoot, 'heal-missing-workspace');
+  fs.rmSync(bin, { force: true });
+  fs.rmSync(missingCwd, { recursive: true, force: true });
+  let probeCalls = 0;
+  let spawnCalls = 0;
+
+  const driver = new CodexDriver({
+    allowedWorkspaces: [missingCwd, nonGitRoot],
+    heartbeatIntervalMs: 0,
+    probeFn: () => {
+      probeCalls += 1;
+      return { available: true, provider: 'codex', binPath: bin, version: 'test' };
+    },
+    spawnFn: () => {
+      spawnCalls += 1;
+      const error = new Error(`spawn ${bin} ENOENT`);
+      error.code = 'ENOENT';
+      throw error;
+    },
+  });
+
+  const result = await driver.runTurn({ cwd: missingCwd, prompt: 'ping' });
+
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'EXEC_FAILED');
+  assert.match(String(result.error || ''), /ENOENT/);
+  assert.equal(probeCalls, 1, 'a missing cwd must not trigger binary re-resolution');
+  assert.equal(spawnCalls, 1, 'a missing cwd must not be retried blindly');
+});
+
+test('ENOENT self-heal retries at most once', async () => {
+  const bins = ['heal-cap-1.mjs', 'heal-cap-2.mjs', 'heal-cap-3.mjs'].map((name) =>
+    path.join(sandboxRoot, name),
+  );
+  for (const bin of bins) fs.writeFileSync(bin, '// binary\n', 'utf8');
+  let probeCalls = 0;
+  const spawnPaths = [];
+
+  const driver = new CodexDriver({
+    allowedWorkspaces: [nonGitRoot],
+    heartbeatIntervalMs: 0,
+    probeFn: () => {
+      probeCalls += 1;
+      return {
+        available: true,
+        provider: 'codex',
+        binPath: bins[Math.min(probeCalls - 1, bins.length - 1)],
+        version: 'test',
+      };
+    },
+    spawnFn: (binPath) => {
+      spawnPaths.push(binPath);
+      // Each attempted path has just been removed by a newer package: every
+      // spawn fails with ENOENT, so the retry cap is the only thing stopping us.
+      fs.rmSync(binPath, { force: true });
+      const error = new Error(`spawn ${binPath} ENOENT`);
+      error.code = 'ENOENT';
+      throw error;
+    },
+  });
+
+  const result = await driver.consult({ cwd: nonGitRoot, prompt: 'ping' });
+
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'EXEC_FAILED');
+  assert.equal(result.attempts, 2);
+  assert.equal(probeCalls, 2);
+  assert.deepEqual(spawnPaths, [bins[0], bins[1]], 'ENOENT retry is hard-locked to one attempt');
+});
+
 test('getConsultJob reports JOB_NOT_FOUND for an unknown or blank id', () => {
   const driver = makeCodexDriver();
 

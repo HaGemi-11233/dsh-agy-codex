@@ -34,7 +34,7 @@ import path from 'node:path';
 import { sanitizePeerSpawnEnv, detectGitWorktree, isSensitiveCredentialPath } from '../../core/security-policy.mjs';
 import { normaliseUsage, normaliseRateLimits } from '../../core/unified-ledger.mjs';
 
-import { resolveCodexBinary, probeCodexCli } from './codex-bin.mjs';
+import { resolveCodexBinary, probeCodexCli, clearCodexBinaryCache } from './codex-bin.mjs';
 import {
   RATE_LIMITED,
   UPSTREAM_ERROR,
@@ -193,6 +193,106 @@ function normalizeRateLimitsSafe(raw) {
   return /** @type {object} */ (raw);
 }
 
+const REASONING_EFFORT_VALUES = new Set(['minimal', 'low', 'medium', 'high', 'xhigh']);
+
+/**
+ * Normalise a Codex reasoning-effort token against the CLI whitelist.
+ *
+ * @param {unknown} value
+ * @returns {string} lowercase effort, or '' when invalid/empty
+ */
+export function normalizeReasoningEffort(value) {
+  const text = String(value ?? '').trim().toLowerCase();
+  return REASONING_EFFORT_VALUES.has(text) ? text : '';
+}
+
+/**
+ * Parse a simple TOML string scalar (`"..."` or `'...'`); anything else is
+ * treated as an empty string.
+ *
+ * @param {string} raw
+ * @returns {string}
+ */
+function parseTomlScalarString(raw) {
+  const text = String(raw ?? '').trim();
+  if (text === '') return '';
+  const quote = text[0];
+  if (quote !== '"' && quote !== "'") return '';
+  let out = '';
+  let escaped = false;
+  for (let index = 1; index < text.length; index += 1) {
+    const char = text[index];
+    if (quote === '"') {
+      if (escaped) {
+        if (char === 'n') out += '\n';
+        else if (char === 't') out += '\t';
+        else if (char === 'r') out += '\r';
+        else out += char;
+        escaped = false;
+        continue;
+      }
+      if (char === '\\') {
+        escaped = true;
+        continue;
+      }
+      if (char === '"') return out;
+      out += char;
+    } else {
+      if (char === "'") return out;
+      out += char;
+    }
+  }
+  return '';
+}
+
+/**
+ * Read only the top-level `model` and `model_reasoning_effort` scalar keys from
+ * a Codex `config.toml`. When neither `codexHome` nor `configPath` is supplied
+ * it returns empty defaults without touching the filesystem (never scans disk,
+ * never reads `auth.json` or any credential file). Comments and keys inside
+ * `[section]` tables are ignored.
+ *
+ * @param {{ codexHome?: string, configPath?: string }} [options]
+ * @returns {{ model: string, reasoningEffort: string }}
+ */
+export function readCodexConfigDefaults({ codexHome = '', configPath = '' } = {}) {
+  const empty = { model: '', reasoningEffort: '' };
+  const explicitPath = typeof configPath === 'string' ? configPath.trim() : '';
+  const home = typeof codexHome === 'string' ? codexHome.trim() : '';
+  if (explicitPath === '' && home === '') return empty;
+  const target = explicitPath !== '' ? explicitPath : path.join(home, 'config.toml');
+
+  let content = '';
+  try {
+    if (!fs.existsSync(target) || !fs.statSync(target).isFile()) return empty;
+    content = fs.readFileSync(target, 'utf8');
+  } catch {
+    return empty;
+  }
+
+  let model = '';
+  let reasoningEffort = '';
+  let inSection = false;
+  for (const rawLine of String(content).split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line === '' || line.startsWith('#')) continue;
+    if (line.startsWith('[')) {
+      inSection = true;
+      continue;
+    }
+    if (inSection) continue;
+    const match = /^([A-Za-z0-9_.-]+)\s*=\s*(.*)$/.exec(line);
+    if (!match) continue;
+    const key = match[1];
+    if (key !== 'model' && key !== 'model_reasoning_effort') continue;
+    const value = parseTomlScalarString(match[2]);
+    if (value === '') continue;
+    if (key === 'model') model = value.trim();
+    else reasoningEffort = normalizeReasoningEffort(value);
+  }
+  return { model, reasoningEffort };
+}
+
 /**
  * Boundary-aware containment check for workspace roots.
  *
@@ -210,6 +310,32 @@ function isWithinPath(target, root) {
   if (targetKey === rootKey) return true;
   const prefix = rootKey.endsWith(path.sep) ? rootKey : `${rootKey}${path.sep}`;
   return targetKey.startsWith(prefix);
+}
+
+/**
+ * @param {string} candidate
+ * @returns {boolean}
+ */
+function isExistingFile(candidate) {
+  if (typeof candidate !== 'string' || candidate.trim() === '') return false;
+  try {
+    return fs.existsSync(candidate) && fs.statSync(candidate).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * @param {string} candidate
+ * @returns {boolean}
+ */
+function isExistingDirectory(candidate) {
+  if (typeof candidate !== 'string' || candidate.trim() === '') return false;
+  try {
+    return fs.existsSync(candidate) && fs.statSync(candidate).isDirectory();
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -276,6 +402,49 @@ function splitProgressFromFinal(state) {
   const progressMessages = messages.length > 1 ? messages.slice(0, -1) : [];
   const finalText = messages.length > 0 ? String(messages[messages.length - 1] || '').trim() : '';
   return { finalText, progressMessages, progressText: progressMessages.join('\n') };
+}
+
+// ---------------------------------------------------------------------------
+// Consult / review stable-prefix prompt optimisation
+// ---------------------------------------------------------------------------
+
+/**
+ * Fully static, cross-request read-only collaboration discipline. Kept byte-for
+ * -byte identical so KV prefix caches hit across different prompts.
+ */
+const OPTIMIZED_PEER_PREFIX = [
+  'You are a read-only peer collaborator. Never modify files, run write commands, or attempt any state change.',
+  'Answer directly from the provided inline context first; read additional files only when the task strictly requires it.',
+  'Never perform broad blind searches or redundant multi-step tool loops. Make each tool call count, then answer.',
+  'Return a concise, structured result: concrete findings first, then supporting evidence, then remaining risks or open questions.',
+].join('\n');
+
+/**
+ * Build a stable-prefix peer prompt: static read-only discipline first, then an
+ * optional exploration budget, optional inline context, and the dynamic task.
+ *
+ * @param {{ kind?: 'consult'|'review'|string, prompt?: string, inlineContext?: string, maxExploreSteps?: number }} [input]
+ * @returns {string}
+ */
+export function buildOptimizedPeerPrompt({
+  kind = 'consult',
+  prompt = '',
+  inlineContext = '',
+  maxExploreSteps = 0,
+} = {}) {
+  void kind;
+  const sections = [OPTIMIZED_PEER_PREFIX];
+  const numericSteps = Number(maxExploreSteps);
+  const steps = Number.isInteger(numericSteps) && numericSteps > 0 ? Math.floor(numericSteps) : 0;
+  if (steps > 0) {
+    sections.push(`Exploration budget: at most ${steps} read/search tool calls before answering.`);
+  }
+  const inline = String(inlineContext ?? '').trim();
+  if (inline !== '') {
+    sections.push(`--- BEGIN INLINE CONTEXT ---\n${inline}\n--- END INLINE CONTEXT ---`);
+  }
+  sections.push(`--- TASK ---\n${String(prompt ?? '')}`);
+  return sections.join('\n\n');
 }
 
 // ---------------------------------------------------------------------------
@@ -578,6 +747,10 @@ export class HandoffCasPool {
  *     for unit tests and single-subscription degradation.
  *   - `spawnFn(binPath, args, spawnOptions)`: child-process injection.
  *   - `ledger`: UnifiedLedger-compatible `{ record, recordQuota }`.
+ *   - `deltaLedger`: optional request-delta sink exposing `recordRequestDelta`.
+ *   - `defaultModel` / `defaultReasoningEffort`: fallback model parameters.
+ *   - `compensateUserConfig` / `codexHome`: read top-level `config.toml`
+ *     defaults when `--ignore-user-config` is active.
  *   - `handoffPool`: a `HandoffCasPool` (or any compatible `{ get, putCas }`).
  *   - `allowedWorkspaces` / `isRegisteredWorkspace`: explicit workspace registry.
  */
@@ -589,6 +762,11 @@ export class CodexDriver {
    *   binaryResolver?: Function,
    *   spawnFn?: Function,
    *   ledger?: object,
+   *   deltaLedger?: object|null,
+   *   defaultModel?: string,
+   *   defaultReasoningEffort?: string,
+   *   compensateUserConfig?: boolean,
+   *   codexHome?: string,
    *   handoffPool?: object,
    *   allowedWorkspaces?: string[],
    *   isRegisteredWorkspace?: boolean|Function,
@@ -609,6 +787,11 @@ export class CodexDriver {
     binaryResolver,
     spawnFn,
     ledger,
+    deltaLedger = null,
+    defaultModel = '',
+    defaultReasoningEffort = '',
+    compensateUserConfig = false,
+    codexHome = '',
     handoffPool,
     allowedWorkspaces = [],
     isRegisteredWorkspace,
@@ -628,6 +811,11 @@ export class CodexDriver {
     this.binaryResolver = typeof binaryResolver === 'function' ? binaryResolver : null;
     this.spawnFn = typeof spawnFn === 'function' ? spawnFn : null;
     this.ledger = ledger && typeof ledger === 'object' ? ledger : null;
+    this.deltaLedger = deltaLedger && typeof deltaLedger === 'object' ? deltaLedger : null;
+    this.defaultModel = typeof defaultModel === 'string' ? defaultModel.trim() : '';
+    this.defaultReasoningEffort = normalizeReasoningEffort(defaultReasoningEffort);
+    this.compensateUserConfig = compensateUserConfig === true;
+    this.codexHome = typeof codexHome === 'string' ? codexHome.trim() : '';
     this.handoffPool = handoffPool && typeof handoffPool === 'object' ? handoffPool : null;
     this.allowedWorkspaces = Array.isArray(allowedWorkspaces)
       ? allowedWorkspaces.map((root) => String(root || '').trim()).filter(Boolean)
@@ -679,17 +867,27 @@ export class CodexDriver {
   // Probing
   // -------------------------------------------------------------------------
 
+  /** Drop every cached executable path so the next lookup walks the full chain. */
+  _invalidateBinaryCaches() {
+    this._probeCache = null;
+    try {
+      clearCodexBinaryCache();
+    } catch {
+      /* cache invalidation must never break binary resolution */
+    }
+  }
+
   /**
+   * Resolve the binary through the shared chain (explicit/env -> PATH/alias ->
+   * WindowsApps latest package), bypassing the driver probe cache.
+   *
    * @returns {Promise<{ available: boolean, provider: 'codex', binPath: string, version: string, reason?: string }>}
    */
-  async probe() {
-    if (this._probeCache && Date.now() - this._probeCache.at < PROBE_CACHE_MS) {
-      return { ...this._probeCache.result };
-    }
-
+  async _probeFresh() {
+    const explicit = isExistingFile(this.binPath) ? this.binPath : '';
     let result;
     if (this.probeFn) {
-      result = await probeCodexCli({ binPath: this.binPath, probeFn: this.probeFn });
+      result = await probeCodexCli({ binPath: explicit, probeFn: this.probeFn });
     } else if (this.binaryResolver) {
       try {
         let resolved = this.binaryResolver({ env: process.env, provider: 'codex' });
@@ -712,7 +910,12 @@ export class CodexDriver {
         };
       }
     } else {
-      result = await probeCodexCli({ binPath: this.binPath });
+      const envOptions = this.env ? { env: this._baseEnv() } : {};
+      result = await probeCodexCli({ binPath: explicit, ...envOptions });
+      if (result && result.available === true && result.binPath && !isExistingFile(result.binPath)) {
+        clearCodexBinaryCache();
+        result = await probeCodexCli({ binPath: explicit, skipCache: true, ...envOptions });
+      }
     }
 
     const normalized = result && typeof result === 'object' ? result : {};
@@ -723,8 +926,22 @@ export class CodexDriver {
       version: String(normalized.version || ''),
       ...(normalized.reason ? { reason: String(normalized.reason) } : {}),
     };
-    if (probeResult.available) this._probeCache = { at: Date.now(), result: { ...probeResult } };
+    if (probeResult.available && isExistingFile(probeResult.binPath)) {
+      this._probeCache = { at: Date.now(), result: { ...probeResult } };
+    }
     return probeResult;
+  }
+
+  /**
+   * @returns {Promise<{ available: boolean, provider: 'codex', binPath: string, version: string, reason?: string }>}
+   */
+  async probe() {
+    if (this._probeCache && Date.now() - this._probeCache.at < PROBE_CACHE_MS) {
+      const cachedPath = String(this._probeCache.result && this._probeCache.result.binPath ? this._probeCache.result.binPath : '');
+      if (isExistingFile(cachedPath)) return { ...this._probeCache.result };
+      this._invalidateBinaryCaches();
+    }
+    return this._probeFresh();
   }
 
   // -------------------------------------------------------------------------
@@ -939,13 +1156,27 @@ export class CodexDriver {
     const options = opts && typeof opts === 'object' ? opts : {};
     const cwd = String(options.cwd || '').trim();
     const review = kind === 'review' || options.review === true;
-    const prompt =
+    const basePrompt =
       kind === 'review'
         ? String(options.prompt || 'Review the workspace for concrete defects and return a structured report.')
         : String(options.prompt ?? options.task ?? '');
-    if (prompt === '') {
+    if (basePrompt === '') {
       return { ok: false, code: 'PROMPT_REQUIRED', provider: 'codex', error: 'prompt is required' };
     }
+    const inlineContext = typeof options.inlineContext === 'string' ? options.inlineContext : '';
+    const maxExploreRaw = Number(options.maxExploreSteps);
+    const maxExploreSteps =
+      Number.isInteger(maxExploreRaw) && maxExploreRaw > 0 ? Math.floor(maxExploreRaw) : 0;
+    const optimizePrefix =
+      options.optimizePrefix === true || inlineContext.trim() !== '' || maxExploreSteps > 0;
+    const prompt = optimizePrefix
+      ? buildOptimizedPeerPrompt({
+          kind: review ? 'review' : 'consult',
+          prompt: basePrompt,
+          inlineContext,
+          maxExploreSteps,
+        })
+      : basePrompt;
 
     // Fail closed on a non-git native review before probing/spawning.
     const hasThreadId = Boolean(String(options.threadId || '').trim());
@@ -1070,6 +1301,33 @@ export class CodexDriver {
       };
     }
 
+    const ignoreUserConfig = options.ignoreUserConfig === false ? false : this.ignoreUserConfig;
+    const env = this._baseEnv();
+    const compensate =
+      options.compensateUserConfig === true ||
+      this.compensateUserConfig === true ||
+      /^(1|true|yes|on)$/i.test(String(env.DSH_CODEX_COMPENSATE_CONFIG || ''));
+    let configDefaults = { model: '', reasoningEffort: '' };
+    if (compensate && ignoreUserConfig !== false && this.codexHome !== '') {
+      try {
+        configDefaults = readCodexConfigDefaults({ codexHome: this.codexHome });
+      } catch {
+        configDefaults = { model: '', reasoningEffort: '' };
+      }
+    }
+    const envModel = String(env.DSH_CODEX_DEFAULT_MODEL || '').trim();
+    const model =
+      String(options.model || '').trim() ||
+      this.defaultModel ||
+      envModel ||
+      (compensate ? configDefaults.model : '');
+    const reasoningEffort = normalizeReasoningEffort(
+      options.reasoningEffort ||
+        this.defaultReasoningEffort ||
+        env.DSH_CODEX_REASONING_EFFORT ||
+        (compensate ? configDefaults.reasoningEffort : ''),
+    );
+
     const turnOpts = {
       cwd,
       prompt,
@@ -1077,13 +1335,14 @@ export class CodexDriver {
       approvalPolicy,
       mode,
       review,
-      model: String(options.model || '').trim(),
+      model,
+      reasoningEffort,
       requestedModel: String(options.requestedModel || options.model || '').trim(),
       taskId: String(options.taskId || '').trim(),
       threadId: String(options.threadId || '').trim(),
       schemaPath: String(options.schemaPath || '').trim(),
       ephemeral: options.ephemeral === true,
-      ignoreUserConfig: options.ignoreUserConfig === false ? false : this.ignoreUserConfig,
+      ignoreUserConfig,
       timeoutSec:
         Number.isFinite(Number(options.timeoutSec)) && Number(options.timeoutSec) > 0
           ? Number(options.timeoutSec)
@@ -1133,12 +1392,34 @@ export class CodexDriver {
     let last = null;
     let classified = '';
     let attempts = 0;
+    let executable = probe.binPath;
+    let enoentRetries = 0;
 
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
       attempts = attempt + 1;
       const remainingMs = turnOpts.timeoutSec * 1000 - (Date.now() - startedAt);
       if (attempt && remainingMs < 1000) break;
-      last = await this._spawnOnce(probe.binPath, args, { ...turnOpts, timeoutSec: remainingMs / 1000 }, attempt);
+      last = await this._spawnOnce(executable, args, { ...turnOpts, timeoutSec: remainingMs / 1000 }, attempt);
+      if (this._isSpawnEnoent(last)) {
+        // Never retry an ENOENT caused by a missing cwd: the binary cannot fix it.
+        const cwdExists = isExistingDirectory(turnOpts.cwd || process.cwd());
+        if (cwdExists && !isExistingFile(executable) && enoentRetries < 1) {
+          this._invalidateBinaryCaches();
+          let refreshed = null;
+          try {
+            refreshed = await this._probeFresh();
+          } catch {
+            refreshed = null;
+          }
+          const nextPath = refreshed && refreshed.available === true ? String(refreshed.binPath || '') : '';
+          if (nextPath !== '' && nextPath !== executable) {
+            enoentRetries += 1;
+            executable = nextPath;
+            continue;
+          }
+        }
+        break;
+      }
       const produced = last.state.text.trim().length > 0;
       classified = last.spawnError
         ? ''
@@ -1190,7 +1471,11 @@ export class CodexDriver {
       threadId,
       turnId: String(state.turnId || ''),
       model: String(state.model || turnOpts.model || ''),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
       requestedModel: turnOpts.requestedModel,
+      ...(Array.isArray(state.requestDeltas) && state.requestDeltas.length > 0
+        ? { requestDeltas: state.requestDeltas }
+        : {}),
       tokenCountEventCount: state.tokenCountEventCount > 0 ? state.tokenCountEventCount : null,
       usage,
       rateLimits,
@@ -1427,6 +1712,8 @@ export class CodexDriver {
     if (gate.skipGitRepoCheck) args.push('--skip-git-repo-check');
     if (options.cwd) args.push('-C', options.cwd);
     if (options.model) args.push('--model', options.model);
+    const coldEffort = normalizeReasoningEffort(options.reasoningEffort);
+    if (coldEffort) args.push('-c', `model_reasoning_effort=${coldEffort}`);
     if (options.schemaPath) args.push('--output-schema', options.schemaPath);
     if (options.ephemeral) args.push('--ephemeral');
     args.push('-');
@@ -1458,6 +1745,8 @@ export class CodexDriver {
       args.push('-c', 'windows.sandbox=elevated');
     }
     if (options.model) args.push('--model', options.model);
+    const resumeEffort = normalizeReasoningEffort(options.reasoningEffort);
+    if (resumeEffort) args.push('-c', `model_reasoning_effort=${resumeEffort}`);
     if (options.schemaPath) args.push('--output-schema', options.schemaPath);
     args.push('-');
     return args;
@@ -1484,6 +1773,8 @@ export class CodexDriver {
     else if (options.baseBranch) args.push('--base', options.baseBranch);
     else if (options.uncommitted) args.push('--uncommitted');
     if (options.model) args.push('--model', options.model);
+    const reviewEffort = normalizeReasoningEffort(options.reasoningEffort);
+    if (reviewEffort) args.push('-c', `model_reasoning_effort=${reviewEffort}`);
     args.push('-');
     return args;
   }
@@ -1516,6 +1807,27 @@ export class CodexDriver {
   }
 
   /**
+   * True only when spawn failed with ENOENT before the process started and no
+   * output was produced (an ENOENT from a missing cwd is handled by the caller).
+   *
+   * @param {object} result
+   * @returns {boolean}
+   */
+  _isSpawnEnoent(result) {
+    const error = result && result.spawnError;
+    if (!error) return false;
+    const code = String(error.code || '');
+    const message = String(error.message || '');
+    if (code !== 'ENOENT' && !/\bENOENT\b/.test(message)) return false;
+    if (result.timedOut) return false;
+    if (result.exitCode !== null && result.exitCode !== undefined) return false;
+    const text = result.state && typeof result.state.text === 'string' ? result.state.text : '';
+    if (text !== '') return false;
+    if (String(result.rawStdout || '') !== '' || String(result.stderr || '') !== '') return false;
+    return true;
+  }
+
+  /**
    * @param {string} binPath
    * @param {string[]} args
    * @param {object} opts
@@ -1542,6 +1854,9 @@ export class CodexDriver {
       tokenCountEventCount: 0,
       rateLimits: null,
       eventCount: 0,
+      requestDeltas: [],
+      toolCallsCount: 0,
+      _lastCumulativeUsage: null,
     };
     const stdoutDecoder = new StringDecoder('utf8');
     const stderrDecoder = new StringDecoder('utf8');
@@ -1753,6 +2068,60 @@ export class CodexDriver {
   }
 
   /**
+   * Append one request-granularity usage delta to `state.requestDeltas`.
+   * Prefers an explicit per-request `last_token_usage`; otherwise derives a
+   * non-negative diff from the cumulative `total_token_usage`.
+   *
+   * @param {object} state
+   * @param {{ lastRaw?: unknown, totalRaw?: unknown }} [input]
+   */
+  _appendRequestDelta(state, { lastRaw = null, totalRaw = null } = {}) {
+    if (!Array.isArray(state.requestDeltas)) state.requestDeltas = [];
+    const cumulative = totalRaw && typeof totalRaw === 'object' ? normalizeUsageSafe(totalRaw) : null;
+    let delta = null;
+    if (lastRaw && typeof lastRaw === 'object') {
+      delta = normalizeUsageSafe(lastRaw);
+    } else if (cumulative) {
+      const previous =
+        state._lastCumulativeUsage && typeof state._lastCumulativeUsage === 'object'
+          ? normalizeUsageSafe(state._lastCumulativeUsage)
+          : {
+              inputTokens: 0,
+              cachedInputTokens: 0,
+              uncachedInputTokens: 0,
+              reasoningOutputTokens: 0,
+              outputTokens: 0,
+            };
+      const inputTokens = Math.max(0, cumulative.inputTokens - previous.inputTokens);
+      const cachedInputTokens = Math.min(
+        inputTokens,
+        Math.max(0, cumulative.cachedInputTokens - previous.cachedInputTokens),
+      );
+      delta = {
+        inputTokens,
+        cachedInputTokens,
+        uncachedInputTokens: Math.max(0, inputTokens - cachedInputTokens),
+        reasoningOutputTokens: Math.max(
+          0,
+          cumulative.reasoningOutputTokens - previous.reasoningOutputTokens,
+        ),
+        outputTokens: Math.max(0, cumulative.outputTokens - previous.outputTokens),
+      };
+    }
+    if (cumulative) state._lastCumulativeUsage = cumulative;
+    if (!delta) return;
+    state.requestDeltas.push({
+      requestSeq: state.requestDeltas.length + 1,
+      timestamp: new Date().toISOString(),
+      inputTokens: delta.inputTokens,
+      cachedInputTokens: delta.cachedInputTokens,
+      uncachedInputTokens: delta.uncachedInputTokens,
+      reasoningOutputTokens: delta.reasoningOutputTokens,
+      outputTokens: delta.outputTokens,
+    });
+  }
+
+  /**
    * Fold one Codex JSONL event into the streaming state.
    *
    * @param {object} state
@@ -1775,18 +2144,42 @@ export class CodexDriver {
     if (item && item.type === 'agent_message' && typeof item.text === 'string') {
       this._appendAssistantMessage(state, item.text);
     }
+    const itemType = item && typeof item.type === 'string' ? item.type : '';
+    if (
+      itemType === 'command_execution' ||
+      itemType === 'tool_call' ||
+      itemType === 'mcp_tool_call' ||
+      record.type === 'tool_call'
+    ) {
+      state.toolCallsCount =
+        (Number.isFinite(Number(state.toolCallsCount)) ? Number(state.toolCallsCount) : 0) + 1;
+    }
 
     const payload = record.payload && typeof record.payload === 'object' ? record.payload : null;
+    let capturedUsageEvent = false;
     if (payload) {
       if (typeof payload.model === 'string' && payload.model !== '') state.model = payload.model;
       if (payload.type === 'agent_message' && typeof payload.message === 'string') {
         this._appendAssistantMessage(state, payload.message);
       }
       if (payload.type === 'token_count') {
-        const rawUsage = payload.info?.total_token_usage || payload.info?.last_token_usage || payload.usage;
-        if (rawUsage && typeof rawUsage === 'object') {
+        const info = payload.info && typeof payload.info === 'object' ? payload.info : null;
+        const totalRaw = info && info.total_token_usage && typeof info.total_token_usage === 'object'
+          ? info.total_token_usage
+          : null;
+        const lastRaw = info && info.last_token_usage && typeof info.last_token_usage === 'object'
+          ? info.last_token_usage
+          : null;
+        const fallbackRaw = payload.usage && typeof payload.usage === 'object' ? payload.usage : null;
+        const rawUsage = totalRaw || lastRaw || fallbackRaw;
+        if (rawUsage) {
           state.usage = normalizeUsageSafe(rawUsage);
           state.tokenCountEventCount += 1;
+          this._appendRequestDelta(state, {
+            lastRaw: lastRaw || (!totalRaw ? fallbackRaw : null),
+            totalRaw,
+          });
+          capturedUsageEvent = true;
         }
       }
       if (payload.rate_limits && typeof payload.rate_limits === 'object') {
@@ -1798,6 +2191,20 @@ export class CodexDriver {
     if (usage && typeof usage === 'object') {
       state.usage = normalizeUsageSafe(usage);
       state.tokenCountEventCount += 1;
+      if (!capturedUsageEvent) {
+        const info = record.info && typeof record.info === 'object' ? record.info : null;
+        const totalRaw = info && info.total_token_usage && typeof info.total_token_usage === 'object'
+          ? info.total_token_usage
+          : null;
+        const lastRaw = info && info.last_token_usage && typeof info.last_token_usage === 'object'
+          ? info.last_token_usage
+          : null;
+        const recordUsage = record.usage && typeof record.usage === 'object' ? record.usage : null;
+        this._appendRequestDelta(state, {
+          lastRaw: lastRaw || (!totalRaw ? recordUsage : null),
+          totalRaw,
+        });
+      }
     }
 
     const rateLimits = record.rate_limits || record.rateLimits || record.quota;
@@ -1826,50 +2233,111 @@ export class CodexDriver {
    */
   _recordLedger(opts, result) {
     const ledger = this.ledger;
-    if (!ledger) return;
+    const deltaLedgerHasSink = Boolean(
+      this.deltaLedger && typeof this.deltaLedger.recordRequestDelta === 'function',
+    );
+    const ledgerHasDeltaSink = Boolean(ledger && typeof ledger.recordRequestDelta === 'function');
+    if (!ledger && !deltaLedgerHasSink && !ledgerHasDeltaSink) return;
 
     const usage = result.usage || normalizeUsageSafe({});
-    const event = {
-      eventType: 'usage',
-      provider: 'codex',
-      timestamp: new Date().toISOString(),
-      threadId: result.threadId || null,
-      turnId: result.turnId || null,
-      taskId: opts.taskId || null,
-      workspaceRoot: opts.cwd || null,
-      mode: opts.mode || 'codex_run',
-      phase: result.phase || null,
-      model: result.model || null,
-      requestedModel: result.requestedModel || null,
-      tokenCountEventCount: Number.isInteger(result.tokenCountEventCount) ? result.tokenCountEventCount : null,
-      inputTokens: usage.inputTokens,
-      cachedInputTokens: usage.cachedInputTokens,
-      uncachedInputTokens: usage.uncachedInputTokens,
-      reasoningOutputTokens: usage.reasoningOutputTokens,
-      outputTokens: usage.outputTokens,
-      elapsedMs: Math.max(0, Math.trunc(Number(result.elapsedMs) || 0)),
-      rateLimits: result.rateLimits || null,
-    };
+    if (ledger) {
+      const event = {
+        eventType: 'usage',
+        provider: 'codex',
+        timestamp: new Date().toISOString(),
+        threadId: result.threadId || null,
+        turnId: result.turnId || null,
+        taskId: opts.taskId || null,
+        workspaceRoot: opts.cwd || null,
+        mode: opts.mode || 'codex_run',
+        phase: result.phase || null,
+        model: result.model || null,
+        requestedModel: result.requestedModel || null,
+        tokenCountEventCount: Number.isInteger(result.tokenCountEventCount) ? result.tokenCountEventCount : null,
+        inputTokens: usage.inputTokens,
+        cachedInputTokens: usage.cachedInputTokens,
+        uncachedInputTokens: usage.uncachedInputTokens,
+        reasoningOutputTokens: usage.reasoningOutputTokens,
+        outputTokens: usage.outputTokens,
+        elapsedMs: Math.max(0, Math.trunc(Number(result.elapsedMs) || 0)),
+        rateLimits: result.rateLimits || null,
+      };
 
-    try {
-      if (typeof ledger.record === 'function') {
-        const pending = ledger.record(event);
-        if (pending && typeof pending.then === 'function') pending.catch(() => {});
+      try {
+        if (typeof ledger.record === 'function') {
+          const pending = ledger.record(event);
+          if (pending && typeof pending.then === 'function') pending.catch(() => {});
+        }
+      } catch {
+        /* ledger failures must never break a turn */
       }
-    } catch {
-      /* ledger failures must never break a turn */
+
+      if (event.rateLimits && typeof ledger.recordQuota === 'function') {
+        try {
+          const pending = ledger.recordQuota({
+            ...event.rateLimits,
+            provider: 'codex',
+            timestamp: event.timestamp,
+          });
+          if (pending && typeof pending.then === 'function') pending.catch(() => {});
+        } catch {
+          /* quota observation failures are non-fatal */
+        }
+      }
     }
 
-    if (event.rateLimits && typeof ledger.recordQuota === 'function') {
-      try {
-        const pending = ledger.recordQuota({
-          ...event.rateLimits,
-          provider: 'codex',
-          timestamp: event.timestamp,
-        });
-        if (pending && typeof pending.then === 'function') pending.catch(() => {});
-      } catch {
-        /* quota observation failures are non-fatal */
+    if (!deltaLedgerHasSink && !ledgerHasDeltaSink) return;
+
+    const timestamp = new Date().toISOString();
+    let deltas = Array.isArray(result.requestDeltas)
+      ? result.requestDeltas.filter((item) => item && typeof item === 'object')
+      : [];
+    if (
+      deltas.length === 0 &&
+      (Number(usage.inputTokens) || 0) + (Number(usage.outputTokens) || 0) > 0
+    ) {
+      deltas = [
+        {
+          requestSeq: 1,
+          timestamp,
+          inputTokens: usage.inputTokens,
+          cachedInputTokens: usage.cachedInputTokens,
+          uncachedInputTokens: usage.uncachedInputTokens,
+          reasoningOutputTokens: usage.reasoningOutputTokens,
+          outputTokens: usage.outputTokens,
+        },
+      ];
+    }
+    if (deltas.length === 0) return;
+
+    const sinks = [];
+    if (deltaLedgerHasSink) sinks.push(this.deltaLedger);
+    if (ledgerHasDeltaSink && !sinks.includes(ledger)) sinks.push(ledger);
+    for (const sink of sinks) {
+      for (const delta of deltas) {
+        try {
+          const pending = sink.recordRequestDelta({
+            provider: 'codex',
+            timestamp: delta.timestamp || timestamp,
+            threadId: result.threadId || null,
+            turnId: result.turnId || null,
+            taskId: opts.taskId || null,
+            workspaceRoot: opts.cwd || null,
+            mode: opts.mode || 'codex_run',
+            phase: result.phase || null,
+            model: result.model || null,
+            reasoningEffort: result.reasoningEffort || null,
+            requestSeq: delta.requestSeq,
+            inputTokens: delta.inputTokens,
+            cachedInputTokens: delta.cachedInputTokens,
+            uncachedInputTokens: delta.uncachedInputTokens,
+            reasoningOutputTokens: delta.reasoningOutputTokens,
+            outputTokens: delta.outputTokens,
+          });
+          if (pending && typeof pending.then === 'function') pending.catch(() => {});
+        } catch {
+          /* request-delta telemetry failures are non-fatal */
+        }
       }
     }
   }

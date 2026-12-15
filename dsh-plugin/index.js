@@ -17,11 +17,13 @@
  * Zero external dependencies; Node >= 22.
  */
 
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { BridgeStore } from './lib/core/bridge-store.mjs';
 import { UnifiedLedger } from './lib/core/unified-ledger.mjs';
+import { SqliteDeltaLedger, isSqliteAvailable } from './lib/core/sqlite-ledger.mjs';
 import { ExecEngine } from './lib/core/exec-engine.mjs';
 import { createHostAdapter } from './lib/core/dsh-host-adapter.mjs';
 import { startUnifiedBridgeServer, SERVICE_NAME } from './lib/core/bridge-server.mjs';
@@ -115,6 +117,7 @@ function sessionIdOf(context) {
  * @returns {{
  *   port?: number, discoveryDir?: string|false, requireServerTicket: boolean,
  *   allowedWorkspaces: string[], ledgerPath?: string,
+ *   deltaLedgerPath: string, codexCompensateUserConfig: boolean, codexHome: string,
  *   peerTools: boolean, exposeUnavailablePeerTools: boolean,
  *   injectPromptContext: boolean,
  * }}
@@ -149,12 +152,25 @@ function normalizeConfig(rawConfig, ctx = null) {
     if (hostCwd !== '') pushRoot(hostCwd);
   }
 
+  const deltaLedgerPath = asText(cfg.deltaLedgerPath).trim();
+  const compensateEnv = asText(process.env.DSH_CODEX_COMPENSATE_CONFIG).trim().toLowerCase();
+  const compensateDisabledByEnv = compensateEnv === '0' || compensateEnv === 'false' || compensateEnv === 'off';
+  const codexCompensateUserConfig =
+    cfg.codexCompensateUserConfig === false ? false : !compensateDisabledByEnv;
+  const codexHome =
+    asText(cfg.codexHome).trim() ||
+    asText(process.env.CODEX_HOME).trim() ||
+    path.join(os.homedir(), '.codex');
+
   return {
     port,
     discoveryDir,
     requireServerTicket: cfg.requireServerTicket === true,
     allowedWorkspaces: workspaces,
     ledgerPath: asText(cfg.ledgerPath).trim() || undefined,
+    deltaLedgerPath,
+    codexCompensateUserConfig,
+    codexHome,
     peerTools: cfg.peerTools !== false,
     exposeUnavailablePeerTools: cfg.exposeUnavailablePeerTools === true,
     injectPromptContext: cfg.injectPromptContext !== false,
@@ -339,6 +355,20 @@ function injectPromptContext(ctx, store) {
 async function bootPlugin(ctx, config) {
   const store = new BridgeStore({ allowedWorkspaces: config.allowedWorkspaces });
   const ledger = new UnifiedLedger(config.ledgerPath ? { ledgerPath: config.ledgerPath } : {});
+  let deltaLedger = null;
+  if (isSqliteAvailable()) {
+    try {
+      deltaLedger = new SqliteDeltaLedger(
+        config.deltaLedgerPath ? { dbPath: config.deltaLedgerPath } : {},
+      );
+    } catch (error) {
+      deltaLedger = null;
+      warn(
+        ctx,
+        `dsh-agy-codex: delta ledger unavailable: ${asText(error && error.message) || String(error)}`,
+      );
+    }
+  }
   const engine = new ExecEngine({ allowedWorkspaces: config.allowedWorkspaces });
   const handoffPool = new HandoffCasPool();
   const hostAdapter = createHostAdapter(ctx, store);
@@ -346,6 +376,9 @@ async function bootPlugin(ctx, config) {
 
   const codexDriver = new CodexDriver({
     ledger,
+    deltaLedger,
+    compensateUserConfig: config.codexCompensateUserConfig,
+    codexHome: config.codexHome,
     handoffPool,
     allowedWorkspaces: config.allowedWorkspaces,
     isRegisteredWorkspace: (root) => store.hasWorkspace(root),
@@ -370,6 +403,7 @@ async function bootPlugin(ctx, config) {
     hostAdapter,
     codexDriver,
     agyDriver,
+    deltaLedger,
   });
 
   // Probes are computed once so the inject callback can mount synchronously.
@@ -425,6 +459,7 @@ async function bootPlugin(ctx, config) {
           if (typeof toolMount.injectDisposer === 'function') toolMount.injectDisposer();
         });
         await attempt('server', () => serverHandle.close());
+        await attempt('delta-ledger', () => deltaLedger && deltaLedger.close());
         await attempt('agy-sessions', () => closeAllAgySessions());
         await attempt('acp-sessions', () => closeAllAcpSessions());
         await attempt('host-adapter', () => hostAdapter.dispose());
@@ -455,6 +490,7 @@ async function bootPlugin(ctx, config) {
     probes,
     store,
     ledger,
+    deltaLedger,
     engine,
     handoffPool,
     hostAdapter,

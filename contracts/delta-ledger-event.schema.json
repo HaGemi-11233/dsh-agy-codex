@@ -1,0 +1,168 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://dsh.local/contracts/delta-ledger-event.schema.json",
+  "title": "DeltaLedgerRequestDeltaEvent",
+  "description": "Frozen delta-ledger contract for a single model request (request_delta). The minimum unit of attribution across agy / codex / dsh: one row per model request inside a turn. The shape is closed (additionalProperties=false) and carries both L1 provider-reported usage (sourceLayer=L1_usage) and L2 deterministic estimation reference fields (sourceLayer=L2_estimate when L1 is unavailable). No local absolute paths are permitted in this schema.",
+  "$ref": "#/definitions/requestDeltaEvent",
+  "definitions": {
+    "requestDeltaEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "eventType",
+        "provider",
+        "timestamp",
+        "sessionId",
+        "threadId",
+        "turnId",
+        "taskId",
+        "workspaceRoot",
+        "mode",
+        "phase",
+        "model",
+        "requestedModel",
+        "reasoningEffort",
+        "requestSeq",
+        "sourceLayer",
+        "cohort",
+        "experimentTag",
+        "inputTokens",
+        "cachedInputTokens",
+        "uncachedInputTokens",
+        "reasoningOutputTokens",
+        "outputTokens",
+        "estimatedInputTokens",
+        "estimatedOutputTokens",
+        "elapsedMs",
+        "toolCallsCount",
+        "meta"
+      ],
+      "properties": {
+        "eventType": {
+          "type": "string",
+          "const": "request_delta",
+          "description": "Discriminator for a single model-request delta event."
+        },
+        "provider": {
+          "type": "string",
+          "enum": ["agy", "codex", "dsh"],
+          "description": "Provider that served the request."
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time",
+          "minLength": 1,
+          "description": "ISO-8601 instant when the request was observed."
+        },
+        "sessionId": {
+          "type": ["string", "null"],
+          "description": "Harness / bridge session id; null when not applicable or unresolved."
+        },
+        "threadId": {
+          "type": ["string", "null"],
+          "description": "Provider thread id; null when not applicable or unresolved."
+        },
+        "turnId": {
+          "type": ["string", "null"],
+          "description": "Provider turn id; null when not applicable or unresolved."
+        },
+        "taskId": {
+          "type": ["string", "null"],
+          "description": "Bridge task id used for attribution; null when unattributed."
+        },
+        "workspaceRoot": {
+          "type": ["string", "null"],
+          "description": "Runtime workspace root key at observation time; never a compiled-in path."
+        },
+        "mode": {
+          "type": ["string", "null"],
+          "description": "Invocation mode, e.g. codex_run / agy_acp / native_review; null when unknown."
+        },
+        "phase": {
+          "type": ["string", "null"],
+          "description": "Workflow phase label; null when unknown."
+        },
+        "model": {
+          "type": ["string", "null"],
+          "description": "Model that actually served the request; null when unknown."
+        },
+        "requestedModel": {
+          "type": ["string", "null"],
+          "description": "Model requested by the caller before any fallback; null when unknown."
+        },
+        "reasoningEffort": {
+          "type": ["string", "null"],
+          "description": "Reasoning effort requested for this call; null when not applicable."
+        },
+        "requestSeq": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Zero-based sequence of the model request inside the same turn."
+        },
+        "sourceLayer": {
+          "type": "string",
+          "enum": ["L1_usage", "L2_estimate"],
+          "description": "L1_usage when provider-reported usage was available; L2_estimate when the deterministic local estimator backfilled the numbers."
+        },
+        "cohort": {
+          "type": ["string", "null"],
+          "enum": ["baseline", "treatment", null],
+          "description": "Paired A/B experiment cohort; null when the request is not part of a cohort-tagged experiment."
+        },
+        "experimentTag": {
+          "type": ["string", "null"],
+          "description": "Experiment label used to isolate paired A/B comparisons; null when untagged."
+        },
+        "inputTokens": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Total input tokens (L1 provider usage, or L2 estimate when sourceLayer=L2_estimate)."
+        },
+        "cachedInputTokens": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Input tokens served from cache; 0 when unknown or estimated."
+        },
+        "uncachedInputTokens": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Input tokens not served from cache (inputTokens minus cachedInputTokens, floored at 0)."
+        },
+        "reasoningOutputTokens": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Output tokens spent on hidden reasoning; 0 when not reported or estimated."
+        },
+        "outputTokens": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Visible completion tokens."
+        },
+        "estimatedInputTokens": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "L2 deterministic estimate of input tokens, kept as attribution reference even when L1 usage is present."
+        },
+        "estimatedOutputTokens": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "L2 deterministic estimate of output tokens, kept as attribution reference even when L1 usage is present."
+        },
+        "elapsedMs": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Wall-clock duration of this single model request in milliseconds."
+        },
+        "toolCallsCount": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Number of tool calls emitted or requested during this request; 0 when none."
+        },
+        "meta": {
+          "type": ["object", "null"],
+          "description": "Small open extension bag for caller-supplied attribution metadata; null when absent."
+        }
+      }
+    }
+  }
+}

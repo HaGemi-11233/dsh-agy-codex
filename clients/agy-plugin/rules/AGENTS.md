@@ -60,6 +60,10 @@
 
 长写入等待时，AGY 的 timeoutSec 默认 120、上限 240。超时后按原 sinceSeq 续等。对比同一回合的 phase、lastActivityAt、lastStreamChunkAt 和 streamedChars。计数增长或阶段变化时禁止因静默取消。超过 90 秒无活动且阶段不变才排查，缺少流事件、文件未落盘、lastSeq 不变或 stalled 均不能单独作为取消依据。
 
+- **短任务等待**：≤150s 可直接在 `dsh_create_session` 传 `waitTimeoutSec` + 唯一 `requestId`；返回 `waitCompleted: true` 或 `receiptStatus === 'completed'` 后**禁止**再重复调用 `dsh_wait`。
+- **自动无思考续等**：`PostToolUse(dsh_wait)` 仅对 `receiptStatus === 'still_running_budget'` 自动续等并合并结果（`overwriteResult`）；其余状态直接透传。
+- **一键退回**：需要原始 `dsh_wait` 行为时设 `DSH_BRIDGE_HOOK_WAIT_CONTINUE=off`（也支持 `0/false/no/disabled`）。
+
 **长写入等待（强制，单段阻塞式）**：派发长任务后**一枪到底**，优先单次阻塞式
 `dsh_wait({ sessionId, sinceSeq, timeoutSec: 210, returnWhen: 'all_or_urgent', waitMode: 'turn_end' })`：
 210s < 240s 上限，理论下限 **1 次推理**即可收口；同批完成合并成一次唤醒，异常 / 审批 / 提问 **秒醒**（不等满 210s）；
@@ -104,3 +108,6 @@
    - **写后零整文件重读**：DSH 改完代码后一律由宿主 `dsh_exec` 末尾附 `git diff --stat` / 关键 diff 验收，严禁 AGY 用 `read_file` 整文件重读刚写完的代码。
    - **单会话对话优先切片**：用户给出 Session ID、要看某会话的「可见输入输出 / 纯对话 / 历史讨论」时，一律 `dsh_quote_session({ sessionId, provider: "auto", view: "dialogue", fromTurn?, toTurn? })`，**禁止直接读原生** `transcript_full.jsonl` / `rollout-*.jsonl`；`provider:"auto"` 撞多宿主会返回 `AMBIGUOUS_SESSION_ID`，按 `candidates` 显式指定宿主即可。
    - **工具原始日志才用 evidence**：仅在用户追问某轮的工具调用/命令/输出时切 `view: "evidence"` 并给 `turn`（可加 `maxChars` 限长）。
+9. **轮次压制与 W2 Read Guard（强制）**：
+   - 独立只读操作必须同轮并发发出，压制单工具串行轮次；`update_focus` / `update_steps` 禁止单独占工具轮次，必须与实质工具同轮并行（1–2 步简单任务直接跳过）。
+   - 原生 `read_file` 无 `StartLine`/`EndLine` 且文件 >16KB（非多媒体）会被 `PreToolUse` 拦截（`deny`），改道 `quick_outline` / `batch_search` 定位后分段读；一键退回开关 `DSH_BRIDGE_HOOK_READ_GUARD=off`（阈值 `DSH_BRIDGE_READ_GUARD_MAX_BYTES`，默认 `16384`）。

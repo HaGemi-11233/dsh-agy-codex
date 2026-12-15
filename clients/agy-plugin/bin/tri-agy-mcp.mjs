@@ -115,6 +115,10 @@ const TOOLS = [
         traceId: { type:'string' },
         runId: { type: 'string', description: 'Chunk run id binding the cursor (opt).' },
         chunkId: { type: 'string', description: 'Chunk id inside runId (opt).' },
+        waitId: {
+          type: 'string',
+          description: 'Wait receipt id (opt): echoed/continued; read it back via GET/POST /bridge/wait/receipt.',
+        },
       },
       additionalProperties: false,
     },
@@ -427,6 +431,18 @@ const TOOLS = [
         prompt: { type: 'string' },
         threadOrConvId: { type: 'string', description: 'AGY conversation id to bind (opt).' },
         sessionId: { type: 'string', description: 'Reuse this session id if the scope matches.' },
+        requestId: {
+          type: 'string',
+          description: 'Idempotency key: the same requestId + parameters reuses the created session/prompt; different parameters return 409 IDEMPOTENCY_CONFLICT.',
+        },
+        waitTimeoutSec: {
+          type: 'number',
+          description: 'Optional synchronous wait budget in seconds (0-150, clamped). Requires prompt; returns receiptStatus waitCompleted/nextSeq/waitResult.',
+        },
+        waitId: {
+          type: 'string',
+          description: 'Optional wait receipt id for the synchronous wait (generated when omitted).',
+        },
       },
       additionalProperties: false,
     },
@@ -820,19 +836,24 @@ async function dispatchTool(toolName, args) {
       payload.timeoutSec = fallback;
     }
   }
+  const createWaitTimeoutSec = Number(payload.waitTimeoutSec);
   const timeoutMs =
     toolName === 'dsh_exec'
       ? Math.min(615_000, Math.max(1, Math.min(600, Number(payload.timeoutSec) || 120)) * 1000 + 15_000)
-      : toolName === 'dsh_ask' || toolName === 'dsh_approve'
-        ? askTimeoutMs(payload)
-        : toolName === 'codex_consult' || toolName === 'codex_review'
-          ? isAsyncPeerCall
-            // 异步提交秒级返回 jobId：HTTP 预算只需覆盖提交，不必按 120/900s 阻塞。
-            ? Math.max(15_000, 30_000)
-            : payload.timeoutSec * 1000 + 15_000
-          : toolName === 'tri_status' || toolName === 'dsh_quote_session'
-            ? 10_000
-            : 25_000;
+      : toolName === 'dsh_create_session' &&
+          Number.isFinite(createWaitTimeoutSec) &&
+          createWaitTimeoutSec > 0
+        ? Math.min(180_000, Math.ceil(Math.min(150, createWaitTimeoutSec)) * 1000 + 25_000)
+        : toolName === 'dsh_ask' || toolName === 'dsh_approve'
+          ? askTimeoutMs(payload)
+          : toolName === 'codex_consult' || toolName === 'codex_review'
+            ? isAsyncPeerCall
+              // 异步提交秒级返回 jobId：HTTP 预算只需覆盖提交，不必按 120/900s 阻塞。
+              ? Math.max(15_000, 30_000)
+              : payload.timeoutSec * 1000 + 15_000
+            : toolName === 'tri_status' || toolName === 'dsh_quote_session'
+              ? 10_000
+              : 25_000;
 
   const result = await callBridge(route.path, {
     scope: route.scope,

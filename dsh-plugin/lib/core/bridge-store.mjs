@@ -1,6 +1,7 @@
 import { runOrdered, waitStatus } from './wait-contract.mjs';
 import { progressSnapshot, updateProgress } from './host-progress.mjs';
 import { appendDshDialogueTurn } from './dialogue-exporter.mjs';
+import { WaitReceiptStore, countAssistantTurns } from './wait-receipt.mjs';
 /**
  * bridge-store.mjs -- fused in-memory brain for `@local/dsh-agy-codex`.
  *
@@ -89,6 +90,8 @@ const DEFAULT_INBOX_LIMIT = 30;
 const MAX_INBOX_RETURN = 200;
 const MAX_INBOX_ITEMS = 500;
 const MAX_MAP_ENTRIES = 500;
+/** Default lifetime of a `requestId -> sessionId` idempotency record (24h). */
+export const DEFAULT_SESSION_CREATE_IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_MAX_AUDIT_BYTES = 5 * 1024 * 1024;
 const AUDIT_ROTATE_EVERY = 50;
 /** Opt-out switch for the live DSH dialogue archive (`DSH_BRIDGE_DIALOGUE_EXPORT=off`). */
@@ -471,6 +474,31 @@ export class BridgeStore {
         : DEFAULT_MAX_AUDIT_BYTES;
     this.disposed = false;
 
+    // ---- W1a: wait receipts + create-session idempotency ----
+    // `waitReceipts` is the single authoritative receipt table; routes address
+    // it strictly by `waitId` (never by "latest" or sessionId+sinceSeq).
+    this.waitReceipts =
+      opts.waitReceipts instanceof WaitReceiptStore
+        ? opts.waitReceipts
+        : new WaitReceiptStore({
+            ...(opts.waitReceiptMaxEntries !== undefined
+              ? { maxEntries: opts.waitReceiptMaxEntries }
+              : {}),
+            ...(opts.waitReceiptTtlMs !== undefined ? { ttlMs: opts.waitReceiptTtlMs } : {}),
+            ...(typeof opts.waitReceiptNow === 'function' ? { now: opts.waitReceiptNow } : {}),
+          });
+    /** @type {Map<string, object>} requestId -> { fingerprint, sessionId, baseResult, createdAt } */
+    this.createSessionIdempotency = new Map();
+    const idempotencyTtl = Number(opts.sessionCreateIdempotencyTtlMs);
+    this.sessionCreateIdempotencyTtlMs =
+      Number.isFinite(idempotencyTtl) && idempotencyTtl > 0
+        ? Math.floor(idempotencyTtl)
+        : DEFAULT_SESSION_CREATE_IDEMPOTENCY_TTL_MS;
+    this.sessionCreateIdempotencyNow =
+      typeof opts.sessionCreateIdempotencyNow === 'function'
+        ? opts.sessionCreateIdempotencyNow
+        : () => Date.now();
+
     // ---- live dialogue archive (P0-C) ----
     // Every terminal user/assistant message written by `appendMessage` is
     // mirrored into `<archiveRoot>/dsh/<sessionId>/dialogue.md`, so a session
@@ -801,6 +829,86 @@ export class BridgeStore {
     const key = asText(sessionId).trim();
     if (key === '') return null;
     return this.sessions.get(key) || null;
+  }
+
+  /**
+   * W1a: compact per-session facts used to build wait receipts / target cursors.
+   * Backward compatible addition; unknown sessions degrade to zeroed facts.
+   *
+   * @param {string} sessionId
+   * @returns {{ sessionId: string, found: boolean, lastSeq: number,
+   *             cancelReason: string, modelTurns: number,
+   *             pendingApprovalsCount: number, pendingAsksCount: number }}
+   */
+  sessionWaitInfo(sessionId) {
+    const id = asText(sessionId).trim();
+    if (id === '') {
+      return {
+        sessionId: '',
+        found: false,
+        lastSeq: 0,
+        cancelReason: '',
+        modelTurns: 0,
+        pendingApprovalsCount: 0,
+        pendingAsksCount: 0,
+      };
+    }
+    const session = this.sessions.get(id);
+    return {
+      sessionId: id,
+      found: Boolean(session),
+      lastSeq: session ? Number(session.lastSeq) || 0 : 0,
+      cancelReason: session ? asText(session.cancelReason) : '',
+      modelTurns: session ? countAssistantTurns(session.messages) : 0,
+      pendingApprovalsCount: this.listPendingApprovals({ sessionId: id }).length,
+      pendingAsksCount: this.listPendingAsks({ sessionId: id }).length,
+    };
+  }
+
+  /**
+   * W1a idempotency read: returns only a non-expired record, otherwise `null`.
+   *
+   * @param {string} requestId
+   * @returns {object|null}
+   */
+  getSessionCreateIdempotency(requestId) {
+    const key = asText(requestId).trim();
+    if (key === '') return null;
+    const record = this.createSessionIdempotency.get(key);
+    if (!record || typeof record !== 'object') return null;
+    const now = this.sessionCreateIdempotencyNow();
+    const createdAt = Number.isFinite(Number(record.createdAt)) ? Number(record.createdAt) : 0;
+    const expiresAt = Number.isFinite(Number(record.expiresAt))
+      ? Number(record.expiresAt)
+      : createdAt + this.sessionCreateIdempotencyTtlMs;
+    if (now >= expiresAt) {
+      this.createSessionIdempotency.delete(key);
+      return null;
+    }
+    return record;
+  }
+
+  /**
+   * W1a idempotency write: stores `requestId -> record` with `createdAt` and
+   * `expiresAt` filled in. The map is bounded by the shared map cap.
+   *
+   * @param {string} requestId
+   * @param {object} record `{ fingerprint, sessionId, baseResult, createdAt? }`
+   * @returns {object|null}
+   */
+  setSessionCreateIdempotency(requestId, record) {
+    const key = asText(requestId).trim();
+    if (key === '' || !record || typeof record !== 'object') return null;
+    const now = this.sessionCreateIdempotencyNow();
+    const createdAt = Number.isFinite(Number(record.createdAt)) ? Number(record.createdAt) : now;
+    const stored = {
+      ...record,
+      createdAt,
+      expiresAt: createdAt + this.sessionCreateIdempotencyTtlMs,
+    };
+    this.createSessionIdempotency.set(key, stored);
+    trimMapBySize(this.createSessionIdempotency, MAX_MAP_ENTRIES);
+    return stored;
   }
 
   // Never retain raw frames or wake all waiters for every delta.

@@ -35,6 +35,7 @@ import { compactResponse, isVerboseResponse } from './sparse-response.mjs';
 import { planChunks } from '../orchestration/chunk-planner.mjs';
 import { DEFAULT_JOB_BUDGETS, JobRuntime, TERMINAL_JOB_STATUSES } from './job-runtime.mjs';
 import { ACTIVE_TASK_STATUSES, computeEffectiveWaitBudget, normalizeWaitOutcome } from './wait-contract.mjs';
+import { WaitReceiptStore, countAssistantTurns, resolveWaitId } from './wait-receipt.mjs';
 
 export const SERVICE_NAME = '@local/dsh-agy-codex';
 export const DEFAULT_BRIDGE_PORT = 47821;
@@ -306,6 +307,7 @@ function extractBearerToken(raw) {
  *   allowedWorkspaces?: string[],
  *   store?: object, ledger?: object, engine?: object,
  *   hostAdapter?: object, codexDriver?: object, agyDriver?: object,
+ *   deltaLedger?: object,
  *   execTicketManager?: object,
  *   dialogueProviders?: string[], dialogueArchiveRoot?: string,
  *   dialogueProduct?: 'tri'|'dual', dialoguePollIntervalMs?: number,
@@ -332,6 +334,7 @@ export async function startUnifiedBridgeServer(options = {}) {
   const hostAdapter = opts.hostAdapter && typeof opts.hostAdapter === 'object' ? opts.hostAdapter : null;
   const codexDriver = opts.codexDriver && typeof opts.codexDriver === 'object' ? opts.codexDriver : null;
   const agyDriver = opts.agyDriver && typeof opts.agyDriver === 'object' ? opts.agyDriver : null;
+  const deltaLedger = opts.deltaLedger && typeof opts.deltaLedger === 'object' ? opts.deltaLedger : null;
 
   // ---- provider-agnostic Session ID resolver (V2 quote) ----
   // Trimmed by `dialogueProviders` so a dual-end deployment can drop the Codex
@@ -541,6 +544,27 @@ export async function startUnifiedBridgeServer(options = {}) {
       probeDriver(agyDriver, 'agy'),
       probeDriver(codexDriver, 'codex'),
     ]);
+    let deltaLedgerInfo = null;
+    if (deltaLedger) {
+      try {
+        if (typeof deltaLedger.summarize === 'function') {
+          const summary = deltaLedger.summarize({});
+          deltaLedgerInfo = {
+            available: true,
+            totalRequests: summary && summary.totalRequests ? summary.totalRequests : 0,
+            totalTurns: summary && summary.totalTurns ? summary.totalTurns : 0,
+            cacheHitRate:
+              summary && summary.totals && typeof summary.totals.cacheHitRate === 'number'
+                ? summary.totals.cacheHitRate
+                : 0,
+          };
+        } else {
+          deltaLedgerInfo = { available: false };
+        }
+      } catch {
+        deltaLedgerInfo = { available: false };
+      }
+    }
     return {
       status: 200,
       body: {
@@ -555,8 +579,99 @@ export async function startUnifiedBridgeServer(options = {}) {
         drivers: { agy, codex },
         workspaces: safeCall(() => store.listWorkspaces(), []),
         counts: safeCall(() => store.getCounts(), {}),
+        ...(deltaLedgerInfo ? { deltaLedger: deltaLedgerInfo } : {}),
       },
     };
+  }
+
+  /** Ledger report routes read their filter/payload from the query (GET) or body (POST). */
+  function ledgerRequestSource(ctx) {
+    const source = ctx && ctx.method === 'GET' ? ctx.query : ctx.body;
+    return source && typeof source === 'object' && !Array.isArray(source) ? source : {};
+  }
+
+  const LEDGER_DELTA_FILTER_KEYS = Object.freeze([
+    'provider',
+    'sessionId',
+    'threadId',
+    'turnId',
+    'taskId',
+    'workspaceRoot',
+    'mode',
+    'cohort',
+    'experimentTag',
+    'sourceLayer',
+    'sinceMs',
+    'untilMs',
+  ]);
+
+  function buildLedgerDeltaFilter(source) {
+    const filter = {};
+    for (const key of LEDGER_DELTA_FILTER_KEYS) {
+      const value = source[key];
+      if (value === undefined || value === null) continue;
+      if (typeof value === 'string' && value.trim() === '') continue;
+      filter[key] = typeof value === 'string' ? value.trim() : value;
+    }
+    const rawLimit = source.limit;
+    let limit = 50;
+    if (rawLimit !== undefined && rawLimit !== null && String(rawLimit).trim() !== '') {
+      const numeric = Number(rawLimit);
+      if (Number.isFinite(numeric) && numeric > 0) {
+        limit = Math.min(500, Math.trunc(numeric));
+      }
+    }
+    filter.limit = limit;
+    return filter;
+  }
+
+  async function handleLedgerDeltas(ctx) {
+    if (!deltaLedger || typeof deltaLedger.queryDeltas !== 'function') {
+      return { status: 200, body: { ok: true, available: false, deltas: [] } };
+    }
+    const filter = buildLedgerDeltaFilter(ledgerRequestSource(ctx));
+    const deltas = deltaLedger.queryDeltas(filter);
+    const summary =
+      typeof deltaLedger.summarize === 'function' ? deltaLedger.summarize(filter) : null;
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        available: true,
+        count: Array.isArray(deltas) ? deltas.length : 0,
+        summary,
+        deltas: Array.isArray(deltas) ? deltas : [],
+      },
+    };
+  }
+
+  const LEDGER_AB_KEYS = Object.freeze([
+    'experimentTag',
+    'provider',
+    'mode',
+    'sinceMs',
+    'splitAtMs',
+    'readGuardMetricsPath',
+  ]);
+
+  function buildLedgerAbOptions(source) {
+    const options = {};
+    for (const key of LEDGER_AB_KEYS) {
+      const value = source[key];
+      if (value === undefined || value === null) continue;
+      if (typeof value === 'string' && value.trim() === '') continue;
+      options[key] = typeof value === 'string' ? value.trim() : value;
+    }
+    return options;
+  }
+
+  async function handleLedgerAB(ctx) {
+    if (!deltaLedger || typeof deltaLedger.compareAB !== 'function') {
+      return { status: 200, body: { ok: true, available: false, comparison: null } };
+    }
+    const options = buildLedgerAbOptions(ledgerRequestSource(ctx));
+    const comparison = deltaLedger.compareAB(options);
+    return { status: 200, body: { ok: true, available: true, comparison } };
   }
 
   /** Default the tenant to the authenticated client so sessions never bleed. */
@@ -778,8 +893,110 @@ export async function startUnifiedBridgeServer(options = {}) {
     };
   }
 
+  // ---- W1a: wait receipts + per-target cursors + create-session idempotency ----
+  const fallbackWaitReceipts = new WaitReceiptStore();
+  const waitReceipts =
+    store.waitReceipts && typeof store.waitReceipts.record === 'function'
+      ? store.waitReceipts
+      : fallbackWaitReceipts;
+  const fallbackSessionCreateIdempotency = new Map();
+
+  /** Session facts for receipt/cursor building; degrades gracefully for custom stores. */
+  function resolveSessionWaitInfo(sessionId) {
+    const id = asText(sessionId).trim();
+    if (typeof store.sessionWaitInfo === 'function') return store.sessionWaitInfo(id);
+    const session = typeof store.getSession === 'function' ? store.getSession(id) : null;
+    const pendingApprovalsCount =
+      typeof store.listPendingApprovals === 'function'
+        ? store.listPendingApprovals({ sessionId: id }).length
+        : 0;
+    const pendingAsksCount =
+      typeof store.listPendingAsks === 'function'
+        ? store.listPendingAsks({ sessionId: id }).length
+        : 0;
+    return {
+      sessionId: id,
+      found: Boolean(session),
+      lastSeq: session ? Number(session.lastSeq) || 0 : 0,
+      cancelReason: session ? asText(session.cancelReason) : '',
+      modelTurns: session ? countAssistantTurns(session.messages) : 0,
+      pendingApprovalsCount,
+      pendingAsksCount,
+    };
+  }
+
+  /**
+   * Record one Wait Receipt (strictly keyed by waitId) and decorate the HTTP
+   * response with the minimal observability envelope. Never guesses a receipt
+   * from sessionId+sinceSeq or "the latest one".
+   *
+   * @param {{ waitId?: string, toolCallId?: string, kind?: string, response: object,
+   *           durationMs: number, targets?: any[], sessionId?: string }} input
+   * @returns {object} stored receipt
+   */
+  function recordWaitReceipt(input) {
+    return waitReceipts.record({
+      ...input,
+      resolveSession: resolveSessionWaitInfo,
+    });
+  }
+
+  /** @param {object} body @param {object} receipt */
+  function decorateWaitResponse(body, receipt) {
+    const base = body && typeof body === 'object' ? body : {};
+    return {
+      ...base,
+      waitId: receipt.waitId,
+      receiptStatus: receipt.receiptStatus,
+      exitReason: receipt.exitReason,
+      targetCursors: receipt.targetCursors,
+      observability: receipt.observability,
+    };
+  }
+
+  /** Map a store wait result onto the unified dual-status contract. */
+  function deriveWaitOutcome(result) {
+    const source = result && typeof result === 'object' ? result : {};
+    const waitingInput =
+      source.blockedOnUserQuestion === true || source.status === 'waiting_for_user';
+    if (waitingInput) {
+      return { waitStatus: 'timeout', taskStatus: 'waiting_input', isNormalTimeout: false };
+    }
+    return normalizeWaitOutcome({
+      running: source.running === true,
+      hasReply: source.replyReceived === true,
+      stalled: source.stalled === true,
+      timedOut: source.timedOut === true,
+      ...(typeof source.taskStatus === 'string' ? { taskStatus: source.taskStatus } : {}),
+    });
+  }
+
+  function handleWaitReceipt(ctx) {
+    const params =
+      ctx.method === 'GET'
+        ? ctx.query && typeof ctx.query === 'object'
+          ? ctx.query
+          : {}
+        : ctx.body && typeof ctx.body === 'object'
+          ? ctx.body
+          : {};
+    const waitId = asText(params.waitId).trim();
+    const receipt = waitId === '' ? null : waitReceipts.get(waitId);
+    if (!receipt) {
+      return {
+        status: 404,
+        body: { ok: false, found: false, code: 'WAIT_RECEIPT_NOT_FOUND', waitId },
+      };
+    }
+    return {
+      status: 200,
+      body: { ok: true, found: true, waitId, receipt },
+    };
+  }
+
   async function handleWait(ctx) {
-    const body = ctx.body;
+    const body = ctx.body && typeof ctx.body === 'object' ? ctx.body : {};
+    const startedAt = Date.now();
     // P1-1: forward the two refinement knobs explicitly. The store owns their
     // defaults (`waitMode` -> legacy, `compactUnsettled` -> true), so passing
     // `undefined` keeps every existing caller on the legacy envelope.
@@ -789,14 +1006,26 @@ export async function startUnifiedBridgeServer(options = {}) {
       waitMode: body.waitMode,
       compactUnsettled: body.compactUnsettled,
     });
+    const contractBody = withWaitContract(result, ctx);
+    const waitId = resolveWaitId(body.waitId);
+    const toolCallId = asText(body.toolCallId).trim();
+    const receipt = recordWaitReceipt({
+      waitId,
+      toolCallId,
+      kind: 'wait',
+      response: contractBody,
+      durationMs: Date.now() - startedAt,
+      sessionId: asText(body.sessionId).trim(),
+    });
     return {
       status: result && result.ok === false ? 400 : 200,
-      body: withWaitContract(result, ctx),
+      body: decorateWaitResponse(contractBody, receipt),
     };
   }
 
   async function handleWaitBatch(ctx) {
-    const body = ctx.body;
+    const body = ctx.body && typeof ctx.body === 'object' ? ctx.body : {};
+    const startedAt = Date.now();
     // P1-1: same passthrough for the shared-deadline batch route; per-target
     // overrides inside `targets[i]` keep precedence in the store.
     // V2.1: `returnWhen` is a server-side wake policy -- forward it verbatim so
@@ -843,23 +1072,33 @@ export async function startUnifiedBridgeServer(options = {}) {
 
     const decorated = withWaitContract(aggregate, ctx, { ok: source.ok });
     const decoratedResults = results.map((item) => withWaitContract(item, ctx));
-
+    const responseBody = {
+      ...source,
+      ...(Array.isArray(source.results) ? { results: decoratedResults } : {}),
+      // Aggregate-level flag: a batch that contains a blocked target is not a
+      // timeout just because every other target finished.
+      ...(waitingForUserCount > 0 ? { blockedOnUserQuestion: true } : {}),
+      waitStatus: decorated.waitStatus,
+      taskStatus: decorated.taskStatus,
+      requestedWaitMs: decorated.requestedWaitMs,
+      effectiveWaitMs: decorated.effectiveWaitMs,
+      clamped: decorated.clamped,
+      clampReason: decorated.clampReason,
+      isNormalTimeout: decorated.isNormalTimeout,
+    };
+    const waitId = resolveWaitId(body.waitId);
+    const toolCallId = asText(body.toolCallId).trim();
+    const receipt = recordWaitReceipt({
+      waitId,
+      toolCallId,
+      kind: 'wait-batch',
+      response: responseBody,
+      durationMs: Date.now() - startedAt,
+      targets: Array.isArray(body.targets) ? body.targets : undefined,
+    });
     return {
       status: source.ok === false ? 400 : 200,
-      body: {
-        ...source,
-        ...(Array.isArray(source.results) ? { results: decoratedResults } : {}),
-        // Aggregate-level flag: a batch that contains a blocked target is not a
-        // timeout just because every other target finished.
-        ...(waitingForUserCount > 0 ? { blockedOnUserQuestion: true } : {}),
-        waitStatus: decorated.waitStatus,
-        taskStatus: decorated.taskStatus,
-        requestedWaitMs: decorated.requestedWaitMs,
-        effectiveWaitMs: decorated.effectiveWaitMs,
-        clamped: decorated.clamped,
-        clampReason: decorated.clampReason,
-        isNormalTimeout: decorated.isNormalTimeout,
-      },
+      body: decorateWaitResponse(responseBody, receipt),
     };
   }
 
@@ -1857,21 +2096,170 @@ export async function startUnifiedBridgeServer(options = {}) {
     return { status: result && result.ok === true ? 200 : 400, body: result };
   }
 
+  /** SHA-256 fingerprint of every create-session parameter that changes identity. */
+  function sessionCreateFingerprint(clientId, body) {
+    const rawRoot = asText(body.workspaceRoot).trim() || asText(body.cwd).trim();
+    const workspaceKey =
+      typeof store.normalizeWorkspaceKey === 'function'
+        ? store.normalizeWorkspaceKey(rawRoot)
+        : rawRoot.replace(/\\/g, '/').toLowerCase();
+    const material = {
+      clientId: asText(clientId).trim().toLowerCase(),
+      workspaceRoot: workspaceKey,
+      title: asText(body.title),
+      prompt: asText(body.prompt),
+      threadOrConvId: asText(body.threadOrConvId).trim(),
+      sessionId: asText(body.sessionId).trim(),
+    };
+    return crypto.createHash('sha256').update(JSON.stringify(material), 'utf8').digest('hex');
+  }
+
+  function readSessionCreateIdempotency(requestId) {
+    if (typeof store.getSessionCreateIdempotency === 'function') {
+      return store.getSessionCreateIdempotency(requestId);
+    }
+    return fallbackSessionCreateIdempotency.get(requestId) || null;
+  }
+
+  function writeSessionCreateIdempotency(requestId, record) {
+    if (typeof store.setSessionCreateIdempotency === 'function') {
+      return store.setSessionCreateIdempotency(requestId, record);
+    }
+    fallbackSessionCreateIdempotency.set(requestId, record);
+    return record;
+  }
+
   async function handleSessionCreate(ctx) {
-    const body = ctx.body;
+    const body = ctx.body && typeof ctx.body === 'object' ? ctx.body : {};
     const payload = {
       cwd: body.cwd,
       workspaceRoot: body.workspaceRoot,
       clientId: ctx.clientId,
       threadOrConvId: body.threadOrConvId,
+      sessionId: body.sessionId,
       title: body.title,
       prompt: body.prompt,
     };
-    const result =
-      hostAdapter && typeof hostAdapter.createSession === 'function'
-        ? await hostAdapter.createSession(payload)
-        : store.createSession(payload);
-    return { status: result && result.ok === false ? 400 : 200, body: result };
+    const requestId = asText(body.requestId).trim();
+    const fingerprint = sessionCreateFingerprint(ctx.clientId, body);
+    const rawWaitTimeoutSec = Number(body.waitTimeoutSec);
+    const requestedWaitSec =
+      Number.isFinite(rawWaitTimeoutSec) && rawWaitTimeoutSec > 0 ? rawWaitTimeoutSec : 0;
+    const effectiveWaitSec = Math.min(150, requestedWaitSec);
+    const waitClamped = requestedWaitSec > 150;
+
+    let baseResult = null;
+    let idempotentHit = false;
+
+    // 1) requestId idempotency is checked BEFORE creating or prompting anything.
+    if (requestId !== '') {
+      const existing = readSessionCreateIdempotency(requestId);
+      if (existing) {
+        if (existing.fingerprint !== fingerprint) {
+          return {
+            status: 409,
+            body: {
+              ok: false,
+              code: 'IDEMPOTENCY_CONFLICT',
+              error: `requestId ${requestId} was already used with different parameters`,
+              requestId,
+            },
+          };
+        }
+        idempotentHit = true;
+        baseResult = {
+          ...(existing.baseResult && typeof existing.baseResult === 'object' ? existing.baseResult : {}),
+          ok: true,
+          sessionId: existing.sessionId,
+        };
+      }
+    }
+
+    // 2) First creation: never pass `wait: true` to the adapter; the unified
+    //    wait/receipt path below must remain the only wait implementation.
+    if (!idempotentHit) {
+      baseResult =
+        hostAdapter && typeof hostAdapter.createSession === 'function'
+          ? await hostAdapter.createSession(payload)
+          : store.createSession(payload);
+      if (
+        requestId !== '' &&
+        baseResult &&
+        baseResult.ok === true &&
+        asText(baseResult.sessionId).trim() !== ''
+      ) {
+        // Persist BEFORE any wait so a retry (or concurrent retry) reuses the
+        // same session and never sends the prompt twice.
+        writeSessionCreateIdempotency(requestId, {
+          fingerprint,
+          sessionId: asText(baseResult.sessionId).trim(),
+          baseResult,
+          createdAt: Date.now(),
+        });
+      }
+    }
+
+    const sessionId = asText(baseResult && baseResult.sessionId).trim();
+    const promptText = asText(body.prompt);
+    const shouldWait =
+      effectiveWaitSec > 0 &&
+      promptText.trim() !== '' &&
+      baseResult &&
+      baseResult.ok === true &&
+      baseResult.promptSent !== false &&
+      sessionId !== '';
+
+    if (!shouldWait) {
+      const response = idempotentHit
+        ? { ...baseResult, reused: true, idempotentHit: true, sessionId }
+        : baseResult;
+      return { status: baseResult && baseResult.ok === false ? 400 : 200, body: response };
+    }
+
+    // 3) Optional synchronous wait on the created (or reused) session.
+    const waitStartedAt = Date.now();
+    const waitResult = await store.waitForActivity({
+      sessionId,
+      sinceSeq: 0,
+      timeoutMs: effectiveWaitSec * 1000,
+      waitMode: body.waitMode,
+      messagesMode: body.messagesMode,
+      clientId: ctx.clientId,
+    });
+    const outcome = deriveWaitOutcome(waitResult);
+    const waitBody = {
+      ...waitResult,
+      waitStatus: outcome.waitStatus,
+      taskStatus: outcome.taskStatus,
+      isNormalTimeout: outcome.isNormalTimeout,
+    };
+    const waitId = resolveWaitId(body.waitId);
+    const toolCallId = asText(body.toolCallId).trim();
+    const receipt = recordWaitReceipt({
+      waitId,
+      toolCallId,
+      kind: 'session-create',
+      response: waitBody,
+      durationMs: Date.now() - waitStartedAt,
+      sessionId,
+    });
+    const nextSeq = receipt.targetCursors[0]?.nextSeq ?? 0;
+    const responseBody = {
+      ...baseResult,
+      ok: true,
+      sessionId,
+      ...(idempotentHit ? { reused: true, idempotentHit: true } : {}),
+      ...(requestId !== '' ? { requestId } : {}),
+      waitCompleted: receipt.receiptStatus === 'completed',
+      waitId,
+      receiptStatus: receipt.receiptStatus,
+      waitStatus: outcome.waitStatus,
+      nextSeq,
+      observability: receipt.observability,
+      waitResult: waitBody,
+      ...(waitClamped ? { waitClamped: true } : {}),
+    };
+    return { status: 200, body: responseBody };
   }
 
   async function handleSessionSend(ctx) {
@@ -1932,12 +2320,20 @@ export async function startUnifiedBridgeServer(options = {}) {
   define('POST', '/bridge/wait', 'read', handleWait);
   define('POST', '/bridge/wait-turn', 'read', handleWait); // v0.2.6 route, same scoped authentication
   define('POST', '/bridge/wait-batch', 'read', handleWaitBatch);
+  define('GET', '/bridge/wait/receipt', 'read', handleWaitReceipt);
+  define('POST', '/bridge/wait/receipt', 'read', handleWaitReceipt);
   define('POST', '/bridge/notify', 'read', handleNotify);
   define('POST', '/bridge/ask', 'read', handleAsk);
   define('POST', '/bridge/approve', 'read', handleApprove);
   define('GET', '/bridge/usage', 'read', handleUsage);
   define('GET', '/bridge/cli-sessions', 'read', handleCliSessions);
   define('POST', '/bridge/cli-sessions', 'read', handleCliSessions);
+
+  // W3-C: read-only delta ledger report routes.
+  define('GET', '/bridge/ledger/deltas', 'read', handleLedgerDeltas);
+  define('POST', '/bridge/ledger/deltas', 'read', handleLedgerDeltas);
+  define('GET', '/bridge/ledger/ab', 'read', handleLedgerAB);
+  define('POST', '/bridge/ledger/ab', 'read', handleLedgerAB);
 
   // Wave 3: dialogue library. Reads are `read`; a sync mutates the archive, so it
   // is `exec` (and the handler re-checks the scope itself).
@@ -2214,6 +2610,7 @@ export async function startUnifiedBridgeServer(options = {}) {
     ticketManager,
     store,
     ledger,
+    deltaLedger,
     /** P0-E/P0-F shared async Job kernel; `dsh-tools.mjs` reuses this instance. */
     jobRuntime,
     jobReconcile,
