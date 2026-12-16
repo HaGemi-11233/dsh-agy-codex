@@ -1,0 +1,62 @@
+{
+  "schemaVersion": "evidence-v1",
+  "id": "endurance-scenarios",
+  "observed": false,
+  "grade": "D",
+  "verificationLevel": "scenario_estimate",
+  "doNotCiteAsMeasured": true,
+  "formula": "(A + D * k) / A",
+  "units": "weighted equivalent tokens (M)",
+  "inputs": {
+    "A": 22.94,
+    "D": 105.65,
+    "A_label": "agyActualEqM（AGY 实测等效 Token，M）",
+    "D_label": "dshDispatchedEqM（DSH dispatched 等效 Token，M）",
+    "weightedTokenFormula": "equiv = uncachedInput + 0.1 * cacheRead + 5 * output",
+    "impliedFullWeekEqM": 33.73,
+    "weekQuotaUsedPct": 68,
+    "weekQuotaRemainingPct": 32
+  },
+  "scenarios": [
+    {
+      "efficiencyFactor": 0.5,
+      "label": "极保守（Gemini 仅需 DSH 50% 消耗）",
+      "nativeTotalEqM": 75.76,
+      "quotaPctNeeded": 224.6,
+      "enduranceMultiplier": 3.3
+    },
+    {
+      "efficiencyFactor": 0.65,
+      "label": "中性（65%）",
+      "nativeTotalEqM": 91.61,
+      "quotaPctNeeded": 271.6,
+      "enduranceMultiplier": 3.99
+    },
+    {
+      "efficiencyFactor": 0.8,
+      "label": "偏真实（80%）",
+      "nativeTotalEqM": 107.45,
+      "quotaPctNeeded": 318.6,
+      "enduranceMultiplier": 4.68
+    }
+  ],
+  "rangeLabel": "3.3x ~ 4.7x（约 3 到 5 倍）",
+  "caveats": [
+    "这是 D 级情景推演，不是实测续航、不是账单金额，也不是配对实验结果。",
+    "公式以加权等效 Token 为单位，权重为 Uncached + 0.1 × CacheRead + 5 × Output，不等于美元成本。",
+    "k（efficiencyFactor）是 Gemini 原生相对 DSH 消耗的反事实假设；本文件只发布 0.5 / 0.65 / 0.8 三档主情景。",
+    "ep1-evidence-pack.json 另含 k=1 的敏感性情景（5.61x），不纳入本文件公开的 3.3x~4.7x 主区间。",
+    "k=0.8 时公式直算 nativeTotalEqM 为 107.46，源文件显示 107.45（四舍五入差 0.01），enduranceMultiplier 仍为 4.68。"
+  ],
+  "provenance": {
+    "sourceFiles": [
+      "real-metrics.json",
+      "ep1-evidence-pack.json"
+    ],
+    "sourceFields": [
+      "v4Evidence.endurance",
+      "nativeEnduranceEstimate"
+    ],
+    "normalization": "只读源字段经公式结构化和分级标注；保留源显示值并披露 0.01 舍入差。"
+  }
+}

@@ -6,11 +6,22 @@
  * 所有判定 fail-open：路径为空、stat 失败或非普通文件一律放行。
  * 误拦率观测写入 JSONL（默认 tmpdir/dsh-bridge/read-guard-metrics.jsonl），
  * 只记录 pathHash（sha256 前 12 位）绝不落绝对路径。
+ *
+ * 也可作为 PreToolUse 钩子直接运行（`node ./bin/read-guard.mjs`，matcher `^read_file$`）：
+ * 严格 protojson 顶层只输出 decision/reason，放行必须 `{"decision":"allow"}`（绝不 ask 或 {}），
+ * 任何异常 fail-open 为 allow。
  */
-import { appendFileSync, mkdirSync, statSync as fsStatSync } from 'node:fs';
+import {
+  appendFileSync,
+  mkdirSync,
+  readFileSync as readFileSyncFs,
+  statSync as fsStatSync,
+  writeFileSync,
+} from 'node:fs';
 import { createHash } from 'node:crypto';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, extname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 const DISABLED_VALUES = new Set(['off', '0', 'false', 'no', 'disabled']);
 
@@ -59,6 +70,24 @@ export function getReadGuardMaxBytes(env = process.env) {
   return parsed <= 0 ? 0 : parsed;
 }
 
+/**
+ * 范围读取字节上限：默认与 getReadGuardMaxBytes(env) 一致（16384）；
+ * 非有限数回退默认；<= 0 表示关闭范围字节上限。
+ */
+export function getReadGuardRangedMaxBytes(env = process.env) {
+  const raw = env && env.DSH_BRIDGE_READ_GUARD_RANGED_MAX_BYTES;
+  if (raw == null || String(raw).trim() === '') return getReadGuardMaxBytes(env);
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return getReadGuardMaxBytes(env);
+  return parsed <= 0 ? 0 : parsed;
+}
+
+/** 同会话重复读取未修改文件去重：默认开启；off/0/false/no/disabled 关闭。 */
+export function isReadGuardDedupEnabled(env = process.env) {
+  const raw = normalizeFlag(env && env.DSH_BRIDGE_READ_GUARD_DEDUP);
+  return !DISABLED_VALUES.has(raw);
+}
+
 function readArgs(toolCall) {
   return toolCall && typeof toolCall === 'object' && toolCall.args && typeof toolCall.args === 'object'
     ? toolCall.args
@@ -97,10 +126,275 @@ function formatKb(bytes) {
   return Number.isInteger(kb) ? String(kb) : kb.toFixed(1);
 }
 
+function resolveReadGuardSessionKey(env) {
+  const primary = env && env.DSH_BRIDGE_SESSION_ID;
+  const secondary = env && env.ANTIGRAVITY_CONVERSATION_ID;
+  const primaryText = primary == null ? '' : String(primary).trim();
+  const secondaryText = secondary == null ? '' : String(secondary).trim();
+  return primaryText || secondaryText || 'default';
+}
+
+/** 会话状态文件：~/.dsh/read-guard-state/<shortHash(sessionKey)>.json（绝不落原始 sessionKey）。 */
+export function resolveReadGuardStatePath(sessionKey) {
+  const short = hashFilePath(sessionKey);
+  return join(homedir(), '.dsh', 'read-guard-state', `${short}.json`);
+}
+
+function toStateObject(raw) {
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw;
+  return {};
+}
+
+function loadSessionState(store, sessionKey) {
+  try {
+    if (!store) {
+      const raw = readFileSyncFs(resolveReadGuardStatePath(sessionKey), 'utf8');
+      return toStateObject(raw);
+    }
+    if (typeof store.get === 'function') return toStateObject(store.get(sessionKey));
+    if (typeof store.read === 'function') return toStateObject(store.read(sessionKey));
+    if (typeof store.load === 'function') return toStateObject(store.load(sessionKey));
+    return toStateObject(store[sessionKey]);
+  } catch {
+    return {};
+  }
+}
+
+function saveSessionState(store, sessionKey, state) {
+  try {
+    if (!store) {
+      const statePath = resolveReadGuardStatePath(sessionKey);
+      mkdirSync(dirname(statePath), { recursive: true });
+      writeFileSync(statePath, JSON.stringify(state), 'utf8');
+      return true;
+    }
+    if (typeof store.set === 'function') {
+      store.set(sessionKey, state);
+      return true;
+    }
+    if (typeof store.write === 'function') {
+      store.write(sessionKey, state);
+      return true;
+    }
+    if (typeof store.save === 'function') {
+      store.save(sessionKey, state);
+      return true;
+    }
+    store[sessionKey] = state;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function normalizeRangeEnd(value) {
+  if (value === Infinity || value === 'Infinity' || value == null) return Infinity;
+  const numeric = Number(value);
+  return Number.isFinite(numeric) ? numeric : null;
+}
+
+function normalizeLineRanges(rawRanges) {
+  if (!Array.isArray(rawRanges)) return [];
+  const ranges = [];
+  for (const item of rawRanges) {
+    if (!Array.isArray(item) || item.length < 2) continue;
+    const start = Number(item[0]);
+    const end = normalizeRangeEnd(item[1]);
+    if (!Number.isFinite(start) || start < 1 || end === null) continue;
+    if (end !== Infinity && end < start) continue;
+    ranges.push([start, end]);
+  }
+  return ranges;
+}
+
+function mergeLineRanges(rawRanges) {
+  const ranges = normalizeLineRanges(rawRanges).sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const merged = [];
+  for (const [start, end] of ranges) {
+    const last = merged[merged.length - 1];
+    if (!last) {
+      merged.push([start, end]);
+      continue;
+    }
+    const touches = last[1] === Infinity || start <= last[1] + 1;
+    if (!touches) {
+      merged.push([start, end]);
+      continue;
+    }
+    if (last[1] === Infinity || end === Infinity) last[1] = Infinity;
+    else last[1] = Math.max(last[1], end);
+  }
+  return merged;
+}
+
+function isRangeFullyCovered(range, mergedRanges) {
+  const [requestStart, requestEnd] = range;
+  return mergedRanges.some(
+    ([start, end]) =>
+      start <= requestStart &&
+      (end === Infinity || (requestEnd !== Infinity && end >= requestEnd)),
+  );
+}
+
+function rangeOverlapRatio(range, mergedRanges) {
+  const [requestStart, requestEnd] = range;
+  if (requestEnd === Infinity) return isRangeFullyCovered(range, mergedRanges) ? 1 : 0;
+  const requestedLength = requestEnd - requestStart + 1;
+  if (!(requestedLength > 0)) return 1;
+  let covered = 0;
+  for (const [start, end] of mergedRanges) {
+    if (start > requestEnd || (end !== Infinity && end < requestStart)) continue;
+    const overlapStart = Math.max(start, requestStart);
+    const overlapEnd = end === Infinity ? requestEnd : Math.min(end, requestEnd);
+    if (overlapEnd >= overlapStart) covered += overlapEnd - overlapStart + 1;
+  }
+  return covered / requestedLength;
+}
+
+function isDuplicateLineRange(range, existingRanges) {
+  const merged = mergeLineRanges(existingRanges);
+  if (merged.length === 0) return false;
+  if (isRangeFullyCovered(range, merged)) return true;
+  return rangeOverlapRatio(range, merged) >= 0.8;
+}
+
+function buildDuplicateReadReason(filePath, requestRange) {
+  const fileName = basename(filePath);
+  const [start, end] = requestRange;
+  const label = end === Infinity ? `第 ${start} 行至文件尾` : `第 ${start}-${end} 行`;
+  return (
+    `[dsh-bridge read-guard] 本会话已读取过未修改文件 ${fileName} 的该片段（${label}），请勿重复读取；` +
+    '如需读取其它片段请调整 StartLine/EndLine，如需关闭去重设置 DSH_BRIDGE_READ_GUARD_DEDUP=off。'
+  );
+}
+
+/**
+ * 读取同会话同文件的去重快照。返回 true 表示命中重复读取（调用方应 deny）。
+ * 任何读写/解析失败都静默降级为放行，绝不阻塞工具调用。
+ */
+function checkAndUpdateReadGuardDedup({ filePath, env, deps, stat, requestRange }) {
+  if (!isReadGuardDedupEnabled(env)) return false;
+  if (!filePath || !requestRange) return false;
+  if (!stat) return false;
+  const mtimeMs = Number(stat.mtimeMs);
+  const size = Number(stat.size);
+  if (!Number.isFinite(mtimeMs) || !Number.isFinite(size)) return false;
+
+  const sessionKey = resolveReadGuardSessionKey(env);
+  const store = deps && deps.stateStore && (typeof deps.stateStore === 'object' || typeof deps.stateStore === 'function')
+    ? deps.stateStore
+    : null;
+  const state = loadSessionState(store, sessionKey);
+  const pathHash = hashFilePath(filePath);
+  const existing =
+    state[pathHash] && typeof state[pathHash] === 'object' && !Array.isArray(state[pathHash])
+      ? state[pathHash]
+      : null;
+
+  const sameSnapshot =
+    existing &&
+    Number(existing.mtimeMs) === mtimeMs &&
+    Number(existing.size) === size;
+  if (sameSnapshot) {
+    const ranges = normalizeLineRanges(existing.ranges);
+    if (isDuplicateLineRange(requestRange, ranges)) return true;
+    state[pathHash] = {
+      mtimeMs,
+      size,
+      ranges: mergeLineRanges([...ranges, requestRange]),
+    };
+    saveSessionState(store, sessionKey, state);
+    return false;
+  }
+
+  // 文件不存在旧记录，或 mtime/size 已变化（编辑后重读）：清空旧记录并记录本次读取。
+  state[pathHash] = {
+    mtimeMs,
+    size,
+    ranges: mergeLineRanges([requestRange]),
+  };
+  saveSessionState(store, sessionKey, state);
+  return false;
+}
+
+function toContentBuffer(raw) {
+  if (Buffer.isBuffer(raw)) return raw;
+  if (raw instanceof Uint8Array) return Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
+  if (typeof raw === 'string') return Buffer.from(raw, 'utf8');
+  throw new Error('unsupported read_file content type');
+}
+
+/**
+ * 精确计算 [startLine, endLine]（1-based，闭区间）在文件中的字节数：
+ * 从 startLine 行首到 endLine 行尾（含该行结束符，若存在）；只给 start 则到文件尾。
+ */
+function measureLineRangeBytes(buffer, startLine, endLine) {
+  const lineStarts = [0];
+  for (let index = 0; index < buffer.length; index += 1) {
+    if (buffer[index] === 0x0a) lineStarts.push(index + 1);
+  }
+  if (startLine > lineStarts.length) return 0;
+  const endClamped = endLine === Infinity
+    ? lineStarts.length
+    : Math.min(endLine, lineStarts.length);
+  if (endClamped < startLine) return 0;
+  const startOffset = lineStarts[startLine - 1];
+  const endOffset = endClamped < lineStarts.length
+    ? lineStarts[endClamped]
+    : buffer.length;
+  return Math.max(0, endOffset - startOffset);
+}
+
+function measureRequestedRangeBytes(buffer, params) {
+  const { validStart, startLine, validEnd, endLine, validByteOffset, byteOffset } = params;
+  if (validStart || validEnd) {
+    const start = validStart ? startLine : 1;
+    const end = validEnd ? endLine : Infinity;
+    if (end !== Infinity && end < start) return 0;
+    return measureLineRangeBytes(buffer, start, end);
+  }
+  if (validByteOffset) {
+    const offset = Math.max(0, Math.min(byteOffset, buffer.length));
+    return buffer.length - offset;
+  }
+  return 0;
+}
+
+function resolveRequestedLineRange(params) {
+  const { validStart, startLine, validEnd, endLine, validByteOffset, byteOffset, buffer } = params;
+  if (validStart || validEnd) {
+    const start = validStart ? startLine : 1;
+    const end = validEnd ? endLine : Infinity;
+    if (end !== Infinity && end < start) return null;
+    return [start, end];
+  }
+  if (validByteOffset && buffer) {
+    const offset = Math.max(0, Math.min(byteOffset, buffer.length));
+    let line = 1;
+    for (let index = 0; index < offset; index += 1) {
+      if (buffer[index] === 0x0a) line += 1;
+    }
+    return [line, Infinity];
+  }
+  return null;
+}
+
 /**
  * @param {{name?: string, args?: Record<string, unknown>} | null | undefined} toolCall
  * @param {Record<string, string | undefined>} [env]
- * @param {{statSync?: (path: string) => {isFile?: () => boolean, size?: number}}} [deps]
+ * @param {{
+ *   statSync?: (path: string) => {isFile?: () => boolean, size?: number, mtimeMs?: number},
+ *   readFileSync?: (path: string) => string | Buffer | Uint8Array,
+ *   stateStore?: Map<string, unknown> | Record<string, unknown> | { get?: Function, set?: Function },
+ * }} [deps]
  * @returns {null | {decision: 'allow' | 'deny', action: string, ext: string, [key: string]: unknown}}
  */
 export function evaluateReadFileGuard(toolCall, env = process.env, deps = {}) {
@@ -126,6 +420,82 @@ export function evaluateReadFileGuard(toolCall, env = process.env, deps = {}) {
     const result = { decision: 'allow', action: 'allow_ranged', ext };
     if (validStart && validEnd && endLine >= startLine) {
       result.rangedSpan = endLine - startLine + 1;
+    }
+
+    // 多媒体文件维持原有容错放行（不做范围体积统计，也不读取文件内容）。
+    if (MEDIA_EXTENSIONS.has(ext)) return result;
+
+    const rangedMaxBytes = getReadGuardRangedMaxBytes(env);
+    const rangeParams = {
+      validStart,
+      startLine,
+      validEnd,
+      endLine,
+      validByteOffset,
+      byteOffset,
+    };
+    let contentBuffer = null;
+    if (rangedMaxBytes > 0 || (validByteOffset && !validStart && !validEnd)) {
+      try {
+        const readFileSyncImpl = deps && typeof deps.readFileSync === 'function' ? deps.readFileSync : readFileSyncFs;
+        contentBuffer = toContentBuffer(readFileSyncImpl(filePath));
+      } catch {
+        // 读取失败沿用原有容错：允许范围读取。
+        return result;
+      }
+    }
+
+    if (rangedMaxBytes > 0) {
+      const rangedBytes = measureRequestedRangeBytes(contentBuffer, rangeParams);
+      if (rangedBytes > rangedMaxBytes) {
+        const fileName = basename(filePath);
+        const spanLabel = result.rangedSpan !== undefined ? `，共 ${result.rangedSpan} 行` : '';
+        const reason =
+          `[dsh-bridge read-guard] 拒绝读取超大范围片段 ${fileName}（当前范围 ${formatKb(rangedBytes)}KB / ${rangedBytes} 字节${spanLabel}，` +
+          `阈值 ${formatKb(rangedMaxBytes)}KB / ${rangedMaxBytes} 字节）。` +
+          '请缩小 StartLine/EndLine 行范围（建议单次 ≤200 行且 ≤' +
+          `${rangedMaxBytes} 字节），或改用 quick_outline / batch_search 定位目标片段；` +
+          '如需关闭范围字节上限，设置 DSH_BRIDGE_READ_GUARD_RANGED_MAX_BYTES=0。';
+        const denied = {
+          decision: 'deny',
+          action: 'deny_ranged_oversize',
+          ext,
+          bytes: rangedBytes,
+          maxBytes: rangedMaxBytes,
+        };
+        if (result.rangedSpan !== undefined) denied.rangedSpan = result.rangedSpan;
+        denied.reason = reason;
+        return denied;
+      }
+    }
+
+    const requestedRange = resolveRequestedLineRange({ ...rangeParams, buffer: contentBuffer });
+    if (requestedRange) {
+      const statSyncImpl = deps && typeof deps.statSync === 'function' ? deps.statSync : fsStatSync;
+      let stat = null;
+      try {
+        stat = statSyncImpl(filePath);
+      } catch {
+        stat = null;
+      }
+      const isFile = stat && typeof stat.isFile === 'function' ? stat.isFile() : Boolean(stat && stat.isFile);
+      if (isFile) {
+        const duplicate = checkAndUpdateReadGuardDedup({
+          filePath,
+          env,
+          deps,
+          stat,
+          requestRange: requestedRange,
+        });
+        if (duplicate) {
+          return {
+            decision: 'deny',
+            action: 'deny_duplicate_read',
+            ext,
+            reason: buildDuplicateReadReason(filePath, requestedRange),
+          };
+        }
+      }
     }
     return result;
   }
@@ -155,6 +525,21 @@ export function evaluateReadFileGuard(toolCall, env = process.env, deps = {}) {
     return { decision: 'allow', action: 'allow_stat_error', ext };
   }
   if (bytes <= maxBytes) {
+    const duplicate = checkAndUpdateReadGuardDedup({
+      filePath,
+      env,
+      deps,
+      stat,
+      requestRange: [1, Infinity],
+    });
+    if (duplicate) {
+      return {
+        decision: 'deny',
+        action: 'deny_duplicate_read',
+        ext,
+        reason: buildDuplicateReadReason(filePath, [1, Infinity]),
+      };
+    }
     return { decision: 'allow', action: 'allow_small', ext, bytes, maxBytes };
   }
 
@@ -241,6 +626,8 @@ export function summarizeReadGuardMetrics(records, options = {}) {
     : DEFAULT_WINDOW_MS;
 
   let deniedCount = 0;
+  let denyRangedOversizeCount = 0;
+  let denyDuplicateReadCount = 0;
   let allowSmallCount = 0;
   let allowRangedCount = 0;
   let allowMediaCount = 0;
@@ -251,6 +638,12 @@ export function summarizeReadGuardMetrics(records, options = {}) {
     switch (record.action) {
       case 'deny':
         deniedCount += 1;
+        break;
+      case 'deny_ranged_oversize':
+        denyRangedOversizeCount += 1;
+        break;
+      case 'deny_duplicate_read':
+        denyDuplicateReadCount += 1;
         break;
       case 'allow_small':
         allowSmallCount += 1;
@@ -328,6 +721,8 @@ export function summarizeReadGuardMetrics(records, options = {}) {
   return {
     totalCalls,
     deniedCount,
+    denyRangedOversizeCount,
+    denyDuplicateReadCount,
     allowSmallCount,
     allowRangedCount,
     allowMediaCount,
@@ -339,4 +734,90 @@ export function summarizeReadGuardMetrics(records, options = {}) {
     estimatedFalsePositiveRate: deniedCount > 0 ? potentialFalsePositiveCount / deniedCount : 0,
     savedBytesEstimate,
   };
+}
+
+/* ------------------------------------------------------------------ *
+ * PreToolUse 钩子入口（hooks.json: ^read_file$ → node ./bin/read-guard.mjs）
+ * ------------------------------------------------------------------ */
+
+function extractReadFilePath(toolCall) {
+  const args = readArgs(toolCall);
+  const raw = args.Path ?? args.path;
+  if (raw == null) return '';
+  return String(raw).trim();
+}
+
+/**
+ * 严格 protojson：顶层只返回 decision/reason。
+ * 放行（含开关关闭、无范围参数命中以外的所有 allow 分支）必须 `{"decision":"allow"}`；
+ * 拦截返回 `{"decision":"deny","reason":...}`。非 read_file 工具 fail-open 为 allow。
+ */
+export function handleReadGuardCli(input = {}, env = process.env, deps = {}) {
+  const safeInput = input && typeof input === 'object' ? input : {};
+  const guard = evaluateReadFileGuard(safeInput.toolCall, env, deps);
+  if (!guard) return { decision: 'allow' };
+  recordReadGuardMetric(
+    {
+      cid: safeInput.conversationId,
+      action: guard.action,
+      ext: guard.ext,
+      bytes: guard.bytes,
+      pathHash: hashFilePath(extractReadFilePath(safeInput.toolCall)),
+      rangedSpan: guard.rangedSpan,
+    },
+    env,
+  );
+  if (guard.decision === 'deny') {
+    return { decision: 'deny', reason: guard.reason };
+  }
+  return { decision: 'allow' };
+}
+
+function main() {
+  let raw = '';
+  try {
+    raw = readFileSyncFs(0, 'utf8');
+  } catch {
+    process.stdout.write('{"decision":"allow"}\n');
+    return undefined;
+  }
+
+  let input = {};
+  try {
+    if (raw.trim()) input = JSON.parse(raw);
+  } catch {
+    process.stdout.write('{"decision":"allow"}\n');
+    return undefined;
+  }
+
+  let payload;
+  try {
+    payload = handleReadGuardCli(input, process.env);
+  } catch {
+    payload = { decision: 'allow' };
+  }
+  process.stdout.write(`${JSON.stringify(payload)}\n`);
+  return undefined;
+}
+
+function isEntryPoint() {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return import.meta.url === pathToFileURL(entry).href;
+  } catch {
+    return false;
+  }
+}
+
+if (isEntryPoint()) {
+  try {
+    main();
+  } catch {
+    try {
+      process.stdout.write('{"decision":"allow"}\n');
+    } catch {
+      /* stdout already gone */
+    }
+  }
 }

@@ -2004,8 +2004,8 @@ export async function startUnifiedBridgeServer(options = {}) {
       const roots = currentWorkspaceRoots();
       const sameRoot = (a, b) => store.normalizeWorkspaceKey(a) === store.normalizeWorkspaceKey(b);
       let root = requested ? roots.find(candidate => sameRoot(candidate, requested)) : roots[0];
-      if (!roots.length && requested && path.isAbsolute(requested)) {
-        // A cold store may not yet have seen lifecycle events for a DSH project.
+      if (!root && requested && path.isAbsolute(requested)) {
+        // A cold or partially warm store may not yet have seen lifecycle events for another DSH project.
         // Only an exact host registry match counts. Never register a consult as an exec root.
         const hit = await hostAdapter?.ensureWorkspace?.(requested, { autoRegister: false });
         if (hit?.source === 'host' && hit.workspaceRoot && sameRoot(hit.workspaceRoot, requested)) {

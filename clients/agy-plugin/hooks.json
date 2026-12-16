@@ -25,7 +25,7 @@
   "dsh-bridge-wait-continue": {
     "PostToolUse": [
       {
-        "matcher": "call_mcp_tool|mcp_+(?:(?:dsh-bridge|dsh-agy-bridge)_dsh|dsh)[_:/]+dsh_wait$",
+        "matcher": "call_mcp_tool|mcp_+(?:(?:dsh-bridge|dsh-agy-bridge)_dsh|dsh)[_:/]+(?:dsh_wait|dsh_create_session)$",
         "hooks": [
           {
             "type": "command",
@@ -43,10 +43,19 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node ./bin/hook-pre-tool-use.mjs",
+            "command": "node ./bin/read-guard.mjs",
             "timeout": 5
           }
         ]
+      }
+    ]
+  },
+  "dsh-bridge-token-usage": {
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "node ./bin/hook-post-invocation.mjs",
+        "timeout": 3
       }
     ]
   }

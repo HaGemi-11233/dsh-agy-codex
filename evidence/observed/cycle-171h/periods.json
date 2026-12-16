@@ -1,0 +1,525 @@
+{
+  "schemaVersion": "evidence-v1",
+  "id": "cycle-171h",
+  "observed": true,
+  "grade": "B",
+  "verificationLevel": "aggregate_verified",
+  "unit": "tokens",
+  "window": {
+    "label": "171h",
+    "from": "2026-12-04T15:30:47.000Z",
+    "to": "2026-12-11T18:30:21.037Z",
+    "fromLocal": "2026-12-04 23:30:47+08:00",
+    "toLocal": "2026-12-12 02:30:21+08:00",
+    "startEpochMs": 1796398247000,
+    "endEpochMs": 1797013821037,
+    "hours": 170.9928,
+    "bucketing": "[start, end)",
+    "bucketingNote": "窗口冻结边界为左闭右开 [start, end)；所有分桶严格互斥，但 AGY 全部会话按 tEnd 归入单桶。"
+  },
+  "samplingScope": {
+    "agy": "v0.2.0 起窗口内的 AGY 日志；源聚合器按 tEnd 单桶归桶。",
+    "dsh": "v0.2.0 起窗口内的 DSH 全量日志（225 会话，1,142,026,650 Token），不是 103h 的 dispatched 委派子集。",
+    "dshTokenScope": "all DSH logs in version window"
+  },
+  "agyTimeSplit": {
+    "perCallSessions": 0,
+    "fallbackSessions": 167,
+    "crossingSessions": 0,
+    "crossingTokens": 0,
+    "tsField": null,
+    "timestampPolicy": "全部 167 个 AGY 会话按 tEnd 归桶；perCallSessions=0，意味着没有任何 AGY 会话能按逐调用时间戳归桶。"
+  },
+  "windowOverlap": {
+    "contains": "cycle-103h",
+    "subsetWindow": {
+      "from": "2026-12-06T01:35:50.775Z",
+      "to": "2026-12-10T08:35:50.775Z"
+    },
+    "comparable": false,
+    "note": "103h（2026-12-06T01:35:50.775Z → 2026-12-10T08:35:50.775Z）完整落在本 171h 窗口内，是本窗口的时间子集；不得相加，也不得视为独立复现。"
+  },
+  "lateRecords": {
+    "count": 4,
+    "windowEndUtc": "2026-12-11T18:30:21.037Z",
+    "windowEndLocal": "2026-12-12 02:30:21.037+08:00",
+    "reason": "4 条记录时间晚于冻结窗口上界 [start, end)，源聚合器无法归入任何时段。",
+    "perRecordTokenBreakdownAvailable": false,
+    "handling": "源聚合文件已将 4 条迟到记录并入末段（post:incident-fix）；本文件保留源聚合末段数值，并将 4 条记录单列披露，不伪造单条 Token，也不改动守恒总量。",
+    "records": [
+      {
+        "index": 1,
+        "observedAtLocal": "2026-12-12 02:30:26+08:00",
+        "observedAtUtc": "2026-12-11T18:30:26.000Z",
+        "sourceNote": "有记录无法归入任何时段（t=2026-12-12 02:30:26），已并入末段",
+        "tokens": null
+      },
+      {
+        "index": 2,
+        "observedAtLocal": "2026-12-12 02:30:26+08:00",
+        "observedAtUtc": "2026-12-11T18:30:26.000Z",
+        "sourceNote": "有记录无法归入任何时段（t=2026-12-12 02:30:26），已并入末段",
+        "tokens": null
+      },
+      {
+        "index": 3,
+        "observedAtLocal": "2026-12-12 02:30:29+08:00",
+        "observedAtUtc": "2026-12-11T18:30:29.000Z",
+        "sourceNote": "有记录无法归入任何时段（t=2026-12-12 02:30:29），已并入末段",
+        "tokens": null
+      },
+      {
+        "index": 4,
+        "observedAtLocal": "2026-12-12 02:30:29+08:00",
+        "observedAtUtc": "2026-12-11T18:30:29.000Z",
+        "sourceNote": "有记录无法归入任何时段（t=2026-12-12 02:30:29），已并入末段",
+        "tokens": null
+      }
+    ]
+  },
+  "scan": {
+    "agySessions": 167,
+    "agyRecords": 9442,
+    "agyTimeSplit": {
+      "perCallSessions": 0,
+      "fallbackSessions": 167,
+      "crossingSessions": 0,
+      "crossingTokens": 0,
+      "tsField": null
+    },
+    "dshSessions": 721,
+    "dshRecords": 127519,
+    "droppedPreV020Records": 116168,
+    "droppedPreV020Tokens": 13259204494
+  },
+  "fullCycle": {
+    "meta": {
+      "id": "full-cycle",
+      "label": "全周期（v0.2.0 之后全部日志）"
+    },
+    "agy": {
+      "sessions": 88,
+      "mainSessions": 74,
+      "subagentSessions": 14,
+      "steps": 5641,
+      "modelCalls": 1750,
+      "uncachedInput": 10392424,
+      "cachedInput": 126961301,
+      "output": 2013609,
+      "thinking": 854991,
+      "total": 139367334,
+      "cacheHitRatePct": 92.4
+    },
+    "dsh": {
+      "sessions": 225,
+      "steps": 6649,
+      "toolCalls": 8415,
+      "uncachedInput": 64648674,
+      "cachedInput": 1069283200,
+      "output": 8094776,
+      "total": 1142026650,
+      "cacheHitRatePct": 94.3
+    },
+    "combined": {
+      "totalTokens": 1281393984,
+      "offloadRatePct": 89.1,
+      "offloadRate": 0.89,
+      "offloadRatio": 8.19
+    }
+  },
+  "periods": [
+    {
+      "meta": {
+        "id": "version:v0.2.0",
+        "label": "v0.2.0",
+        "kind": "version",
+        "start": 1796398247000,
+        "end": 1796400690000,
+        "durationMinutes": 41
+      },
+      "agy": {
+        "sessions": 0,
+        "mainSessions": 0,
+        "subagentSessions": 0,
+        "steps": 0,
+        "modelCalls": 0,
+        "uncachedInput": 0,
+        "cachedInput": 0,
+        "output": 0,
+        "thinking": 0,
+        "total": 0,
+        "cacheHitRatePct": 0
+      },
+      "dsh": {
+        "sessions": 0,
+        "steps": 0,
+        "toolCalls": 0,
+        "uncachedInput": 0,
+        "cachedInput": 0,
+        "output": 0,
+        "total": 0,
+        "cacheHitRatePct": 0
+      },
+      "combined": {
+        "totalTokens": 0,
+        "offloadRatePct": 0,
+        "offloadRate": 0,
+        "offloadRatio": 0
+      },
+      "notes": [
+        "0 会话（该时段无日志流量）"
+      ]
+    },
+    {
+      "meta": {
+        "id": "version:v0.2.1",
+        "label": "v0.2.1",
+        "kind": "version",
+        "start": 1796400690000,
+        "end": 1796449173000,
+        "durationMinutes": 808
+      },
+      "agy": {
+        "sessions": 6,
+        "mainSessions": 4,
+        "subagentSessions": 1,
+        "steps": 317,
+        "modelCalls": 72,
+        "uncachedInput": 596393,
+        "cachedInput": 4604662,
+        "output": 83582,
+        "thinking": 38641,
+        "total": 5284637,
+        "cacheHitRatePct": 88.5
+      },
+      "dsh": {
+        "sessions": 12,
+        "steps": 1132,
+        "toolCalls": 1502,
+        "uncachedInput": 7100335,
+        "cachedInput": 180736896,
+        "output": 1017095,
+        "total": 188854326,
+        "cacheHitRatePct": 96.2
+      },
+      "combined": {
+        "totalTokens": 194138963,
+        "offloadRatePct": 97.3,
+        "offloadRate": 0.97,
+        "offloadRatio": 35.74
+      },
+      "notes": []
+    },
+    {
+      "meta": {
+        "id": "version:v0.2.2",
+        "label": "v0.2.2",
+        "kind": "version",
+        "start": 1796449173000,
+        "end": 1796554081000,
+        "durationMinutes": 1748
+      },
+      "agy": {
+        "sessions": 11,
+        "mainSessions": 11,
+        "subagentSessions": 0,
+        "steps": 691,
+        "modelCalls": 228,
+        "uncachedInput": 1396420,
+        "cachedInput": 14100969,
+        "output": 235959,
+        "thinking": 111018,
+        "total": 15733348,
+        "cacheHitRatePct": 91
+      },
+      "dsh": {
+        "sessions": 29,
+        "steps": 2394,
+        "toolCalls": 3055,
+        "uncachedInput": 25970702,
+        "cachedInput": 489433088,
+        "output": 2478715,
+        "total": 517882505,
+        "cacheHitRatePct": 95
+      },
+      "combined": {
+        "totalTokens": 533615853,
+        "offloadRatePct": 97.1,
+        "offloadRate": 0.97,
+        "offloadRatio": 32.92
+      },
+      "notes": []
+    },
+    {
+      "meta": {
+        "id": "version:v0.2.3",
+        "label": "v0.2.3",
+        "kind": "version",
+        "start": 1796554081000,
+        "end": 1796557051000,
+        "durationMinutes": 50
+      },
+      "agy": {
+        "sessions": 3,
+        "mainSessions": 3,
+        "subagentSessions": 0,
+        "steps": 135,
+        "modelCalls": 37,
+        "uncachedInput": 268393,
+        "cachedInput": 1706639,
+        "output": 36814,
+        "thinking": 17848,
+        "total": 2011846,
+        "cacheHitRatePct": 86.4
+      },
+      "dsh": {
+        "sessions": 4,
+        "steps": 86,
+        "toolCalls": 127,
+        "uncachedInput": 379130,
+        "cachedInput": 5610368,
+        "output": 131167,
+        "total": 6120665,
+        "cacheHitRatePct": 93.7
+      },
+      "combined": {
+        "totalTokens": 8132511,
+        "offloadRatePct": 75.3,
+        "offloadRate": 0.75,
+        "offloadRatio": 3.04
+      },
+      "notes": []
+    },
+    {
+      "meta": {
+        "id": "version:v0.2.4",
+        "label": "v0.2.4",
+        "kind": "version",
+        "start": 1796557051000,
+        "end": 1796745473000,
+        "durationMinutes": 3140
+      },
+      "agy": {
+        "sessions": 7,
+        "mainSessions": 6,
+        "subagentSessions": 0,
+        "steps": 555,
+        "modelCalls": 129,
+        "uncachedInput": 892463,
+        "cachedInput": 11534346,
+        "output": 192427,
+        "thinking": 80668,
+        "total": 12619236,
+        "cacheHitRatePct": 92.8
+      },
+      "dsh": {
+        "sessions": 13,
+        "steps": 365,
+        "toolCalls": 486,
+        "uncachedInput": 5879863,
+        "cachedInput": 39453568,
+        "output": 801462,
+        "total": 46134893,
+        "cacheHitRatePct": 87
+      },
+      "combined": {
+        "totalTokens": 58754129,
+        "offloadRatePct": 78.5,
+        "offloadRate": 0.79,
+        "offloadRatio": 3.66
+      },
+      "notes": []
+    },
+    {
+      "meta": {
+        "id": "version:v0.2.5",
+        "label": "v0.2.5",
+        "kind": "version",
+        "start": 1796745473000,
+        "end": 1796755635000,
+        "durationMinutes": 169
+      },
+      "agy": {
+        "sessions": 5,
+        "mainSessions": 4,
+        "subagentSessions": 0,
+        "steps": 246,
+        "modelCalls": 71,
+        "uncachedInput": 387903,
+        "cachedInput": 3874244,
+        "output": 67645,
+        "thinking": 28438,
+        "total": 4329792,
+        "cacheHitRatePct": 90.9
+      },
+      "dsh": {
+        "sessions": 1,
+        "steps": 23,
+        "toolCalls": 26,
+        "uncachedInput": 64019,
+        "cachedInput": 1653632,
+        "output": 58660,
+        "total": 1776311,
+        "cacheHitRatePct": 96.3
+      },
+      "combined": {
+        "totalTokens": 6106103,
+        "offloadRatePct": 29.1,
+        "offloadRate": 0.29,
+        "offloadRatio": 0.41
+      },
+      "notes": []
+    },
+    {
+      "meta": {
+        "id": "version:v0.2.6",
+        "label": "v0.2.6（截至事故起点 00:50）",
+        "kind": "version",
+        "start": 1796755635000,
+        "end": 1797007800000,
+        "durationMinutes": 4203
+      },
+      "agy": {
+        "sessions": 52,
+        "mainSessions": 39,
+        "subagentSessions": 13,
+        "steps": 3327,
+        "modelCalls": 1106,
+        "uncachedInput": 6130924,
+        "cachedInput": 85029242,
+        "output": 1266093,
+        "thinking": 518310,
+        "total": 92426259,
+        "cacheHitRatePct": 93.3
+      },
+      "dsh": {
+        "sessions": 164,
+        "steps": 2547,
+        "toolCalls": 3084,
+        "uncachedInput": 24079212,
+        "cachedInput": 345849728,
+        "output": 3450089,
+        "total": 373379029,
+        "cacheHitRatePct": 93.5
+      },
+      "combined": {
+        "totalTokens": 465805288,
+        "offloadRatePct": 80.2,
+        "offloadRate": 0.8,
+        "offloadRatio": 4.04
+      },
+      "notes": []
+    },
+    {
+      "meta": {
+        "id": "incident:cutover-break",
+        "label": "dsh-agy-codex 切流事故期",
+        "kind": "incident",
+        "start": 1797007800000,
+        "end": 1797011100000,
+        "durationMinutes": 55
+      },
+      "agy": {
+        "sessions": 4,
+        "mainSessions": 4,
+        "subagentSessions": 0,
+        "steps": 160,
+        "modelCalls": 34,
+        "uncachedInput": 361199,
+        "cachedInput": 1578719,
+        "output": 60291,
+        "thinking": 24890,
+        "total": 2000209,
+        "cacheHitRatePct": 81.4
+      },
+      "dsh": {
+        "sessions": 2,
+        "steps": 6,
+        "toolCalls": 4,
+        "uncachedInput": 79988,
+        "cachedInput": 524544,
+        "output": 4466,
+        "total": 608998,
+        "cacheHitRatePct": 86.8
+      },
+      "combined": {
+        "totalTokens": 2609207,
+        "offloadRatePct": 23.3,
+        "offloadRate": 0.23,
+        "offloadRatio": 0.3
+      },
+      "notes": []
+    },
+    {
+      "meta": {
+        "id": "post:incident-fix",
+        "label": "事故修复后期",
+        "kind": "post",
+        "start": 1797011100000,
+        "end": 1797013821037,
+        "durationMinutes": 45
+      },
+      "agy": {
+        "sessions": 3,
+        "mainSessions": 3,
+        "subagentSessions": 0,
+        "steps": 210,
+        "modelCalls": 73,
+        "uncachedInput": 358729,
+        "cachedInput": 4532480,
+        "output": 70798,
+        "thinking": 35178,
+        "total": 4962007,
+        "cacheHitRatePct": 92.7
+      },
+      "dsh": {
+        "sessions": 5,
+        "steps": 96,
+        "toolCalls": 131,
+        "uncachedInput": 1095425,
+        "cachedInput": 6021376,
+        "output": 153122,
+        "total": 7269923,
+        "cacheHitRatePct": 84.6
+      },
+      "combined": {
+        "totalTokens": 12231930,
+        "offloadRatePct": 59.4,
+        "offloadRate": 0.59,
+        "offloadRatio": 1.47
+      },
+      "notes": [
+        "源聚合器已将 4 条窗口外迟到记录（2026-12-12 02:30:26~29+08:00）并入本末段；源文件未拆分单条 Token。"
+      ]
+    }
+  ],
+  "reconciliation": {
+    "fullCycleTotalTokens": 1281393984,
+    "sumPeriodsTotalTokens": 1281393984,
+    "delta": 0,
+    "agyTotalTokens": 139367334,
+    "dshTotalTokens": 1142026650,
+    "combinedTotalTokens": 1281393984,
+    "note": "sum(periods.combined.totalTokens) === fullCycle.combined.totalTokens === 1,281,393,984；4 条迟到记录已被源聚合器并入末段，无单条 Token 可拆，守恒关系保持。"
+  },
+  "caveats": [
+    "AGY 全部 167 个会话按 tEnd 归桶（perCallSessions=0），不是逐调用时间戳归桶。",
+    "4 条迟到记录超出 [start, end)，源聚合器已并入末段；本文件单列记录但无法拆分单条 Token。",
+    "103h 是本 171h 窗口的时间子集，两者不得相加或当作独立复现。",
+    "DSH 口径是本窗口全量日志（225 会话），不同于 103h 的 dispatched 委派子集。",
+    "89.1% 是 DSH Token 占两侧合计 Token 的比例（工作负载分布），不是费用节省率。"
+  ],
+  "provenance": {
+    "sourceFiles": [
+      "version-offload-and-incident.json"
+    ],
+    "sourceFields": [
+      "scan",
+      "fullCycle",
+      "periods",
+      "notes",
+      "conventions"
+    ],
+    "normalization": "只读源字段经结构化、脱敏与口径标注；periods 保留元数据、agy/dsh/combined 与 notes；未改动数值。"
+  }
+}

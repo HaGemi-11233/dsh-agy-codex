@@ -1325,3 +1325,38 @@ test('Codex can consult AGY before DSH opens a session without granting exec roo
   }
   assert.equal(fs.existsSync(isolated), false);
 });
+
+test('Partially warm store still resolves another host-registered workspace without registering exec root', async () => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'tri-warm-test-'));
+  const wsA = path.join(sandbox, 'ws-a');
+  const wsB = path.join(sandbox, 'ws-b');
+  const wsUnreg = path.join(sandbox, 'ws-unreg');
+  fs.mkdirSync(wsA, { recursive: true });
+  fs.mkdirSync(wsB, { recursive: true });
+  fs.mkdirSync(wsUnreg, { recursive: true });
+  const seen = [];
+  const server = await startUnifiedBridgeServer({
+    pluginRoot: PLUGIN_ROOT, port: 0, discoveryDir: sandbox, jobsRoot: path.join(sandbox, 'jobs'),
+    agyDriver: recordingDriver('agy', seen),
+    hostAdapter: { ensureWorkspace(root, options) {
+      assert.equal(options.autoRegister, false);
+      return { source: root === wsB ? 'host' : 'store', workspaceRoot: root };
+    } },
+  });
+  server.store.registerWorkspace(wsA);
+  const discovery = readJson(path.join(sandbox, 'dsh-codex-client.json'));
+  const call = (body) => requestJson(server.url + '/bridge/peer/agy/consult', {
+    method: 'POST', headers: auth(discovery.consultSecret), body: { prompt: 'hello', ...body },
+  });
+  try {
+    assert.equal((await call({ cwd: wsB })).status, 200);
+    assert.equal(seen[0].options.cwd, wsB);
+    assert.equal((await call({ cwd: wsUnreg })).json.code, 'WORKSPACE_NOT_ALLOWED');
+    assert.equal(seen.length, 1);
+    const status = await requestJson(server.url + '/bridge/status', { headers: auth(discovery.readSecret) });
+    assert.deepEqual(status.json.workspaces, [wsA]);
+  } finally {
+    await server.close();
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+});

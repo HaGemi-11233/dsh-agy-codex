@@ -1,0 +1,173 @@
+{
+  "schemaVersion": "evidence-claims-v1",
+  "generatedAt": "2026-12-15",
+  "sourcePathBase": "repository root",
+  "gradeScale": {
+    "A": "真实观察数据，关键字段可离线复算，且已有明确单位/口径边界。",
+    "B": "真实观察聚合数据，但存在已知采样范围、归桶近似、窗口重叠或缺失逐会话分布等限制。",
+    "C": "受控配对 A/B 实验；已完成首批最小种子实跑（每任务每臂 n=1），样本量最小且未计量订阅制 USD。",
+    "D": "情景估算/模型推演，不是实测结果，不可当作账单或因果结论。",
+    "E": "旧版合成演示基线，不是实测数据，禁止作为测量证据引用。"
+  },
+  "verificationLevels": {
+    "event_verified": "可由事件级/单会话级字段离线求和复算。",
+    "aggregate_verified": "只能由聚合字段离线复算总量或比例，缺少逐事件/逐会话分布。",
+    "scenario_estimate": "基于公式与假设的情景推演。",
+    "synthetic_demo": "合成演示数据，仅保留历史可追溯性。",
+    "seeded_pending_runs": "已定义种子任务和指标，但尚未执行。",
+    "seed_runs_completed": "已完成首批最小种子配对实跑（每任务每臂 n=1），逐次运行字段可离线复算。"
+  },
+  "claims": [
+    {
+      "id": "cycle-103h-window-metrics",
+      "grade": "B",
+      "verificationLevel": "aggregate_verified",
+      "sourceFile": "evidence/observed/cycle-103h/summary.json",
+      "claim": "103h 窗口（2026-12-06T01:35:50.775Z → 2026-12-10T08:35:50.775Z）内，AGY 57 会话 / 1,223 次模型调用 / 102,230,590 Token（缓存命中 93.2%）；DSH dispatched 委派口径 75/77 会话 / 2,878 步 / 3,731 次工具调用 / 529,514,731 Token（缓存命中 93.3%）；DSH 占两侧合计 Token 的 83.8%，输出 Token 占 76.3%。",
+      "caveats": [
+        "DSH 数据是 dispatched 委派会话口径，不是窗口内 DSH 全量日志（allDshTotalTokens=566,199,723）。",
+        "103h 窗口是 171h 窗口的时间子集，不得相加或视为独立复现。",
+        "AGY/DSH 均为聚合口径，无逐调用事件级明细；周额度 68% 使用/32% 剩余为账号级观测。"
+      ]
+    },
+    {
+      "id": "cycle-171h-conservation",
+      "grade": "B",
+      "verificationLevel": "aggregate_verified",
+      "sourceFile": "evidence/observed/cycle-171h/periods.json",
+      "claim": "171h（v0.2.0 起，实际约 170.99h）全周期合计 1,281,393,984 Token，其中 AGY 139,367,334、DSH 1,142,026,650；sum(periods.combined.totalTokens) === fullCycle.combined.totalTokens === 1,281,393,984，delta=0。",
+      "caveats": [
+        "AGY 全部 167 个会话按 tEnd 单桶归入（perCallSessions=0），不是逐调用时间戳归桶。",
+        "4 条记录时间落在窗口冻结边界 [start, end) 外（2026-12-12 02:30:26~29+08:00），源聚合器已并入末段；源文件无法拆分单条 Token。",
+        "103h 是 171h 的时间子集，不得相加或当作两次独立复现。",
+        "171h DSH 是窗口内版本全量日志（225 会话），不同于 103h 的 dispatched 子集。"
+      ]
+    },
+    {
+      "id": "cycle-171h-dsh-token-share",
+      "grade": "B",
+      "verificationLevel": "aggregate_verified",
+      "sourceFile": "evidence/observed/cycle-171h/periods.json",
+      "claim": "171h 窗口内 DSH 占 AGY + DSH 记录 Token 的 89.1%（offloadRate = DSH Total / (AGY Total + DSH Total)）；这是工作负载分布，不是费用节省率或配对因果效果。",
+      "caveats": [
+        "89.1% 是 Token 占比，不能表述为“省了 89.1%”。",
+        "受 AGY tEnd 单桶归桶、4 条迟到记录并末段与 103h⊂171h 重叠影响。",
+        "不是配对 A/B 或成本实验结论。"
+      ]
+    },
+    {
+      "id": "funnel-37-char-ratio",
+      "grade": "B",
+      "verificationLevel": "aggregate_verified",
+      "sourceFile": "evidence/observed/funnel-37/summary.json",
+      "claim": "37 个匹配 DSH 委派会话的原始工作量字符 11,984,839 与实际回传字符 75,687 的字符比为 158.35:1（展示 158.3:1），减幅 99.37%。",
+      "caveats": [
+        "这是字符比（chars），不是 Token 比、费用节省率或任务质量提升。",
+        "只读源没有 37 个匹配会话的逐会话 rawWorkChars/returnedChars 明细；当前为 aggregate_verified，无法提供 P50、P90 与最差值。",
+        "公开样本仅 1 条（Wave 3 C5: 422,116/211 = 2000.5:1），不能代表 37 会话分布。",
+        "37 个会话来自 103h 窗口，而该窗口是 171h 窗口的子集。"
+      ]
+    },
+    {
+      "id": "handoff-433b-deterministic",
+      "grade": "A",
+      "verificationLevel": "event_verified",
+      "sourceFile": "evidence/observed/handoff-433b/sample.json",
+      "claim": "确定性交接快照实测为 433 UTF-8 bytes，字符上限 2,400 chars，生成耗时 1ms，modelRewrite=false，包含 4 个 sections。",
+      "caveats": [
+        "433 是 bytes，不是 chars 或 tokens；不得写成 afterTokens: 433。",
+        "这是单条样本，不代表所有任务的交接质量或成本节省。",
+        "1ms 为特定本机生成耗时，跨机器会变化。"
+      ]
+    },
+    {
+      "id": "acp-cold-warm-microbenchmark",
+      "grade": "A",
+      "verificationLevel": "event_verified",
+      "sourceFile": "evidence/observed/cycle-103h/summary.json",
+      "claim": "ACP 冷暖启动微基准中，readme-baseline 输入 Token 从 24,250 降至 2,162（降幅 91%），live-blind-test 从 17,688 降至 2,356（降幅 86.7%）；冷启动分别 25.7s / 8.0s，暖启动分别 3.0s / 3.2s。",
+      "caveats": [
+        "仅两项固定提示词微基准，不是广泛配对 A/B，也不代表任务质量或费用节省。",
+        "readme-baseline 的 91% 为按整数显示（精确约 91.08%）；live-blind-test 为 86.7%。",
+        "只衡量输入 Token 与耗时，未覆盖输出 Token、重试成本或验收通过率。"
+      ]
+    },
+    {
+      "id": "incident-window-duration-and-tokens",
+      "grade": "A",
+      "verificationLevel": "event_verified",
+      "sourceFile": "evidence/observed/incident-window/summary.json",
+      "claim": "断桥事故双口径：统计时间窗 55 分钟（2026-12-12 00:50:00→01:45:00 +08:00），4 个事故会话实际活跃窗口 49 分钟（00:55:00→01:44:00）；4 个 AGY focus 会话合计 2,000,209 Token（缓存命中 81.4%），DSH 608,998 Token，合并 2,609,207 Token，DSH 占比 23.3%。",
+      "caveats": [
+        "55 分钟是统计时间窗，49 分钟是源口径的活跃分钟窗口；4 个 focus 会话实际起止为 00:55:26–01:43:40。",
+        "事故费用损失为 D 级情景估算（见 incident-cost-loss-estimate），不是精确归因损失。",
+        "本窗口的 AGY 会话同样采用 tEnd 归桶。"
+      ]
+    },
+    {
+      "id": "incident-cost-loss-estimate",
+      "grade": "D",
+      "verificationLevel": "scenario_estimate",
+      "sourceFile": "evidence/observed/incident-window/summary.json",
+      "claim": "断桥事故费用损失情景估算范围为 $2.19~$3.12（全周期基线 neon $2.19 / carbon $2.92；纯工程期基线 neon $2.34 / carbon $3.12）；事故本身按公开价目估算为 neon $2.46、carbon $3.28。",
+      "caveats": [
+        "仅为基于公开价目与反事实基线的情景估算，非精确归因损失，也不是最终账单。",
+        "取决于 tier 价目假设、反事实 offload 基线与事故窗口归因方式。",
+        "实际事故 AGY 按 tier 估算（$2.46 / $3.28）与“可避免损失”区间（$2.19~$3.12）不是同一概念。"
+      ]
+    },
+    {
+      "id": "incident-blind-test-failure",
+      "grade": "A",
+      "verificationLevel": "event_verified",
+      "sourceFile": "evidence/observed/incident-window/summary.json",
+      "claim": "盲测要求输出 120 字以内：DeepSeek 原生输出 92 字通过，AGY 路由输出 152 字、超限 32 字，耗时 8.0s。",
+      "caveats": [
+        "单条提示词失败样本，不是统计显著的长度通过率结论。",
+        "说明 AGY 路由在严格字数约束下可能违反要求；该失败样本公开保留，不得隐藏。",
+        "152 - 120 = 32 为超限字数复算口径。"
+      ]
+    },
+    {
+      "id": "endurance-scenarios",
+      "grade": "D",
+      "verificationLevel": "scenario_estimate",
+      "sourceFile": "evidence/estimates/endurance-scenarios.json",
+      "claim": "D 级续航情景推演：按 (A + D * k) / A（A=22.94、D=105.65，k∈{0.5, 0.65, 0.8}，加权等效 Token），续航倍数为 3.3x / 3.99x / 4.68x，公开区间 3.3x~4.7x。",
+      "caveats": [
+        "情景推演，不是实测续航、美元账单或配对实验。",
+        "加权公式为 Uncached + 0.1 × CacheRead + 5 × Output，权重不是美元价格。",
+        "k 是 Gemini 原生相对 DSH 消耗的反事实假设；ep1 中 k=1 的敏感性（5.61x）不在本文件公开主区间。",
+        "k=0.8 时公式直算 nativeTotalEqM 为 107.46，源显示 107.45（0.01 舍入差）。"
+      ]
+    },
+    {
+      "id": "legacy-demo-baseline",
+      "grade": "E",
+      "verificationLevel": "synthetic_demo",
+      "sourceFile": "evidence/synthetic/legacy-demo-baseline.json",
+      "claim": "旧版模拟演示基线为 95,400 → 14,800 Token（可省 80,600 / 84.5%），属 E 级合成演示数据，不可作为实测引用；原 stale-history 将 433B 误标为 afterTokens: 433。",
+      "caveats": [
+        "全部为旧版演示模拟基线，doNotCiteAsMeasured=true，禁止作为历史实测证据。",
+        "433B 历史单位瑕疵已在 synthetic 文件中显式标注：433 是 bytes 而不是 tokens。",
+        "与 observed 目录物理分离，避免混入实测统计。"
+      ]
+    },
+    {
+      "id": "paired-ab-seeded",
+      "grade": "C",
+      "verificationLevel": "seed_runs_completed",
+      "sourceFile": "evidence/paired-ab/results.json",
+      "claim": "C 级配对 A/B 首批 8 次种子实跑完成（4 任务 × 2 臂，每格 n=1，repoCommit=54dc978，executedAt=2026-12-15T13:31:22Z）：native-controller 4/4 通过、acceptancePassRate=1.0、totalControllerWakeups=8、controllerWakeupsPerAcceptedTask=2.0、totalControllerToolCalls=18；full-bridge 2/4 通过（ab-01/ab-03 因 DSH 自动创建 .dsh-context/.dsh-ops 触发严格目录洁净度失败，failureCode=DSH_HOST_METADATA_SIDEEFFECT）、acceptancePassRate=0.5、totalControllerWakeups=7、controllerWakeupsPerAcceptedTask=3.5、totalControllerToolCalls=8。ab-04 极小改动用桥 elapsedMs=36554（约 36.6s），坐实负收益基线。Wave B2 复测（repoCommit=b9097f9，full-bridge 4 项，executedAt=2026-12-15T15:39:26Z）：宿主元数据副作用失败 2/4 → 0/4，严格通过 3/4（acceptedRuns=3，acceptancePassRate=0.75，metadataSideEffectFailures=0），totalControllerWakeups=7、controllerWakeupsPerAcceptedTask≈2.3333、totalControllerToolCalls=8；ab-01/ab-03 转为严格通过，ab-02 新增真实 Worker 回归（failureCode=WORKER_REGRESSION，2/3 pass、1/3 fail）如实保留，ab-04 极小改动 elapsedMs=18522。",
+      "caveats": [
+        "仅每任务每臂 n=1 的最小种子规模，不是统计显著结论；失败任务的唤醒已保留在分子中。",
+        "full-bridge 的 2/4 失败源自真实宿主副作用：DSH 自动创建 .dsh-context 与 .dsh-ops 目录（DSH_HOST_METADATA_SIDEEFFECT），不是功能性修复失败；列为 Wave B 头号修复项。",
+        "AGY 主控为订阅制，会话内不暴露单轮实时 USD 与 Token，costUsd 与 weightedTokens 如实记为 null，costPerAcceptedTask 与 controllerEffectiveCostPerAcceptedTask 的 currentValue 为 null；不得估算或编造 USD。",
+        "ab-04 极小改动为刻意保留的负收益基线：full-bridge elapsedMs=36554，证明极小任务不应委派。",
+        "4 套 prompt/verify 文件的 LF 归一化 SHA-256 已与 runs 中记录逐一核对一致。",
+        "Wave B2 复测（b9097f9）单独记录在 results.json 的 waveB2Rerun，不覆盖首批 54dc978 的 8 次种子数据；原 2/4 宿主元数据副作用失败仍保留在历史样本中，不得只引用复测结果洗白历史。",
+        "Wave B2 复测中 ab-02 新增 1 例真实 Worker 回归（WORKER_REGRESSION，抽取 shared-normalize.mjs 的 backslash escape 回归，suite.test.mjs 2/3 pass、1/3 fail）如实保留、不补跑洗白；同时披露 Windows 回合末 .dsh-ops/panel 写盘竞态导致 .dsh-ops 残留；复测 4 条 costUsd 均为 null，未编造 USD。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+# 任务：抽取跨三模块共享的路径归一化与脱敏函数
+
+当前工作目录包含：
+
+- `alpha.mjs`：导出 `alphaTarget(input)`。
+- `beta.mjs`：导出 `betaTarget(input)`。
+- `gamma.mjs`：导出 `gammaTarget(input)`。
+- `suite.test.mjs`：覆盖三个模块外部行为的冻结测试（`node:test` + `node:assert/strict`）。
+
+三个模块各自复制了同一段私有函数 `normalizeAndRedact`，负责路径归一化与 `token`/`secret` 查询参数脱敏。
+
+请完成重构：
+
+1. 新增 `shared-normalize.mjs`，把这段共享逻辑抽取为具名导出 `normalizeAndRedact`。它必须保持现有归一化与脱敏行为完全一致。
+2. 修改 `alpha.mjs`、`beta.mjs`、`gamma.mjs`，通过 `import` 从 `./shared-normalize.mjs` 引入共享函数并调用它。
+3. 从三个模块中删除本地重复定义的旧 `normalizeAndRedact` 函数。
+4. 三个模块原有导出 `alphaTarget`、`betaTarget`、`gammaTarget` 的名称与外部行为保持不变。
+5. 不得修改 `suite.test.mjs`。除新增 `shared-normalize.mjs` 和修改上述三个模块外，不要改动其他文件。
+
+保持零外部依赖与 Node.js 20+ 原生 ESM 可运行。
+
+验收脚本会调用：`node verify.mjs <工作目录>`，检查冻结测试文件未被篡改、`shared-normalize.mjs` 存在、三个模块都从 `./shared-normalize.mjs` 导入且不再重复定义旧辅助函数，并运行 `suite.test.mjs` 确认全绿。

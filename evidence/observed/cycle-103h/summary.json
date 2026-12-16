@@ -1,0 +1,133 @@
+{
+  "schemaVersion": "evidence-v1",
+  "id": "cycle-103h",
+  "observed": true,
+  "grade": "B",
+  "verificationLevel": "aggregate_verified",
+  "unit": "tokens",
+  "window": {
+    "hours": 103,
+    "from": "2026-12-06T01:35:50.775Z",
+    "to": "2026-12-10T08:35:50.775Z"
+  },
+  "samplingScope": {
+    "agy": "窗口内 AGY 全量会话（57）",
+    "dsh": "窗口内 DSH dispatched 委派会话（75 / 77；另有 2 个手动会话未计入 dispatched 口径）",
+    "dshTokenScope": "dispatchedTotalTokens",
+    "dshNote": "本文件的 DSH 主指标是 dispatched 委派会话口径，不是窗口内 DSH 全量日志口径；allDshTotalTokens=566199723 仅作参照。"
+  },
+  "agy": {
+    "totalSessions": 57,
+    "mainSessions": 45,
+    "subagentSessions": 12,
+    "totalModelCalls": 1223,
+    "uncachedInputTokens": 6883565,
+    "cacheReadTokens": 94016757,
+    "totalInputTokens": 100900322,
+    "outputTokens": 1330268,
+    "totalTokens": 102230590,
+    "cacheHitRatePct": 93.2
+  },
+  "dsh": {
+    "totalSessions": 77,
+    "dispatchedSessions": 75,
+    "manualSessions": 2,
+    "dispatchedSteps": 2878,
+    "dispatchedToolCalls": 3731,
+    "dispatchedUncachedInputTokens": 35269348,
+    "dispatchedCacheReadTokens": 489969408,
+    "dispatchedTotalInputTokens": 525238756,
+    "dispatchedOutputTokens": 4275975,
+    "dispatchedTotalTokens": 529514731,
+    "dispatchedCacheHitRatePct": 93.3,
+    "allDshUncachedInputTokens": 37177230,
+    "allDshCacheReadTokens": 524537088,
+    "allDshOutputTokens": 4485405,
+    "allDshTotalTokens": 566199723
+  },
+  "shares": {
+    "combinedDispatchedTotalTokens": 631745321,
+    "dshTotalTokenPct": 83.8,
+    "agyTotalTokenPct": 16.2,
+    "dshOutputTokenPct": 76.3,
+    "agyOutputTokenPct": 23.7,
+    "weekQuotaUsedPct": 68,
+    "weekQuotaRemainingPct": 32,
+    "weekQuotaNote": "周额度消耗为账号级观测，不是配对实验归因结果。"
+  },
+  "audit": {
+    "totalEvents": 392,
+    "dshCreateSession": 0,
+    "dshWait": 102,
+    "dshWaitCompleted": 33,
+    "dshWaitStillRunning": 32,
+    "dshWaitStalled": 27,
+    "dshExec": 59,
+    "dshExecOk": 37,
+    "agyRun": 1,
+    "agyRunIn": 64363,
+    "agyRunCache": 0,
+    "agyRunOut": 8426,
+    "omittedIntermediate": 260,
+    "returnedChars": 75687,
+    "eventTypes": {
+      "dsh_exec": 59,
+      "create_dsh_session": 62,
+      "prompt_dsh": 79,
+      "dsh_wait": 102,
+      "cancel_turn": 11,
+      "dsh_wait_trace": 78,
+      "agy_run": 1
+    }
+  },
+  "microbenchmarks": {
+    "acpColdVsWarm": [
+      {
+        "id": "readme-baseline",
+        "coldInputTokens": 24250,
+        "warmInputTokens": 2162,
+        "dropPct": 91,
+        "coldSeconds": 25.7,
+        "warmSeconds": 3.0
+      },
+      {
+        "id": "live-blind-test",
+        "coldInputTokens": 17688,
+        "warmInputTokens": 2356,
+        "dropPct": 86.7,
+        "coldSeconds": 8.0,
+        "warmSeconds": 3.2
+      }
+    ],
+    "note": "两项固定提示词的 ACP 冷暖启动微基准；仅衡量输入 Token 与耗时，不是配对 A/B 或质量结论。"
+  },
+  "windowOverlap": {
+    "isSubsetOf": "cycle-171h",
+    "subsetOfWindow": {
+      "from": "2026-12-04T15:30:47.000Z",
+      "to": "2026-12-11T18:30:21.037Z"
+    },
+    "comparable": false,
+    "note": "103h 窗口完整落在 171h 窗口内，是其时间子集；不得与 171h 相加，也不得视为两次独立复现。"
+  },
+  "caveats": [
+    "DSH 指标仅覆盖 dispatched 委派会话（75/77），不能当作窗口内 DSH 全量日志。",
+    "103h 是 171h（v0.2.0 起）的时间子集，二者高度重叠。",
+    "AGY 数据为聚合口径，未提供逐调用时间戳归桶信息。"
+  ],
+  "provenance": {
+    "sourceFiles": [
+      "cycle-103h-stats.json",
+      "real-metrics.json"
+    ],
+    "sourceFields": [
+      "window",
+      "agy",
+      "dsh",
+      "shares",
+      "audit",
+      "v4Evidence.acpColdVsWarm"
+    ],
+    "normalization": "只读源聚合文件经字段重排、单位标注与脱敏；未改动数值。"
+  }
+}

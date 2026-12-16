@@ -819,10 +819,12 @@ test('wait-continue config defaults and bounds are clamped', () => {
   assert.deepEqual(defaults, {
     enabled: true,
     maxContinues: 3,
-    sliceSec: 45,
+    sliceSec: 20,
     deadlineSec: 150,
     marginSec: 10,
     receiptTimeoutMs: 3000,
+    defaultCacheTtlSec: 270,
+    steerCheckEnabled: true,
   });
   const clampedHigh = readWaitContinueConfig({
     DSH_BRIDGE_HOOK_WAIT_MAX_CONTINUES: '999',
@@ -865,7 +867,7 @@ test('hooks.json registers dsh-bridge-wait-continue PostToolUse with timeout 180
   const entry = group.PostToolUse[0];
   assert.equal(
     entry.matcher,
-    'call_mcp_tool|mcp_+(?:(?:dsh-bridge|dsh-agy-bridge)_dsh|dsh)[_:/]+dsh_wait$',
+    'call_mcp_tool|mcp_+(?:(?:dsh-bridge|dsh-agy-bridge)_dsh|dsh)[_:/]+(?:dsh_wait|dsh_create_session)$',
   );
   assert.ok(Array.isArray(entry.hooks) && entry.hooks.length === 1);
   assert.equal(entry.hooks[0].type, 'command');

@@ -82,6 +82,19 @@ function toCount(value) {
   return Math.trunc(numeric);
 }
 
+/** @param {unknown} value @returns {number} */
+function toNonNegativeNumber(value) {
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric) || numeric <= 0) return 0;
+  return numeric;
+}
+
+function clamp01(value) {
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric)) return 0;
+  return Math.min(1, Math.max(0, numeric));
+}
+
 /** @param {unknown} value @returns {string|null} */
 function toStrOrNull(value) {
   if (typeof value !== 'string') return null;
@@ -180,6 +193,10 @@ CREATE TABLE IF NOT EXISTS request_deltas (
   uncached_input_tokens INTEGER NOT NULL DEFAULT 0,
   reasoning_output_tokens INTEGER NOT NULL DEFAULT 0,
   output_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+  prefix_hash TEXT,
+  heartbeat_cost REAL NOT NULL DEFAULT 0,
+  cold_reentry_cost REAL NOT NULL DEFAULT 0,
   estimated_input_tokens INTEGER NOT NULL DEFAULT 0,
   estimated_output_tokens INTEGER NOT NULL DEFAULT 0,
   elapsed_ms INTEGER NOT NULL DEFAULT 0,
@@ -228,6 +245,14 @@ BEGIN
 END;
 `;
 
+/** W3 保活/收益评估可选列：旧库启动时按 PRAGMA table_info 幂等补齐。 */
+const CONTROLLER_EXTRA_COLUMNS = Object.freeze([
+  { name: 'cache_write_tokens', definition: 'INTEGER NOT NULL DEFAULT 0' },
+  { name: 'prefix_hash', definition: 'TEXT' },
+  { name: 'heartbeat_cost', definition: 'REAL NOT NULL DEFAULT 0' },
+  { name: 'cold_reentry_cost', definition: 'REAL NOT NULL DEFAULT 0' },
+]);
+
 const INSERT_DELTA_SQL = `
 INSERT INTO request_deltas (
   event_type, provider, timestamp, ts_ms,
@@ -236,9 +261,10 @@ INSERT INTO request_deltas (
   request_seq, source_layer, cohort, experiment_tag,
   input_tokens, cached_input_tokens, uncached_input_tokens,
   reasoning_output_tokens, output_tokens,
+  cache_write_tokens, prefix_hash, heartbeat_cost, cold_reentry_cost,
   estimated_input_tokens, estimated_output_tokens,
   elapsed_ms, tool_calls_count, meta_json
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `;
 
 const INSERT_QUOTA_SQL = `
@@ -254,6 +280,7 @@ const SELECT_DELTA_COLUMNS = `
   request_seq, source_layer, cohort, experiment_tag,
   input_tokens, cached_input_tokens, uncached_input_tokens,
   reasoning_output_tokens, output_tokens,
+  cache_write_tokens, prefix_hash, heartbeat_cost, cold_reentry_cost,
   estimated_input_tokens, estimated_output_tokens,
   elapsed_ms, tool_calls_count, meta_json
 `;
@@ -324,6 +351,10 @@ function emptyDeltaRecord() {
     uncachedInputTokens: 0,
     reasoningOutputTokens: 0,
     outputTokens: 0,
+    cacheWriteTokens: 0,
+    prefixHash: null,
+    heartbeatCost: 0,
+    coldReentryCost: 0,
     estimatedInputTokens: 0,
     estimatedOutputTokens: 0,
     elapsedMs: 0,
@@ -358,6 +389,10 @@ function rowToDelta(row) {
     uncachedInputTokens: Number(row.uncached_input_tokens) || 0,
     reasoningOutputTokens: Number(row.reasoning_output_tokens) || 0,
     outputTokens: Number(row.output_tokens) || 0,
+    cacheWriteTokens: Number(row.cache_write_tokens) || 0,
+    prefixHash: typeof row.prefix_hash === 'string' ? row.prefix_hash : null,
+    heartbeatCost: Number(row.heartbeat_cost) || 0,
+    coldReentryCost: Number(row.cold_reentry_cost) || 0,
     estimatedInputTokens: Number(row.estimated_input_tokens) || 0,
     estimatedOutputTokens: Number(row.estimated_output_tokens) || 0,
     elapsedMs: Number(row.elapsed_ms) || 0,
@@ -579,6 +614,32 @@ function summarizeWaitObservability(observability) {
   return result;
 }
 
+/**
+ * 保活收益评估纯函数（W3）：tier0 已覆盖的重算成本不计入增量收益。
+ *
+ * @param {Record<string, any>} [input]
+ * @returns {{ expectedBenefit: number, recommendation: 'keepalive' | 'natural_wait_or_handoff', incrementalAvoidable: number }}
+ */
+export function evaluateKeepaliveBenefit(input = {}) {
+  const source = input && typeof input === 'object' ? input : {};
+  const toFinite = (value) => {
+    const numeric = Number(value);
+    return Number.isFinite(numeric) ? numeric : 0;
+  };
+  const incrementalAvoidable =
+    toFinite(source.avoidableRecomputeCost) * (1 - clamp01(source.tier0CoveredRatio));
+  const rawBenefit =
+    toFinite(source.coldWakeProb) * toFinite(source.keepaliveSuccessRate) * incrementalAvoidable -
+    toFinite(source.totalHeartbeatCost) -
+    toFinite(source.contextGrowthCost);
+  const expectedBenefit = round(rawBenefit, 4);
+  return {
+    expectedBenefit,
+    recommendation: expectedBenefit > 0 ? 'keepalive' : 'natural_wait_or_handoff',
+    incrementalAvoidable: round(incrementalAvoidable, 4),
+  };
+}
+
 /* ------------------------------------------------------------------ *
  * SqliteDeltaLedger
  * ------------------------------------------------------------------ */
@@ -613,8 +674,24 @@ export class SqliteDeltaLedger {
     if (!inMemory) this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec(SCHEMA_SQL);
+    this._migrateRequestDeltaColumns();
     this._insertDeltaStatement = this.db.prepare(INSERT_DELTA_SQL);
     this._insertQuotaStatement = this.db.prepare(INSERT_QUOTA_SQL);
+  }
+
+  /** 幂等安全迁移：仅对旧库缺失的 W3 可选列执行 ALTER TABLE ADD COLUMN。 */
+  _migrateRequestDeltaColumns() {
+    const db = this._requireDb();
+    const existing = new Set(
+      db
+        .prepare('PRAGMA table_info(request_deltas)')
+        .all()
+        .map((row) => String(row.name)),
+    );
+    for (const column of CONTROLLER_EXTRA_COLUMNS) {
+      if (existing.has(column.name)) continue;
+      db.exec(`ALTER TABLE request_deltas ADD COLUMN ${column.name} ${column.definition}`);
+    }
   }
 
   _requireDb() {
@@ -699,6 +776,10 @@ export class SqliteDeltaLedger {
         uncachedInputTokens,
         reasoningOutputTokens,
         outputTokens,
+        cacheWriteTokens: toCount(pick(source, ['cacheWriteTokens', 'cache_write_tokens'])),
+        prefixHash: toStrOrNull(pick(source, ['prefixHash', 'prefix_hash'])),
+        heartbeatCost: toNonNegativeNumber(pick(source, ['heartbeatCost', 'heartbeat_cost'])),
+        coldReentryCost: toNonNegativeNumber(pick(source, ['coldReentryCost', 'cold_reentry_cost'])),
         estimatedInputTokens,
         estimatedOutputTokens,
         elapsedMs: toCount(pick(source, ['elapsedMs', 'elapsed_ms'])),
@@ -733,6 +814,10 @@ export class SqliteDeltaLedger {
           record.uncachedInputTokens,
           record.reasoningOutputTokens,
           record.outputTokens,
+          record.cacheWriteTokens,
+          record.prefixHash,
+          record.heartbeatCost,
+          record.coldReentryCost,
           record.estimatedInputTokens,
           record.estimatedOutputTokens,
           record.elapsedMs,
@@ -850,6 +935,75 @@ export class SqliteDeltaLedger {
 
     const rows = this._requireDb().prepare(sql).all(...params);
     return rows.map(rowToDelta);
+  }
+
+  /**
+   * 汇总近期窗口内的控制器指标（只读）：token 总量、缓存命中率、uncached
+   * 半窗斜率比值与保活/冷回入成本。
+   *
+   * @param {{ provider?: string, windowMs?: number, nowMs?: number }} [options]
+   * @returns {Record<string, number | null>}
+   */
+  getRecentControllerMetrics(options = {}) {
+    const opts = options && typeof options === 'object' ? options : {};
+    const provider =
+      typeof opts.provider === 'string' && opts.provider.trim() !== '' ? opts.provider.trim() : 'agy';
+    const windowNumeric = Number(opts.windowMs);
+    const windowMs =
+      Number.isFinite(windowNumeric) && windowNumeric > 0 ? Math.trunc(windowNumeric) : 15 * 60 * 1000;
+    const nowNumeric = Number(opts.nowMs);
+    const nowMs =
+      Number.isFinite(nowNumeric) && nowNumeric > 0 ? Math.trunc(nowNumeric) : Date.now();
+    const windowStartMs = nowMs - windowMs;
+    const midMs = windowStartMs + Math.floor(windowMs / 2);
+
+    const rows = this.queryDeltas({ provider, sinceMs: windowStartMs, untilMs: nowMs });
+    let totalInputTokens = 0;
+    let totalCachedInputTokens = 0;
+    let totalUncachedInputTokens = 0;
+    let totalCacheWriteTokens = 0;
+    let totalOutputTokens = 0;
+    let totalHeartbeatCost = 0;
+    let totalColdReentryCost = 0;
+    let earlierUncached = 0;
+    let laterUncached = 0;
+
+    for (const row of rows) {
+      const input = toCount(row.inputTokens);
+      const cached = toCount(row.cachedInputTokens);
+      const uncached = toCount(row.uncachedInputTokens);
+      totalInputTokens += input;
+      totalCachedInputTokens += cached;
+      totalUncachedInputTokens += uncached;
+      totalCacheWriteTokens += toCount(row.cacheWriteTokens);
+      totalOutputTokens += toCount(row.outputTokens);
+      totalHeartbeatCost += toNonNegativeNumber(row.heartbeatCost);
+      totalColdReentryCost += toNonNegativeNumber(row.coldReentryCost);
+
+      const rowMs = Date.parse(row.timestamp);
+      if (Number.isFinite(rowMs) && rowMs < midMs) earlierUncached += uncached;
+      else laterUncached += uncached;
+    }
+
+    let uncachedSlope = 0;
+    if (earlierUncached > 0) {
+      uncachedSlope = round(laterUncached / earlierUncached, 4);
+    } else if (laterUncached > 0) {
+      uncachedSlope = null;
+    }
+
+    return {
+      requestCount: rows.length,
+      totalInputTokens,
+      totalCachedInputTokens,
+      totalUncachedInputTokens,
+      totalCacheWriteTokens,
+      totalOutputTokens,
+      cacheHitRate: totalInputTokens > 0 ? round(totalCachedInputTokens / totalInputTokens, 4) : 0,
+      uncachedSlope,
+      totalHeartbeatCost: round(totalHeartbeatCost, 6),
+      totalColdReentryCost: round(totalColdReentryCost, 6),
+    };
   }
 
   /**

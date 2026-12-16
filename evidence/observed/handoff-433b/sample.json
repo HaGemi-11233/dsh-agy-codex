@@ -1,0 +1,26 @@
+{
+  "schemaVersion": "evidence-v1",
+  "id": "handoff-433b",
+  "observed": true,
+  "grade": "A",
+  "verificationLevel": "event_verified",
+  "constantName": "HANDOFF_EXCERPT_MAX_CHARS",
+  "measuredBytes": 433,
+  "maxChars": 2400,
+  "generatedInMs": 1,
+  "modelRewrite": false,
+  "sections": 4,
+  "unitClarification": "measuredBytes=433 表示 UTF-8 字节数；maxChars=2400 表示字符上限；两者都不是 Token 计数。433 是 Bytes（B），不是 Tokens。",
+  "caveats": [
+    "单条确定性交接样本，不代表所有任务的交接质量或节省效果。",
+    "1ms 为特定本机生成耗时，跨机器会变化。",
+    "433 必须按 UTF-8 bytes 引用，不得改写为字符或 Token 数。"
+  ],
+  "provenance": {
+    "sourceFiles": [
+      "real-metrics.json"
+    ],
+    "sourceField": "v4Evidence.handoffNote",
+    "normalization": "只读源字段经单位显式化；未改动数值。"
+  }
+}

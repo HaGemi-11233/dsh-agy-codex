@@ -38,6 +38,7 @@
 - 多独立目标**必须**先 `bridge_plan_chunks` 校验分块契约（`chunkId` / `ownedFiles` / `readOnlyRefs` /
   `verifyCmd` / `dependsOn`）并排波次，单波并发 ≤3；文件独占冲突、依赖缺失、依赖成环由该工具拦截。
 - 一个块只交给一个 DSH 会话；块之间不得共享 `ownedFiles`。
+- **面对 ≥2 个独立、无写冲突的工作包，默认按波次并发派发（单波 ≤3 路）+ `dsh_wait({ targets: [...] })` 批量回收**，避免惯性串行单派。
 
 ## 四、工具速查（含核心签名，免去再读 schema 一轮）
 
@@ -61,8 +62,10 @@
 长写入等待时，AGY 的 timeoutSec 默认 120、上限 240。超时后按原 sinceSeq 续等。对比同一回合的 phase、lastActivityAt、lastStreamChunkAt 和 streamedChars。计数增长或阶段变化时禁止因静默取消。超过 90 秒无活动且阶段不变才排查，缺少流事件、文件未落盘、lastSeq 不变或 stalled 均不能单独作为取消依据。
 
 - **短任务等待**：≤150s 可直接在 `dsh_create_session` 传 `waitTimeoutSec` + 唯一 `requestId`；返回 `waitCompleted: true` 或 `receiptStatus === 'completed'` 后**禁止**再重复调用 `dsh_wait`。
-- **自动无思考续等**：`PostToolUse(dsh_wait)` 仅对 `receiptStatus === 'still_running_budget'` 自动续等并合并结果（`overwriteResult`）；其余状态直接透传。
-- **一键退回**：需要原始 `dsh_wait` 行为时设 `DSH_BRIDGE_HOOK_WAIT_CONTINUE=off`（也支持 `0/false/no/disabled`）。
+- **自动无思考续等**：`PostToolUse(dsh_wait)` 仅对 `receiptStatus === 'still_running_budget'` 自动续等并合并结果（`overwriteResult`）；其余状态直接透传。现已同时支持 `dsh_create_session(waitTimeoutSec)` 续等、共享绝对 `cacheDeadlineAt`（不击穿 5 分钟缓存窗口）以及用户 Steer 中断秒停；最终回包默认走稀疏压缩（`verbose: true` 或 `DSH_BRIDGE_VERBOSE_RESPONSE=1` 展开）。
+- **一键退回**：需要原始 `dsh_wait` 行为时设 `DSH_BRIDGE_HOOK_WAIT_CONTINUE=off`（也支持 `0/false/no/disabled`）；Steer 感知可用 `DSH_BRIDGE_HOOK_STEER_CHECK=off` 单独关闭。
+
+**Token 用量可视化（Backlog-1）**：`PostInvocation` 钩子 `hook-post-invocation.mjs` 按 `DSH_BRIDGE_TOKEN_USAGE_MODE`（默认 `turn`，可选 `both` / `step` / `turn` / `off`，也接受 `0/false/no/disabled`）把每步/每轮 token 用量（缓存、新输入、输出、命中率）注入 AGY 原生会话界面；转录缺失或内部异常一律 fail-open 输出 `{}`，不阻断调用。
 
 **长写入等待（强制，单段阻塞式）**：派发长任务后**一枪到底**，优先单次阻塞式
 `dsh_wait({ sessionId, sinceSeq, timeoutSec: 210, returnWhen: 'all_or_urgent', waitMode: 'turn_end' })`：
@@ -110,4 +113,4 @@
    - **工具原始日志才用 evidence**：仅在用户追问某轮的工具调用/命令/输出时切 `view: "evidence"` 并给 `turn`（可加 `maxChars` 限长）。
 9. **轮次压制与 W2 Read Guard（强制）**：
    - 独立只读操作必须同轮并发发出，压制单工具串行轮次；`update_focus` / `update_steps` 禁止单独占工具轮次，必须与实质工具同轮并行（1–2 步简单任务直接跳过）。
-   - 原生 `read_file` 无 `StartLine`/`EndLine` 且文件 >16KB（非多媒体）会被 `PreToolUse` 拦截（`deny`），改道 `quick_outline` / `batch_search` 定位后分段读；一键退回开关 `DSH_BRIDGE_HOOK_READ_GUARD=off`（阈值 `DSH_BRIDGE_READ_GUARD_MAX_BYTES`，默认 `16384`）。
+   - 原生 `read_file` 无 `StartLine`/`EndLine` 且文件 >16KB（非多媒体）会被 `PreToolUse` 拦截（`deny`），改道 `quick_outline` / `batch_search` 定位后分段读；一键退回开关 `DSH_BRIDGE_HOOK_READ_GUARD=off`（阈值 `DSH_BRIDGE_READ_GUARD_MAX_BYTES`，默认 `16384`）；范围片段同时受 `DSH_BRIDGE_READ_GUARD_RANGED_MAX_BYTES`（默认同上限）约束，同会话重复读取未修改文件/片段会被去重拦截（`DSH_BRIDGE_READ_GUARD_DEDUP=off` 可关）。

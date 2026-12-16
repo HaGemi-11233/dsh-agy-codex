@@ -1,0 +1,59 @@
+{
+  "schemaVersion": "evidence-v1",
+  "id": "funnel-37",
+  "observed": true,
+  "grade": "B",
+  "verificationLevel": "aggregate_verified",
+  "unit": "chars",
+  "window": {
+    "hours": 103,
+    "from": "2026-12-06T01:35:50.775Z",
+    "to": "2026-12-10T08:35:50.775Z"
+  },
+  "matchedSessions": 37,
+  "rawWorkChars": 11984839,
+  "returnedChars": 75687,
+  "ratio": 158.35,
+  "displayRatio": 158.3,
+  "reductionPct": 99.37,
+  "sample": {
+    "id": "Wave 3 C5",
+    "steps": 42,
+    "toolCalls": 59,
+    "rawWorkChars": 422116,
+    "returnedChars": 211,
+    "ratio": 2000.5
+  },
+  "distribution": {
+    "available": false,
+    "p50": null,
+    "p90": null,
+    "worstMinRatio": null,
+    "note": "只读源中没有 37 个匹配会话的逐会话 rawWorkChars/returnedChars 明细，无法计算 P50、P90 与最差值（min ratio）。"
+  },
+  "detailAvailability": {
+    "sourceChecked": "cycle-103h-stats.json",
+    "perSessionRawWorkCharsPresent": false,
+    "perSessionReturnedCharsPresent": false,
+    "reason": "cycle-103h-stats.json 的 77 条 dshSessions 仅含 sid/ws/title/mtime/fromBridge/inAudit/steps/toolCalls/inTok/outTok/totTok/cacheHit，没有字符漏斗字段；ep1-evidence-pack.json 仅给出 topSamples 5 条，不是全部 37 条，故未据此生成 sessions 数组。",
+    "note": "本文件忠实保留聚合值、总比、减幅与 1 条公开样本，不伪造逐会话分布。"
+  },
+  "caveats": [
+    "这是字符比（chars），不是 Token 比、费用节省率或任务质量提升。",
+    "当前为 aggregate_verified：只能复算总量与总比，缺少逐会话分布，因此没有 P50/P90/最差值。",
+    "sample 仅 1 条公开样本（Wave 3 C5: 422116/211 = 2000.5:1），不能代表 37 会话分布。",
+    "37 个匹配会话来自 103h 窗口，而该窗口是 171h 窗口的子集。"
+  ],
+  "provenance": {
+    "sourceFiles": [
+      "cycle-103h-stats.json",
+      "real-metrics.json",
+      "ep1-evidence-pack.json"
+    ],
+    "sourceFields": [
+      "audit.returnedChars",
+      "v4Evidence.sameUnitFunnel"
+    ],
+    "normalization": "只读源字段经脱敏与口径标注；未改动数值。"
+  }
+}

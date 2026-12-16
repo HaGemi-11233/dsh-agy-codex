@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 /**
- * AGY PostToolUse hook（dsh-bridge 薄客户端，W1b）。
+ * AGY PostToolUse hook（dsh-bridge 三端薄客户端，W1b）。
  *
- * 只处理本桥 `dsh_wait` 且 `receipt.receiptStatus === 'still_running_budget'`
- * 的调用：用 PreToolUse 注入的唯一 `waitId` 非破坏性读取回执，必要时在同一
- * waitId 上无思考续等并输出 `overwriteResult`（合并后的完整结果）。
+ * 只处理本桥 `dsh_wait` / `dsh_create_session(waitTimeoutSec)` 且
+ * `receipt.receiptStatus === 'still_running_budget'` 的调用：用 PreToolUse 注入的
+ * 唯一 `waitId` 非破坏性读取回执，必要时在同一 waitId 上无思考续等并输出
+ * `overwriteResult`（合并后的完整结果）。
  *
  * 红线：
  *   1. 只看精确 waitId 回执；缺失 / 404 / waitId 不匹配 / 桥异常一律 `{}` fail-open，
@@ -12,24 +13,32 @@
  *   2. 已完成 / urgent / cancelled / failed / timeout 一律 `{}` 透传原结果。
  *   3. 续等只在 `still_running_budget` 下进行；批量目标逐目标推进游标，
  *      合并消息按 seq 去重升序，绝不丢消息；已有续等成果后发生异常仍输出合并结果。
+ *   4. 共享绝对 cacheDeadlineAt 截断续等（不击穿 5 分钟缓存窗口），用户 Steer 中断秒停；
+ *      最终 overwriteResult 默认走稀疏压缩（verbose: true 时保留完整回包）。
  *
- * 本文件仅使用 Node.js >= 22 内置模块与 `./lib/bridge-client.mjs`；可整体复制到
- * `~/.gemini/config/plugins/dsh-bridge` 独立运行，不含任何本机绝对路径。
+ * 发现与鉴权复用三端版 `./lib/bridge-client.mjs`：
+ * `$DSH_AGY_CLIENT_FILE` → `$DSH_BRIDGE_DSH_HOME/dsh-agy-client.json` → `~/.dsh/dsh-agy-client.json`，
+ * 按 read 域注入 `x-bridge-secret` 对应授权。仅使用 Node.js >= 22 内置模块，不含任何本机绝对路径。
  */
 
 import { readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { callBridge } from './lib/bridge-client.mjs';
+import { compactResponse } from './lib/sparse-response.mjs';
 
 const WAIT_CONTINUE_DISABLED = new Set(['off', '0', 'false', 'no', 'disabled']);
 const ALLOWED_SERVERS = new Set(['dsh-bridge_dsh', 'dsh-agy-bridge_dsh', 'dsh']);
+const LAZY_DISPATCHER_NAMES = new Set(['call_mcp_tool', 'mcp_tool', 'mcp']);
 
 export const WAIT_CONTINUE_DEFAULTS = Object.freeze({
   maxContinues: 3,
-  sliceSec: 45,
+  sliceSec: 20,
   deadlineSec: 150,
   marginSec: 10,
   receiptTimeoutMs: 3000,
+  defaultCacheTtlSec: 270,
 });
 
 /* ------------------------------------------------------------------ *
@@ -52,6 +61,14 @@ function clampEnvNumber(raw, fallback, min, max, integer = false) {
   if (!Number.isFinite(numeric)) return fallback;
   if (integer) numeric = Math.floor(numeric);
   return Math.min(max, Math.max(min, numeric));
+}
+
+/** Steer 中断感知开关：默认开启；off/0/false/no/disabled 时关闭。 */
+export function isSteerCheckEnabled(env = process.env) {
+  const raw = env && env.DSH_BRIDGE_HOOK_STEER_CHECK != null
+    ? String(env.DSH_BRIDGE_HOOK_STEER_CHECK).trim().toLowerCase()
+    : '';
+  return !WAIT_CONTINUE_DISABLED.has(raw);
 }
 
 /** 读取带安全边界的续等配置。 */
@@ -91,6 +108,14 @@ export function readWaitContinueConfig(env = process.env) {
       60000,
       true,
     ),
+    defaultCacheTtlSec: clampEnvNumber(
+      source.DSH_BRIDGE_CACHE_TTL_SEC,
+      WAIT_CONTINUE_DEFAULTS.defaultCacheTtlSec,
+      30,
+      600,
+      true,
+    ),
+    steerCheckEnabled: isSteerCheckEnabled(source),
   };
 }
 
@@ -120,7 +145,8 @@ function isNonEmptyError(value) {
 }
 
 /**
- * 命中本桥 dsh_wait 工具（Lazy 分发器或直接/命名空间工具名）。
+ * 命中本桥 dsh_wait 或 dsh_create_session(waitTimeoutSec>0 + waitId)
+ * （Lazy 分发器或直接/命名空间工具名）。
  *
  * @param {{name?: string, args?: Record<string, unknown>}} toolCall
  * @returns {{server: string, tool: string, form: 'lazy' | 'direct'} | null}
@@ -130,15 +156,30 @@ export function matchWaitTool(toolCall) {
   const rawName = String(toolCall.name || '').trim();
   const args = asObject(toolCall.args) || {};
 
+  const matchCreateSession = (server, form) => {
+    const effective = form === 'lazy'
+      ? asObject(args.Arguments) || asObject(args.arguments) || {}
+      : args;
+    const waitTimeoutSec = Number(effective.waitTimeoutSec);
+    const waitId = normalizeWaitId(effective.waitId);
+    if (Number.isFinite(waitTimeoutSec) && waitTimeoutSec > 0 && waitId !== '') {
+      return { server, tool: 'dsh_create_session', form };
+    }
+    return null;
+  };
+
   const serverArg = String(args.ServerName ?? args.serverName ?? '').trim();
   const toolArg = String(args.ToolName ?? args.toolName ?? '').trim();
-  if (ALLOWED_SERVERS.has(serverArg) && toolArg === 'dsh_wait') {
-    return { server: serverArg, tool: 'dsh_wait', form: 'lazy' };
+  if (LAZY_DISPATCHER_NAMES.has(rawName) && ALLOWED_SERVERS.has(serverArg)) {
+    if (toolArg === 'dsh_wait') return { server: serverArg, tool: 'dsh_wait', form: 'lazy' };
+    if (toolArg === 'dsh_create_session') return matchCreateSession(serverArg, 'lazy');
   }
 
   const match = /^(?:mcp_+)?(dsh-bridge_dsh|dsh-agy-bridge_dsh|dsh)(?:__|[_:/])([a-z][a-z0-9_]*)$/i.exec(rawName);
-  if (match && match[2].toLowerCase() === 'dsh_wait') {
-    return { server: match[1], tool: 'dsh_wait', form: 'direct' };
+  if (match) {
+    const tool = match[2].toLowerCase();
+    if (tool === 'dsh_wait') return { server: match[1], tool: 'dsh_wait', form: 'direct' };
+    if (tool === 'dsh_create_session') return matchCreateSession(match[1], 'direct');
   }
 
   return null;
@@ -160,6 +201,177 @@ export function extractWaitContext(toolCall, matched) {
     return { waitId: normalizeWaitId(inner.waitId), effectiveArgs: inner, argKey };
   }
   return { waitId: normalizeWaitId(args.waitId), effectiveArgs: args, argKey: null };
+}
+
+/* ------------------------------------------------------------------ *
+ * Shared absolute cacheDeadlineAt + user steer interrupt signal
+ * ------------------------------------------------------------------ */
+
+const WAIT_DEADLINE_STATE_FILE = 'wait-deadline-state.json';
+const STEER_SIGNAL_FILE = 'steer-interrupt.json';
+
+function readEpochMs(value) {
+  if (value === undefined || value === null || value === '') return null;
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric) || numeric <= 0) return null;
+  return Math.floor(numeric);
+}
+
+export function resolveWaitDeadlineStatePath(env = process.env, opts = {}) {
+  const o = asObject(opts) || {};
+  for (const candidate of [
+    o.waitDeadlineStatePath,
+    o.waitDeadlineStateFile,
+    o.deadlineStatePath,
+    o.deadlineStateFile,
+    o.statePath,
+  ]) {
+    if (typeof candidate === 'string' && candidate.trim() !== '') return candidate.trim();
+  }
+  if (env && typeof env.DSH_BRIDGE_WAIT_DEADLINE_STATE_FILE === 'string') {
+    const fromEnv = env.DSH_BRIDGE_WAIT_DEADLINE_STATE_FILE.trim();
+    if (fromEnv !== '') return fromEnv;
+  }
+  return join(homedir(), '.dsh', WAIT_DEADLINE_STATE_FILE);
+}
+
+function readWaitDeadlineStateEntry(env, opts, waitId) {
+  try {
+    const id = normalizeWaitId(waitId);
+    if (id === '') return null;
+    const statePath = resolveWaitDeadlineStatePath(env, opts);
+    const parsed = JSON.parse(readFileSync(statePath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    let map = parsed;
+    for (const key of ['waitDeadlines', 'waitDeadlineState', 'entries', 'waits']) {
+      if (parsed[key] && typeof parsed[key] === 'object' && !Array.isArray(parsed[key])) {
+        map = parsed[key];
+        break;
+      }
+    }
+    const entry = map[id];
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
+    const deadline = readEpochMs(entry.cacheDeadlineAt);
+    if (deadline === null) return null;
+    return { ...entry, cacheDeadlineAt: deadline };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * PostToolUse 侧解析同一把绝对 cacheDeadlineAt：
+ * args.cacheDeadlineAt → options.cacheDeadlineAt → 共享状态文件 → 环境变量 → startedAt + defaultCacheTtlSec。
+ */
+export function resolveSharedCacheDeadlineAt(effectiveArgs, outerArgs, waitId, env, opts, config, startedAt) {
+  const fromArgs =
+    readEpochMs(effectiveArgs && effectiveArgs.cacheDeadlineAt) ??
+    readEpochMs(outerArgs && outerArgs.cacheDeadlineAt);
+  if (fromArgs !== null) return fromArgs;
+  const fromOptions = readEpochMs(opts && opts.cacheDeadlineAt);
+  if (fromOptions !== null) return fromOptions;
+  const stateEntry = readWaitDeadlineStateEntry(env, opts, waitId);
+  if (stateEntry && stateEntry.cacheDeadlineAt) return stateEntry.cacheDeadlineAt;
+  const fromEnv = readEpochMs(env && env.DSH_BRIDGE_CACHE_DEADLINE_AT);
+  if (fromEnv !== null) return fromEnv;
+  const ttlSec = Number(config && config.defaultCacheTtlSec);
+  const safeTtl = Number.isFinite(ttlSec) && ttlSec > 0 ? ttlSec : WAIT_CONTINUE_DEFAULTS.defaultCacheTtlSec;
+  return Math.floor(startedAt + safeTtl * 1000);
+}
+
+function parseSignalTimestamp(value) {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value === 'string') {
+    const text = value.trim();
+    if (text === '') return null;
+    const numeric = Number(text);
+    if (Number.isFinite(numeric)) return numeric;
+    const parsed = Date.parse(text);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    for (const key of ['timestamp', 'ts', 'at', 'time', 'createdAt', 'steerAt', 'epochMs', 'signalAt', 'interruptedAt']) {
+      if (value[key] !== undefined && value[key] !== null && value[key] !== '') {
+        const ts = parseSignalTimestamp(value[key]);
+        if (ts !== null) return ts;
+      }
+    }
+  }
+  return null;
+}
+
+function isUnconsumedSignal(entry) {
+  if (entry.consumed === true || entry.acknowledged === true || entry.handled === true || entry.dismissed === true) {
+    return false;
+  }
+  for (const key of ['consumedAt', 'acknowledgedAt', 'handledAt']) {
+    if (entry[key] !== undefined && entry[key] !== null && entry[key] !== '') return false;
+  }
+  return true;
+}
+
+export function resolveSteerSignalPath(env = process.env, opts = {}) {
+  const o = asObject(opts) || {};
+  for (const candidate of [o.steerSignalFile, o.steerSignalPath, o.steerInterruptFile]) {
+    if (typeof candidate === 'string' && candidate.trim() !== '') return candidate.trim();
+  }
+  if (env && typeof env.DSH_BRIDGE_STEER_SIGNAL_FILE === 'string') {
+    const fromEnv = env.DSH_BRIDGE_STEER_SIGNAL_FILE.trim();
+    if (fromEnv !== '') return fromEnv;
+  }
+  return join(homedir(), '.dsh', STEER_SIGNAL_FILE);
+}
+
+/** 读取轻量中断标志文件；不存在或解析失败静默视为无中断。 */
+export function readSteerInterruptSignal(signalPath, startedAt) {
+  try {
+    if (typeof signalPath !== 'string' || signalPath.trim() === '') return false;
+    const raw = readFileSync(signalPath.trim(), 'utf8');
+    if (raw.trim() === '') return false;
+    const parsed = JSON.parse(raw);
+    const threshold = Number(startedAt);
+    if (!Number.isFinite(threshold)) return false;
+    const entries = Array.isArray(parsed)
+      ? parsed
+      : Array.isArray(parsed && parsed.signals)
+        ? parsed.signals
+        : [parsed];
+    for (const entry of entries) {
+      if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+        if (!isUnconsumedSignal(entry)) continue;
+        const ts = parseSignalTimestamp(entry);
+        if (ts !== null && ts >= threshold) return true;
+      } else {
+        const ts = parseSignalTimestamp(entry);
+        if (ts !== null && ts >= threshold) return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+async function detectSteerInterrupt(opts, env, context) {
+  if (opts && typeof opts.checkSteerInterrupt === 'function') {
+    try {
+      const verdict = await opts.checkSteerInterrupt(context);
+      if (verdict === true) return true;
+      if (verdict === false || verdict === undefined || verdict === null) return false;
+      if (typeof verdict === 'object') {
+        return (
+          verdict.interrupted === true ||
+          verdict.interrupt === true ||
+          verdict.steer === true ||
+          verdict.stop === true
+        );
+      }
+      return Boolean(verdict);
+    } catch {
+      return false;
+    }
+  }
+  return readSteerInterruptSignal(resolveSteerSignalPath(env, opts), context.startedAt);
 }
 
 /** 按 seq 去重、升序合并消息（无 seq 的按到达顺序追加；incoming 覆盖同 seq）。 */
@@ -276,9 +488,26 @@ async function readWaitReceipt(waitId, { env, timeoutMs, callBridgeImpl }) {
   }
 }
 
-function buildSingleContinuationBody(effectiveArgs, receipt, waitId, sliceSec) {
+function buildSingleContinuationBody(effectiveArgs, receipt, waitId, sliceSec, toolName) {
   const cursor = receiptCursors(receipt)[0] || {};
   const sinceSeq = nextSeqFor(cursor, effectiveArgs.sinceSeq);
+  if (toolName === 'dsh_create_session') {
+    // 只走 /bridge/wait 续等：绝不携带 create-session 的建会话参数，避免二次建会话。
+    const sessionId =
+      asText(cursor.sessionId) ||
+      asText(receipt && receipt.sessionId) ||
+      asText(effectiveArgs.sessionId);
+    const body = {
+      waitId,
+      sinceSeq,
+      timeoutSec: sliceSec,
+      timeoutMs: sliceSec * 1000,
+    };
+    if (sessionId !== '') body.sessionId = sessionId;
+    const messagesMode = asText(effectiveArgs.messagesMode);
+    if (messagesMode !== '') body.messagesMode = messagesMode;
+    return body;
+  }
   return {
     ...effectiveArgs,
     waitId,
@@ -537,8 +766,22 @@ export async function runPostToolUse(input, options = {}) {
   if (waitId === '') return {};
 
   const effectiveArgs = asObject(context.effectiveArgs) || {};
-  const startedAt = now();
-  const deadlineMs = startedAt + config.deadlineSec * 1000;
+  const outerArgs = asObject(source.toolCall && source.toolCall.args) || {};
+  const startedAt = Number(now());
+  const cacheDeadlineAt = resolveSharedCacheDeadlineAt(
+    effectiveArgs,
+    outerArgs,
+    waitId,
+    env,
+    opts,
+    config,
+    startedAt,
+  );
+  const deadlineByConfig = startedAt + config.deadlineSec * 1000;
+  const effectiveDeadlineMs = cacheDeadlineAt
+    ? Math.min(deadlineByConfig, cacheDeadlineAt)
+    : deadlineByConfig;
+  const cacheDeadlineBinding = Number.isFinite(cacheDeadlineAt) && cacheDeadlineAt <= deadlineByConfig;
 
   let currentReceipt = await readWaitReceipt(waitId, {
     env,
@@ -548,21 +791,43 @@ export async function runPostToolUse(input, options = {}) {
   if (!currentReceipt || currentReceipt.receiptStatus !== 'still_running_budget') return {};
 
   let completedContinues = 0;
+  let stoppedReason = null;
 
   for (let round = 0; round < config.maxContinues; round += 1) {
     if (!currentReceipt || currentReceipt.receiptStatus !== 'still_running_budget') break;
-    const remainingSec = (deadlineMs - now()) / 1000;
-    if (!(remainingSec > config.marginSec)) break;
+
+    const loopNow = Number(now());
+    if (config.steerCheckEnabled) {
+      const interrupted = await detectSteerInterrupt(opts, env, {
+        waitId,
+        startedAt,
+        now: loopNow,
+        toolName: matched.tool,
+        round,
+      });
+      if (interrupted) {
+        stoppedReason = 'user_steer_interrupt';
+        break;
+      }
+    }
+
+    const remainingSec = (effectiveDeadlineMs - loopNow) / 1000;
+    if (!(remainingSec > config.marginSec)) {
+      if (cacheDeadlineBinding) stoppedReason = 'cache_deadline';
+      break;
+    }
 
     const sliceSec = Math.max(1, Math.min(config.sliceSec, Math.floor(remainingSec - config.marginSec)));
     const httpMs = Math.min(
       Math.max(5_000, (sliceSec + 15) * 1000),
-      Math.max(2_000, deadlineMs - now()),
+      Math.max(2_000, effectiveDeadlineMs - loopNow),
     );
 
     const isBatch =
-      (Array.isArray(effectiveArgs.targets) && effectiveArgs.targets.length > 0) ||
-      currentReceipt.kind === 'wait-batch';
+      matched.tool === 'dsh_create_session'
+        ? false
+        : (Array.isArray(effectiveArgs.targets) && effectiveArgs.targets.length > 0) ||
+          currentReceipt.kind === 'wait-batch';
 
     let route;
     let body;
@@ -573,7 +838,7 @@ export async function runPostToolUse(input, options = {}) {
       body = built.body;
     } else {
       route = '/bridge/wait';
-      body = buildSingleContinuationBody(effectiveArgs, currentReceipt, waitId, sliceSec);
+      body = buildSingleContinuationBody(effectiveArgs, currentReceipt, waitId, sliceSec, matched.tool);
     }
 
     let response;
@@ -607,12 +872,21 @@ export async function runPostToolUse(input, options = {}) {
   if (completedContinues === 0) return {};
 
   const finalIsBatch =
-    currentReceipt.kind === 'wait-batch' ||
-    (Array.isArray(effectiveArgs.targets) && effectiveArgs.targets.length > 0);
+    matched.tool !== 'dsh_create_session' &&
+    (currentReceipt.kind === 'wait-batch' ||
+      (Array.isArray(effectiveArgs.targets) && effectiveArgs.targets.length > 0));
   const mergedPayload = finalIsBatch
     ? buildMergedBatchPayload(currentReceipt, waitId)
     : buildMergedSinglePayload(currentReceipt, waitId);
-  return { overwriteResult: JSON.stringify(mergedPayload) };
+  if (stoppedReason) {
+    mergedPayload._hookContinue = {
+      stoppedReason,
+      ...(stoppedReason === 'cache_deadline' ? { cacheDeadlineAt } : {}),
+    };
+  }
+  const verbose = effectiveArgs.verbose === true || outerArgs.verbose === true;
+  const finalPayload = compactResponse(mergedPayload, { verbose, env });
+  return { overwriteResult: JSON.stringify(finalPayload) };
 }
 
 /* ------------------------------------------------------------------ *

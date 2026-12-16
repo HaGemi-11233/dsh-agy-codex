@@ -1,0 +1,120 @@
+{
+  "schemaVersion": "evidence-v1",
+  "id": "legacy-demo-baseline",
+  "observed": false,
+  "grade": "E",
+  "verificationLevel": "synthetic_demo",
+  "doNotCiteAsMeasured": true,
+  "warning": "SIMULATED DEMO BASELINE — NOT MEASURED DATA. 禁止作为实测证据引用。",
+  "comparison": {
+    "traditionalTotal": 95400,
+    "hybridTotal": 14800,
+    "savableTokens": 80600,
+    "savablePct": 84.5
+  },
+  "anatomyRows": [
+    {
+      "id": "rules-and-history",
+      "blockName": "每轮重复携带的规则与历史",
+      "traditional": "角色设定 + 全局规则 + 完整对话历史，每轮原样重发一次",
+      "cutAmount": "24,250 → 2,162",
+      "naiveFailure": "只做粗暴截断，关键约束被丢掉，模型转头就把已经通过的接口改回去",
+      "solvedPain": "换成 433B 原文快照：只留事实与约束，寒暄、推理过程和自述全部不进上下文",
+      "beforeTokens": 24250,
+      "afterTokens": 2162
+    },
+    {
+      "id": "build-and-shell-noise",
+      "blockName": "编译报错与 Shell 输出",
+      "traditional": "整段 tsc / npm test 日志塞回上下文，让模型自己翻找关键行",
+      "cutAmount": "25,000 → 0",
+      "naiveFailure": "为了让上下文干净直接静默吞掉报错，模型根本不知道哪一行挂了，开始瞎猜",
+      "solvedPain": "改走 IDE 自动诊断桥，只回结构化错误码与行号；跑测试本身不进模型上下文",
+      "beforeTokens": 25000,
+      "afterTokens": 0
+    },
+    {
+      "id": "stale-history",
+      "blockName": "超 4 轮的陈旧历史",
+      "traditional": "四轮之前的全部对话持续重放，越滚越大，越靠前越没用",
+      "cutAmount": "120,000 → 433B",
+      "naiveFailure": "直接开新对话却不带任何交接，新模型不知道改到哪一步，从头再来一遍",
+      "solvedPain": "433B 纯原文交接快照开新会话：写清文件、行号、已改内容、待验证约束",
+      "beforeTokens": 120000,
+      "afterTokens": 433
+    },
+    {
+      "id": "trial-and-error-noise",
+      "blockName": "中间试错过程废话",
+      "traditional": "模型的自我怀疑、反复否定、写完又删的草稿全部留在历史里继续烧钱",
+      "cutAmount": "18,000 → 0",
+      "naiveFailure": "把推理过程一并砍掉，结果连结论也没留下，下一次要从零重新推一遍",
+      "solvedPain": "只保留收口结论与最终 diff，过程性叙述不回灌；失败路径另存本地笔记不占额度",
+      "beforeTokens": 18000,
+      "afterTokens": 0
+    },
+    {
+      "id": "parallel-rework",
+      "blockName": "多路并发改坏返工",
+      "traditional": "多个模型同时改一个仓库，互相覆盖后重跑，返工量按并发数翻倍",
+      "cutAmount": "30,000 → 0",
+      "naiveFailure": "干脆串行化一切，并行带来的时间收益被彻底抹平，一小时的任务做成一下午",
+      "solvedPain": "静态锁排雷：先按文件所有权切块，独占文件不重叠，读他人块只能只读引用",
+      "beforeTokens": 30000,
+      "afterTokens": 0
+    }
+  ],
+  "spikes": [
+    {
+      "step": "Step 11",
+      "deltaTokens": 21840,
+      "toolSummary": "run_command: npm test",
+      "savableLabel": "可省 ~100%",
+      "savablePct": 100,
+      "tip": "改走 dsh_exec / IDE 自动诊断桥，0 AGY 额度"
+    },
+    {
+      "step": "Step 14",
+      "deltaTokens": 16400,
+      "toolSummary": "同文件重复读写 4 次 (src/router.ts)",
+      "savableLabel": "可省 ~85%",
+      "savablePct": 85,
+      "tip": "触发状态栏红灯早停 + 派 DeepSeek 复现直修"
+    },
+    {
+      "step": "Step 17",
+      "deltaTokens": 28500,
+      "toolSummary": "超 4 轮未换仓滚雪球重放",
+      "savableLabel": "可省 ~91%",
+      "savablePct": 91,
+      "tip": "使用 433B 纯原文交接快照开新对话"
+    }
+  ],
+  "dataQualityNotes": {
+    "legacyUnitBug": {
+      "rowId": "stale-history",
+      "field": "afterTokens",
+      "value": 433,
+      "actualUnit": "bytes",
+      "actualValue": 433,
+      "issue": "原旧版模拟基线把 120,000 → 433B 中的 433 字节误标为 afterTokens: 433。433 是 B（bytes），不是 Token；此字段仅为保留历史数据形态而存在，不得引用为 Token。"
+    },
+    "origin": "剥离自 real-metrics.json 的旧版 comparison / anatomyRows / spikes；这些是演示模拟基线，不是实测数据。"
+  },
+  "caveats": [
+    "全部数值为旧版模拟演示基线（grade E），不是历史日志实测。",
+    "不得将 95,400 → 14,800、84.5% 或 anatomyRows / spikes 作为实测结果引用。",
+    "stale-history 的 afterTokens: 433 是历史单位瑕疵（实际为 433 bytes），已在此显式标注。"
+  ],
+  "provenance": {
+    "sourceFiles": [
+      "real-metrics.json"
+    ],
+    "sourceFields": [
+      "comparison",
+      "anatomyRows",
+      "spikes"
+    ],
+    "normalization": "仅迁移并标记，不修改原模拟数值。"
+  }
+}

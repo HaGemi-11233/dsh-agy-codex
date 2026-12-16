@@ -1,0 +1,271 @@
+{
+  "schemaVersion": "evidence-v1",
+  "id": "incident-window",
+  "observed": true,
+  "grade": "A",
+  "verificationLevel": "event_verified",
+  "unit": "tokens",
+  "gradeNote": "核心时序、会话与 Token 字段为 A 级事件可复算；costLossScenarios 为 D 级情景估算，不是 A 级实测损失。",
+  "window": {
+    "timezone": "+08:00",
+    "statisticalStart": "2026-12-12 00:50:00",
+    "statisticalEnd": "2026-12-12 01:45:00",
+    "windowMinutes": 55,
+    "activeStart": "2026-12-12 00:55:00",
+    "activeEnd": "2026-12-12 01:44:00",
+    "activeMinutes": 49,
+    "durationPolicy": "55 分钟是统计时间窗（含事故前后边界）；49 分钟是 4 个事故会话实际活跃时长窗口（源口径按分钟取整，会话实际起止见 focusSessions）。两者不可混用。"
+  },
+  "actual": {
+    "agySessions": 4,
+    "dshSessions": 2,
+    "agyUncachedInput": 361199,
+    "agyCachedInput": 1578719,
+    "agyOutput": 60291,
+    "agyTotal": 2000209,
+    "agyCacheHitRatePct": 81.4,
+    "dshTotal": 608998,
+    "combinedTotal": 2609207,
+    "offloadRatePct": 23.3,
+    "offloadRatio": 0.3,
+    "agyCostByTier": [
+      {
+        "tier": "gemini-4-neon",
+        "label": "Gemini 4 Neon ($3 / $15, cached $0.30)",
+        "incidentAgyTotalCostUsd": 2.46
+      },
+      {
+        "tier": "gemini-4-carbon",
+        "label": "Gemini 4 Carbon ($4 / $20, cached $0.40)",
+        "incidentAgyTotalCostUsd": 3.28
+      }
+    ]
+  },
+  "focusSessions": [
+    {
+      "shortId": "5d573c01",
+      "tStart": "2026-12-12 00:55:26",
+      "tEnd": "2026-12-12 01:00:35",
+      "bucketMode": "session-tEnd",
+      "topic": "promo-video",
+      "focusNote": "12 轮 Planner + 13 次 read_file / 8 次 batch_search，DSH 调用 0 次",
+      "steps": 48,
+      "modelCalls": 11,
+      "uncachedInput": 90167,
+      "cachedInput": 546790,
+      "output": 24619,
+      "total": 661576,
+      "cacheHitRatePct": 85.8,
+      "estimatedCostUsd": {
+        "gemini-4-neon": 0.8,
+        "gemini-4-carbon": 1.07
+      },
+      "models": [
+        "Gemini 4 Neon (Medium)"
+      ]
+    },
+    {
+      "shortId": "f031a5ad",
+      "tStart": "2026-12-12 01:32:39",
+      "tEnd": "2026-12-12 01:35:58",
+      "bucketMode": "session-tEnd",
+      "topic": "dsh-agy-bridge / IDE",
+      "focusNote": "首轮本地跑脚本读日志，单轮吃掉 30% 上下文",
+      "steps": 43,
+      "modelCalls": 8,
+      "uncachedInput": 94342,
+      "cachedInput": 420163,
+      "output": 20473,
+      "total": 534978,
+      "cacheHitRatePct": 81.7,
+      "estimatedCostUsd": {
+        "gemini-4-neon": 0.72,
+        "gemini-4-carbon": 0.95
+      },
+      "models": [
+        "Gemini 4 Neon (Medium)"
+      ]
+    },
+    {
+      "shortId": "071e6143",
+      "tStart": "2026-12-12 01:38:37",
+      "tEnd": "2026-12-12 01:39:40",
+      "bucketMode": "session-tEnd",
+      "topic": "dsh-codex-bridge / Token-Tribunal",
+      "focusNote": "排查时再次本地狂读 15 次文件，日志 343 KB",
+      "steps": 30,
+      "modelCalls": 5,
+      "uncachedInput": 125265,
+      "cachedInput": 312271,
+      "output": 5170,
+      "total": 442706,
+      "cacheHitRatePct": 71.4,
+      "estimatedCostUsd": {
+        "gemini-4-neon": 0.55,
+        "gemini-4-carbon": 0.73
+      },
+      "models": [
+        "Gemini 4 Neon (Medium)"
+      ]
+    },
+    {
+      "shortId": "86ab0d46",
+      "tStart": "2026-12-12 01:42:06",
+      "tEnd": "2026-12-12 01:43:40",
+      "bucketMode": "session-tEnd",
+      "topic": "dsh-codex-bridge / Token-Tribunal",
+      "focusNote": "定位并热修 AGENTS.md，仍做 10 次本地读",
+      "steps": 39,
+      "modelCalls": 10,
+      "uncachedInput": 51425,
+      "cachedInput": 299495,
+      "output": 10029,
+      "total": 360949,
+      "cacheHitRatePct": 85.3,
+      "estimatedCostUsd": {
+        "gemini-4-neon": 0.39,
+        "gemini-4-carbon": 0.53
+      },
+      "models": [
+        "Gemini 4 Hydrogen (Medium)"
+      ]
+    }
+  ],
+  "focusSummary": {
+    "sessions": 4,
+    "cacheHitRatePct": 81.4,
+    "lowest": {
+      "shortId": "071e6143",
+      "cacheHitRatePct": 71.4,
+      "total": 442706
+    },
+    "uncachedInput": 361199,
+    "cachedInput": 1578719,
+    "output": 60291,
+    "total": 2000209,
+    "steps": 160,
+    "modelCalls": 34,
+    "costsByTier": {
+      "gemini-4-neon": 2.46,
+      "gemini-4-carbon": 3.28
+    }
+  },
+  "mix": {
+    "uncachedRatio": 0.18058062932423563,
+    "cachedRatio": 0.7892770205513524,
+    "outputRatio": 0.030142350124412
+  },
+  "blindTestFailure": {
+    "sourceField": "v4Evidence.blindTest",
+    "prompt": "请为开源项目 DSH-AGY-Bridge（一个把 Gemini 与 DeepSeek 通过本地 MCP 桥接、实现自动分工和省额度的开源插件）写一段 120 字以内的 B 站视频开场钩子口播：面向每天写代码怕 AI 额度见底的程序员，要求口语化、有画面感、不要套话。",
+    "charLimit": 120,
+    "deepseekNativeChars": 92,
+    "agyRoutedChars": 152,
+    "agyOvershootChars": 32,
+    "agyElapsedSeconds": 8.0,
+    "passed": false,
+    "note": "严格 120 字上限下，DeepSeek 原生输出 92 字通过；AGY 路由输出 152 字，超限 32 字，耗时 8.0s。主动公开为失败样本。"
+  },
+  "costLossScenarios": {
+    "isExactAttributedLoss": false,
+    "disclaimer": "费用损失（$2.19~$3.12 等）仅为基于公开价目与反事实基线的情景估算，非精确归因损失，也不是账单。",
+    "observedIncidentAgyTierCostUsd": {
+      "gemini-4-neon": 2.46,
+      "gemini-4-carbon": 3.28
+    },
+    "baselines": [
+      {
+        "key": "pure-engineering",
+        "name": "v0.2.6 前纯工程期",
+        "detail": "v0.2.0 / v0.2.1 / v0.2.2 / v0.2.3 / v0.2.4 / v0.2.5",
+        "offloadRatePct": 95,
+        "agyTotalTokens": 39978859,
+        "dshTotalTokens": 760768700,
+        "unoffloadedTokens": 1900199,
+        "offloadGapPct": 71.7,
+        "byTier": [
+          {
+            "tier": "gemini-4-neon",
+            "prices": {
+              "input": 3,
+              "cached": 0.3,
+              "output": 15
+            },
+            "unoffloadedTokenCostUsd": 2.34,
+            "perMinuteUsd": 0.04
+          },
+          {
+            "tier": "gemini-4-carbon",
+            "prices": {
+              "input": 4,
+              "cached": 0.4,
+              "output": 20
+            },
+            "unoffloadedTokenCostUsd": 3.12,
+            "perMinuteUsd": 0.06
+          }
+        ],
+        "minUsd": 2.34,
+        "maxUsd": 3.12
+      },
+      {
+        "key": "full-cycle",
+        "name": "全周期平均",
+        "detail": "v0.2.0 起全部日志",
+        "offloadRatePct": 89.1,
+        "agyTotalTokens": 139367334,
+        "dshTotalTokens": 1142026650,
+        "unoffloadedTokens": 1780186,
+        "offloadGapPct": 65.8,
+        "byTier": [
+          {
+            "tier": "gemini-4-neon",
+            "prices": {
+              "input": 3,
+              "cached": 0.3,
+              "output": 15
+            },
+            "unoffloadedTokenCostUsd": 2.19,
+            "perMinuteUsd": 0.04
+          },
+          {
+            "tier": "gemini-4-carbon",
+            "prices": {
+              "input": 4,
+              "cached": 0.4,
+              "output": 20
+            },
+            "unoffloadedTokenCostUsd": 2.92,
+            "perMinuteUsd": 0.05
+          }
+        ],
+        "minUsd": 2.19,
+        "maxUsd": 2.92
+      }
+    ],
+    "publishedRangeUsd": {
+      "min": 2.19,
+      "max": 3.12,
+      "note": "下界取自全周期 neon $2.19，上界取自纯工程期 carbon $3.12；仅作情景区间。"
+    }
+  },
+  "reconciliation": {
+    "focusSessionsCount": 4,
+    "focusSessionsSumTotal": 2000209,
+    "agyTotal": 2000209,
+    "delta": 0,
+    "combinedTotal": 2609207,
+    "note": "4 个 focus 会话 total 之和 === agyTotal === 2,000,209；再加 DSH 608,998 得合并 2,609,207。"
+  },
+  "provenance": {
+    "sourceFiles": [
+      "version-offload-and-incident.json",
+      "real-metrics.json"
+    ],
+    "sourceFields": [
+      "incident",
+      "v4Evidence.blindTest"
+    ],
+    "normalization": "只读源字段经脱敏（完整 UUID 仅保留 8 位短 ID、移除本机路径）、双时长口径标注与费用情景标注；未改动数值。"
+  }
+}

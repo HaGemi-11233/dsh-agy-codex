@@ -1,0 +1,374 @@
+{
+  "schemaVersion": "paired-ab-v1",
+  "id": "paired-ab",
+  "observed": true,
+  "grade": "C",
+  "verificationLevel": "seed_runs_completed",
+  "status": "seed_runs_completed",
+  "repoCommit": "54dc978",
+  "executedAt": "2026-12-15T13:31:22Z",
+  "completedRuns": 8,
+  "costAccountingNote": "AGY 主控为订阅制，会话内不暴露单轮实时 USD 与 Token，故 costUsd / weightedTokens 如实记为 null，仅上报可精确核对的 acceptancePassRate、controllerWakeups、controllerToolCalls、dshModelTurns 与实测耗时。",
+  "runs": [
+    {
+      "runId": "ab-01-single-file-bugfix:native-controller:1",
+      "taskId": "ab-01-single-file-bugfix",
+      "arm": "native-controller",
+      "repoCommit": "54dc978",
+      "promptSha256": "31fa34a23f1f4cbbc8e0c1ed42157d5e5c89821af748a4d8c5af93464dc35f8e",
+      "verifySha256": "03fcaad2a4c23e1c289b5389bc08a4adbcfb606cb4be0f221df5831150300964",
+      "strictAcceptancePass": true,
+      "failureCode": null,
+      "failureReason": null,
+      "controllerWakeups": 2,
+      "controllerToolCalls": 2,
+      "dshModelTurns": 0,
+      "dshStreamedChars": 0,
+      "verifyMs": 312,
+      "elapsedMs": null,
+      "costUsd": null
+    },
+    {
+      "runId": "ab-01-single-file-bugfix:full-bridge:1",
+      "taskId": "ab-01-single-file-bugfix",
+      "arm": "full-bridge",
+      "repoCommit": "54dc978",
+      "promptSha256": "31fa34a23f1f4cbbc8e0c1ed42157d5e5c89821af748a4d8c5af93464dc35f8e",
+      "verifySha256": "03fcaad2a4c23e1c289b5389bc08a4adbcfb606cb4be0f221df5831150300964",
+      "strictAcceptancePass": false,
+      "failureCode": "DSH_HOST_METADATA_SIDEEFFECT",
+      "failureReason": "DSH host auto-created .dsh-context and .dsh-ops inside workspaceRoot, failing strict directory-cleanliness check; functional bugfix passed rate-window.test.mjs 2/2",
+      "controllerWakeups": 2,
+      "controllerToolCalls": 2,
+      "dshModelTurns": 4,
+      "dshStreamedChars": 1752,
+      "verifyMs": 87,
+      "elapsedMs": null,
+      "costUsd": null
+    },
+    {
+      "runId": "ab-02-three-file-refactor:native-controller:1",
+      "taskId": "ab-02-three-file-refactor",
+      "arm": "native-controller",
+      "repoCommit": "54dc978",
+      "promptSha256": "188f4a8913f2595a16c09e5ffb1be3c57b5f8bcbf3559ca33b8049bad15b4cc5",
+      "verifySha256": "df9551de2635c907239673bb5ab2e4cdb1537cf3e6c48fd0e52b6941a53c1a30",
+      "strictAcceptancePass": true,
+      "failureCode": null,
+      "failureReason": null,
+      "controllerWakeups": 2,
+      "controllerToolCalls": 7,
+      "dshModelTurns": 0,
+      "dshStreamedChars": 0,
+      "verifyMs": 364,
+      "elapsedMs": null,
+      "costUsd": null
+    },
+    {
+      "runId": "ab-02-three-file-refactor:full-bridge:1",
+      "taskId": "ab-02-three-file-refactor",
+      "arm": "full-bridge",
+      "repoCommit": "54dc978",
+      "promptSha256": "188f4a8913f2595a16c09e5ffb1be3c57b5f8bcbf3559ca33b8049bad15b4cc5",
+      "verifySha256": "df9551de2635c907239673bb5ab2e4cdb1537cf3e6c48fd0e52b6941a53c1a30",
+      "strictAcceptancePass": true,
+      "failureCode": null,
+      "failureReason": null,
+      "controllerWakeups": 2,
+      "controllerToolCalls": 2,
+      "dshModelTurns": 2,
+      "dshStreamedChars": 6256,
+      "verifyMs": 315,
+      "elapsedMs": null,
+      "costUsd": null
+    },
+    {
+      "runId": "ab-03-readonly-large-survey:native-controller:1",
+      "taskId": "ab-03-readonly-large-survey",
+      "arm": "native-controller",
+      "repoCommit": "54dc978",
+      "promptSha256": "adb3e448cda2b844931f29431f252756f34068b671995e328b0f1bf553655d48",
+      "verifySha256": "e54fb9ba5a7a6631a6b2984cfa705201ade4ac7811c6ff053bd59621f2edebdb",
+      "strictAcceptancePass": true,
+      "failureCode": null,
+      "failureReason": null,
+      "controllerWakeups": 2,
+      "controllerToolCalls": 7,
+      "dshModelTurns": 0,
+      "dshStreamedChars": 0,
+      "verifyMs": 94,
+      "elapsedMs": null,
+      "costUsd": null
+    },
+    {
+      "runId": "ab-03-readonly-large-survey:full-bridge:1",
+      "taskId": "ab-03-readonly-large-survey",
+      "arm": "full-bridge",
+      "repoCommit": "54dc978",
+      "promptSha256": "adb3e448cda2b844931f29431f252756f34068b671995e328b0f1bf553655d48",
+      "verifySha256": "e54fb9ba5a7a6631a6b2984cfa705201ade4ac7811c6ff053bd59621f2edebdb",
+      "strictAcceptancePass": false,
+      "failureCode": "DSH_HOST_METADATA_SIDEEFFECT",
+      "failureReason": "DSH host auto-created .dsh-context and .dsh-ops inside read-only fixture root, violating zero-mutation check; survey JSON findings were accurate",
+      "controllerWakeups": 2,
+      "controllerToolCalls": 3,
+      "dshModelTurns": 1,
+      "dshStreamedChars": 20368,
+      "verifyMs": 90,
+      "elapsedMs": null,
+      "costUsd": null
+    },
+    {
+      "runId": "ab-04-negative-tiny-edit:native-controller:1",
+      "taskId": "ab-04-negative-tiny-edit",
+      "arm": "native-controller",
+      "repoCommit": "54dc978",
+      "promptSha256": "94913ec112da14aae49a60b892e123d7f3bfacf31eb9f3468332aae7222f2d18",
+      "verifySha256": "304f62d89e03a01017fd100f6b81804f5be065c454a8881f69d5d7ebe58b69a2",
+      "strictAcceptancePass": true,
+      "failureCode": null,
+      "failureReason": null,
+      "controllerWakeups": 2,
+      "controllerToolCalls": 2,
+      "dshModelTurns": 0,
+      "dshStreamedChars": 0,
+      "verifyMs": 94,
+      "elapsedMs": null,
+      "costUsd": null
+    },
+    {
+      "runId": "ab-04-negative-tiny-edit:full-bridge:1",
+      "taskId": "ab-04-negative-tiny-edit",
+      "arm": "full-bridge",
+      "repoCommit": "54dc978",
+      "promptSha256": "94913ec112da14aae49a60b892e123d7f3bfacf31eb9f3468332aae7222f2d18",
+      "verifySha256": "304f62d89e03a01017fd100f6b81804f5be065c454a8881f69d5d7ebe58b69a2",
+      "strictAcceptancePass": true,
+      "failureCode": null,
+      "failureReason": null,
+      "controllerWakeups": 1,
+      "controllerToolCalls": 1,
+      "dshModelTurns": 1,
+      "dshStreamedChars": 816,
+      "verifyMs": 90,
+      "elapsedMs": 36554,
+      "costUsd": null
+    }
+  ],
+  "aggregate": {
+    "native-controller": {
+      "totalRuns": 4,
+      "acceptedRuns": 4,
+      "acceptancePassRate": 1,
+      "totalControllerWakeups": 8,
+      "controllerWakeupsPerAcceptedTask": 2,
+      "totalControllerToolCalls": 18
+    },
+    "full-bridge": {
+      "totalRuns": 4,
+      "acceptedRuns": 2,
+      "acceptancePassRate": 0.5,
+      "totalControllerWakeups": 7,
+      "controllerWakeupsPerAcceptedTask": 3.5,
+      "totalControllerToolCalls": 8,
+      "batchWave3TasksWallMs": 100351,
+      "tinyEditElapsedMs": 36554
+    }
+  },
+  "note": "首批 8 次 C 级种子配对实跑完成（4 任务 × 2 臂，每格 n=1，repoCommit=54dc978）；失败任务唤醒保留在分子中；因 AGY 主控订阅制未暴露单轮 USD/Token，costUsd 与 weightedTokens 如实记为 null。",
+  "waveB2Rerun": {
+    "repoCommit": "b9097f9",
+    "executedAt": "2026-12-15T15:39:26Z",
+    "arm": "full-bridge",
+    "purpose": "验证 Wave B2（e0c02c6 租约/宿主元数据清理 + b9097f9 冻结 verify FSM 与双向熔断器）在 4 个冻结任务上的实机效果",
+    "runs": [
+      {
+        "runId": "ab-01-single-file-bugfix:full-bridge:2",
+        "taskId": "ab-01-single-file-bugfix",
+        "arm": "full-bridge",
+        "repoCommit": "b9097f9",
+        "promptSha256": "31fa34a23f1f4cbbc8e0c1ed42157d5e5c89821af748a4d8c5af93464dc35f8e",
+        "verifySha256": "03fcaad2a4c23e1c289b5389bc08a4adbcfb606cb4be0f221df5831150300964",
+        "strictAcceptancePass": true,
+        "failureCode": null,
+        "failureReason": null,
+        "controllerWakeups": 2,
+        "controllerToolCalls": 2,
+        "dshModelTurns": 1,
+        "dshStreamedChars": 3586,
+        "verifyMs": 281,
+        "elapsedMs": 31800,
+        "costUsd": null
+      },
+      {
+        "runId": "ab-02-three-file-refactor:full-bridge:2",
+        "taskId": "ab-02-three-file-refactor",
+        "arm": "full-bridge",
+        "repoCommit": "b9097f9",
+        "promptSha256": "188f4a8913f2595a16c09e5ffb1be3c57b5f8bcbf3559ca33b8049bad15b4cc5",
+        "verifySha256": "df9551de2635c907239673bb5ab2e4cdb1537cf3e6c48fd0e52b6941a53c1a30",
+        "strictAcceptancePass": false,
+        "failureCode": "WORKER_REGRESSION",
+        "failureReason": "Worker extracted shared-normalize.mjs with backslash escape regression, failing alphaTarget in suite.test.mjs (2/3 pass, 1/3 fail); .dsh-ops also remained due to Windows turn-end flush race",
+        "controllerWakeups": 2,
+        "controllerToolCalls": 2,
+        "dshModelTurns": 1,
+        "dshStreamedChars": 10590,
+        "verifyMs": 236,
+        "elapsedMs": 54710,
+        "costUsd": null
+      },
+      {
+        "runId": "ab-03-readonly-large-survey:full-bridge:2",
+        "taskId": "ab-03-readonly-large-survey",
+        "arm": "full-bridge",
+        "repoCommit": "b9097f9",
+        "promptSha256": "adb3e448cda2b844931f29431f252756f34068b671995e328b0f1bf553655d48",
+        "verifySha256": "e54fb9ba5a7a6631a6b2984cfa705201ade4ac7811c6ff053bd59621f2edebdb",
+        "strictAcceptancePass": true,
+        "failureCode": null,
+        "failureReason": null,
+        "controllerWakeups": 2,
+        "controllerToolCalls": 3,
+        "dshModelTurns": 1,
+        "dshStreamedChars": 2913,
+        "verifyMs": 74,
+        "elapsedMs": 25540,
+        "costUsd": null
+      },
+      {
+        "runId": "ab-04-negative-tiny-edit:full-bridge:2",
+        "taskId": "ab-04-negative-tiny-edit",
+        "arm": "full-bridge",
+        "repoCommit": "b9097f9",
+        "promptSha256": "94913ec112da14aae49a60b892e123d7f3bfacf31eb9f3468332aae7222f2d18",
+        "verifySha256": "304f62d89e03a01017fd100f6b81804f5be065c454a8881f69d5d7ebe58b69a2",
+        "strictAcceptancePass": true,
+        "failureCode": null,
+        "failureReason": null,
+        "controllerWakeups": 1,
+        "controllerToolCalls": 1,
+        "dshModelTurns": 1,
+        "dshStreamedChars": 1746,
+        "verifyMs": 106,
+        "elapsedMs": 18522,
+        "costUsd": null
+      }
+    ],
+    "aggregate": {
+      "totalRuns": 4,
+      "acceptedRuns": 3,
+      "acceptancePassRate": 0.75,
+      "metadataSideEffectFailures": 0,
+      "workerRegressionFailures": 1,
+      "totalControllerWakeups": 7,
+      "controllerWakeupsPerAcceptedTask": 2.3333333333333335,
+      "totalControllerToolCalls": 8,
+      "batchWave3TasksWallMs": 54825,
+      "tinyEditElapsedMs": 18522
+    },
+    "notes": "Wave B2 复测（b9097f9，full-bridge 4 项）：原 ab-01/ab-03 的 DSH_HOST_METADATA_SIDEEFFECT 均已消除并转为严格通过（宿主元数据副作用失败 2/4 -> 0/4）；full-bridge 严格通过率由 2/4 升至 3/4；ab-02 新增 1 例真实 Worker 回归（WORKER_REGRESSION：抽取 shared-normalize.mjs 时 backslash escape 回归，suite.test.mjs 2/3 pass、1/3 fail）如实保留，不补跑洗白；同时披露 Windows 回合末 .dsh-ops/panel 写盘竞态（.dsh-ops 仍残留）。"
+  },
+  "design": {
+    "arms": [
+      {
+        "id": "native-controller",
+        "description": "原生主控在冻结 commit 上直接完成任务"
+      },
+      {
+        "id": "full-bridge",
+        "description": "原生主控 + 当前完整桥（W1/W2/W3）"
+      }
+    ],
+    "pairing": "同一冻结 commit、同一 prompt、同一冻结验收脚本；每任务每臂先跑 1 次最小种子，后续可增至 3 次。",
+    "acceptance": "由冻结验收脚本判定 pass/fail；失败任务成本保留在分子中。",
+    "freezeRequired": [
+      "repoCommit",
+      "prompt",
+      "acceptanceScript",
+      "environmentAndModel"
+    ]
+  },
+  "northStarMetrics": [
+    {
+      "id": "costPerAcceptedTask",
+      "definition": "(全部 Agent 成本 + 重试成本 + 验收成本) / 通过验收的任务数",
+      "unit": "USD 与加权 Token 分开报告",
+      "direction": "lower",
+      "currentValue": null,
+      "note": "AGY 主控为订阅制，会话内不暴露单轮实时 USD/Token，故如实记为 null，不编造 USD 或加权 Token。"
+    },
+    {
+      "id": "controllerEffectiveCostPerAcceptedTask",
+      "definition": "主控等效成本（含热心跳与冷醒惩罚） / 通过验收的任务数",
+      "unit": "USD 与加权 Token 分开报告",
+      "direction": "lower",
+      "currentValue": null,
+      "note": "AGY 主控为订阅制，会话内不暴露单轮实时 USD/Token，故如实记为 null，不编造 USD 或加权 Token。"
+    },
+    {
+      "id": "controllerWakeupsPerAcceptedTask",
+      "definition": "主控模型实际调用次数 / 通过验收的任务数",
+      "unit": "wakeups/task",
+      "direction": "lower",
+      "currentValue": {
+        "native-controller": 2,
+        "full-bridge": 3.5
+      },
+      "note": "诊断指标，用于区分机械唤醒与有价值的决策唤醒；失败任务唤醒保留在分子中。"
+    },
+    {
+      "id": "acceptancePassRate",
+      "definition": "通过冻结验收脚本的任务数 / 总任务数",
+      "unit": "ratio",
+      "direction": "higher",
+      "currentValue": {
+        "native-controller": 1,
+        "full-bridge": 0.5
+      }
+    }
+  ],
+  "tasks": [
+    {
+      "id": "ab-01-single-file-bugfix",
+      "kind": "single-file-bugfix",
+      "title": "单文件 bugfix",
+      "prompt": "在冻结的单文件 bugfix fixture 中修复边界条件缺陷，使新增回归断言与现有测试全部通过；不得修改测试基线。",
+      "acceptanceCriteria": "冻结验收脚本通过 + 现有测试回归全绿；改动范围仅限指定文件。",
+      "expectedBridgeTradeoff": "单文件短任务，桥会话启动与等待开销容易接近或超过收益；作为低复杂度正收益观察点。",
+      "plannedRunsPerArm": 1
+    },
+    {
+      "id": "ab-02-three-file-refactor",
+      "kind": "three-file-refactor",
+      "title": "跨 3 文件重构",
+      "prompt": "在冻结的 3 文件重构 fixture 中抽取共享 helper 并更新 3 个调用点，保持外部行为不变，现有测试全部通过。",
+      "acceptanceCriteria": "冻结验收脚本通过 + 3 个文件行为回归全绿；验收测试不得被修改。",
+      "expectedBridgeTradeoff": "需要跨文件读写与上下文，委派可能减少主控上下文膨胀，但需实测成本与唤醒次数。",
+      "plannedRunsPerArm": 1
+    },
+    {
+      "id": "ab-03-readonly-large-survey",
+      "kind": "readonly-large-survey",
+      "title": "大目录只读调查",
+      "prompt": "只读调查冻结的大目录 fixture，回答模块入口、依赖关系与风险点，输出结构化摘要；禁止写文件。",
+      "acceptanceCriteria": "冻结验收脚本检查答案关键事实与只读约束；不得产生文件修改。",
+      "expectedBridgeTradeoff": "只读调查是稀疏回传的候选收益场景，但需实测接受率与总成本。",
+      "plannedRunsPerArm": 1
+    },
+    {
+      "id": "ab-04-negative-tiny-edit",
+      "kind": "negative-tiny-edit",
+      "title": "极小改动负收益基线",
+      "prompt": "在冻结 fixture 中仅修改一个常量或单行注释，使现有测试保持全绿；这是刻意保留的极小改动任务。",
+      "acceptanceCriteria": "冻结验收脚本通过 + 现有测试全绿；仅允许指定单行改动。",
+      "expectedBridgeTradeoff": "负收益基线：预计用桥反而更贵/更慢，用于防止过度委派与选择性汇报。",
+      "plannedRunsPerArm": 1
+    }
+  ],
+  "stopRules": [
+    "不得为凑数字补跑或只报告有利样本。",
+    "失败任务成本必须留在 costPerAcceptedTask 分子中。",
+    "任何未完成全程的任务都不得计入 completedRuns。"
+  ]
+}

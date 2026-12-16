@@ -573,6 +573,6 @@ test('hooks.json 含独立 dsh-bridge-read-guard 组与 ^read_file$ matcher', ()
   assert.ok(entry, 'missing ^read_file$ matcher');
   assert.ok(Array.isArray(entry.hooks) && entry.hooks.length === 1);
   assert.equal(entry.hooks[0].type, 'command');
-  assert.equal(entry.hooks[0].command, 'node ./bin/hook-pre-tool-use.mjs');
+  assert.equal(entry.hooks[0].command, 'node ./bin/read-guard.mjs');
   assert.equal(entry.hooks[0].timeout, 5);
 });
