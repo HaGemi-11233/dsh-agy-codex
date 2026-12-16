@@ -114,6 +114,17 @@ const TOOLS = [
         turn: { type: 'integer', description: 'Single turn: a dialogue slice here, the evidence window in view="evidence".' },
         maxChars: { type: 'integer', description: 'Character budget for the returned text.' },
         workspaceRoot: { type: 'string', description: 'Workspace that owns the session (cross-workspace reads are refused).' },
+        grantToken: {
+          type: 'string',
+          description:
+            'Single-use grant token from a prior WORKSPACE_SCOPE_DENIED 403 response; ONLY pass after explicit user confirmation in the host UI.',
+        },
+        grantMode: {
+          type: 'string',
+          enum: ['once', 'workspace'],
+          description:
+            'once = read this session once without widening whitelist; workspace = hot-register sessionWorkspaceRoot without restarting DSH.',
+        },
         startSeq: { type: 'number', description: 'Legacy: first sequence number to include (1-based).' },
         endSeq: { type: 'number', description: 'Legacy: last sequence number to include.' },
         maxBytes: { type: 'number', description: 'Legacy byte budget for the quoted text (server caps at 16384).' },
@@ -863,6 +874,21 @@ async function callTool(name, args) {
     const parsed = JSON.parse(response.text);
     // 稀疏化只影响「回给模型的那份」：状态码与 ok 判定仍按原始 body 计算。
     const sparse = compactResponse(parsed, { verbose });
+    // A 403 WORKSPACE_SCOPE_DENIED must keep its host-confirmation grant fields
+    // intact even if sparse shaping changes; never let them be trimmed away.
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      parsed.ok === false &&
+      parsed.code === 'WORKSPACE_SCOPE_DENIED' &&
+      sparse &&
+      typeof sparse === 'object' &&
+      !Array.isArray(sparse)
+    ) {
+      for (const key of ['grantToken', 'sessionWorkspaceRoot', 'actionRequired', 'hint', 'grantExpiresInSec', 'grantModes']) {
+        if (Object.prototype.hasOwnProperty.call(parsed, key)) sparse[key] = parsed[key];
+      }
+    }
     pretty = JSON.stringify(compactQuotePayload(sparse, { tool: name, verbose }));
     if (parsed && typeof parsed === 'object' && parsed.ok === false) bodyOk = false;
   } catch {

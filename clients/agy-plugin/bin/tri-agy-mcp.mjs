@@ -203,6 +203,17 @@ const TOOLS = [
         maxBytes: { type: 'number' },
         sinceSeq: { type: 'number' },
         workspaceRoot: { type: 'string', description: 'Cross-workspace guard (opt).' },
+        grantToken: {
+          type: 'string',
+          description:
+            'Single-use grant token from a prior WORKSPACE_SCOPE_DENIED 403 response; ONLY pass after explicit user confirmation in the host UI.',
+        },
+        grantMode: {
+          type: 'string',
+          enum: ['once', 'workspace'],
+          description:
+            'once = read this session once without widening whitelist; workspace = hot-register sessionWorkspaceRoot without restarting DSH.',
+        },
         verbose: {
           type: 'boolean',
           description: 'Return the full unsimplified structuredContent (incl. text/turns) for a dialogue read (def false).',
@@ -667,11 +678,20 @@ function renderQuoteResult(result, options = {}) {
  */
 function failResult({ tool, code, status, error, body }) {
   const label = code || (status ? `HTTP_${status}` : 'BRIDGE_ERROR');
+  // A quote grant 403 must reach the model with its grant fields intact.
+  const failureBody = body && typeof body === 'object' && !Array.isArray(body) ? body : null;
+  const grantFields = {};
+  if (failureBody) {
+    for (const key of ['grantToken', 'sessionWorkspaceRoot', 'actionRequired', 'hint', 'grantExpiresInSec', 'grantModes']) {
+      if (failureBody[key] !== undefined) grantFields[key] = failureBody[key];
+    }
+  }
+  const grantText = Object.keys(grantFields).length > 0 ? `\n${JSON.stringify(grantFields)}` : '';
   return {
     content: [
       {
         type: 'text',
-        text: `❌ ${tool} → ${label}${status ? ` (HTTP ${status})` : ''}: ${error || 'request failed'}`,
+        text: `❌ ${tool} → ${label}${status ? ` (HTTP ${status})` : ''}: ${error || 'request failed'}${grantText}`,
       },
     ],
     structuredContent: {

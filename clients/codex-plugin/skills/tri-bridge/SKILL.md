@@ -106,4 +106,5 @@ dsh_cancel_turn({ sessionId, reason? })         → 只取消本桥拥有的在�
 - 优先用 `dsh_dialogue_library` 的 `search` 定位，再 `dsh_quote_session` 取原文；不要为了找一段对话而把整份会话日志读进上下文。
 - **稀疏回传是默认**：桥接工具与 HTTP 响应默认省略零值、空数组与冗余诊断字段并输出紧凑 JSON；只有排查异常才显式传 `verbose: true`（HTTP 侧亦可用 `DSH_BRIDGE_VERBOSE_RESPONSE=1`），不要为"看清结构"常态打开。
 - `scope: "current" | "allowed" | "all"`（默认 `current`）决定可见工作区：可见面 = 服务白名单 ∩ 调用方授权 ∩ `scope`；`all` 需服务与调用方开关同时为真，否则失败关闭，且响应不含本机绝对路径。白名单：`DSH_BRIDGE_DIALOGUE_ALLOW_ROOTS`。
+- **跨区读取确认（强制）**：当 `dsh_quote_session` 返回 `403 WORKSPACE_SCOPE_DENIED` 且包含 `grantToken` 与 `sessionWorkspaceRoot` 时，**禁止**模型私自传 `grantToken` 重试；必须立刻在用户贴 Session ID 的当前宿主就地弹窗确认（AGY 用 `ask_question`、DSH 用 `ask_user_question`、Codex 向用户显式确认），提供「仅本次读取（`once`）」「永久信任该工作区并热生效（`workspace`）」「拒绝」三个选项；只有用户确认后才允许带回 `grantToken` + `grantMode` 重试。
 - 无 zstd 解码器时对话库返回 `degraded` + `ZSTD_DECODER_UNAVAILABLE` + `retryable: true`：不是空库、也不是永久失败，能力恢复后增量同步自动重试；离线自检用 `node scripts/sync-dialogue-library.mjs --check-capabilities`（可加 `--dry-run` / `--json`）。

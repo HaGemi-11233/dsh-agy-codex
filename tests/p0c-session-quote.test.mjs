@@ -854,6 +854,144 @@ test('POST /bridge/quote keeps the legacy response and serves view: "dialogue"',
 });
 
 // ---------------------------------------------------------------------------
+// 7b. Cross-workspace quote grant: host confirmation, once / workspace modes
+// ---------------------------------------------------------------------------
+
+test('POST /bridge/quote issues a single-use grant token; once and workspace modes behave distinctly', async () => {
+  const layout = newLayout('quote-grant');
+  const wsC = path.join(layout.root, 'ws-c');
+  fs.mkdirSync(wsC, { recursive: true });
+  const discoveryDir = path.join(layout.root, 'discovery');
+
+  const store = new BridgeStore({ dialogueArchiveRoot: layout.archiveRoot, dialogueExport: true });
+  const agyB = 'srv-grant-agy-b';
+  const agyC = 'srv-grant-agy-c';
+  writeAgySession(layout, agyB, '跨区B问题', '跨区B回答', { cwd: layout.wsB });
+  writeAgySession(layout, agyC, '跨区C问题', '跨区C回答', { cwd: wsC });
+
+  const server = await startUnifiedBridgeServer({
+    pluginRoot: PLUGIN_ROOT,
+    port: 0,
+    discoveryDir,
+    allowedWorkspaces: [layout.wsA],
+    store,
+    dialogueArchiveRoot: layout.archiveRoot,
+    agyBrainRoot: layout.agyBrainRoot,
+    codexSessionsRoot: layout.codexSessionsRoot,
+    dshSessionsRoot: layout.dshSessionsRoot,
+  });
+
+  try {
+    const client = readJson(path.join(discoveryDir, 'dsh-agy-client.json'));
+    const auth = { authorization: `Bearer ${client.readSecret}` };
+    const quoteUrl = `${server.url}/bridge/quote`;
+    const bodyB = { sessionId: agyB, provider: 'auto', view: 'dialogue' };
+
+    // (a) Cross-workspace refusal advertises the host-UI confirmation contract.
+    const denied = await requestJson(quoteUrl, { method: 'POST', headers: auth, body: bodyB });
+    assert.equal(denied.status, 403, denied.text);
+    assert.equal(denied.json.ok, false);
+    assert.equal(denied.json.code, 'WORKSPACE_SCOPE_DENIED');
+    assert.equal(samePath(denied.json.sessionWorkspaceRoot, layout.wsB), true);
+    assert.equal(denied.json.actionRequired, 'CONFIRM_IN_HOST_UI');
+    assert.equal(denied.json.grantExpiresInSec, 300);
+    assert.deepEqual(denied.json.grantModes, ['once', 'workspace']);
+    assert.equal(typeof denied.json.grantToken, 'string');
+    assert.match(denied.json.grantToken, /^[0-9a-f]{32}$/);
+    assert.match(denied.json.hint, /Never pass grantToken without explicit user approval/);
+
+    // (b) once: succeeds, does not register the workspace, token is single-use.
+    const onceToken = denied.json.grantToken;
+    const once = await requestJson(quoteUrl, {
+      method: 'POST',
+      headers: auth,
+      body: { ...bodyB, grantToken: onceToken, grantMode: 'once' },
+    });
+    assert.equal(once.status, 200, once.text);
+    assert.equal(once.json.ok, true);
+    assert.match(once.json.text, /跨区B问题/);
+    assert.equal(store.hasWorkspace(layout.wsB), false, 'once must not widen the registry');
+
+    const replay = await requestJson(quoteUrl, {
+      method: 'POST',
+      headers: auth,
+      body: { ...bodyB, grantToken: onceToken, grantMode: 'once' },
+    });
+    assert.equal(replay.status, 403, replay.text);
+    assert.equal(replay.json.ok, false);
+    assert.equal(replay.json.code, 'QUOTE_GRANT_INVALID');
+    assert.equal(
+      replay.json.error,
+      'quote grant token is invalid, expired, or does not match sessionId',
+    );
+
+    // (c) workspace: succeeds, hot-registers the root, later tokenless read is 200.
+    const bodyC = { sessionId: agyC, provider: 'auto', view: 'dialogue' };
+    const deniedC = await requestJson(quoteUrl, { method: 'POST', headers: auth, body: bodyC });
+    assert.equal(deniedC.status, 403, deniedC.text);
+    assert.equal(deniedC.json.code, 'WORKSPACE_SCOPE_DENIED');
+    assert.equal(typeof deniedC.json.grantToken, 'string');
+
+    const registered = await requestJson(quoteUrl, {
+      method: 'POST',
+      headers: auth,
+      body: { ...bodyC, grantToken: deniedC.json.grantToken, grantMode: 'workspace' },
+    });
+    assert.equal(registered.status, 200, registered.text);
+    assert.equal(registered.json.ok, true);
+    assert.match(registered.json.text, /跨区C问题/);
+    assert.equal(store.hasWorkspace(wsC), true, 'workspace mode must hot-register the root');
+
+    const tokenless = await requestJson(quoteUrl, { method: 'POST', headers: auth, body: bodyC });
+    assert.equal(tokenless.status, 200, tokenless.text);
+    assert.equal(tokenless.json.ok, true);
+    assert.match(tokenless.json.text, /跨区C回答/);
+  } finally {
+    if (typeof server.close === 'function') await server.close();
+  }
+});
+
+test('POST /bridge/quote honours DSH_BRIDGE_DIALOGUE_ALLOW_ROOTS from the environment', async () => {
+  const layout = newLayout('quote-env-roots');
+  const docsRoot = path.join(layout.root, 'docs-root');
+  fs.mkdirSync(docsRoot, { recursive: true });
+  const discoveryDir = path.join(layout.root, 'discovery');
+  const agyId = 'srv-env-roots-agy';
+  writeAgySession(layout, agyId, '白名单问题', '白名单回答', { cwd: docsRoot });
+
+  const store = new BridgeStore({ dialogueArchiveRoot: layout.archiveRoot, dialogueExport: true });
+  const server = await startUnifiedBridgeServer({
+    pluginRoot: PLUGIN_ROOT,
+    port: 0,
+    discoveryDir,
+    allowedWorkspaces: [layout.wsA],
+    store,
+    dialogueArchiveRoot: layout.archiveRoot,
+    agyBrainRoot: layout.agyBrainRoot,
+    codexSessionsRoot: layout.codexSessionsRoot,
+    dshSessionsRoot: layout.dshSessionsRoot,
+  });
+  const saved = process.env.DSH_BRIDGE_DIALOGUE_ALLOW_ROOTS;
+  process.env.DSH_BRIDGE_DIALOGUE_ALLOW_ROOTS = docsRoot;
+  try {
+    const client = readJson(path.join(discoveryDir, 'dsh-agy-client.json'));
+    const auth = { authorization: `Bearer ${client.readSecret}` };
+    const quoted = await requestJson(`${server.url}/bridge/quote`, {
+      method: 'POST',
+      headers: auth,
+      body: { sessionId: agyId, provider: 'auto', view: 'dialogue' },
+    });
+    assert.equal(quoted.status, 200, quoted.text);
+    assert.equal(quoted.json.ok, true);
+    assert.match(quoted.json.text, /白名单问题/);
+  } finally {
+    if (saved === undefined) delete process.env.DSH_BRIDGE_DIALOGUE_ALLOW_ROOTS;
+    else process.env.DSH_BRIDGE_DIALOGUE_ALLOW_ROOTS = saved;
+    if (typeof server.close === 'function') await server.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
 // 8. One async pipeline: main entry === `*Async` alias
 // ---------------------------------------------------------------------------
 

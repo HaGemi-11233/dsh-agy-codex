@@ -36,6 +36,7 @@ import { planChunks } from '../orchestration/chunk-planner.mjs';
 import { DEFAULT_JOB_BUDGETS, JobRuntime, TERMINAL_JOB_STATUSES } from './job-runtime.mjs';
 import { ACTIVE_TASK_STATUSES, computeEffectiveWaitBudget, normalizeWaitOutcome } from './wait-contract.mjs';
 import { WaitReceiptStore, countAssistantTurns, resolveWaitId } from './wait-receipt.mjs';
+import { ALLOW_ROOTS_ENV, parseAllowRoots } from './dialogue-workspace-policy.mjs';
 
 export const SERVICE_NAME = '@local/dsh-agy-codex';
 export const DEFAULT_BRIDGE_PORT = 47821;
@@ -482,6 +483,30 @@ export async function startUnifiedBridgeServer(options = {}) {
     return left >= right;
   }
 
+  // ---- single-use quote grant tokens (cross-workspace confirmation) ----
+  const QUOTE_GRANT_TTL_MS = 5 * 60 * 1000;
+  const QUOTE_GRANT_MAX_ENTRIES = 64;
+  const QUOTE_GRANT_HINT =
+    'Pop up a confirmation dialog in the host where the user pasted the Session ID (AGY: ask_question; DSH: ask_user_question; Codex: user confirmation). Never pass grantToken without explicit user approval.';
+  /** @type {Map<string, {sessionId: string, workspaceRoot: string, expiresAt: number}>} */
+  const quoteGrantTokens = new Map();
+
+  /** Prune expired grants before writing and keep the map bounded. */
+  function issueQuoteGrantToken(sessionId, workspaceRoot) {
+    const now = Date.now();
+    for (const [token, entry] of quoteGrantTokens) {
+      if (!entry || entry.expiresAt <= now) quoteGrantTokens.delete(token);
+    }
+    while (quoteGrantTokens.size >= QUOTE_GRANT_MAX_ENTRIES) {
+      const oldest = quoteGrantTokens.keys().next().value;
+      if (oldest === undefined) break;
+      quoteGrantTokens.delete(oldest);
+    }
+    const token = crypto.randomBytes(16).toString('hex');
+    quoteGrantTokens.set(token, { sessionId, workspaceRoot, expiresAt: now + QUOTE_GRANT_TTL_MS });
+    return token;
+  }
+
   function currentWorkspaceRoots() {
     const roots = [];
     const seen = new Set();
@@ -499,6 +524,7 @@ export async function startUnifiedBridgeServer(options = {}) {
     } catch {
       /* a disposed store simply contributes no roots */
     }
+    for (const root of parseAllowRoots(process.env[ALLOW_ROOTS_ENV])) push(root);
     return roots;
   }
 
@@ -833,10 +859,69 @@ export async function startUnifiedBridgeServer(options = {}) {
     if (dialogueRequest !== null) {
       // The server's own workspace registry is authoritative: a caller can
       // never widen the scope by inventing a `workspaceRoot`.
+      const grantToken = asText(payload.grantToken).trim();
+      const grantMode = asText(payload.grantMode).trim().toLowerCase();
+
+      if (grantToken !== '') {
+        const entry = quoteGrantTokens.get(grantToken);
+        const now = Date.now();
+        const validMode = grantMode === 'once' || grantMode === 'workspace';
+        const validEntry =
+          entry !== undefined &&
+          entry.expiresAt > now &&
+          entry.sessionId === dialogueRequest.sessionId;
+        if (!validMode || !validEntry) {
+          return {
+            status: 403,
+            body: {
+              ok: false,
+              code: 'QUOTE_GRANT_INVALID',
+              error: 'quote grant token is invalid, expired, or does not match sessionId',
+            },
+          };
+        }
+        // Single use: consume before doing any work.
+        quoteGrantTokens.delete(grantToken);
+        if (grantMode === 'workspace') {
+          store.registerWorkspace(entry.workspaceRoot);
+        }
+        const allowedWorkspaces =
+          grantMode === 'workspace'
+            ? currentWorkspaceRoots()
+            : [...currentWorkspaceRoots(), entry.workspaceRoot];
+        const result = await dialogueResolver.quoteSessionDialogue({
+          ...dialogueRequest,
+          allowedWorkspaces,
+        });
+        return { status: quoteStatus(result), body: result };
+      }
+
       const result = await dialogueResolver.quoteSessionDialogue({
         ...dialogueRequest,
         allowedWorkspaces: currentWorkspaceRoots(),
       });
+      if (
+        result?.ok === false &&
+        result?.code === 'WORKSPACE_SCOPE_DENIED' &&
+        typeof result.sessionWorkspaceRoot === 'string' &&
+        result.sessionWorkspaceRoot.trim() !== ''
+      ) {
+        const token = issueQuoteGrantToken(
+          dialogueRequest.sessionId,
+          result.sessionWorkspaceRoot.trim(),
+        );
+        return {
+          status: quoteStatus(result),
+          body: {
+            ...result,
+            grantToken: token,
+            grantExpiresInSec: 300,
+            actionRequired: 'CONFIRM_IN_HOST_UI',
+            grantModes: ['once', 'workspace'],
+            hint: QUOTE_GRANT_HINT,
+          },
+        };
+      }
       return { status: quoteStatus(result), body: result };
     }
 

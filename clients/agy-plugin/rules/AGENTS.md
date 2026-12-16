@@ -90,6 +90,8 @@
 `node scripts/sync-dialogue-library.mjs [--check-capabilities] [--dry-run] [--providers dsh,agy,codex] [--limit N] [--since 7d] [--force] [--json]`。
 无 zstd 解码器时结果是 `degraded` + `ZSTD_DECODER_UNAVAILABLE` + `retryable: true`——既不是空库也不是永久失败，能力恢复后增量同步自动重试。
 
+**跨区引用确认（强制）**：当 `dsh_quote_session` 返回 `WORKSPACE_SCOPE_DENIED` 且包含 `grantToken` 与 `sessionWorkspaceRoot` 时，**禁止**模型私自传 `grantToken` 重试；必须立刻在用户贴 Session ID 的当前宿主就地弹窗确认（AGY 用 `ask_question`、DSH 用 `ask_user_question`、Codex 向用户显式确认），提供「仅本次读取（`once`）」「永久信任该工作区并热生效（`workspace`）」「拒绝」三个选项；仅在用户明确确认后，才把 `grantToken` + `grantMode` 带回 `dsh_quote_session` 重试。
+
 ## 五、纪律与红线（触发即收敛）
 
 1. 收到 `[DSH 转向指令]` / `[DSH 协作指令]`（PreInvocation 注入）必须立即遵从；`[DSH 中止指令]` 立即停止。
