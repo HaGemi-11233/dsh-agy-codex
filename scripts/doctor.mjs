@@ -47,8 +47,8 @@ const CONTRACTS_DIR = path.join(REPO_ROOT, 'contracts');
 const CLIENTS_DIR = path.join(REPO_ROOT, 'clients');
 const AGY_CLIENT_DIR = path.join(CLIENTS_DIR, 'agy-plugin');
 const CODEX_CLIENT_DIR = path.join(CLIENTS_DIR, 'codex-plugin');
-const DOCTOR_VERSION = '0.5.1';
-const BRIDGE_VERSION = '0.5.1';
+const DOCTOR_VERSION = '0.5.2';
+const BRIDGE_VERSION = '0.5.2';
 const SECRET_RE = /^[0-9a-f]{64}$/;
 
 /* ------------------------------------------------------------------ *
@@ -559,7 +559,7 @@ async function checkLoopbackZeroHop() {
  * Phase 2 checks: client manifests, lifecycle contract, stdio end-to-end
  * ------------------------------------------------------------------ */
 
-/** 8. The AGY thin client ships a complete, parseable manifest set at 0.5.1. */
+/** 8. The AGY thin client ships a complete, parseable manifest set at 0.5.2. */
 async function checkAgyClientManifest() {
   const pluginFile = path.join(AGY_CLIENT_DIR, 'plugin.json');
   const plugin = readJsonFile(pluginFile);
@@ -597,7 +597,7 @@ async function checkAgyClientManifest() {
   assert.equal(fs.statSync(binFile).isFile(), true, 'bin/tri-agy-mcp.mjs must exist');
 
   return {
-    detail: 'plugin.json (dsh-bridge 0.5.1), mcp_config, hooks (PreToolUse + PreInvocation) and the CLI sessions UI all validate',
+    detail: 'plugin.json (dsh-bridge 0.5.2), mcp_config, hooks (PreToolUse + PreInvocation) and the CLI sessions UI all validate',
     evidence: `${path.join(AGY_CLIENT_DIR, 'plugin.json')}; ${path.join(AGY_CLIENT_DIR, 'hooks.json')}; ${path.join(AGY_CLIENT_DIR, 'ui', 'cli-sessions.html')}`,
   };
 }
@@ -630,7 +630,7 @@ async function checkCodexClientManifest() {
   }
 
   return {
-    detail: 'marketplace → ./clients/codex-plugin; plugin 0.5.1; default approve with four exec tools explicitly prompt',
+    detail: 'marketplace → ./clients/codex-plugin; plugin 0.5.2; default approve with four exec tools explicitly prompt',
     evidence: `${marketplaceFile}; ${mcpFile}`,
   };
 }
@@ -934,8 +934,8 @@ const CHECKS = [
   ['code-freshness', 'Plugin code freshness scanner', checkCodeFreshness],
   ['drivers-degradation', 'Single-subscription graceful degradation', checkDriversDegradation],
   ['loopback-3scope-zerohop', 'Loopback gateway: 3 scopes, 6 secrets, zero hop, tier A/B', checkLoopbackZeroHop],
-  ['agy-client-manifest', 'AGY thin client manifest (0.5.1, MCP config, hooks, UI)', checkAgyClientManifest],
-  ['codex-client-manifest', 'Codex thin client manifest (marketplace, 0.5.1, exec prompts)', checkCodexClientManifest],
+  ['agy-client-manifest', 'AGY thin client manifest (0.5.2, MCP config, hooks, UI)', checkAgyClientManifest],
+  ['codex-client-manifest', 'Codex thin client manifest (marketplace, 0.5.2, exec prompts)', checkCodexClientManifest],
   ['installed-client-drift', 'Installed thin clients match the repo sources (drift check)', checkInstalledClientDrift],
   ['cordis-lifecycle-contract', 'Cordis ctx.effect double-arrow lifecycle contract', checkCordisLifecycleContract],
   ['stdio-e2e-handshake', 'stdio end-to-end handshake for both thin clients', checkStdioE2EHandshake],
