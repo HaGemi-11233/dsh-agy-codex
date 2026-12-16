@@ -331,6 +331,7 @@ export async function startUnifiedBridgeServer(options = {}) {
   // ---- single core: one store, one engine, at most one of each driver ----
   const store = opts.store && typeof opts.store === 'object' ? opts.store : new BridgeStore();
   const ledger = opts.ledger && typeof opts.ledger === 'object' ? opts.ledger : null;
+  let isolatedAgyRoot;
   const hostAdapter = opts.hostAdapter && typeof opts.hostAdapter === 'object' ? opts.hostAdapter : null;
   const codexDriver = opts.codexDriver && typeof opts.codexDriver === 'object' ? opts.codexDriver : null;
   const agyDriver = opts.agyDriver && typeof opts.agyDriver === 'object' ? opts.agyDriver : null;
@@ -1990,11 +1991,39 @@ export async function startUnifiedBridgeServer(options = {}) {
     delete forwarded.ignoreUserConfig;
     delete forwarded.engine;
     if (provider === 'agy') {
-      const roots = currentWorkspaceRoots();
-      forwarded.cwd = asText(forwarded.cwd).trim() || roots[0];
-      if (!forwarded.cwd || !roots.some(root => store.normalizeWorkspaceKey(root) === store.normalizeWorkspaceKey(forwarded.cwd))) {
-        return { status: 403, body: {ok:false, code:'WORKSPACE_NOT_ALLOWED', provider} };
+      if (action === 'review' && (forwarded.requirementText || forwarded.diffText)) {
+        forwarded.prompt = [
+          asText(forwarded.prompt).trim() || 'Review the supplied material for concrete defects.',
+          forwarded.requirementText && 'Requirements:\n' + asText(forwarded.requirementText),
+          forwarded.diffText && 'Diff:\n' + asText(forwarded.diffText),
+        ].filter(Boolean).join('\n\n');
       }
+      const cwd = asText(forwarded.cwd).trim();
+      const alias = asText(forwarded.workspaceRoot).trim();
+      const requested = cwd || alias;
+      const roots = currentWorkspaceRoots();
+      const sameRoot = (a, b) => store.normalizeWorkspaceKey(a) === store.normalizeWorkspaceKey(b);
+      let root = requested ? roots.find(candidate => sameRoot(candidate, requested)) : roots[0];
+      if (!roots.length && requested && path.isAbsolute(requested)) {
+        // A cold store may not yet have seen lifecycle events for a DSH project.
+        // Only an exact host registry match counts. Never register a consult as an exec root.
+        const hit = await hostAdapter?.ensureWorkspace?.(requested, { autoRegister: false });
+        if (hit?.source === 'host' && hit.workspaceRoot && sameRoot(hit.workspaceRoot, requested)) {
+          root = hit.workspaceRoot;
+        }
+      }
+      if (!roots.length && !requested && !forwarded.files?.length && !forwarded.conversationId &&
+          (action === 'consult' || asText(forwarded.prompt).trim())) {
+        // Text-only peer turns need a cwd even before DSH opens its first session.
+        isolatedAgyRoot ??= fs.mkdtempSync(path.join(os.tmpdir(), 'tri-agy-'));
+        root = isolatedAgyRoot;
+      }
+      if (!root || (cwd && alias && !sameRoot(cwd, alias))) {
+        return { status: 403, body: { ok: false, code: 'WORKSPACE_NOT_ALLOWED', provider,
+          error: 'Use a registered workspace root or omit cwd for a text-only consultation.' } };
+      }
+      forwarded.cwd = root;
+      forwarded.workspaceRoot = root;
     }
 
     // P0-E/P0-F: an explicit `async: true` moves this exact turn onto the shared
@@ -2650,6 +2679,9 @@ export async function startUnifiedBridgeServer(options = {}) {
         }
       }
       sockets.clear();
+      if (isolatedAgyRoot) {
+        try { fs.rmdirSync(isolatedAgyRoot); } catch { /* leave non-empty or busy directories alone */ }
+      }
       for (const file of Object.values(discoveryFiles)) {
         try {
           fs.unlinkSync(file);

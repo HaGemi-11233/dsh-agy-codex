@@ -1284,3 +1284,44 @@ test('context returns the unchanged dedupe packet verbatim and caps assistant te
   assert.equal(unchanged.json.sessions, undefined, 'the dedupe packet must not be re-inflated');
   assert.equal(unchanged.json.counts, undefined);
 });
+test('Codex can consult AGY before DSH opens a session without granting exec roots', async () => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'tri-cold-test-'));
+  const seen = [];
+  const server = await startUnifiedBridgeServer({
+    pluginRoot: PLUGIN_ROOT, port: 0, discoveryDir: sandbox, jobsRoot: path.join(sandbox, 'jobs'),
+    agyDriver: recordingDriver('agy', seen),
+    hostAdapter: { ensureWorkspace(root, options) {
+      assert.equal(options.autoRegister, false);
+      return { source: root === sandbox ? 'host' : 'store', workspaceRoot: root };
+    } },
+  });
+  const discovery = readJson(path.join(sandbox, 'dsh-codex-client.json'));
+  const call = (body, action = 'consult') => requestJson(server.url + '/bridge/peer/agy/' + action, {
+    method: 'POST', headers: auth(discovery.consultSecret), body: { prompt: 'hello', ...body },
+  });
+  let isolated;
+  try {
+    assert.equal((await call({})).status, 200);
+    isolated = seen[0].options.cwd;
+    assert.deepEqual(fs.readdirSync(isolated), []);
+    assert.equal(seen[0].options.sandboxMode, 'read-only');
+    assert.equal((await call({ prompt: '', diffText: '+ added' }, 'review')).status, 200);
+    assert.match(seen[1].options.prompt, /[+] added/);
+    assert.equal((await call({ workspaceRoot: sandbox })).status, 200);
+    assert.equal(seen[2].options.cwd, sandbox);
+    for (const body of [{ cwd: os.homedir() }, { files: ['a'] }, { conversationId: 'resume' },
+      { cwd: sandbox, workspaceRoot: os.homedir() }, { cwd: isolated, async: true }]) {
+      assert.equal((await call(body)).json.code, 'WORKSPACE_NOT_ALLOWED');
+    }
+    assert.equal(seen.length, 3);
+    const status = await requestJson(server.url + '/bridge/status', { headers: auth(discovery.readSecret) });
+    assert.deepEqual(status.json.workspaces, []);
+    const job = await call({ async: true });
+    assert.equal(job.status, 200, JSON.stringify(job.json));
+    assert.ok(job.json.jobId);
+  } finally {
+    await server.close();
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+  assert.equal(fs.existsSync(isolated), false);
+});
