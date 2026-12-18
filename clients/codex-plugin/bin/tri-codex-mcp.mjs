@@ -46,7 +46,7 @@ import {
 } from './lib/economy-guard.mjs';
 
 const SERVER_NAME = 'tri-codex-bridge';
-const SERVER_VERSION = '0.5.3';
+const SERVER_VERSION = '0.5.4';
 const DEFAULT_PROTOCOL_VERSION = '2025-06-18';
 
 const BRIDGE_CLIENT_HEADER = `${SERVER_NAME}/${SERVER_VERSION}`;
