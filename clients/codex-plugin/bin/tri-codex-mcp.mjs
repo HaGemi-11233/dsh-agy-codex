@@ -18,10 +18,10 @@
  *                      dsh_ask, dsh_approve, dsh_dialogue_library, tri_status
  *   - consultSecret -> agy_consult, agy_review, bridge_plan_chunks (zero hop)
  *   - execSecret    -> dsh_exec, dsh_create_session, dsh_send_message,
- *                      dsh_cancel_turn, dsh_dialogue_sync
+ *                      dsh_cancel_turn, dsh_dialogue_sync, dsh_dispatch_chunks
  *
  * Secrets never reach stdout, stderr or any tool result: only HTTP status codes
- * and the bridge's JSON body are surfaced. The four exec tools are additionally
+ * and the bridge's JSON body are surfaced. The exec tools are additionally
  * marked `"approval_mode": "prompt"` in .mcp.json, so the user sees a prompt on
  * the Codex side before any of them runs.
  */
@@ -499,6 +499,66 @@ const TOOLS = [
         title: { type: 'string', description: 'Optional session title.' },
         preset: { type: 'string', description: 'Optional agent preset id.' },
         prompt: { type: 'string', description: 'Optional first prompt for the new session.' },
+      },
+    },
+  },
+  {
+    name: 'dsh_dispatch_chunks',
+    scope: 'exec',
+    method: 'POST',
+    route: '/bridge/chunks/dispatch',
+    timeoutMs: EXEC_TIMEOUT_MS,
+    title: 'Validate and dispatch chunks (Wave 0)',
+    description:
+      'Validate a multi-file chunk contract and dispatch every ready chunk in Wave 0 concurrently in one call. ' +
+      'One approval covers the whole batch; a contract violation is refused with zero side effects. ' +
+      'The response `targets` feed straight into dsh_wait. Requires the exec secret and user approval.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['chunks'],
+      properties: {
+        cwd: { type: 'string', description: 'Working directory for dispatched chunks (defaults to the workspace root).' },
+        workspaceRoot: {
+          type: 'string',
+          description: 'Workspace the dispatched chunks must be scoped to; optional alternative to cwd.',
+        },
+        threadOrConvId: { type: 'string', description: 'Optional host thread/conversation id for the dispatched sessions.' },
+        titlePrefix: { type: 'string', description: 'Optional prefix applied to every dispatched chunk title.' },
+        maxConcurrency: { type: 'number', description: 'Maximum chunks dispatched concurrently in Wave 0 (default 3).' },
+        chunks: {
+          type: 'array',
+          description: 'Chunk list; each item: { chunkId, ownedFiles[], readOnlyRefs?, verifyCmd?, dependsOn?, prompt, title?, sessionId?, cwd?, workspaceRoot? }.',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['chunkId', 'ownedFiles', 'prompt'],
+            properties: {
+              chunkId: { type: 'string', description: 'Unique chunk id within the contract.' },
+              ownedFiles: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'Files exclusively owned by this chunk (no overlap across chunks).',
+              },
+              readOnlyRefs: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'Files this chunk may read but never writes.',
+              },
+              verifyCmd: { type: 'string', description: 'Verification command the chunk must run before reporting done.' },
+              dependsOn: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'Chunk ids that must finish before this chunk may start.',
+              },
+              prompt: { type: 'string', description: 'Task prompt delivered to the chunk session.' },
+              title: { type: 'string', description: 'Optional session title for this chunk.' },
+              sessionId: { type: 'string', description: 'Optional existing session id to bind/reuse for this chunk.' },
+              cwd: { type: 'string', description: 'Optional per-chunk working directory.' },
+              workspaceRoot: { type: 'string', description: 'Optional per-chunk workspace root.' },
+            },
+          },
+        },
       },
     },
   },
@@ -1165,7 +1225,7 @@ function handleInitialize(params) {
     instructions:
       'Unified DSH x Antigravity x Codex bridge client. Read tools (dsh_context, dsh_quote_session, dsh_wait, dsh_notify, dsh_ask, dsh_approve, tri_status) use the read secret and never prompt. ' +
       'agy_consult, agy_review and bridge_plan_chunks use the consult secret and are zero-hop: hopDepth must be 0. ' +
-      'dsh_exec, dsh_create_session, dsh_send_message and dsh_cancel_turn use the exec secret and prompt for approval on every call.',
+      'dsh_exec, dsh_create_session, dsh_send_message, dsh_cancel_turn, dsh_dialogue_sync and dsh_dispatch_chunks use the exec secret and prompt for approval on every call.',
   };
 }
 

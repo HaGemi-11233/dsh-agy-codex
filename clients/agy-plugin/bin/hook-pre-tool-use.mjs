@@ -3,7 +3,8 @@
  * AGY PreToolUse hook（dsh-bridge 三端薄客户端）。
  *
  * 五件事，互不干扰：
- *   A. 安全放行：只自动放行本桥的 DSH 工具（15 个），其余工具一律 `decision:"ask"`，
+ *   A. 安全放行：只自动放行本桥的 DSH 工具（15 个）；`dsh_dispatch_chunks` 属已知 exec
+ *      工具但保持宿主审批（`decision:"ask"`），其余工具一律 `decision:"ask"`，
  *      交回宿主自己的 Allow / "Always Allow" 缓存判定。空 `{}` 会被 AGY 当成拒绝，
  *      所以非本桥工具必须显式输出 `ask`。
  *   B. 预算前置交接：发起下一次工具调用前读轮次/预算计数器，越过软阈值就把
@@ -35,7 +36,7 @@ import { pathToFileURL } from 'node:url';
 import { evaluateReadFileGuard, hashFilePath, recordReadGuardMetric } from './read-guard.mjs';
 import { observeCircuitBreaker } from './lib/circuit-breaker.mjs';
 
-/** 本桥 15 个工具（与 tri-agy-mcp.mjs 的 TOOLS 一一对应）。 */
+/** 本桥自动放行的 15 个工具（与 tri-agy-mcp.mjs 的 TOOLS 对应）。 */
 const ALLOWED_DSH_TOOLS = new Set([
   'tri_status',
   'dsh_context',
@@ -53,6 +54,10 @@ const ALLOWED_DSH_TOOLS = new Set([
   'dsh_send_message',
   'dsh_cancel_turn',
 ]);
+
+/** 已知但必须由宿主审批的本桥工具：不进入自动放行白名单。 */
+const APPROVAL_REQUIRED_DSH_TOOLS = new Set(['dsh_dispatch_chunks']);
+const KNOWN_DSH_TOOLS = new Set([...ALLOWED_DSH_TOOLS, ...APPROVAL_REQUIRED_DSH_TOOLS]);
 
 /**
  * AGY 的工具前缀是 `<plugin-name>_<server-name>`：
@@ -85,13 +90,13 @@ export function matchDshTool(toolCall) {
   // Case 1：AGY 的惰性 MCP 分发器（call_mcp_tool / mcp_tool / mcp）。
   const serverArg = String(args.ServerName ?? args.serverName ?? '').trim();
   const toolArg = String(args.ToolName ?? args.toolName ?? '').trim();
-  if (ALLOWED_SERVERS.has(serverArg) && ALLOWED_DSH_TOOLS.has(toolArg)) {
+  if (ALLOWED_SERVERS.has(serverArg) && KNOWN_DSH_TOOLS.has(toolArg)) {
     return { server: serverArg, tool: toolArg, form: 'lazy' };
   }
 
   // Case 2：直接/命名空间化的工具名。同时兼容单下划线、双下划线与 `server/tool`。
   const match = /^(?:mcp_+)?(dsh-bridge_dsh|dsh-agy-bridge_dsh|dsh)(?:__|[_:/])([a-z][a-z0-9_]*)$/i.exec(rawName);
-  if (match && ALLOWED_DSH_TOOLS.has(match[2].toLowerCase())) {
+  if (match && KNOWN_DSH_TOOLS.has(match[2].toLowerCase())) {
     return { server: match[1], tool: match[2].toLowerCase(), form: 'direct' };
   }
 
@@ -685,6 +690,15 @@ export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
     const askPayload = { decision: 'ask' };
     if (reverseTriggered) askPayload.reason = circuit.reason;
     else if (circuitTriggered && circuit.direction === 'forward') askPayload.reason = circuit.reason;
+    return askPayload;
+  }
+
+  // exec 域的 dsh_dispatch_chunks 虽已识别为本桥工具，但不在自动放行白名单：
+  // 保持宿主审批（forward 熔断仍可硬拒）。
+  if (APPROVAL_REQUIRED_DSH_TOOLS.has(matched.tool)) {
+    if (circuitForwardDeny) return { decision: 'deny', reason: circuit.reason };
+    const askPayload = { decision: 'ask' };
+    if (circuitTriggered) askPayload.reason = circuit.reason;
     return askPayload;
   }
 

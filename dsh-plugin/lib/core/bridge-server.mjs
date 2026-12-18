@@ -1395,6 +1395,130 @@ export async function startUnifiedBridgeServer(options = {}) {
   }
 
   /**
+   * Validate a chunk contract, then create sessions and dispatch Wave 0 only.
+   * Plan/validation failures are zero-side-effect: no session is created until
+   * every Wave 0 chunk has a non-empty prompt.
+   */
+  async function handleDispatchChunks(ctx) {
+    const body = ctx.body && typeof ctx.body === 'object' ? ctx.body : {};
+    const contract =
+      body.contract && typeof body.contract === 'object' && !Array.isArray(body.contract)
+        ? body.contract
+        : null;
+    const rawChunks = Array.isArray(body.chunks)
+      ? body.chunks
+      : contract && Array.isArray(contract.chunks)
+        ? contract.chunks
+        : [];
+    const plan = planChunks({
+      chunks: body.chunks,
+      contract: body.contract,
+      maxConcurrency: body.maxConcurrency,
+    });
+    if (!plan.ok) {
+      return { status: 400, body: { ...plan, dispatched: [], targets: [] } };
+    }
+
+    const rawById = new Map();
+    for (const raw of rawChunks) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      const id = asText(raw.chunkId).trim();
+      if (id !== '' && !rawById.has(id)) rawById.set(id, raw);
+    }
+
+    const wave0 = Array.isArray(plan.waves[0]) ? plan.waves[0] : [];
+    const missingChunkIds = wave0.filter((chunkId) => {
+      const raw = rawById.get(chunkId);
+      return !raw || asText(raw.prompt).trim() === '';
+    });
+    if (missingChunkIds.length > 0) {
+      return {
+        status: 400,
+        body: {
+          ok: false,
+          code: 'CHUNK_PROMPT_REQUIRED',
+          error: `Wave 0 chunks require a non-empty prompt: ${missingChunkIds.join(', ')}`,
+          missingChunkIds,
+          waves: plan.waves,
+          dispatched: [],
+          targets: [],
+        },
+      };
+    }
+
+    const dispatched = await Promise.all(
+      wave0.map(async (chunkId) => {
+        const rawChunk = rawById.get(chunkId) || {};
+        const payload = {
+          cwd: rawChunk.cwd ?? body.cwd,
+          workspaceRoot: rawChunk.workspaceRoot ?? body.workspaceRoot,
+          clientId: ctx.clientId,
+          threadOrConvId: rawChunk.threadOrConvId ?? body.threadOrConvId,
+          sessionId: rawChunk.sessionId,
+          title: rawChunk.title || (body.titlePrefix ? `${body.titlePrefix}:${chunkId}` : chunkId),
+          prompt: rawChunk.prompt,
+        };
+        try {
+          const baseResult =
+            hostAdapter && typeof hostAdapter.createSession === 'function'
+              ? await hostAdapter.createSession(payload)
+              : await store.createSession(payload);
+          const result = baseResult && typeof baseResult === 'object' ? baseResult : {};
+          const ok = result.ok !== false;
+          const sessionId = asText(result.sessionId).trim();
+          if (!ok) {
+            return {
+              chunkId,
+              ok: false,
+              sessionId,
+              promptSent: false,
+              code: asText(result.code) || 'SESSION_CREATE_FAILED',
+              error: asText(result.error) || 'session creation failed',
+            };
+          }
+          return {
+            chunkId,
+            ok: true,
+            sessionId,
+            promptSent: result.promptSent !== false,
+            ...(result.reused === true ? { reused: true } : {}),
+          };
+        } catch (error) {
+          return {
+            chunkId,
+            ok: false,
+            sessionId: '',
+            promptSent: false,
+            code: asText(error && error.code) || 'DISPATCH_FAILED',
+            error: error && error.message ? String(error.message) : String(error),
+          };
+        }
+      }),
+    );
+
+    const targets = dispatched
+      .filter((item) => item.ok === true && typeof item.sessionId === 'string' && item.sessionId !== '')
+      .map((item) => ({ chunkId: item.chunkId, sessionId: item.sessionId }));
+    const successCount = dispatched.filter((item) => item.ok === true).length;
+    const allOk = dispatched.length > 0 && successCount === dispatched.length;
+    const partialFailure = successCount > 0 && successCount < dispatched.length;
+    return {
+      status: successCount > 0 ? 200 : 400,
+      body: {
+        ok: allOk,
+        waves: plan.waves,
+        layers: plan.layers,
+        dispatchedWave: 0,
+        remainingWaves: plan.waves.slice(1),
+        dispatched,
+        targets,
+        warnings: plan.warnings,
+        ...(partialFailure ? { partialFailure: true } : {}),
+      },
+    };
+  }
+
+  /**
    * Latest dual-vendor quota snapshot: AGY 5h/7d + Codex 5h/7d.
    *
    * `UnifiedLedger.summarize()` keeps only the newest quota observation per
@@ -2657,6 +2781,7 @@ export async function startUnifiedBridgeServer(options = {}) {
   define('POST', '/bridge/dialogue-library/sync', 'exec', handleDialogueSync);
 
   define('POST', '/bridge/plan-chunks', 'consult', handlePlanChunks);
+  define('POST', '/bridge/chunks/dispatch', 'exec', handleDispatchChunks);
 
   define('POST', '/bridge/exec', 'exec', handleExec);
   define('POST', '/bridge/session/create', 'exec', handleSessionCreate);

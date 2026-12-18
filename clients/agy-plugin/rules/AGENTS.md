@@ -26,7 +26,7 @@
 | :--- | :--- | :--- |
 | read | `readSecret` | `tri_status`、`dsh_context`、`dsh_wait`、`dsh_notify`、`dsh_ask`、`dsh_approve`、`dsh_quote_session`、`dsh_dialogue_library`、`dsh_cli_sessions` |
 | consult | `consultSecret` | `codex_consult`、`codex_review`、`bridge_plan_chunks` |
-| exec | `execSecret` | `dsh_exec`、`dsh_create_session`、`dsh_send_message`、`dsh_cancel_turn`、`dsh_dialogue_sync` |
+| exec | `execSecret` | `dsh_exec`、`dsh_create_session`、`dsh_dispatch_chunks`、`dsh_send_message`、`dsh_cancel_turn`、`dsh_dialogue_sync` |
 
 - 发现文件：`$DSH_AGY_CLIENT_FILE` → `$DSH_BRIDGE_DSH_HOME/dsh-agy-client.json` → `~/.dsh/dsh-agy-client.json`。
 - **密钥不进对话、不进日志、不进任何 prompt**；不要把发现文件内容粘给模型。
@@ -39,12 +39,14 @@
   `verifyCmd` / `dependsOn`）并排波次，单波并发 ≤3；文件独占冲突、依赖缺失、依赖成环由该工具拦截。
 - 一个块只交给一个 DSH 会话；块之间不得共享 `ownedFiles`。
 - **面对 ≥2 个独立、无写冲突的工作包，默认按波次并发派发（单波 ≤3 路）+ `dsh_wait({ targets: [...] })` 批量回收**，避免惯性串行单派。
+- **多独立任务优先用 `dsh_dispatch_chunks`** 一轮完成契约校验 + Wave 0 并发派发，再把返回的 `targets` 直接交给 `dsh_wait({ targets, timeoutSec: 210, returnWhen: 'all_or_urgent', waitMode: 'turn_end' })`；单任务建会话直接带 `prompt` 一步到位（`dsh_create_session({ cwd, prompt, ... })`）。`bridge_plan_chunks` 仍可用于只校验不派发。
 
 ## 四、工具速查（含核心签名，免去再读 schema 一轮）
 
 | 工具 | 默认行为要点 | 核心签名 |
 | :--- | :--- | :--- |
 | `dsh_create_session` | 建/复用会话（`cwd` 必填，自动注册工作区；**已知 `cwd` 直接派，失败再查 `tri_status`**） | `dsh_create_session({ cwd, title?, prompt?, sessionId? })` |
+| `dsh_dispatch_chunks` | 校验分块契约并并发派发 Wave 0（≤3 路）；返回 `targets` 可直接喂给 `dsh_wait`；Wave 0 每块 `prompt` 必填 | `dsh_dispatch_chunks({ cwd?, workspaceRoot?, titlePrefix?, maxConcurrency?, chunks:[{chunkId, ownedFiles, readOnlyRefs?, verifyCmd?, dependsOn?, prompt, title?, sessionId?}] })` |
 | `dsh_wait` | 等回合或收延迟回复；**非空 `targets` 自动走批量**（≤8 路，共享 deadline；`returnWhen` 决定收口策略：`all`（默认）/ `any` / `all_or_urgent`） | `dsh_wait({ sessionId?, sinceSeq?, targets?:[{chunkId?,sessionId,sinceSeq?}], mode?:"all", returnWhen?:"all"\|"any"\|"all_or_urgent", runId?, timeoutSec? })` |
 | `dsh_exec` | 宿主执行；**优先 `{file, args, cwd}`**（`file` 传绝对路径），按 `exitCode` 判成败 | `dsh_exec({ file, args?, cwd?, timeoutSec? })` |
 | `bridge_plan_chunks` | 校验分块契约并排波次（单波并发 ≤3） | `bridge_plan_chunks({ chunks:[{chunkId, ownedFiles, readOnlyRefs?, verifyCmd?, dependsOn?}], maxConcurrency? })` |

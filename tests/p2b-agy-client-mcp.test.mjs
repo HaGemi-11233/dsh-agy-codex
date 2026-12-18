@@ -5,7 +5,7 @@
  *   1. 0 运行时外部依赖：客户端所有 import 只能是 `node:` 内置或客户端目录内的相对路径。
  *   2. 无缝接管命名：plugin.json name=dsh-bridge / version=0.5.3，mcp_config 指向 tri-agy-mcp.mjs。
  *   3. 三域密钥自动路由：read / consult / exec 各自命中正确路由，越域 403。
- *   4. stdio JSON-RPC：initialize + tools/list（15 个工具）+ NDJSON / Content-Length 双帧兼容。
+ *   4. stdio JSON-RPC：initialize + tools/list（21 个工具）+ NDJSON / Content-Length 双帧兼容。
  *   5. zero-hop：codex_consult 正常往返；hopDepth:1 被服务端 403 RECURSIVE_CONSULT_DENIED。
  *   6. MCP App：resources/list 与 resources/read 能读出 ui/cli-sessions.html。
  *
@@ -30,7 +30,7 @@ const CLIENT_ROOT = path.join(REPO_ROOT, 'clients', 'agy-plugin');
 const CLIENT_BIN = path.join(CLIENT_ROOT, 'bin', 'tri-agy-mcp.mjs');
 const APP_URI = 'ui://dsh-bridge/cli-sessions.html';
 
-/** 契约枚举：8 read + 6 consult + 4 exec = 18 个工具。 */
+/** 契约枚举：9 read + 6 consult + 6 exec = 21 个工具。 */
 const EXPECTED_TOOLS = [
   // read
   'tri_status',
@@ -53,6 +53,7 @@ const EXPECTED_TOOLS = [
   // exec
   'dsh_exec',
   'dsh_create_session',
+  'dsh_dispatch_chunks',
   'dsh_send_message',
   'dsh_cancel_turn',
   // exec（对话库同步：只 202 + jobId，永不暴露 force）
@@ -313,7 +314,7 @@ test('initialize handshake identifies the thin client and echoes the protocol ve
  * 2. 工具表
  * ------------------------------------------------------------------ */
 
-test('tools/list exposes exactly the 20 contract tools with object schemas', async () => {
+test('tools/list exposes exactly the 21 contract tools with object schemas', async () => {
   const response = await fixture.client.request('tools/list', {});
   const tools = response.result?.tools;
   assert.ok(Array.isArray(tools), 'tools/list must return an array');

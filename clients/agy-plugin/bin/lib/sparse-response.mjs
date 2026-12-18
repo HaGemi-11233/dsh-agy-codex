@@ -270,7 +270,31 @@ function compactMessages(list) {
 function compactRecord(record) {
   const failing = record.ok === false;
   const status = typeof record.status === 'string' ? record.status : '';
-  const keepBudget = record.clamped === true || record.timedOut === true;
+  const keepBudget = record.clamped === true || (record.timedOut === true && record.isNormalTimeout !== true);
+
+  // Pure normal-posture folding rules. The server keeps its full HTTP payload;
+  // these only remove fields that restate information already present elsewhere.
+  const foldAsyncPeerJob =
+    record.async === true &&
+    typeof record.jobId === 'string' &&
+    record.jobId !== '' &&
+    typeof record.taskStatus === 'string' &&
+    isPlainRecord(record.job);
+  const isBatchWait = Array.isArray(record.results);
+  const hookContinued =
+    record.hookContinued === true ||
+    (record._hookContinue !== undefined && record._hookContinue !== null);
+  const liveTextPreview =
+    typeof record.liveTextPreview === 'string' ? record.liveTextPreview.trim() : '';
+  const foldLiveTextPreview =
+    liveTextPreview !== '' &&
+    Array.isArray(record.messages) &&
+    record.messages.some((message) => {
+      if (!isPlainRecord(message) || typeof message.text !== 'string') return false;
+      const text = message.text.trim();
+      return text === liveTextPreview || text.includes(liveTextPreview);
+    });
+
   /** @type {Record<string, unknown>} */
   const out = {};
 
@@ -291,6 +315,12 @@ function compactRecord(record) {
     }
 
     // ---- normal posture: sparse ------------------------------------------
+    if (foldAsyncPeerJob && key === 'job') continue;
+    if (isBatchWait && record.ok !== false) {
+      if (key === 'targetCursors') continue;
+      if (key === 'observability' && !hookContinued) continue;
+    }
+    if (foldLiveTextPreview && key === 'liveTextPreview') continue;
     if (ALWAYS_DROP_KEYS.has(key)) continue;
     if (value === false && FALSY_NOISE_KEYS.has(key)) continue;
     if (value === 0 && ZERO_NOISE_KEYS.has(key)) continue;

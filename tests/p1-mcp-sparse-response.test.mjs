@@ -612,6 +612,139 @@ test('an errored child stays conservative even inside a successful batch', () =>
 });
 
 /* ------------------------------------------------------------------ *
+ * 4b. 新增纯折叠规则：异步 job / 正常超时 / 批量等待 / liveTextPreview
+ * ------------------------------------------------------------------ */
+
+test('async peer job submission folds the redundant nested job mirror', () => {
+  const payload = {
+    ok: true,
+    async: true,
+    provider: 'codex',
+    action: 'consult',
+    jobId: 'job-1',
+    requestId: 'req-1',
+    taskStatus: 'running',
+    waitStatus: 'running',
+    job: { jobId: 'job-1', provider: 'codex', action: 'consult', taskStatus: 'running' },
+  };
+
+  for (const [label, compact] of [
+    ['agy', agyCompact],
+    ['codex', codexCompact],
+  ]) {
+    const sparse = compact(payload);
+    assert.equal(sparse.async, true);
+    assert.equal(sparse.jobId, 'job-1');
+    assert.equal(sparse.taskStatus, 'running');
+    assert.equal(sparse.job, undefined, `${label}: the nested job mirror must be folded`);
+    assert.equal('job' in sparse, false);
+    assert.equal(compact(payload, { verbose: true }).job.jobId, 'job-1', `${label}: verbose restores job`);
+  }
+
+  // Without the complete top-level receipt tuple, job is not silently discarded.
+  assert.deepEqual(agyCompact({ ok: true, taskStatus: 'running', job: { jobId: 'job-2' } }).job, {
+    jobId: 'job-2',
+  });
+});
+
+test('isNormalTimeout true drops the budget fields while timedOut stays visible', () => {
+  const payload = {
+    ok: true,
+    timedOut: true,
+    isNormalTimeout: true,
+    running: true,
+    requestedWaitMs: 30_000,
+    effectiveWaitMs: 30_000,
+    stallTimeoutMs: 90_000,
+    elapsedMs: 30_001,
+    wakeReason: 'timeout',
+  };
+
+  for (const compact of [agyCompact, codexCompact]) {
+    const sparse = compact(payload);
+    assert.equal(sparse.timedOut, true);
+    assert.equal(sparse.isNormalTimeout, true);
+    for (const key of ['requestedWaitMs', 'effectiveWaitMs', 'stallTimeoutMs', 'elapsedMs', 'wakeReason']) {
+      assert.equal(key in sparse, false, `${key} is redundant on a normal timeout`);
+    }
+  }
+
+  // Existing behavior: timedOut true without isNormalTimeout:true still keeps budgets.
+  const displaced = agyCompact({
+    ok: true,
+    timedOut: true,
+    isNormalTimeout: false,
+    requestedWaitMs: 10_000,
+    elapsedMs: 10_005,
+  });
+  assert.equal(displaced.requestedWaitMs, 10_000);
+  assert.equal(displaced.elapsedMs, 10_005);
+});
+
+test('wait-batch folds top-level targetCursors/observability but preserves hooked continuations', () => {
+  const payload = {
+    ok: true,
+    results: [{ sessionId: 's1', ok: true, status: 'completed' }],
+    targetCursors: [{ sessionId: 's1', nextSeq: 3 }],
+    observability: { waitId: 'wrc_1', receiptStatus: 'completed' },
+    summary: { total: 1 },
+  };
+
+  for (const compact of [agyCompact, codexCompact]) {
+    const sparse = compact(payload);
+    assert.equal('targetCursors' in sparse, false);
+    assert.equal('observability' in sparse, false);
+    assert.equal(sparse.results.length, 1);
+    assert.equal(sparse.summary.total, 1);
+    assert.deepEqual(compact(payload, { verbose: true }), payload);
+  }
+
+  // w1b hook continuations carry hookContinued/_hookContinue and must keep observability.
+  const hooked = agyCompact({ ...payload, hookContinued: true });
+  assert.equal('targetCursors' in hooked, false);
+  assert.equal(hooked.observability.waitId, 'wrc_1');
+  const stopped = agyCompact({ ...payload, _hookContinue: { stoppedReason: 'cache_deadline' } });
+  assert.equal(stopped.observability.waitId, 'wrc_1');
+
+  // An errored batch stays conservative: these diagnostics are not folded.
+  const failed = agyCompact({ ...payload, ok: false });
+  assert.ok(Array.isArray(failed.targetCursors));
+  assert.equal(failed.observability.waitId, 'wrc_1');
+});
+
+test('liveTextPreview is folded only when messages already carries the same text', () => {
+  const base = {
+    ok: true,
+    liveTextPreview: '  hello world  ',
+    messages: [{ role: 'assistant', text: 'hello world', meta: { final: true } }],
+  };
+
+  for (const compact of [agyCompact, codexCompact]) {
+    const equal = compact(base);
+    assert.equal('liveTextPreview' in equal, false);
+    assert.equal(equal.messages[0].text, 'hello world');
+    assert.equal(compact(base, { verbose: true }).liveTextPreview, '  hello world  ');
+
+    const contained = compact({
+      ok: true,
+      liveTextPreview: 'hello',
+      messages: [{ role: 'assistant', text: 'say hello world' }],
+    });
+    assert.equal('liveTextPreview' in contained, false);
+
+    const distinct = compact({
+      ok: true,
+      liveTextPreview: 'other text',
+      messages: [{ role: 'assistant', text: 'hello world' }],
+    });
+    assert.equal(distinct.liveTextPreview, 'other text');
+
+    const emptyMessages = compact({ ok: true, liveTextPreview: 'hello', messages: [] });
+    assert.equal(emptyMessages.liveTextPreview, 'hello');
+  }
+});
+
+/* ------------------------------------------------------------------ *
  * 5. verbose：两个开关都还原完整回包
  * ------------------------------------------------------------------ */
 

@@ -356,6 +356,86 @@ test('shapeWaitResponse dedupes/truncates liveTextPreview and clears on completi
   assert.equal(state.lastPreviews.has('sess-3'), false);
 });
 
+test('shapeWaitResponse shapes batch results[] per item (truncate, dedupe, messages, completed, verbose)', () => {
+  const state = createEconomyState();
+  state.lastPreviews.set('sess-done', 'stale');
+
+  const longPreview = `${'y'.repeat(300)}TAIL`;
+  const batch = {
+    ok: true,
+    results: [
+      { sessionId: 'sess-a', status: 'still_running', liveTextPreview: 'abc' },
+      { sessionId: 'sess-b', status: 'still_running', liveTextPreview: longPreview },
+      {
+        sessionId: 'sess-c',
+        status: 'still_running',
+        liveTextPreview: 'dup',
+        messages: [{ text: 'prefix dup suffix' }],
+      },
+      { sessionId: 'sess-done', status: 'completed', nextSeq: 5 },
+      { sessionId: 'sess-other', status: 'waiting' },
+    ],
+  };
+  const snapshot = JSON.parse(JSON.stringify(batch));
+
+  const shaped = shapeWaitResponse(batch, state, {});
+  assert.deepEqual(batch, snapshot, 'the input payload must not be mutated');
+  assert.equal(shaped.results[0].liveTextPreview, 'abc');
+  assert.equal(state.lastPreviews.get('sess-a'), 'abc');
+
+  // still_running preview longer than 240 chars is truncated with a leading ellipsis.
+  assert.equal(shaped.results[1].liveTextPreview.length, 240);
+  assert.equal(shaped.results[1].liveTextPreview.slice(0, 1), '…');
+  assert.equal(shaped.results[1].liveTextPreview.slice(-239), longPreview.slice(-239));
+  assert.equal(state.lastPreviews.get('sess-b'), longPreview, 'dedupe key keeps the full preview');
+
+  // messages[].text already contains the live preview => omit the duplicate field.
+  assert.equal('liveTextPreview' in shaped.results[2], false);
+  assert.equal(state.lastPreviews.has('sess-c'), false);
+
+  // completed clears the cached preview and passes the item through as-is.
+  assert.equal(state.lastPreviews.has('sess-done'), false);
+  assert.equal(shaped.results[3], batch.results[3]);
+  assert.equal(shaped.results[4], batch.results[4], 'other statuses pass through unchanged');
+
+  // Cross-call dedupe is keyed per item sessionId.
+  const again = shapeWaitResponse(
+    {
+      ok: true,
+      results: [
+        { sessionId: 'sess-a', status: 'still_running', liveTextPreview: 'abc' },
+        { sessionId: 'sess-b', status: 'still_running', liveTextPreview: longPreview },
+      ],
+    },
+    state,
+    {},
+  );
+  assert.equal('liveTextPreview' in again.results[0], false, 'identical batch preview is omitted next call');
+  assert.equal('liveTextPreview' in again.results[1], false, 'duplicate long batch preview is omitted');
+
+  // verbose: true skips shaping entirely and returns the exact input object.
+  const verboseBatch = {
+    ok: true,
+    results: [{ sessionId: 'sess-a', status: 'still_running', liveTextPreview: 'abc' }],
+  };
+  assert.equal(shapeWaitResponse(verboseBatch, state, { verbose: true }), verboseBatch);
+
+  // Single-path messages[].text duplicate elimination.
+  const single = shapeWaitResponse(
+    {
+      ok: true,
+      status: 'still_running',
+      sessionId: 'sess-single',
+      liveTextPreview: 'stream',
+      messages: [{ text: '  stream  ' }],
+    },
+    state,
+    { sessionId: 'sess-single' },
+  );
+  assert.equal('liveTextPreview' in single, false);
+  assert.equal(single.status, 'still_running');
+});
+
 test('shouldAutoContinueWait requires active progress, budget and attempt headroom', () => {
   const active = { ok: true, status: 'still_running', streamedChars: 10, phase: 'p1', lastActivityAt: 100 };
   const options = { attempt: 0, maxExtraAttempts: 2, remainingBudgetMs: 60_000 };

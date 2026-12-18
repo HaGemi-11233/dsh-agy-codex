@@ -2,15 +2,15 @@
  * P2-C: thin Codex MCP client for the unified DSH x AGY x Codex bridge.
  *
  * Exercises the real stdio process against a real in-memory bridge server:
- *   1. initialize + tools/list advertise the full 19-tool catalogue, over both
+ *   1. initialize + tools/list advertise the full 20-tool catalogue, over both
  *      NDJSON and Content-Length framing.
  *   2. tri_status authenticates with the read secret and reports clientId=codex.
  *   3. Zero-hop agy_consult round-trips; hopDepth=1 is refused server-side with
  *      403 RECURSIVE_CONSULT_DENIED before the driver is reached.
  *   4. A tampered consultSecret (read key) is refused with 403 INSUFFICIENT_SCOPE;
  *      a missing discovery file fails closed without leaking secrets.
- *   5. .mcp.json keeps default_tools_approval_mode=approve and the four exec
- *      tools explicitly at prompt; marketplace.json points at ./clients/codex-plugin.
+ *   5. .mcp.json keeps default_tools_approval_mode=approve and the exec tools
+ *      explicitly at prompt; marketplace.json points at ./clients/codex-plugin.
  *   6. The client ships no hardcoded local absolute paths, no dsh-plugin imports,
  *      and only Node.js built-in modules.
  *
@@ -37,7 +37,14 @@ const PLUGIN_ROOT = path.join(ROOT, 'dsh-plugin');
 
 const REQUEST_TIMEOUT_MS = 30_000;
 
-const EXEC_TOOLS = ['dsh_exec', 'dsh_create_session', 'dsh_send_message', 'dsh_cancel_turn', 'dsh_dialogue_sync'];
+const EXEC_TOOLS = [
+  'dsh_exec',
+  'dsh_create_session',
+  'dsh_send_message',
+  'dsh_cancel_turn',
+  'dsh_dialogue_sync',
+  'dsh_dispatch_chunks',
+];
 
 const EXPECTED_TOOLS = [
   'agy_cancel',
@@ -53,6 +60,7 @@ const EXPECTED_TOOLS = [
   'dsh_create_session',
   'dsh_dialogue_library',
   'dsh_dialogue_sync',
+  'dsh_dispatch_chunks',
   'dsh_exec',
   'dsh_notify',
   'dsh_quote_session',
@@ -349,10 +357,10 @@ function parseErrorResult(result) {
 }
 
 /* ------------------------------------------------------------------ *
- * 1. Handshake: 14 tools, both framings
+ * 1. Handshake: 20 tools, both framings
  * ------------------------------------------------------------------ */
 
-test('initialize and tools/list advertise all 19 tools over both framings', async () => {
+test('initialize and tools/list advertise all 20 tools over both framings', async () => {
   const h = await harness();
   const client = startClient({ DSH_CODEX_CLIENT_FILE: h.codexDiscoveryFile });
 
@@ -369,7 +377,7 @@ test('initialize and tools/list advertise all 19 tools over both framings', asyn
 
     const listed = await client.request('tools/list', {});
     const names = listed.message.result.tools.map((tool) => tool.name).sort();
-    assert.equal(names.length, 19, `expected 19 tools, got ${names.length}: ${names.join(', ')}`);
+    assert.equal(names.length, 20, `expected 20 tools, got ${names.length}: ${names.join(', ')}`);
     assert.deepEqual(names, [...EXPECTED_TOOLS].sort());
 
     for (const tool of listed.message.result.tools) {

@@ -11,8 +11,8 @@
  *   read    → dsh_context / dsh_wait / dsh_notify / dsh_ask / dsh_approve /
  *             dsh_quote_session / dsh_cli_sessions / dsh_dialogue_library / tri_status
  *   consult → codex_consult / codex_review / bridge_plan_chunks   （零 DSH LLM 跳数直连）
- *   exec    → dsh_exec / dsh_create_session / dsh_send_message / dsh_cancel_turn /
- *             dsh_dialogue_sync
+ *   exec    → dsh_exec / dsh_create_session / dsh_dispatch_chunks / dsh_send_message /
+ *             dsh_cancel_turn / dsh_dialogue_sync
  *
  * 模型永远看不到密钥，也选不了域：域由工具名决定，密钥由发现文件提供。
  */
@@ -35,7 +35,7 @@ const APP_HTML_PATH = resolve(__dirname, '..', 'ui', 'cli-sessions.html');
 const MAX_TEXT_CHARS = 12_000;
 
 /* ------------------------------------------------------------------ *
- * 工具表（20 个：9 read + 6 consult + 5 exec）
+ * 工具表（21 个：9 read + 6 consult + 6 exec）
  * ------------------------------------------------------------------ */
 
 const TOOLS = [
@@ -459,6 +459,41 @@ const TOOLS = [
     },
   },
   {
+    name: 'dsh_dispatch_chunks',
+    description:
+      'Validate a multi-file chunk contract, then create sessions and dispatch Wave 0 concurrently (max 3). Exec scope. Returns targets ready for dsh_wait({ targets }).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cwd: { type: 'string', description: 'Default workspace root for dispatched chunks.' },
+        workspaceRoot: { type: 'string', description: 'Default workspace root alternative to cwd.' },
+        threadOrConvId: { type: 'string', description: 'AGY conversation id bound to created sessions (opt).' },
+        titlePrefix: { type: 'string', description: 'Prefix for per-chunk session titles.' },
+        maxConcurrency: { type: 'number', description: 'Max chunks per wave (def 3).' },
+        chunks: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              chunkId: { type: 'string' },
+              ownedFiles: { type: 'array', items: { type: 'string' } },
+              readOnlyRefs: { type: 'array', items: { type: 'string' } },
+              verifyCmd: { type: 'string' },
+              dependsOn: { type: 'array', items: { type: 'string' } },
+              prompt: { type: 'string', description: 'Required for Wave 0 chunks.' },
+              title: { type: 'string' },
+              sessionId: { type: 'string' },
+            },
+            required: ['chunkId', 'ownedFiles', 'prompt'],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ['chunks'],
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'dsh_send_message',
     description: 'Send a prompt into a DSH session (steer or queue).',
     inputSchema: {
@@ -527,6 +562,7 @@ const ROUTES = Object.freeze({
   bridge_plan_chunks: { scope: 'consult', method: 'POST', path: '/bridge/plan-chunks' },
   dsh_exec: { scope: 'exec', method: 'POST', path: '/bridge/exec' },
   dsh_create_session: { scope: 'exec', method: 'POST', path: '/bridge/session/create' },
+  dsh_dispatch_chunks: { scope: 'exec', method: 'POST', path: '/bridge/chunks/dispatch' },
   dsh_send_message: { scope: 'exec', method: 'POST', path: '/bridge/session/send' },
   dsh_cancel_turn: { scope: 'exec', method: 'POST', path: '/bridge/session/cancel' },
 });
@@ -860,6 +896,8 @@ async function dispatchTool(toolName, args) {
   const timeoutMs =
     toolName === 'dsh_exec'
       ? Math.min(615_000, Math.max(1, Math.min(600, Number(payload.timeoutSec) || 120)) * 1000 + 15_000)
+      : toolName === 'dsh_dispatch_chunks'
+        ? 60_000
       : toolName === 'dsh_create_session' &&
           Number.isFinite(createWaitTimeoutSec) &&
           createWaitTimeoutSec > 0

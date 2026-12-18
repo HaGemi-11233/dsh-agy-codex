@@ -1,6 +1,6 @@
 ---
 name: tri-bridge
-description: Codex 侧使用三方统一桥（DSH x Antigravity x Codex）的规范：只读问诊 agy_consult / agy_review（零跳）、分块契约校验 bridge_plan_chunks、以及 dsh_exec 等 4 个特权工具的逐次审批边界。适用于通过 tri_bridge MCP 服务器与 DSH / AGY 协作的 Codex 26.12 会话。
+description: Codex 侧使用三方统一桥（DSH x Antigravity x Codex）的规范：只读问诊 agy_consult / agy_review（零跳）、分块契约校验 bridge_plan_chunks、以及 dsh_exec / dsh_dispatch_chunks 等 6 个特权工具的逐次审批边界。适用于通过 tri_bridge MCP 服务器与 DSH / AGY 协作的 Codex 26.12 会话。
 ---
 
 # 三方统一桥（tri_bridge）使用规范
@@ -13,7 +13,7 @@ description: Codex 侧使用三方统一桥（DSH x Antigravity x Codex）的规
 | --- | --- | --- | --- |
 | read | `tri_status`、`dsh_context`、`dsh_quote_session`、`dsh_dialogue_library`、`dsh_wait`、`dsh_notify`、`dsh_ask`、`dsh_approve` | `readSecret` | 否 |
 | consult | `agy_consult`、`agy_review`、`bridge_plan_chunks` | `consultSecret` | 否 |
-| exec | `dsh_exec`、`dsh_create_session`、`dsh_send_message`、`dsh_cancel_turn`、`dsh_dialogue_sync` | `execSecret` | **每次调用都弹审批** |
+| exec | `dsh_exec`、`dsh_create_session`、`dsh_send_message`、`dsh_cancel_turn`、`dsh_dialogue_sync`、`dsh_dispatch_chunks` | `execSecret` | **每次调用都弹审批** |
 
 特权工具在 `.mcp.json` 里显式配置了 `"approval_mode": "prompt"`，其余工具走 `"default_tools_approval_mode": "approve"` 免弹窗。**不要为了减少弹窗把多次执行合并成一次**：一次审批对应一件事。
 
@@ -39,6 +39,21 @@ bridge_plan_chunks({
 
 服务端返回 `ok`、`waves`（并行波次）、`layers` 与 `errors`。**`ok: false` 时不要开跑**：先按 `errors[].code` 修契约（文件独占冲突、依赖缺失、依赖成环）。它也接受 `{ contract: { chunks, maxConcurrency } }` 包装形式。
 
+### 批量校验 + 派发：`dsh_dispatch_chunks`
+
+多独立任务并行时，**优先用一轮 `dsh_dispatch_chunks` 同时完成契约校验 + Wave 0 并发派发**（exec 域，1 次审批覆盖整批；契约校验失败零副作用拒单，不会误建会话）：
+
+```
+dsh_dispatch_chunks({
+  cwd,
+  chunks: [{ chunkId, ownedFiles: [...], verifyCmd, prompt, ... }],
+  maxConcurrency: 3
+})
+```
+
+- 回包里的 `targets` **直接传给** `dsh_wait({ targets, timeoutSec: 210, returnWhen: 'all_or_urgent', waitMode: 'turn_end' })`，不要逐路拆开轮询。
+- 长任务等待优先长阻塞（`timeoutSec: 210`），**严禁** 2s 短等待高频轮询。
+
 ## 4. 特权执行规范
 
 ### `dsh_exec`
@@ -61,6 +76,10 @@ dsh_cancel_turn({ sessionId, reason? })         → 只取消本桥拥有的在�
 - 短任务可带 `waitTimeoutSec`（0–150 秒）：调用会同步等待任务收口后再返回，最多等 150s；超时后按回包结果继续收敛，不要把它当成长任务通道。
 - `requestId` 是幂等键：网络重试时带同一个 `requestId`，服务端复用已创建的会话/回合，不会重复建会话。
 - `waitId` 透传服务端用于关联一次等待，按回包原样带回即可。
+- **单任务或首轮建会话**：优先一步到位调用 `dsh_create_session({ cwd, prompt })`（不要先建空会话再多一轮 `dsh_send_message`，省 1 轮交互 + 1 次审批）。
+- **多独立任务并行**：优先使用 `dsh_dispatch_chunks({ cwd, chunks: [{ chunkId, ownedFiles, verifyCmd, prompt, ... }], maxConcurrency: 3 })` 一轮完成契约校验 + Wave 0 并发派发（仅需 1 次审批，校验失败零副作用拒单）；随后把回包里的 `targets` 直接传给 `dsh_wait({ targets, timeoutSec: 210, returnWhen: 'all_or_urgent', waitMode: 'turn_end' })`。
+- 若确实需要分别调用多个互不依赖的工具（如多路 `dsh_create_session` / `dsh_send_message`），**同轮并发发出**而非串行拆轮。
+- 长任务等待优先长阻塞（`timeoutSec: 210`），**严禁** 2s 短等待高频轮询。
 
 `text` 是唯一正式字段；`message` / `prompt` 仅为兼容旧调用的别名（优先级 `text > message > prompt`）。
 

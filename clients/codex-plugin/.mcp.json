@@ -31,6 +31,9 @@
         },
         "dsh_dialogue_sync": {
           "approval_mode": "prompt"
+        },
+        "dsh_dispatch_chunks": {
+          "approval_mode": "prompt"
         }
       }
     }

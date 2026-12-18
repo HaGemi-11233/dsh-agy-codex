@@ -408,6 +408,103 @@ describe('运行中超时态：保留决策字段', () => {
 });
 
 /* ------------------------------------------------------------------ *
+ * 3b. 正常态新增折叠规则
+ * ------------------------------------------------------------------ */
+
+describe('回执瘦身：正常姿态新规则', () => {
+  test('异步 peer job 折叠嵌套 job 镜像', () => {
+    const payload = {
+      ok: true,
+      async: true,
+      provider: 'codex',
+      action: 'consult',
+      jobId: 'job-1',
+      requestId: 'req-1',
+      taskStatus: 'running',
+      job: { jobId: 'job-1', status: 'running' },
+    };
+    const sparse = compactResponse(payload);
+    assert.equal('job' in sparse, false);
+    assert.equal(sparse.async, true);
+    assert.equal(sparse.jobId, 'job-1');
+    assert.equal(sparse.taskStatus, 'running');
+    assert.equal(compactResponse(payload, { verbose: true }), payload);
+  });
+
+  test('isNormalTimeout 为 true 时不保留预算字段', () => {
+    const sparse = compactResponse({
+      ok: true,
+      timedOut: true,
+      isNormalTimeout: true,
+      requestedWaitMs: 30_000,
+      effectiveWaitMs: 30_000,
+      elapsedMs: 30_002,
+    });
+    assert.equal(sparse.timedOut, true);
+    assert.equal(sparse.isNormalTimeout, true);
+    assert.equal('requestedWaitMs' in sparse, false);
+    assert.equal('effectiveWaitMs' in sparse, false);
+    assert.equal('elapsedMs' in sparse, false);
+
+    const displaced = compactResponse({ ok: true, timedOut: true, requestedWaitMs: 10_000, elapsedMs: 10_001 });
+    assert.equal(displaced.requestedWaitMs, 10_000);
+    assert.equal(displaced.elapsedMs, 10_001);
+  });
+
+  test('wait-batch 折叠顶层重复元数据，但钩子续等回包保留 observability', () => {
+    const payload = {
+      ok: true,
+      results: [{ sessionId: 's1', ok: true }],
+      targetCursors: [{ sessionId: 's1', nextSeq: 2 }],
+      observability: { waitId: 'wrc_1', hookContinued: true },
+    };
+    const sparse = compactResponse(payload);
+    assert.equal('targetCursors' in sparse, false);
+    assert.equal('observability' in sparse, false);
+    assert.equal(sparse.results.length, 1);
+
+    const hook = compactResponse({ ...payload, hookContinued: true });
+    assert.equal('targetCursors' in hook, false);
+    assert.equal(hook.observability.waitId, 'wrc_1');
+
+    const stopped = compactResponse({ ...payload, _hookContinue: { stoppedReason: 'cache_deadline' } });
+    assert.equal(stopped.observability.waitId, 'wrc_1');
+
+    assert.equal(compactResponse(payload, { verbose: true }), payload);
+  });
+
+  test('liveTextPreview 与 messages[].text 重复时折叠', () => {
+    const equal = compactResponse({
+      ok: true,
+      liveTextPreview: 'hello world',
+      messages: [{ role: 'assistant', text: 'hello world' }],
+    });
+    assert.equal('liveTextPreview' in equal, false);
+
+    const contained = compactResponse({
+      ok: true,
+      liveTextPreview: 'hello',
+      messages: [{ role: 'assistant', text: 'say hello world' }],
+    });
+    assert.equal('liveTextPreview' in contained, false);
+
+    const distinct = compactResponse({
+      ok: true,
+      liveTextPreview: 'other',
+      messages: [{ role: 'assistant', text: 'hello world' }],
+    });
+    assert.equal(distinct.liveTextPreview, 'other');
+
+    const payload = {
+      ok: true,
+      liveTextPreview: 'hello world',
+      messages: [{ role: 'assistant', text: 'hello world' }],
+    };
+    assert.equal(compactResponse(payload, { verbose: true }), payload);
+  });
+});
+
+/* ------------------------------------------------------------------ *
  * 4. 错误态：保守裁剪
  * ------------------------------------------------------------------ */
 

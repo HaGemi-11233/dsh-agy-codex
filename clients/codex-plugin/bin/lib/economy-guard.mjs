@@ -238,6 +238,36 @@ export function prepareWaitArgs(args, state, env = process.env) {
  * @param {{ sessionId?: string, verbose?: boolean }} [options]
  * @returns {unknown}
  */
+function messagesContainPreview(messages, preview) {
+  if (!Array.isArray(messages)) return false;
+  const needle = preview.trim();
+  if (needle === '') return false;
+  for (const message of messages) {
+    if (!message || typeof message !== 'object') continue;
+    if (typeof message.text !== 'string') continue;
+    const text = message.text.trim();
+    if (text === needle || text.includes(needle)) return true;
+  }
+  return false;
+}
+
+function omitLiveTextPreview(entry) {
+  const { liveTextPreview: _omitted, ...rest } = entry;
+  return rest;
+}
+
+function shapeLiveTextPreview(entry, sid, previews) {
+  const preview = entry.liveTextPreview;
+  if (messagesContainPreview(entry.messages, preview)) return omitLiveTextPreview(entry);
+  if (sid !== '' && previews && previews.get(sid) === preview) return omitLiveTextPreview(entry);
+  if (sid !== '' && previews) previews.set(sid, preview);
+  const shaped =
+    preview.length > LIVE_PREVIEW_MAX_CHARS
+      ? `…${preview.slice(-(LIVE_PREVIEW_MAX_CHARS - 1))}`
+      : preview;
+  return { ...entry, liveTextPreview: shaped };
+}
+
 export function shapeWaitResponse(payload, state, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   if (opts.verbose === true) return payload;
@@ -248,6 +278,21 @@ export function shapeWaitResponse(payload, state, options = {}) {
 
   const previews =
     state && typeof state === 'object' && state.lastPreviews instanceof Map ? state.lastPreviews : null;
+
+  if (Array.isArray(payload.results)) {
+    const results = payload.results.map((item) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+      const itemSid = normalizeSid(item.sessionId);
+      if (item.status === 'completed') {
+        if (itemSid !== '' && previews) previews.delete(itemSid);
+        return item;
+      }
+      if (item.status !== 'still_running' || typeof item.liveTextPreview !== 'string') return item;
+      return shapeLiveTextPreview(item, itemSid, previews);
+    });
+    return { ...payload, results };
+  }
+
   const sid = normalizeSid(opts.sessionId || payload.sessionId);
 
   if (payload.status === 'completed') {
@@ -257,18 +302,7 @@ export function shapeWaitResponse(payload, state, options = {}) {
 
   if (payload.status !== 'still_running' || typeof payload.liveTextPreview !== 'string') return payload;
 
-  const preview = payload.liveTextPreview;
-  if (sid !== '' && previews && previews.get(sid) === preview) {
-    const { liveTextPreview: _omitted, ...rest } = payload;
-    return rest;
-  }
-  if (sid !== '' && previews) previews.set(sid, preview);
-
-  const shaped =
-    preview.length > LIVE_PREVIEW_MAX_CHARS
-      ? `…${preview.slice(-(LIVE_PREVIEW_MAX_CHARS - 1))}`
-      : preview;
-  return { ...payload, liveTextPreview: shaped };
+  return shapeLiveTextPreview(payload, sid, previews);
 }
 
 /**
