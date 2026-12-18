@@ -144,6 +144,16 @@ export function isAgyByokEnabled(env = process.env) {
  * `GOOGLE_GEMINI_BASE_URL`; everything else remains stripped, including the
  * opt-in flag itself.
  *
+ * Design note & deliberate security trade-off:
+ * Antigravity Desktop App stores its BYOK key in the OS credential manager
+ * (`antigravity.byok`), whereas upstream `agy` CLI currently does not share
+ * that credential store and only reads `GEMINI_API_KEY` from the environment.
+ * This bridge DELIBERATELY refuses to read `antigravity.byok` from the OS
+ * credential store on the user's behalf: touching another application's
+ * keychain breaks least privilege and auditability. Instead, CLI BYOK remains
+ * off by default and strictly opt-in via host environment variables until
+ * upstream `agy` CLI natively shares the Desktop App's BYOK store.
+ *
  * @param {Record<string, string|undefined>} [baseEnv]
  * @returns {Record<string, string>}
  */

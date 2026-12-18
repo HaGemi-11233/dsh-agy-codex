@@ -91,6 +91,7 @@ npm run install:dry-run
    - 默认关闭：AGY 子进程环境经 `sanitizePeerSpawnEnv` 剥离 `GEMINI_API_KEY`、`OPENAI_API_KEY`、`CODEX_API_KEY`、`GOOGLE_API_KEY`、`*_AUTH_TOKEN` 与全部 `*BRIDGE*`。
    - 显式 opt-in：仅当桥接宿主设置 `DSH_BRIDGE_ALLOW_AGY_BYOK=1`（也接受 `true` / `yes` / `on`）并在 `~/.gemini/antigravity-cli/settings.json` 配置 `"modelProvider": "gemini"` 时，AGY 子进程才受控透传 `GEMINI_API_KEY` 与可选的 `GOOGLE_GEMINI_BASE_URL`。
    - 安全边界：`DSH_BRIDGE_ALLOW_AGY_BYOK` 自身不会进入子进程；`CodexDriver`、`ExecEngine`、`usage-probe` 不受该开关影响，仍硬剥离 `GEMINI_API_KEY`；密钥不进入日志、错误回包或 `doctor`。
+   - 设计取舍与上游边界说明：Antigravity Desktop App 将 BYOK Key 保存在系统凭据库（`antigravity.byok`），而当前上游 `agy` CLI 明确不与 Desktop App 共享该凭据库、仅认 `GEMINI_API_KEY` 环境变量。本桥接层**刻意拒绝**跨应用读取 OS 凭据库（宁可不做自动同步，也不在桥接代码中引入任何读系统凭据库的逻辑，确保最小权限与可审计清白）；因此该能力默认关闭，若手动启用请注意在 Desktop App 删除 Key 不会自动清除独立的 `GEMINI_API_KEY` 环境变量，待上游 `agy` CLI 原生支持共享 App 凭据后再自然衔接。
    - 错误分类：AGY 遇到 429 / `RESOURCE_EXHAUSTED` 等配额耗尽信号时统一返回 `RATE_LIMITED`（保留 `CANCELLED` / `AGY_TIMEOUT` / `SENSITIVE_PATH_DENIED` / `PEER_UNAVAILABLE`），并附可选 BYOK 配置提示。
 
 ---
