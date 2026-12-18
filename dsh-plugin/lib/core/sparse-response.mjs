@@ -7,19 +7,27 @@
  * decision-bearing core:
  *
  *   - negative booleans (`stalled: false`, `timedOut: false`, ...) carry no
- *     information; a positive one (`running: true`) is always preserved.
+ *     information; a positive one (`running: true`, `commandFailed: true`) is
+ *     always preserved.
  *   - zero-value counters (`pendingApprovalsCount: 0`, ...) are noise; a
  *     non-zero business number (`nextSeq`, `lastSeq`, `total`, `exitCode`, ...)
  *     is always preserved.
- *   - null placeholders (`ask: null`, `approval: null`, `activeToolName: null`)
- *     and empty collections (`errors: []`, `warnings: []`) are dropped.
+ *   - null placeholders (`ask: null`, `approval: null`, `activeToolName: null`),
+ *     empty strings and empty collections (`errors: []`, `warnings: []`) are
+ *     dropped.
  *   - internal routing/timing diagnostics (`_timing`, `traceId`, `waitMode`, ...)
  *     never reach the model.
  *
  * Two postures, chosen per object by its own `ok` field:
  *
- *   - error (`obj.ok === false`): conservative. Every troubleshooting field is
- *     kept — only obvious null placeholders and `_timing` are dropped.
+ *   - error (`obj.ok === false`): conservatively sparse. Every troubleshooting
+ *     field survives — `ok`, `code`, `status`, `error`, `exitCode`,
+ *     `commandFailed`, non-empty `reason` / `stdout` / `stderr`, `candidates`,
+ *     `token`, `spawnErrorCode`, `body` and the `WORKSPACE_SCOPE_DENIED` quote
+ *     grant fields — while default-value noise (`false` flags, zero counters,
+ *     null/empty placeholders, empty arrays), internal routing/timing metadata
+ *     and unclamped budget fields are trimmed. Positive flags
+ *     (`timedOut: true`, `commandFailed: true`) and `exitCode: 0` are kept.
  *   - normal (`obj.ok !== false`): sparse, per the frozen field lists below.
  *
  * The shaping is recursive (nested `results[]`, `session`, ...), pure (the input
@@ -91,8 +99,18 @@ const NULL_NOISE_KEYS = new Set([
   'wakeReason',
 ]);
 
-/** The only null placeholders dropped in the conservative error posture. */
-const ERROR_NULL_NOISE_KEYS = new Set(['ask', 'approval', 'activeToolName']);
+/**
+ * Null placeholders dropped in the conservative error posture. `exitCode: null`
+ * is a real diagnostic (spawn/policy failure) and is never dropped.
+ */
+const ERROR_NULL_NOISE_KEYS = new Set([
+  'ask',
+  'approval',
+  'activeToolName',
+  'reason',
+  'clampReason',
+  'wakeReason',
+]);
 
 /** Empty-string placeholders dropped in the normal posture. */
 const EMPTY_STRING_NOISE_KEYS = new Set([
@@ -102,6 +120,20 @@ const EMPTY_STRING_NOISE_KEYS = new Set([
   'workspaceId',
   'threadOrConvId',
   'taskId',
+]);
+
+/**
+ * Empty strings dropped in the error posture. Non-empty `reason` / `stdout` /
+ * `stderr` remain troubleshooting evidence; only empty placeholders go.
+ */
+const ERROR_EMPTY_STRING_NOISE_KEYS = new Set([
+  'reason',
+  'taskId',
+  'workspaceId',
+  'threadOrConvId',
+  'clampReason',
+  'stdout',
+  'stderr',
 ]);
 
 /** Empty collections dropped in the normal posture. */
@@ -228,8 +260,9 @@ function compactMessages(list) {
 }
 
 /**
- * Compact one plain object. Error objects take the conservative posture; every
- * other object takes the sparse one. The input object is never modified.
+ * Compact one plain object. Error objects take the conservative-but-clean
+ * posture; every other object takes the sparse one. The input object is never
+ * modified.
  *
  * @param {Record<string, unknown>} record
  * @returns {Record<string, unknown>}
@@ -244,10 +277,15 @@ function compactRecord(record) {
   for (const key of Object.keys(record)) {
     const value = record[key];
 
-    // ---- error posture: keep everything except obvious null noise ---------
+    // ---- error posture: keep every diagnostic, trim only noise ------------
     if (failing) {
-      if (key === TIMING_KEY) continue;
+      if (key === TIMING_KEY || ALWAYS_DROP_KEYS.has(key)) continue;
+      if (value === false && FALSY_NOISE_KEYS.has(key)) continue;
+      if (value === 0 && ZERO_NOISE_KEYS.has(key)) continue;
       if ((value === null || value === undefined) && ERROR_NULL_NOISE_KEYS.has(key)) continue;
+      if (value === '' && ERROR_EMPTY_STRING_NOISE_KEYS.has(key)) continue;
+      if (Array.isArray(value) && value.length === 0 && EMPTY_ARRAY_NOISE_KEYS.has(key)) continue;
+      if (!keepBudget && BUDGET_NOISE_KEYS.has(key)) continue;
       out[key] = compactValue(value);
       continue;
     }

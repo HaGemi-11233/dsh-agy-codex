@@ -25,7 +25,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { checkPluginCodeFreshness } from './code-freshness.mjs';
-import { ExecTicketManager } from './security-policy.mjs';
+import {
+  ExecTicketManager,
+  isSensitiveCredentialPath,
+  isUncPath,
+} from './security-policy.mjs';
 import { ExecEngine } from './exec-engine.mjs';
 import { BridgeStore } from './bridge-store.mjs';
 import { createSessionResolver } from './session-resolver.mjs';
@@ -36,7 +40,7 @@ import { planChunks } from '../orchestration/chunk-planner.mjs';
 import { DEFAULT_JOB_BUDGETS, JobRuntime, TERMINAL_JOB_STATUSES } from './job-runtime.mjs';
 import { ACTIVE_TASK_STATUSES, computeEffectiveWaitBudget, normalizeWaitOutcome } from './wait-contract.mjs';
 import { WaitReceiptStore, countAssistantTurns, resolveWaitId } from './wait-receipt.mjs';
-import { ALLOW_ROOTS_ENV, parseAllowRoots } from './dialogue-workspace-policy.mjs';
+import { ALLOW_ROOTS_ENV, isPathWithinRoot, parseAllowRoots } from './dialogue-workspace-policy.mjs';
 
 export const SERVICE_NAME = '@local/dsh-agy-codex';
 export const DEFAULT_BRIDGE_PORT = 47821;
@@ -526,6 +530,165 @@ export async function startUnifiedBridgeServer(options = {}) {
     }
     for (const root of parseAllowRoots(process.env[ALLOW_ROOTS_ENV])) push(root);
     return roots;
+  }
+
+  /**
+   * Shared workspace auto-accept helpers.
+   *
+   * A cold or not-yet-loaded bridge can be asked to run in a real local project
+   * directory the host has not registered yet. Adoption is deliberately narrow:
+   * an absolute, non-UNC, non-credential, existing directory that is neither a
+   * drive/filesystem root, the home directory nor the temp directory, and that
+   * either matches a configured allow root or carries a project root marker.
+   * Everything else stays denied by ExecEngine.
+   */
+  const PROJECT_MARKER_NAMES = Object.freeze([
+    '.git',
+    'package.json',
+    'pyproject.toml',
+    'cargo.toml',
+    'go.mod',
+    'cmakelists.txt',
+    'makefile',
+    'readme.md',
+    'setup.py',
+    'pom.xml',
+    'build.gradle',
+    'build.gradle.kts',
+  ]);
+
+  const ALLOWED_WORKSPACES_ENV = 'DSH_BRIDGE_ALLOWED_WORKSPACES';
+
+  function sameFsPath(left, right) {
+    const a = asText(left).trim();
+    const b = asText(right).trim();
+    if (a === '' || b === '') return false;
+    let resolvedA;
+    let resolvedB;
+    try {
+      resolvedA = path.resolve(a);
+      resolvedB = path.resolve(b);
+    } catch {
+      return false;
+    }
+    return process.platform === 'win32'
+      ? resolvedA.toLowerCase() === resolvedB.toLowerCase()
+      : resolvedA === resolvedB;
+  }
+
+  function sameWorkspaceKey(left, right) {
+    if (typeof store.normalizeWorkspaceKey === 'function') {
+      try {
+        return store.normalizeWorkspaceKey(left) === store.normalizeWorkspaceKey(right);
+      } catch {
+        return false;
+      }
+    }
+    return sameFsPath(left, right);
+  }
+
+  function configuredAllowRoots() {
+    const roots = [];
+    for (const root of configuredWorkspaces) roots.push(root);
+    for (const root of parseAllowRoots(process.env[ALLOW_ROOTS_ENV])) roots.push(root);
+    for (const root of parseAllowRoots(process.env[ALLOWED_WORKSPACES_ENV])) roots.push(root);
+    return roots;
+  }
+
+  function matchesConfiguredAllowRoot(resolved) {
+    if (resolved === '') return false;
+    for (const root of configuredAllowRoots()) {
+      try {
+        if (isPathWithinRoot(resolved, root)) return true;
+      } catch {
+        /* ignore malformed configured roots */
+      }
+    }
+    return false;
+  }
+
+  function hasProjectMarker(dir) {
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return false;
+    }
+    const names = new Set();
+    for (const entry of entries) {
+      const name = asText(entry && entry.name).toLowerCase();
+      if (name === '') continue;
+      names.add(name);
+      if (name.endsWith('.sln')) return true;
+    }
+    for (const marker of PROJECT_MARKER_NAMES) {
+      if (names.has(marker)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Resolve `candidate` to a safe local directory we may auto-accept, or `''`.
+   * Rejects relative/UNC/credential paths, filesystem roots, home and temp dir,
+   * and anything that is not an existing directory.
+   */
+  function resolveLocalProjectCandidate(candidate) {
+    const raw = asText(candidate).trim();
+    if (raw === '' || !path.isAbsolute(raw)) return '';
+    if (isUncPath(raw) || isSensitiveCredentialPath(raw)) return '';
+    let resolved;
+    try {
+      resolved = path.resolve(raw);
+    } catch {
+      return '';
+    }
+    if (isUncPath(resolved) || isSensitiveCredentialPath(resolved)) return '';
+    let root;
+    try {
+      root = path.parse(resolved).root;
+    } catch {
+      return '';
+    }
+    if (root === resolved) return '';
+    if (sameFsPath(resolved, os.homedir()) || sameFsPath(resolved, os.tmpdir())) return '';
+    try {
+      if (!fs.statSync(resolved).isDirectory()) return '';
+    } catch {
+      return '';
+    }
+    return resolved;
+  }
+
+  function registerAdoptedWorkspace(root) {
+    const value = asText(root).trim();
+    if (value === '' || typeof store.registerWorkspace !== 'function') return '';
+    try {
+      const registered = store.registerWorkspace(value);
+      return asText(registered).trim() || value;
+    } catch {
+      return '';
+    }
+  }
+
+  async function adoptWorkspaceForExec(requested) {
+    if (hostAdapter && typeof hostAdapter.ensureWorkspace === 'function') {
+      let hostHit = null;
+      try {
+        hostHit = await hostAdapter.ensureWorkspace(requested, { autoRegister: false });
+      } catch {
+        hostHit = null;
+      }
+      if (hostHit && hostHit.source === 'host' && asText(hostHit.workspaceRoot).trim() !== '') {
+        const registered = registerAdoptedWorkspace(hostHit.workspaceRoot);
+        if (registered !== '') return registered;
+      }
+    }
+    const resolved = resolveLocalProjectCandidate(requested);
+    if (resolved === '') return '';
+    if (matchesConfiguredAllowRoot(resolved) || hasProjectMarker(resolved)) {
+      return registerAdoptedWorkspace(resolved);
+    }
+    return '';
   }
 
   /**
@@ -1705,7 +1868,7 @@ export async function startUnifiedBridgeServer(options = {}) {
     }
     if (explicitStall !== null) {
       budgets.stallTimeoutSec = explicitStall;
-    } else if (provider === 'codex') {
+    } else if (provider === 'codex' || provider === 'agy') {
       budgets.stallTimeoutSec = 240;
     }
 
@@ -2096,6 +2259,16 @@ export async function startUnifiedBridgeServer(options = {}) {
         if (hit?.source === 'host' && hit.workspaceRoot && sameRoot(hit.workspaceRoot, requested)) {
           root = hit.workspaceRoot;
         }
+        // A real local project directory may be used as the read-only root for
+        // this one consult even when the store has not registered it yet. This
+        // must NEVER call store.registerWorkspace(): a consult may not widen the
+        // exec boundary.
+        if (!root && (!cwd || !alias || sameRoot(cwd, alias))) {
+          const resolved = resolveLocalProjectCandidate(requested);
+          if (resolved !== '' && (matchesConfiguredAllowRoot(resolved) || hasProjectMarker(resolved))) {
+            root = resolved;
+          }
+        }
       }
       if (!roots.length && !requested && !forwarded.files?.length && !forwarded.conversationId &&
           (action === 'consult' || asText(forwarded.prompt).trim())) {
@@ -2177,7 +2350,21 @@ export async function startUnifiedBridgeServer(options = {}) {
       }
     }
 
+    const body = ctx.body && typeof ctx.body === 'object' && !Array.isArray(ctx.body) ? ctx.body : {};
     const roots = currentWorkspaceRoots();
+    const requestedWorkspace = asText(body.workspaceRoot).trim() || asText(body.cwd).trim();
+    if (
+      requestedWorkspace !== '' &&
+      path.isAbsolute(requestedWorkspace) &&
+      !isUncPath(requestedWorkspace) &&
+      !isSensitiveCredentialPath(requestedWorkspace) &&
+      !roots.some((root) => sameWorkspaceKey(root, requestedWorkspace))
+    ) {
+      const adopted = await adoptWorkspaceForExec(requestedWorkspace);
+      if (adopted !== '' && !roots.some((root) => sameWorkspaceKey(root, adopted))) {
+        roots.push(adopted);
+      }
+    }
     if (roots.length === 0) {
       return {
         status: 403,
@@ -2189,7 +2376,6 @@ export async function startUnifiedBridgeServer(options = {}) {
       };
     }
 
-    const body = ctx.body;
     const request = {
       file: body.file,
       command: body.command,
@@ -2207,6 +2393,18 @@ export async function startUnifiedBridgeServer(options = {}) {
     };
 
     const result = await engine.exec(request);
+    // A child that actually started and exited non-zero is a command result,
+    // not a bridge/executor failure: return HTTP 200 with commandFailed: true so
+    // callers can tell "the command ran and failed" from "the bridge refused".
+    if (
+      result &&
+      result.ok === false &&
+      result.code === 'EXEC_FAILED' &&
+      typeof result.exitCode === 'number' &&
+      result.timedOut !== true
+    ) {
+      return { status: 200, body: { ...result, commandFailed: true } };
+    }
     return { status: result && result.ok === true ? 200 : 400, body: result };
   }
 

@@ -124,6 +124,12 @@ const MULTI_STEP_FINAL_TEXT = transcriptText([
 const NON_FINAL_TEXT = transcriptText([userInput(), P1]);
 const SINGLE_FINAL_TEXT = transcriptText([userInput(), P2]);
 
+const P1_TEXT = { ...P1, content: '我先读取文件。' };
+const P2_TEXT = { ...P2, content: '这是最终答复正文。' };
+const NON_FINAL_TEXT_WITH_CONTENT = transcriptText([userInput(), P1_TEXT]);
+const SINGLE_FINAL_TEXT_WITH_CONTENT = transcriptText([userInput(), P2_TEXT]);
+const MULTI_FINAL_TEXT_WITH_CONTENT = transcriptText([userInput(), P1_TEXT, P2_TEXT]);
+
 const P1_STEP_LINE = '🟢 模型调用 · 缓存 `1.0k` · 新输入 `100` · 输出 `20` · 命中 `90.9%`';
 const P2_STEP_LINE = '🟢 模型调用 · 缓存 `3.0k` · 新输入 `200` · 输出 `80` · 命中 `93.8%`';
 const SINGLE_TURN_LINE = '🟢 本轮模型调用 · 缓存 `3.0k` · 新输入 `200` · 输出 `80` · 命中 `93.8%`';
@@ -134,14 +140,14 @@ const MULTI_TURN_LINE = '🟢 本轮汇总（2步） · 缓存 `4.0k` · 新输�
  * ------------------------------------------------------------------ */
 
 test('token-usage-format: normalizeTokenMode, compact tokens, metrics and indicators', () => {
-  assert.equal(normalizeTokenMode(undefined), 'turn');
+  assert.equal(normalizeTokenMode(undefined), 'both');
   assert.equal(normalizeTokenMode(' BOTH '), 'both');
   assert.equal(normalizeTokenMode('step'), 'step');
   assert.equal(normalizeTokenMode('off'), 'off');
   for (const alias of ['0', 'false', 'no', 'disabled']) {
     assert.equal(normalizeTokenMode(alias), 'off');
   }
-  assert.equal(normalizeTokenMode('unknown'), 'turn');
+  assert.equal(normalizeTokenMode('unknown'), 'both');
 
   assert.equal(formatCompactTokens(856), '856');
   assert.equal(formatCompactTokens(1200), '1.2k');
@@ -215,39 +221,157 @@ test('token-usage-format: extractInvocationUsage and buildPostInvocationMarkdown
   const nonFinal = extractInvocationUsage(NON_FINAL_TEXT, 1);
   assert.equal(nonFinal.hasNewStep, true);
   assert.equal(nonFinal.isFinalStep, false);
+  assert.equal(usage.hasTextOutput, false);
+  assert.equal(nonFinal.hasTextOutput, false);
 
   const noNewStep = extractInvocationUsage(MULTI_STEP_FINAL_TEXT, 3);
   assert.equal(noNewStep.hasNewStep, false);
   assert.equal(noNewStep.stepPlanner, null);
+  assert.equal(noNewStep.hasTextOutput, false);
 
+  // Pure thinking/tool steps without visible text: no injection or separator.
   assert.equal(
     buildPostInvocationMarkdown({ transcriptText: NON_FINAL_TEXT, initialNumSteps: 1, mode: 'both' }),
-    `---\n${P1_STEP_LINE}`,
+    '',
+  );
+  assert.equal(
+    buildPostInvocationMarkdown({ transcriptText: NON_FINAL_TEXT, initialNumSteps: 1 }),
+    '',
   );
   assert.equal(
     buildPostInvocationMarkdown({ transcriptText: SINGLE_FINAL_TEXT, initialNumSteps: 2, mode: 'both' }),
-    `---\n${SINGLE_TURN_LINE}`,
+    SINGLE_TURN_LINE,
   );
   assert.equal(
     buildPostInvocationMarkdown({ transcriptText: MULTI_STEP_FINAL_TEXT, initialNumSteps: 2, mode: 'both' }),
-    `---\n${P2_STEP_LINE}\n${MULTI_TURN_LINE}`,
+    `${P2_STEP_LINE}\n${MULTI_TURN_LINE}`,
   );
   assert.equal(
     buildPostInvocationMarkdown({ transcriptText: MULTI_STEP_FINAL_TEXT, initialNumSteps: 2 }),
-    `---\n${MULTI_TURN_LINE}`,
+    `${P2_STEP_LINE}\n${MULTI_TURN_LINE}`,
   );
   assert.equal(
     buildPostInvocationMarkdown({ transcriptText: NON_FINAL_TEXT, initialNumSteps: 1, mode: 'turn' }),
     '',
   );
   assert.equal(
+    buildPostInvocationMarkdown({ transcriptText: MULTI_STEP_FINAL_TEXT, initialNumSteps: 2, mode: 'turn' }),
+    MULTI_TURN_LINE,
+  );
+  assert.equal(
+    buildPostInvocationMarkdown({ transcriptText: NON_FINAL_TEXT, initialNumSteps: 1, mode: 'step' }),
+    P1_STEP_LINE,
+  );
+  assert.equal(
     buildPostInvocationMarkdown({ transcriptText: MULTI_STEP_FINAL_TEXT, initialNumSteps: 2, mode: 'step' }),
-    `---\n${P2_STEP_LINE}`,
+    P2_STEP_LINE,
   );
   assert.equal(
     buildPostInvocationMarkdown({ transcriptText: MULTI_STEP_FINAL_TEXT, initialNumSteps: 2, mode: 'off' }),
     '',
   );
+});
+
+test('token-usage-format: visible text steps get heart-guard injection and separator', () => {
+  assert.equal(extractInvocationUsage(NON_FINAL_TEXT_WITH_CONTENT, 1).hasTextOutput, true);
+  assert.equal(extractInvocationUsage(MULTI_FINAL_TEXT_WITH_CONTENT, 2).hasTextOutput, true);
+  assert.equal(extractInvocationUsage(SINGLE_FINAL_TEXT_WITH_CONTENT, 2).hasTextOutput, true);
+
+  // both (heart-guard flow): non-final injected only with visible text;
+  // final summary always injected, with `---\n` only when final has text.
+  assert.equal(
+    buildPostInvocationMarkdown({
+      transcriptText: NON_FINAL_TEXT_WITH_CONTENT,
+      initialNumSteps: 1,
+      mode: 'both',
+    }),
+    `---\n${P1_STEP_LINE}`,
+  );
+  assert.equal(
+    buildPostInvocationMarkdown({
+      transcriptText: SINGLE_FINAL_TEXT_WITH_CONTENT,
+      initialNumSteps: 2,
+      mode: 'both',
+    }),
+    `---\n${SINGLE_TURN_LINE}`,
+  );
+  assert.equal(
+    buildPostInvocationMarkdown({
+      transcriptText: MULTI_FINAL_TEXT_WITH_CONTENT,
+      initialNumSteps: 2,
+      mode: 'both',
+    }),
+    `---\n${P2_STEP_LINE}\n${MULTI_TURN_LINE}`,
+  );
+  assert.equal(
+    buildPostInvocationMarkdown({ transcriptText: MULTI_FINAL_TEXT_WITH_CONTENT, initialNumSteps: 2 }),
+    `---\n${P2_STEP_LINE}\n${MULTI_TURN_LINE}`,
+  );
+
+  // step / turn modes follow the same separator rule.
+  assert.equal(
+    buildPostInvocationMarkdown({
+      transcriptText: MULTI_FINAL_TEXT_WITH_CONTENT,
+      initialNumSteps: 2,
+      mode: 'step',
+    }),
+    `---\n${P2_STEP_LINE}`,
+  );
+  assert.equal(
+    buildPostInvocationMarkdown({
+      transcriptText: NON_FINAL_TEXT_WITH_CONTENT,
+      initialNumSteps: 1,
+      mode: 'step',
+    }),
+    `---\n${P1_STEP_LINE}`,
+  );
+  assert.equal(
+    buildPostInvocationMarkdown({
+      transcriptText: MULTI_FINAL_TEXT_WITH_CONTENT,
+      initialNumSteps: 2,
+      mode: 'turn',
+    }),
+    `---\n${MULTI_TURN_LINE}`,
+  );
+  assert.equal(
+    buildPostInvocationMarkdown({
+      transcriptText: NON_FINAL_TEXT_WITH_CONTENT,
+      initialNumSteps: 1,
+      mode: 'turn',
+    }),
+    '',
+  );
+
+  // Whitespace-only strings and array items are not visible output.
+  const blankContent = transcriptText([
+    userInput(),
+    planner({ step_index: 1, content: '   ', tool_calls: [{ name: 'read_file' }] }),
+  ]);
+  assert.equal(extractInvocationUsage(blankContent, 1).hasTextOutput, false);
+  assert.equal(
+    buildPostInvocationMarkdown({ transcriptText: blankContent, initialNumSteps: 1, mode: 'both' }),
+    '',
+  );
+  const arrayItems = transcriptText([
+    userInput(),
+    planner({ step_index: 1, content: ['  ', { text: '正文' }], tool_calls: [{ name: 'run_command' }] }),
+  ]);
+  assert.equal(extractInvocationUsage(arrayItems, 1).hasTextOutput, true);
+  const arrayContentField = transcriptText([
+    userInput(),
+    planner({ step_index: 1, content: [{ content: '数组正文' }], tool_calls: [{ name: 'run_command' }] }),
+  ]);
+  assert.equal(extractInvocationUsage(arrayContentField, 1).hasTextOutput, true);
+  const blankArrayItem = transcriptText([
+    userInput(),
+    planner({ step_index: 1, content: ['   ', { text: '  ', content: '' }] }),
+  ]);
+  assert.equal(extractInvocationUsage(blankArrayItem, 1).hasTextOutput, false);
+  const messageFallback = transcriptText([
+    userInput(),
+    planner({ step_index: 1, message: 'message 正文' }),
+  ]);
+  assert.equal(extractInvocationUsage(messageFallback, 1).hasTextOutput, true);
 });
 
 /* ------------------------------------------------------------------ *
@@ -270,7 +394,7 @@ test('hook-post-invocation: strict payload, env modes, off aliases and fail-open
           systemMessage: {
             systemMessage: '',
             metadata: {
-              user_markdown: `---\n${P2_STEP_LINE}\n${MULTI_TURN_LINE}`,
+              user_markdown: `${P2_STEP_LINE}\n${MULTI_TURN_LINE}`,
             },
           },
         },
@@ -287,7 +411,7 @@ test('hook-post-invocation: strict payload, env modes, off aliases and fail-open
           systemMessage: {
             systemMessage: '',
             metadata: {
-              user_markdown: `---\n${MULTI_TURN_LINE}`,
+              user_markdown: `${P2_STEP_LINE}\n${MULTI_TURN_LINE}`,
             },
           },
         },

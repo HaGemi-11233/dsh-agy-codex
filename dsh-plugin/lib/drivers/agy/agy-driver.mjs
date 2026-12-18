@@ -85,6 +85,25 @@ function normalizeUsageSafe(raw) {
 }
 
 /**
+ * Extract the visible text from one ACP `session/update` payload.
+ *
+ * @param {unknown} update
+ * @returns {string}
+ */
+function acpUpdateText(update) {
+  if (!update || typeof update !== 'object') return '';
+  const record = /** @type {Record<string, any>} */ (update);
+  if (typeof record.text === 'string') return record.text;
+  const content = record.content;
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content.map((part) => (part && typeof part.text === 'string' ? part.text : '')).join('');
+  }
+  if (content && typeof content === 'object' && typeof content.text === 'string') return content.text;
+  return '';
+}
+
+/**
  * @param {unknown} error
  * @param {string} fallbackCode
  * @returns {{ code: string, message: string }}
@@ -335,6 +354,7 @@ export class AgyDriver {
         ? Number(options.timeoutSec)
         : this.timeoutSec;
     const args = this._buildArgs(prompt, { ...options, mode, review });
+    const onProgress = typeof options.onProgress === 'function' ? options.onProgress : null;
 
     if (typeof options.runnerFn === 'function' || typeof this.runnerFn === 'function') {
       const runner = typeof options.runnerFn === 'function' ? options.runnerFn : this.runnerFn;
@@ -354,6 +374,29 @@ export class AgyDriver {
     }
 
     if (this.engine === 'acp' || options.engine === 'acp') {
+      // `runViaAcp` forwards ACP `session/update` payloads to `onProgress`; wrap
+      // them into the `{ eventCount, progress }` shape `submitPeerJob` accepts
+      // so long ACP turns keep refreshing the stall budget.
+      let acpEventCount = 0;
+      const acpOnProgress = onProgress
+        ? (update) => {
+            acpEventCount += 1;
+            let detail = '';
+            try {
+              detail = acpUpdateText(update).replace(/\s+/g, ' ').trim();
+            } catch {
+              detail = '';
+            }
+            if (detail === '' && update && typeof update === 'object' && typeof update.sessionUpdate === 'string') {
+              detail = update.sessionUpdate;
+            }
+            try {
+              onProgress({ eventCount: acpEventCount, progress: (detail || 'session_update').slice(0, 120) });
+            } catch {
+              /* progress listeners must never break the turn */
+            }
+          }
+        : undefined;
       const acp = await runViaAcp({
         task: prompt,
         cwd,
@@ -366,6 +409,7 @@ export class AgyDriver {
         headlessDenyOnAsk: true,
         timeoutSec,
         ignoreUserConfig: this.ignoreUserConfig,
+        onProgress: acpOnProgress,
       });
       if (!acp || acp.ok !== true) {
         const error = new Error((acp && acp.error) || 'ACP turn failed');
@@ -380,7 +424,18 @@ export class AgyDriver {
       };
     }
 
-    const spawned = await this._spawnCli(probe.binPath, args, { cwd, prompt, timeoutSec });
+    const spawned = await this._spawnCli(probe.binPath, args, {
+      cwd,
+      prompt,
+      timeoutSec,
+      onProgress,
+      signal: options.signal,
+    });
+    if (spawned.aborted) {
+      const error = new Error('agy turn cancelled');
+      error.code = 'CANCELLED';
+      throw error;
+    }
     if (spawned.timedOut) {
       const error = new Error('agy turn timed out');
       error.code = 'AGY_TIMEOUT';
@@ -444,11 +499,25 @@ export class AgyDriver {
   /**
    * @param {string} binPath
    * @param {string[]} args
-   * @param {{ cwd: string, prompt: string, timeoutSec: number }} options
-   * @returns {Promise<{ stdout: string, stderr: string, exitCode: number|null, timedOut: boolean }>}
+   * @param {{
+   *   cwd: string,
+   *   prompt: string,
+   *   timeoutSec: number,
+   *   onProgress?: Function|null,
+   *   signal?: AbortSignal|null,
+   * }} options
+   * @returns {Promise<{ stdout: string, stderr: string, exitCode: number|null, timedOut: boolean, aborted: boolean }>}
    */
-  _spawnCli(binPath, args, { cwd, prompt, timeoutSec }) {
+  _spawnCli(binPath, args, { cwd, prompt, timeoutSec, onProgress = null, signal = null }) {
     return new Promise((resolve) => {
+      const notify = (event) => {
+        if (typeof onProgress !== 'function') return;
+        try {
+          onProgress(event);
+        } catch {
+          /* progress listeners must never break the turn */
+        }
+      };
       let child;
       try {
         child = spawn(binPath, args, {
@@ -464,6 +533,7 @@ export class AgyDriver {
           stderr: error && error.message ? error.message : String(error),
           exitCode: null,
           timedOut: false,
+          aborted: false,
         });
         return;
       }
@@ -471,12 +541,26 @@ export class AgyDriver {
       let stdout = '';
       let stderr = '';
       let timedOut = false;
+      let aborted = false;
       let settled = false;
+      let eventCount = 0;
+      const onAbort = () => {
+        if (settled || aborted) return;
+        aborted = true;
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          /* ignore */
+        }
+      };
       const finish = (exitCode) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        resolve({ stdout, stderr, exitCode, timedOut });
+        if (signal && typeof signal.removeEventListener === 'function') {
+          signal.removeEventListener('abort', onAbort);
+        }
+        resolve({ stdout, stderr, exitCode, timedOut, aborted });
       };
       const timer = setTimeout(() => {
         timedOut = true;
@@ -491,11 +575,22 @@ export class AgyDriver {
       child.stdout?.setEncoding('utf8');
       child.stderr?.setEncoding('utf8');
       child.stdout?.on('data', (chunk) => {
-        stdout += String(chunk);
+        const text = String(chunk);
+        stdout += text;
+        eventCount += 1;
+        const progress = text.replace(/\s+/g, ' ').trim().slice(0, 120);
+        notify({ eventCount, progress: progress || 'stdout' });
       });
       child.stderr?.on('data', (chunk) => {
-        if (stderr.length < 64_000) stderr += String(chunk).slice(0, 64_000 - stderr.length);
+        const text = String(chunk);
+        if (stderr.length < 64_000) stderr += text.slice(0, 64_000 - stderr.length);
+        const detail = text.replace(/\s+/g, ' ').trim().slice(0, 120);
+        if (detail !== '') notify({ stderr: detail });
       });
+      if (signal && typeof signal.addEventListener === 'function') {
+        if (signal.aborted) onAbort();
+        else signal.addEventListener('abort', onAbort, { once: true });
+      }
       child.stdin?.on('error', () => {});
       child.on('error', (error) => {
         stderr += error && error.message ? error.message : String(error);

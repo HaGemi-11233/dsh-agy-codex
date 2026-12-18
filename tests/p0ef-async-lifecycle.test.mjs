@@ -628,6 +628,55 @@ test('codex async consult 默认 stallTimeoutSec=240、支持显式覆盖并透�
   h.codex.release('custom stall done');
 });
 
+test('agy async consult/review 默认 stallTimeoutSec=240、支持显式覆盖并透传 onProgress', async () => {
+  const h = await startHarness();
+  const secret = h.discovery.agy.consultSecret;
+
+  const consult = await h.post('/bridge/peer/agy/consult', secret, {
+    async: true,
+    cwd: h.workspace,
+    prompt: 'default agy stall check',
+  });
+  assert.equal(consult.status, 200, consult.text);
+  assert.equal(consult.json.job.budgets.stallTimeoutSec, 240, 'agy async must default to 240s like codex');
+  assert.equal(h.agy.calls.length, 1);
+  const onProgress = h.agy.calls[0].options.onProgress;
+  assert.equal(typeof onProgress, 'function');
+  onProgress({ eventCount: 1, stage: 'streaming' });
+  onProgress({ stderr: 'agy stderr progress' });
+  onProgress({ progress: 'agy still working' });
+  h.agy.release('agy deep thought done');
+
+  const waited = await h.post('/bridge/peer/agy/wait', secret, { jobId: consult.json.jobId, timeoutMs: 5_000 });
+  assert.equal(waited.status, 200, waited.text);
+  assert.equal(waited.json.taskStatus, 'completed');
+
+  const custom = await h.post('/bridge/peer/agy/review', secret, {
+    async: true,
+    cwd: h.workspace,
+    prompt: 'custom agy stall check',
+    diffText: 'diff --git a/x b/x',
+    requirementText: 'x',
+    stallTimeoutSec: 360,
+  });
+  assert.equal(custom.status, 200, custom.text);
+  assert.equal(custom.json.job.budgets.stallTimeoutSec, 360);
+  assert.equal(h.agy.calls.length, 2);
+  assert.equal(h.agy.calls[1].action, 'review');
+  assert.equal(typeof h.agy.calls[1].options.onProgress, 'function');
+  h.agy.release('custom review done');
+
+  const zero = await h.post('/bridge/peer/agy/consult', secret, {
+    async: true,
+    cwd: h.workspace,
+    prompt: 'zero agy stall check',
+    stallTimeoutSec: 0,
+  });
+  assert.equal(zero.status, 200, zero.text);
+  assert.equal(zero.json.job.budgets.stallTimeoutSec, 0, 'explicit 0 must disable stall detection');
+  h.agy.release('zero stall done');
+});
+
 /* ------------------------------------------------------------------ *
  * #2：/bridge/wait 与 /bridge/wait-batch 的 waiting_for_user 透传
  * ------------------------------------------------------------------ */

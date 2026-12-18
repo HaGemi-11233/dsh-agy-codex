@@ -3,8 +3,8 @@
  * AGY PostInvocation hook: surface per-step / per-turn token usage inside the
  * native AGY session UI via `injectSteps[].systemMessage.metadata.user_markdown`.
  *
- * Mode is controlled by `DSH_BRIDGE_TOKEN_USAGE_MODE` (default `turn`,
- * also `both` / `step` / `off`).
+ * Mode is controlled by `DSH_BRIDGE_TOKEN_USAGE_MODE` (default `both`,
+ * also `turn` / `step` / `off`).
  *
  * Fail-open by design: missing transcript, malformed stdin, or any internal
  * error yields `{}` and never blocks the invocation.
@@ -46,7 +46,7 @@ function readTranscriptText(transcriptPath) {
 export function processPostInvocation(input = {}, env = process.env) {
   try {
     const envSource = env && typeof env === 'object' ? env : {};
-    const mode = normalizeTokenMode(envSource.DSH_BRIDGE_TOKEN_USAGE_MODE ?? 'turn');
+    const mode = normalizeTokenMode(envSource.DSH_BRIDGE_TOKEN_USAGE_MODE ?? 'both');
     if (mode === 'off') return {};
 
     const payload = input && typeof input === 'object' && !Array.isArray(input)

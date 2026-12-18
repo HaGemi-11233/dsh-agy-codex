@@ -65,7 +65,7 @@
 - **自动无思考续等**：`PostToolUse(dsh_wait)` 仅对 `receiptStatus === 'still_running_budget'` 自动续等并合并结果（`overwriteResult`）；其余状态直接透传。现已同时支持 `dsh_create_session(waitTimeoutSec)` 续等、共享绝对 `cacheDeadlineAt`（不击穿 5 分钟缓存窗口）以及用户 Steer 中断秒停；最终回包默认走稀疏压缩（`verbose: true` 或 `DSH_BRIDGE_VERBOSE_RESPONSE=1` 展开）。
 - **一键退回**：需要原始 `dsh_wait` 行为时设 `DSH_BRIDGE_HOOK_WAIT_CONTINUE=off`（也支持 `0/false/no/disabled`）；Steer 感知可用 `DSH_BRIDGE_HOOK_STEER_CHECK=off` 单独关闭。
 
-**Token 用量可视化（Backlog-1）**：`PostInvocation` 钩子 `hook-post-invocation.mjs` 按 `DSH_BRIDGE_TOKEN_USAGE_MODE`（默认 `turn`，可选 `both` / `step` / `turn` / `off`，也接受 `0/false/no/disabled`）把每步/每轮 token 用量（缓存、新输入、输出、命中率）注入 AGY 原生会话界面；转录缺失或内部异常一律 fail-open 输出 `{}`，不阻断调用。
+**Token 用量可视化（Backlog-1）**：`PostInvocation` 钩子 `hook-post-invocation.mjs` 按 `DSH_BRIDGE_TOKEN_USAGE_MODE`（默认 `both`，可选 `turn` / `step` / `off`，也接受 `0/false/no/disabled`）把每步/每轮 token 用量（缓存、新输入、输出、命中率）注入 AGY 原生会话界面；转录缺失或内部异常一律 fail-open 输出 `{}`，不阻断调用。`both` 默认模式采用护心流策略：纯思考/工具调用且无正文输出的中间步不注入，仅在当前步有正文输出或轮末注入；无正文输出时不加 `---` 分隔符（仅当前步有正文输出时才加 `---\n`）。
 
 **长写入等待（强制，单段阻塞式）**：派发长任务后**一枪到底**，优先单次阻塞式
 `dsh_wait({ sessionId, sinceSeq, timeoutSec: 210, returnWhen: 'all_or_urgent', waitMode: 'turn_end' })`：

@@ -35,8 +35,12 @@ const POWERSHELL_PROBE_COMMAND =
 
 /** In-memory cache; only used for the ambient (no custom inputs) lookup. */
 let cachedResolution = null;
-/** The WindowsApps PowerShell fallback must never run more than once per process. */
-let powerShellFallbackAttempted = false;
+/** Timestamp (ms) when `cachedResolution` was recorded. */
+let cachedResolutionAt = 0;
+/** Short TTL for negative resolution results so transient startup/update glitches self-heal. */
+const NEGATIVE_CACHE_TTL_MS = 15_000;
+/** Last failed PowerShell fallback timestamp (ms); cooled down instead of latching forever. */
+let powerShellFallbackFailedAt = 0;
 
 /**
  * Extract a numeric version tuple from an arbitrary folder / version string.
@@ -112,25 +116,41 @@ export function resolveCodexBinary(options = {}) {
   const hasCustomRoot = typeof opts.windowsAppsRoot === 'string' && opts.windowsAppsRoot.trim() !== '';
   const useCache = opts.skipCache !== true && !hasCustomEnv && !hasCustomRoot;
 
-  if (useCache && cachedResolution) return { ...cachedResolution };
+  if (useCache && cachedResolution) {
+    if (cachedResolution.ok === true) {
+      if (isFile(cachedResolution.binaryPath)) return { ...cachedResolution };
+      cachedResolution = null;
+      cachedResolutionAt = 0;
+    } else if (Date.now() - cachedResolutionAt < NEGATIVE_CACHE_TTL_MS) {
+      return { ...cachedResolution };
+    } else {
+      cachedResolution = null;
+      cachedResolutionAt = 0;
+    }
+  }
 
   const env = hasCustomEnv ? opts.env : process.env;
   const windowsAppsRoot = hasCustomRoot ? path.resolve(String(opts.windowsAppsRoot).trim()) : defaultWindowsAppsRoot(env);
-  const resolution = resolveUncached(env, windowsAppsRoot);
+  const resolution = resolveUncached(env, windowsAppsRoot, { skipCache: opts.skipCache === true });
 
-  if (useCache) cachedResolution = { ...resolution };
+  if (useCache) {
+    cachedResolution = { ...resolution };
+    cachedResolutionAt = Date.now();
+  }
   return { ...resolution };
 }
 
 /** Drop the memoized resolution so the next ambient lookup re-scans. */
 export function clearCodexBinaryCache() {
   cachedResolution = null;
-  powerShellFallbackAttempted = false;
+  cachedResolutionAt = 0;
+  powerShellFallbackFailedAt = 0;
 }
 
 /**
  * @param {Record<string, string|undefined>} env
  * @param {string} windowsAppsRoot
+ * @param {{ skipCache?: boolean }} [options]
  * @returns {{
  *   ok: boolean,
  *   binaryPath: string,
@@ -139,7 +159,7 @@ export function clearCodexBinaryCache() {
  *   error?: string,
  * }}
  */
-function resolveUncached(env, windowsAppsRoot) {
+function resolveUncached(env, windowsAppsRoot, options = {}) {
   const configured = readEnv(env, 'CODEX_BIN');
   if (configured !== undefined) {
     const candidate = stripWrappingQuotes(String(configured).trim());
@@ -152,7 +172,7 @@ function resolveUncached(env, windowsAppsRoot) {
   if (fromPath !== null) return { ok: true, binaryPath: fromPath, source: 'path' };
 
   if (process.platform === 'win32' && windowsAppsRoot !== '') {
-    const apps = resolveFromWindowsApps(windowsAppsRoot);
+    const apps = resolveFromWindowsApps(windowsAppsRoot, env, options);
     if (apps.resolution) return apps.resolution;
     return {
       ok: false,
@@ -195,7 +215,7 @@ function resolveFromPath(env) {
  *   error: string|null,
  * }}
  */
-function resolveFromWindowsApps(windowsAppsRoot) {
+function resolveFromWindowsApps(windowsAppsRoot, env = process.env, options = {}) {
   const packages = [];
   try {
     for (const dirent of fs.readdirSync(windowsAppsRoot, { withFileTypes: true })) {
@@ -208,7 +228,11 @@ function resolveFromWindowsApps(windowsAppsRoot) {
     }
   } catch (error) {
     const code = error && error.code ? String(error.code) : 'UNKNOWN';
-    if (code === 'EACCES' || code === 'EPERM') return resolveViaPowerShell();
+    if (code === 'EACCES' || code === 'EPERM') {
+      const fromConfig = resolveFromCodexConfig(env);
+      if (fromConfig) return { resolution: fromConfig, error: null };
+      return resolveViaPowerShell(options);
+    }
     return { resolution: null, error: `windowsApps listing failed (${code}) at ${windowsAppsRoot}` };
   }
 
@@ -229,18 +253,55 @@ function resolveFromWindowsApps(windowsAppsRoot) {
 }
 
 /**
- * One-shot fallback for a denied WindowsApps listing.
+ * Zero-subprocess fallback: read `CODEX_CLI_PATH` from `$CODEX_HOME/config.toml`
+ * (or `%USERPROFILE%/.codex/config.toml`) when WindowsApps listing is denied.
  *
+ * @param {Record<string, string|undefined>} env
+ * @returns {null|{ ok: true, binaryPath: string, source: 'windowsApps', versionDir: string }}
+ */
+function resolveFromCodexConfig(env) {
+  const explicitHome = readEnv(env, 'CODEX_HOME');
+  const userProfile = readEnv(env, 'USERPROFILE') || readEnv(env, 'HOME');
+  const codexHome =
+    explicitHome && String(explicitHome).trim() !== ''
+      ? stripWrappingQuotes(String(explicitHome).trim())
+      : userProfile && String(userProfile).trim() !== ''
+        ? path.join(stripWrappingQuotes(String(userProfile).trim()), '.codex')
+        : '';
+  if (codexHome === '') return null;
+  const configPath = path.join(codexHome, 'config.toml');
+  let content = '';
+  try {
+    content = fs.readFileSync(configPath, 'utf8');
+  } catch {
+    return null;
+  }
+  const match = /^\s*CODEX_CLI_PATH\s*=\s*(['"])(.+?)\1/m.exec(content);
+  if (!match) return null;
+  const rawPath = match[1] === '"' ? match[2].replace(/\\\\/g, '\\') : match[2];
+  const candidate = rawPath.trim();
+  if (candidate === '' || !isFile(candidate)) return null;
+  const versionDir = path.dirname(path.dirname(path.dirname(candidate)));
+  return { ok: true, binaryPath: candidate, source: 'windowsApps', versionDir };
+}
+
+/**
+ * Cooled-down fallback for a denied WindowsApps listing.
+ *
+ * @param {{ skipCache?: boolean }} [options]
  * @returns {{
  *   resolution: null|{ ok: true, binaryPath: string, source: 'windowsApps', versionDir: string },
  *   error: string|null,
  * }}
  */
-function resolveViaPowerShell() {
-  if (powerShellFallbackAttempted) {
-    return { resolution: null, error: 'windowsApps listing denied (EACCES); PowerShell probe already attempted' };
+function resolveViaPowerShell(options = {}) {
+  if (
+    options.skipCache !== true &&
+    powerShellFallbackFailedAt > 0 &&
+    Date.now() - powerShellFallbackFailedAt < NEGATIVE_CACHE_TTL_MS
+  ) {
+    return { resolution: null, error: 'windowsApps listing denied (EACCES); PowerShell probe in cooldown' };
   }
-  powerShellFallbackAttempted = true;
 
   let stdout = '';
   try {
@@ -250,21 +311,25 @@ function resolveViaPowerShell() {
       windowsHide: true,
     });
   } catch (error) {
+    powerShellFallbackFailedAt = Date.now();
     const reason = error && error.message ? error.message : String(error);
     return { resolution: null, error: `windowsApps denied (EACCES) and PowerShell probe failed: ${reason}` };
   }
 
   const installLocation = stripWrappingQuotes(String(stdout || '').trim());
   if (installLocation === '') {
+    powerShellFallbackFailedAt = Date.now();
     return { resolution: null, error: 'windowsApps denied (EACCES) and PowerShell probe returned no InstallLocation' };
   }
 
   for (const relative of PACKAGE_RELATIVE_CANDIDATES) {
     const candidate = path.join(installLocation, relative);
     if (!isFile(candidate)) continue;
+    powerShellFallbackFailedAt = 0;
     return { resolution: { ok: true, binaryPath: candidate, source: 'windowsApps', versionDir: installLocation }, error: null };
   }
 
+  powerShellFallbackFailedAt = Date.now();
   return {
     resolution: null,
     error: `PowerShell probe InstallLocation lacks app/resources/codex.exe: ${installLocation}`,

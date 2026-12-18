@@ -33,6 +33,17 @@ import path from 'node:path';
 
 import { isWaitRoute, waitOptions } from './lib/wait-timeout.mjs';
 import { compactResponse, isVerboseResponse } from './lib/sparse-response.mjs';
+import {
+  CLIENT_WAIT_MAX_EXTRA_ATTEMPTS,
+  CLIENT_WAIT_TOTAL_BUDGET_MS,
+  createEconomyState,
+  isAutoContinueEnabled,
+  prepareContextArgs,
+  prepareWaitArgs,
+  recordDeliveredCursor,
+  shapeWaitResponse,
+  shouldAutoContinueWait,
+} from './lib/economy-guard.mjs';
 
 const SERVER_NAME = 'tri-codex-bridge';
 const SERVER_VERSION = '0.5.3';
@@ -44,6 +55,9 @@ const DISCOVERY_FILENAME = 'dsh-codex-client.json';
 const READ_TIMEOUT_MS = 30_000;
 const EXEC_TIMEOUT_MS = 300_000;
 const MAX_RESULT_CHARS = 24_000;
+
+/** 进程级省流护栏状态：跨工具调用记住已交付游标与上次 liveTextPreview。 */
+const economyState = createEconomyState();
 
 const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '::1', '0:0:0:0:0:0:0:1']);
 
@@ -137,9 +151,11 @@ const TOOLS = [
     method: 'POST',
     route: (args) => (Array.isArray(args.targets) && args.targets.length > 0 ? '/bridge/wait-batch' : '/bridge/wait'),
     timeoutMs: READ_TIMEOUT_MS,
-    title: 'Wait for DSH inbox activity',
+    title: 'Wait for DSH turn end or inbox activity',
     description:
-      'Long-poll the bridge inbox for answers, approvals or new notifications. With a non-empty `targets` array it uses the batch route, otherwise the single-target route.',
+      'Preferred blocking wait for a DSH session turn to end (`turn_end`) or for inbox activity (answers, approvals, notifications). ' +
+      'Use this instead of polling `dsh_context` / `tri_status`. Single target via `sessionId` / `askId` / `approvalId`; ' +
+      'batch via a non-empty `targets` array, typically with `returnWhen: "all_or_urgent"`, which auto-routes to /bridge/wait-batch.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -152,12 +168,29 @@ const TOOLS = [
         runId: {type:'string'},
         chunkId: {type:'string'},
         traceId: {type:'string'},
+        timeoutSec: {
+          type: 'number',
+          description: 'Wait in seconds (default 180, capped at 270 to fit the MCP deadline). Takes precedence over timeoutMs.',
+        },
         timeoutMs: { type: 'number', description: 'Wait in ms (default 180000, capped at 270000 to fit MCP deadline).' },
         stallTimeoutMs: { type: 'number', description: 'Treat the wait as stalled after this many milliseconds.' },
+        stallTimeoutSec: { type: 'number', description: 'Treat the wait as stalled after this many seconds.' },
+        returnWhen: {
+          type: 'string',
+          enum: ['all', 'any', 'all_or_urgent'],
+          description: 'Batch completion rule: all (default) | any | all_or_urgent (return once all targets finish or an urgent target needs attention).',
+        },
+        messagesMode: {
+          type: 'string',
+          enum: ['final_only', 'all'],
+          description: 'Which transcript messages to return: final_only | all.',
+        },
+        waitId: { type: 'string', description: 'Optional waiter id echoed back by the bridge.' },
+        mode: { type: 'string', enum: ['all', 'any'], description: 'Legacy per-target completion rule.' },
         waitMode: {
           type: 'string',
           enum: ['legacy', 'turn_end'],
-          description: 'legacy (default) | turn_end: while the turn runs, only a frozen stream counts as stalled.',
+          description: 'turn_end (default) | legacy: while the turn runs, only a frozen stream counts as stalled.',
         },
         compactUnsettled: {
           type: 'boolean',
@@ -271,6 +304,19 @@ const TOOLS = [
         },
         jobId: { type: 'string', description: 'Return one async consult job view instead of starting a new consult.' },
         hopDepth: { type: 'number', description: 'Hop counter, passed through verbatim. Only 0 is accepted.' },
+        timeoutSec: {
+          type: 'number',
+          description: 'Turn budget in seconds forwarded to the AGY driver (defaults to the async job execution budget).',
+        },
+        executionTimeoutSec: {
+          type: 'number',
+          description: 'Async job wall-clock budget in seconds (default 900); the job is terminated when it elapses.',
+        },
+        stallTimeoutSec: {
+          type: 'number',
+          description:
+            'Async stall budget in seconds (default 240 for agy, same as codex). Activity resets it; 0 disables stall detection.',
+        },
       },
     },
   },
@@ -296,6 +342,19 @@ const TOOLS = [
         requestId: { type: 'string', description: 'Idempotency key for the async review job.' },
         jobId: { type: 'string', description: 'Return one async review job view instead of starting a new review.' },
         hopDepth: { type: 'number', description: 'Hop counter, passed through verbatim. Only 0 is accepted.' },
+        timeoutSec: {
+          type: 'number',
+          description: 'Turn budget in seconds forwarded to the AGY driver (defaults to the async job execution budget).',
+        },
+        executionTimeoutSec: {
+          type: 'number',
+          description: 'Async job wall-clock budget in seconds (default 900); the job is terminated when it elapses.',
+        },
+        stallTimeoutSec: {
+          type: 'number',
+          description:
+            'Async stall budget in seconds (default 240 for agy, same as codex). Activity resets it; 0 disables stall detection.',
+        },
       },
     },
   },
@@ -420,13 +479,23 @@ const TOOLS = [
     timeoutMs: EXEC_TIMEOUT_MS,
     title: 'Create a DSH session',
     description:
-      'Create a new DSH session bound to a workspace so bulk re-encoding or scripted delegation can run there. Requires the exec secret and user approval.',
+      'Create a new DSH session bound to a workspace so bulk re-encoding or scripted delegation can run there. ' +
+      'Provide `cwd` or `workspaceRoot` (optional pair); with `waitTimeoutSec` (0-150s) the call synchronously waits for a short task to settle. ' +
+      'Requires the exec secret and user approval.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
-      required: ['workspaceRoot'],
       properties: {
-        workspaceRoot: { type: 'string', description: 'Workspace the new session must be scoped to.' },
+        cwd: { type: 'string', description: 'Working directory for the new session; optional alternative to workspaceRoot.' },
+        workspaceRoot: { type: 'string', description: 'Workspace the new session must be scoped to; optional alternative to cwd.' },
+        sessionId: { type: 'string', description: 'Optional existing session id to bind/reuse.' },
+        threadOrConvId: { type: 'string', description: 'Optional host thread/conversation id for session creation.' },
+        requestId: { type: 'string', description: 'Idempotency key: retries with the same requestId reuse the created session/turn.' },
+        waitTimeoutSec: {
+          type: 'number',
+          description: 'Synchronously wait up to this many seconds (0-150) for a short task to finish before returning.',
+        },
+        waitId: { type: 'string', description: 'Optional waiter id echoed back by the bridge.' },
         title: { type: 'string', description: 'Optional session title.' },
         preset: { type: 'string', description: 'Optional agent preset id.' },
         prompt: { type: 'string', description: 'Optional first prompt for the new session.' },
@@ -801,6 +870,90 @@ function compactQuotePayload(payload, options = {}) {
 }
 
 /**
+ * `/bridge/wait` 单目标请求的省流自动续等（P0-1）。
+ *
+ * 服务端回 `still_running` 且仍在产出（streamedChars/phase/lastActivityAt 有进展）
+ * 时，在单次 MCP 总预算 240s 内最多再等 2 次；每次按剩余预算收缩 timeoutMs。
+ * 只有在本次真的交付了 `messages[]` 时才安全推进 `sinceSeq`，绝不读 `lastSeq`。
+ *
+ * @param {string} baseUrl
+ * @param {'GET'|'POST'} method
+ * @param {string} routePath
+ * @param {string} secret
+ * @param {Record<string, unknown>} initialPayload
+ * @param {number} initialTimeoutMs
+ * @returns {Promise<{status: number, text: string}>}
+ */
+async function requestWaitWithAutoContinue(
+  baseUrl,
+  method,
+  routePath,
+  secret,
+  initialPayload,
+  initialTimeoutMs,
+) {
+  const deadline = Date.now() + CLIENT_WAIT_TOTAL_BUDGET_MS;
+  let payload = initialPayload;
+  let timeoutMs = initialTimeoutMs;
+  let prevPayload = null;
+  let attempt = 0;
+  let lastResponse = null;
+
+  for (;;) {
+    const remainingBefore = deadline - Date.now();
+    const requestTimeoutMs = Math.max(1000, Math.min(timeoutMs, remainingBefore));
+    const response = await requestBridge(baseUrl, method, routePath, secret, payload, requestTimeoutMs);
+    lastResponse = response;
+
+    let parsed;
+    try {
+      parsed = JSON.parse(response.text);
+    } catch {
+      break;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) break;
+
+    const remainingBudgetMs = deadline - Date.now();
+    if (
+      !shouldAutoContinueWait(prevPayload, parsed, {
+        attempt,
+        maxExtraAttempts: CLIENT_WAIT_MAX_EXTRA_ATTEMPTS,
+        remainingBudgetMs,
+      })
+    ) {
+      break;
+    }
+
+    // 只根据本次真实交付的 messages[] 推进游标；无新消息时沿用原 sinceSeq。
+    const sid = payload?.sessionId || parsed.sessionId || parsed.transcript?.sessionId;
+    const beforeCursor = sid ? economyState.cursors.get(sid) : undefined;
+    if (sid) recordDeliveredCursor(economyState, sid, parsed);
+    const afterCursor = sid ? economyState.cursors.get(sid) : undefined;
+
+    const nextPayload = { ...payload };
+    if (sid && afterCursor !== undefined && afterCursor !== beforeCursor) {
+      nextPayload.sinceSeq = afterCursor;
+    }
+
+    const nextRemaining = deadline - Date.now();
+    if (nextRemaining <= 0) break;
+    const requestedMs = Number(payload.timeoutMs);
+    const baseRequestedMs = Number.isFinite(requestedMs) && requestedMs > 0 ? requestedMs : 180_000;
+    nextPayload.timeoutMs = Math.max(1000, Math.min(baseRequestedMs, nextRemaining));
+    if (Number.isFinite(Number(nextPayload.stallTimeoutMs))) {
+      nextPayload.stallTimeoutMs = Math.min(Number(nextPayload.stallTimeoutMs), nextPayload.timeoutMs);
+    }
+
+    prevPayload = parsed;
+    payload = nextPayload;
+    timeoutMs = Math.max(1000, Math.min(timeoutMs, nextRemaining));
+    attempt += 1;
+  }
+
+  return lastResponse;
+}
+
+/**
  * Run one bridge tool call. Every failure is converted into an MCP tool result
  * with `isError: true`; secrets are never echoed into that text.
  *
@@ -828,9 +981,13 @@ async function callTool(name, args) {
   }
 
   // `verbose` 是纯客户端开关：摘掉之后再下发，桥端 schema 不认识它。
-  const callArgs = args && typeof args === 'object' ? { ...args } : {};
+  let callArgs = args && typeof args === 'object' ? { ...args } : {};
   const verbose = callArgs.verbose === true;
   delete callArgs.verbose;
+
+  // P0-1 省流护栏：请求前注入默认上限/默认等待模式/安全游标。
+  if (name === 'dsh_context') callArgs = prepareContextArgs(callArgs, economyState);
+  if (name === 'dsh_wait') callArgs = prepareWaitArgs(callArgs, economyState);
 
   const routePath = typeof spec.route === 'function' ? spec.route(callArgs, { verbose }) : spec.route;
   const method = typeof spec.method === 'function' ? spec.method(callArgs) : spec.method;
@@ -853,6 +1010,12 @@ async function callTool(name, args) {
     const resolved = waitOptions(callArgs);
     payload = resolved.payload;
     timeoutMs = resolved.httpMs;
+  } else if (name === 'dsh_create_session' && Number.isFinite(Number(callArgs.waitTimeoutSec)) && Number(callArgs.waitTimeoutSec) > 0) {
+    // 同步等待短任务收口：服务端最多等 150s，客户端预算给足余量并封顶 180s。
+    timeoutMs = Math.min(180_000, Math.ceil(Math.min(150, Number(callArgs.waitTimeoutSec))) * 1000 + 25_000);
+  } else if (name === 'dsh_exec' && Number.isFinite(Number(callArgs.timeoutSec)) && Number(callArgs.timeoutSec) > 0) {
+    // 长命令：服务端最多等 600s，客户端预算必须比服务端晚放手，封顶 615s。
+    timeoutMs = Math.min(615_000, Math.max(1, Math.min(600, Number(callArgs.timeoutSec))) * 1000 + 15_000);
   } else if (spec.jobWait === true) {
     const requested = Number(callArgs.timeoutMs);
     const waitMs =
@@ -863,15 +1026,38 @@ async function callTool(name, args) {
 
   let response;
   try {
-    response = await requestBridge(discovery.baseUrl, method, routePath, secret, payload, timeoutMs);
+    response =
+      routePath === '/bridge/wait' && isAutoContinueEnabled()
+        ? await requestWaitWithAutoContinue(discovery.baseUrl, method, routePath, secret, payload, timeoutMs)
+        : await requestBridge(discovery.baseUrl, method, routePath, secret, payload, timeoutMs);
   } catch (error) {
     return textResult(`BRIDGE_UNREACHABLE: ${error && error.message ? error.message : String(error)}`, true);
   }
 
   let pretty = response.text;
   let bodyOk = true;
+  let execCompletedFailure = false;
   try {
     const parsed = JSON.parse(response.text);
+    // 2xx 响应才记录「已交付游标」；sid 优先取请求参数，再退回回包字段。
+    const deliveredSid =
+      (payload && typeof payload === 'object' && typeof payload.sessionId === 'string' && payload.sessionId.trim() !== ''
+        ? payload.sessionId
+        : '') ||
+      (parsed && typeof parsed === 'object' && typeof parsed.sessionId === 'string' ? parsed.sessionId : '') ||
+      (parsed &&
+      typeof parsed === 'object' &&
+      parsed.transcript &&
+      typeof parsed.transcript.sessionId === 'string'
+        ? parsed.transcript.sessionId
+        : '');
+    const successStatus = response.status >= 200 && response.status < 300;
+    if (name === 'dsh_context' && successStatus) {
+      recordDeliveredCursor(economyState, deliveredSid, parsed);
+    }
+    if (name === 'dsh_wait') {
+      recordDeliveredCursor(economyState, deliveredSid, parsed);
+    }
     // 稀疏化只影响「回给模型的那份」：状态码与 ok 判定仍按原始 body 计算。
     const sparse = compactResponse(parsed, { verbose });
     // A 403 WORKSPACE_SCOPE_DENIED must keep its host-confirmation grant fields
@@ -889,14 +1075,34 @@ async function callTool(name, args) {
         if (Object.prototype.hasOwnProperty.call(parsed, key)) sparse[key] = parsed[key];
       }
     }
-    pretty = JSON.stringify(compactQuotePayload(sparse, { tool: name, verbose }));
+    const shaped =
+      name === 'dsh_wait'
+        ? shapeWaitResponse(sparse, economyState, { sessionId: deliveredSid, verbose })
+        : sparse;
+    pretty = JSON.stringify(compactQuotePayload(shaped, { tool: name, verbose }));
     if (parsed && typeof parsed === 'object' && parsed.ok === false) bodyOk = false;
+    // 正常跑完但退出码非零的命令仍是「工具调用成功」：桥回
+    // { ok:false, code:'EXEC_FAILED', exitCode:N, timedOut:false }。
+    // spawn 失败、超时、越权与 HTTP 4xx/5xx 依然按工具错误上报。
+    if (
+      name === 'dsh_exec' &&
+      response.status >= 200 &&
+      response.status < 300 &&
+      parsed &&
+      typeof parsed === 'object' &&
+      parsed.code === 'EXEC_FAILED' &&
+      typeof parsed.exitCode === 'number' &&
+      parsed.timedOut !== true
+    ) {
+      execCompletedFailure = true;
+    }
   } catch {
     /* non-JSON body: surface the raw text */
   }
 
   // 2xx is success: the dialogue-library sync answers 202 + jobId by contract.
-  const isError = response.status < 200 || response.status >= 300 || !bodyOk;
+  const isError =
+    response.status < 200 || response.status >= 300 || (!bodyOk && !execCompletedFailure);
   return textResult(`HTTP ${response.status}\n${pretty}`, isError);
 }
 

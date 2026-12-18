@@ -1,30 +1,49 @@
 /**
- * 回包稀疏化（默认开启）——零依赖纯函数，Node 20+。
+ * Sparse response shaping for the unified bridge (六向回传默认稀疏模式).
  *
- * 定位：薄客户端把宿主桥的 HTTP/JSON 回包原样塞回模型上下文时，其中大量字段是
- * 「人看没用、机器已知」的噪声（默认否定布尔、零值计数、内部路由/耗时诊断）。
- * 本模块只做**无损语义裁剪**：默认值、内部元数据、重复状态一律省略；真正携带
- * 信息（非默认值、排障字段、业务字段）全部保留。
+ * The six回传 surfaces (status / wait / consult / run / job-lifecycle / inbox)
+ * all re-inflate the same payload shape. A host model only reads a handful of
+ * fields per turn, so by default every tool result is squeezed down to its
+ * decision-bearing core:
  *
- * 两条硬约束：
- *   1. 错误态（`ok === false`）保守裁剪：只掉 null 噪声与 `_timing`，排障所需的
- *      `code` / `status` / `error` / `stderr` / `stdout` / `body` / `reason` /
- *      `candidates` 一个都不动。判定按**每个对象自身的 `ok`**，不向下继承。
- *   2. 纯函数：绝不修改入参，返回新对象树；`verbose` 时按原引用返回入参。
+ *   - negative booleans (`stalled: false`, `timedOut: false`, ...) carry no
+ *     information; a positive one (`running: true`, `commandFailed: true`) is
+ *     always preserved.
+ *   - zero-value counters (`pendingApprovalsCount: 0`, ...) are noise; a
+ *     non-zero business number (`nextSeq`, `lastSeq`, `total`, `exitCode`, ...)
+ *     is always preserved.
+ *   - null placeholders (`ask: null`, `approval: null`, `activeToolName: null`),
+ *     empty strings and empty collections (`errors: []`, `warnings: []`) are
+ *     dropped.
+ *   - internal routing/timing diagnostics (`_timing`, `traceId`, `waitMode`, ...)
+ *     never reach the model.
  *
- * 与 `dsh-plugin/lib/core/sparse-response.mjs`（S1）的冻结规则完全一致，并与另一
- * 端插件里的同名模块字节级同构：两个薄客户端会被分别复制到各自家目录独立运行，
- * 严禁互相 import，也不 import `dsh-plugin/` 下任何文件。一致性由
- * `tests/p1-mcp-sparse-response.test.mjs` 比对。
+ * Two postures, chosen per object by its own `ok` field:
+ *
+ *   - error (`obj.ok === false`): conservatively sparse. Every troubleshooting
+ *     field survives — `ok`, `code`, `status`, `error`, `exitCode`,
+ *     `commandFailed`, non-empty `reason` / `stdout` / `stderr`, `candidates`,
+ *     `token`, `spawnErrorCode`, `body` and the `WORKSPACE_SCOPE_DENIED` quote
+ *     grant fields — while default-value noise (`false` flags, zero counters,
+ *     null/empty placeholders, empty arrays), internal routing/timing metadata
+ *     and unclamped budget fields are trimmed. Positive flags
+ *     (`timedOut: true`, `commandFailed: true`) and `exitCode: 0` are kept.
+ *   - normal (`obj.ok !== false`): sparse, per the frozen field lists below.
+ *
+ * The shaping is recursive (nested `results[]`, `session`, ...), pure (the input
+ * is never mutated) and dependency-free: zero npm runtime dependencies, Node >= 20.
+ *
+ * Escape hatch: `{ verbose: true }` or the environment variable
+ * `DSH_BRIDGE_VERBOSE_RESPONSE=1` restores the payload untouched.
  */
 
-/** 打开完整回包的环境变量：`1` / `true`（大小写与首尾空白不敏感）。 */
+/** Set to `1` / `true` to disable sparse shaping for every tool result. */
 export const VERBOSE_RESPONSE_ENV = 'DSH_BRIDGE_VERBOSE_RESPONSE';
 
-/** 环境变量里视为「开启 verbose」的取值。 */
+/** Environment values that mean "verbose". */
 const VERBOSE_VALUES = new Set(['1', 'true']);
 
-/** 正常态下恒省略的内部诊断/路由元数据（`_route`/`_scope` 由客户端压缩后再挂回）。 */
+/** Internal diagnostics that never carry model-facing meaning. */
 const ALWAYS_DROP_KEYS = new Set([
   '_timing',
   '_route',
@@ -42,7 +61,7 @@ const ALWAYS_DROP_KEYS = new Set([
   'waitMode',
 ]);
 
-/** 默认否定布尔：只在 `=== false` 时省略，`true` 一定保留。 */
+/** Booleans whose `false` value is noise (`true` is meaningful and kept). */
 const FALSY_NOISE_KEYS = new Set([
   'stalled',
   'timedOut',
@@ -61,7 +80,7 @@ const FALSY_NOISE_KEYS = new Set([
   'accepted',
 ]);
 
-/** 零值噪声计数：只在 `=== 0` 时省略；`exitCode`/`nextSeq`/`lastSeq`/`messageCount`/`total` 永不按零裁剪。 */
+/** Counters whose zero value is noise (non-zero values are kept). */
 const ZERO_NOISE_KEYS = new Set([
   'pendingApprovalsCount',
   'pendingAsksCount',
@@ -69,19 +88,61 @@ const ZERO_NOISE_KEYS = new Set([
   'omittedCount',
 ]);
 
-/** null / undefined 噪声（正常态省略）。 */
-const NULL_NOISE_KEYS = new Set(['ask', 'approval', 'activeToolName', 'error', 'reason', 'clampReason', 'wakeReason']);
+/** Null placeholders dropped in the normal posture. */
+const NULL_NOISE_KEYS = new Set([
+  'ask',
+  'approval',
+  'activeToolName',
+  'error',
+  'reason',
+  'clampReason',
+  'wakeReason',
+]);
 
-/** 错误态下允许省略的空值键：仅这些，且仅当值为 null/undefined。 */
-const ERROR_NULL_NOISE_KEYS = new Set(['ask', 'approval', 'activeToolName']);
+/**
+ * Null placeholders dropped in the conservative error posture. `exitCode: null`
+ * is a real diagnostic (spawn/policy failure) and is never dropped.
+ */
+const ERROR_NULL_NOISE_KEYS = new Set([
+  'ask',
+  'approval',
+  'activeToolName',
+  'reason',
+  'clampReason',
+  'wakeReason',
+]);
 
-/** 空串噪声（正常态省略）。 */
-const EMPTY_STRING_NOISE_KEYS = new Set(['code', 'clampReason', 'reason', 'workspaceId', 'threadOrConvId', 'taskId']);
+/** Empty-string placeholders dropped in the normal posture. */
+const EMPTY_STRING_NOISE_KEYS = new Set([
+  'code',
+  'clampReason',
+  'reason',
+  'workspaceId',
+  'threadOrConvId',
+  'taskId',
+]);
 
-/** 空数组噪声（正常态省略）。 */
+/**
+ * Empty strings dropped in the error posture. Non-empty `reason` / `stdout` /
+ * `stderr` remain troubleshooting evidence; only empty placeholders go.
+ */
+const ERROR_EMPTY_STRING_NOISE_KEYS = new Set([
+  'reason',
+  'taskId',
+  'workspaceId',
+  'threadOrConvId',
+  'clampReason',
+  'stdout',
+  'stderr',
+]);
+
+/** Empty collections dropped in the normal posture. */
 const EMPTY_ARRAY_NOISE_KEYS = new Set(['notes', 'promptNotes', 'warnings', 'errors']);
 
-/** 仅当 `clamped !== true && timedOut !== true` 时才省略的预算/耗时冗余字段。 */
+/**
+ * Budget/timing restatements of the caller's own request. They only matter once
+ * the runtime actually had to clamp or time out.
+ */
 const BUDGET_NOISE_KEYS = new Set([
   'requestedWaitMs',
   'effectiveWaitMs',
@@ -92,14 +153,26 @@ const BUDGET_NOISE_KEYS = new Set([
   'elapsedMs',
 ]);
 
-/** `messages[].meta` 里视为「常规记账」的键：只含这些时整块 meta 省掉。 */
-const ROUTINE_META_KEYS = new Set(['source', 'final', 'mode', 'role', 'kind', 'at', 'seq', 'ts', 'index', 'part', 'type']);
+/** `messages[].meta` keys that are routine bookkeeping rather than content. */
+const ROUTINE_META_KEYS = new Set([
+  'source',
+  'final',
+  'mode',
+  'role',
+  'kind',
+  'at',
+  'seq',
+  'ts',
+  'index',
+  'part',
+  'type',
+]);
 
-/** 内部计时键：任何姿态下都不回传。 */
 const TIMING_KEY = '_timing';
 
 /**
- * 解析要读的环境变量袋：显式 `options.env` 优先（测试用），否则 `process.env`。
+ * Resolve the environment bag to read: an explicit `options.env` wins (useful
+ * for tests), otherwise `process.env` when it exists.
  *
  * @param {unknown} options
  * @returns {Record<string, unknown>|null}
@@ -108,11 +181,16 @@ function resolveEnv(options) {
   const opts = options && typeof options === 'object' ? options : {};
   const supplied = opts.env;
   if (supplied && typeof supplied === 'object') return supplied;
-  return typeof process !== 'undefined' && process.env && typeof process.env === 'object' ? process.env : null;
+  return typeof process !== 'undefined' && process.env && typeof process.env === 'object'
+    ? process.env
+    : null;
 }
 
 /**
- * 是否要求完整回包：`options.verbose === true`，或环境变量为 `1` / `true`。
+ * Should the caller receive the untouched payload?
+ *
+ * Verbose is on when `options.verbose === true`, or when the environment carries
+ * `DSH_BRIDGE_VERBOSE_RESPONSE=1` / `=true`.
  *
  * @param {{ verbose?: boolean, env?: Record<string, unknown> }} [options]
  * @returns {boolean}
@@ -135,7 +213,8 @@ function isPlainRecord(value) {
 }
 
 /**
- * 重建一个值：数组逐项映射，纯记录进裁剪，其余（原始值、类实例）原样返回。
+ * Rebuild a value: arrays are mapped, plain objects are compacted, everything
+ * else (primitives, class instances) is returned as-is.
  *
  * @param {unknown} value
  * @returns {unknown}
@@ -147,7 +226,7 @@ function compactValue(value) {
 }
 
 /**
- * 一段 meta 是否只是常规记账（不含正文）。
+ * Is this a routine `messages[].meta` bag (bookkeeping only, no content)?
  *
  * @param {unknown} meta
  * @returns {boolean}
@@ -158,7 +237,8 @@ function isRoutineMeta(meta) {
 }
 
 /**
- * `messages[]` 瘦身：先摘掉常规 meta，再逐条裁剪。
+ * Slim a `messages[]` array: drop the routine `meta` bag from every message,
+ * then compact each message object.
  *
  * @param {unknown[]} list
  * @returns {unknown[]}
@@ -180,7 +260,9 @@ function compactMessages(list) {
 }
 
 /**
- * 裁剪一个纯记录对象。错误对象走保守姿态，其余走稀疏姿态；入参永不修改。
+ * Compact one plain object. Error objects take the conservative-but-clean
+ * posture; every other object takes the sparse one. The input object is never
+ * modified.
  *
  * @param {Record<string, unknown>} record
  * @returns {Record<string, unknown>}
@@ -195,15 +277,20 @@ function compactRecord(record) {
   for (const key of Object.keys(record)) {
     const value = record[key];
 
-    // ---- 错误姿态：除明显 null 噪声外全部保留 ----
+    // ---- error posture: keep every diagnostic, trim only noise ------------
     if (failing) {
-      if (key === TIMING_KEY) continue;
+      if (key === TIMING_KEY || ALWAYS_DROP_KEYS.has(key)) continue;
+      if (value === false && FALSY_NOISE_KEYS.has(key)) continue;
+      if (value === 0 && ZERO_NOISE_KEYS.has(key)) continue;
       if ((value === null || value === undefined) && ERROR_NULL_NOISE_KEYS.has(key)) continue;
+      if (value === '' && ERROR_EMPTY_STRING_NOISE_KEYS.has(key)) continue;
+      if (Array.isArray(value) && value.length === 0 && EMPTY_ARRAY_NOISE_KEYS.has(key)) continue;
+      if (!keepBudget && BUDGET_NOISE_KEYS.has(key)) continue;
       out[key] = compactValue(value);
       continue;
     }
 
-    // ---- 正常姿态：稀疏 ----
+    // ---- normal posture: sparse ------------------------------------------
     if (ALWAYS_DROP_KEYS.has(key)) continue;
     if (value === false && FALSY_NOISE_KEYS.has(key)) continue;
     if (value === 0 && ZERO_NOISE_KEYS.has(key)) continue;
@@ -212,7 +299,7 @@ function compactRecord(record) {
     if (Array.isArray(value) && value.length === 0 && EMPTY_ARRAY_NOISE_KEYS.has(key)) continue;
     if (!keepBudget && BUDGET_NOISE_KEYS.has(key)) continue;
 
-    // 重复状态：只在真的分叉时保留。
+    // Redundant status restatements: keep only a genuinely diverging state.
     if (key === 'waitStatus' && status !== '' && (value === status || status === 'completed')) continue;
     if (key === 'taskStatus' && status !== '' && (value === status || status === 'completed')) continue;
 
@@ -228,10 +315,13 @@ function compactRecord(record) {
 }
 
 /**
- * 返回面向模型的回包形态。
+ * Return the model-facing form of a bridge tool payload.
  *
- * - `{ verbose: true }` 或 `DSH_BRIDGE_VERBOSE_RESPONSE=1` → 原引用返回入参；
- * - 否则 → 重新构建的递归裁剪副本。
+ * - `{ verbose: true }` or `DSH_BRIDGE_VERBOSE_RESPONSE=1` → the payload itself,
+ *   by reference, untouched.
+ * - otherwise → a freshly built, recursively compacted copy.
+ *
+ * The input is never mutated.
  *
  * @template T
  * @param {T} payload

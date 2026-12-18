@@ -705,6 +705,7 @@ export const CODEX_CLIENT_KEY_FILES = Object.freeze([
   'bin/tri-codex-mcp.mjs',
   'bin/lib/wait-timeout.mjs',
   'bin/lib/sparse-response.mjs',
+  'bin/lib/economy-guard.mjs',
   '.mcp.json',
 ]);
 

@@ -1360,3 +1360,246 @@ test('Partially warm store still resolves another host-registered workspace with
     fs.rmSync(sandbox, { recursive: true, force: true });
   }
 });
+
+/* ------------------------------------------------------------------ *
+ * 12. Chunk 2: exec failure semantics + first-round workspace adoption
+ * ------------------------------------------------------------------ */
+
+test('handleExec returns HTTP 200 with commandFailed for a child that exits non-zero', async () => {
+  const h = await harness();
+
+  const failed = await requestJson(`${h.tierA.url}/bridge/exec`, {
+    method: 'POST',
+    headers: auth(h.agyFile.execSecret),
+    body: {
+      command: process.execPath,
+      args: ['-e', "console.error('bad'); process.exit(2)"],
+      cwd: h.wsA,
+    },
+  });
+  assert.equal(failed.status, 200, JSON.stringify(failed.json));
+  assert.equal(failed.json.ok, false);
+  assert.equal(failed.json.code, 'EXEC_FAILED');
+  assert.equal(failed.json.exitCode, 2);
+  assert.equal(failed.json.commandFailed, true);
+  assert.match(String(failed.json.stderr), /bad/);
+});
+
+test('handleExec adopts a fresh project workspace on the first round (cold start and marker)', async () => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-agy-codex-p1d-adopt-'));
+  const coldProject = path.join(sandbox, 'cold-project');
+  const markedProject = path.join(sandbox, 'marked-project');
+  fs.mkdirSync(coldProject, { recursive: true });
+  fs.writeFileSync(path.join(coldProject, 'package.json'), '{"name":"cold-project"}\n', 'utf8');
+  fs.mkdirSync(markedProject, { recursive: true });
+  fs.mkdirSync(path.join(markedProject, '.git'), { recursive: true });
+
+  const server = await startUnifiedBridgeServer({
+    pluginRoot: PLUGIN_ROOT,
+    port: 0,
+    discoveryDir: path.join(sandbox, 'discovery'),
+    jobsRoot: path.join(sandbox, 'jobs'),
+  });
+
+  try {
+    const discovery = readJson(path.join(sandbox, 'discovery', 'dsh-agy-client.json'));
+    const exec = (cwd) =>
+      requestJson(`${server.url}/bridge/exec`, {
+        method: 'POST',
+        headers: auth(discovery.execSecret),
+        body: { command: process.execPath, args: ['--version'], cwd },
+      });
+
+    const cold = await exec(coldProject);
+    assert.equal(cold.status, 200, JSON.stringify(cold.json));
+    assert.equal(cold.json.ok, true);
+    assert.equal(cold.json.exitCode, 0);
+
+    const marked = await exec(markedProject);
+    assert.equal(marked.status, 200, JSON.stringify(marked.json));
+    assert.equal(marked.json.ok, true);
+    assert.equal(marked.json.exitCode, 0);
+
+    const status = await requestJson(`${server.url}/bridge/status`, {
+      headers: auth(discovery.readSecret),
+    });
+    const listed = status.json.workspaces.map((root) => path.resolve(root).toLowerCase());
+    assert.ok(
+      listed.includes(path.resolve(coldProject).toLowerCase()),
+      `cold project must be registered: ${JSON.stringify(status.json.workspaces)}`,
+    );
+    assert.ok(
+      listed.includes(path.resolve(markedProject).toLowerCase()),
+      `marked project must be registered: ${JSON.stringify(status.json.workspaces)}`,
+    );
+  } finally {
+    await server.close();
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+});
+
+test('handleExec adopts a host workspaceRegistry workspace not yet loaded in bridge memory', async () => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-agy-codex-p1d-hostws-'));
+  const hostProject = path.join(sandbox, 'host-project');
+  fs.mkdirSync(hostProject, { recursive: true });
+  const ensureCalls = [];
+
+  const server = await startUnifiedBridgeServer({
+    pluginRoot: PLUGIN_ROOT,
+    port: 0,
+    discoveryDir: path.join(sandbox, 'discovery'),
+    jobsRoot: path.join(sandbox, 'jobs'),
+    hostAdapter: {
+      ensureWorkspace(root, options) {
+        ensureCalls.push({ root, options });
+        return {
+          source: path.resolve(root).toLowerCase() === path.resolve(hostProject).toLowerCase() ? 'host' : 'store',
+          workspaceRoot: root,
+        };
+      },
+    },
+  });
+
+  try {
+    const discovery = readJson(path.join(sandbox, 'discovery', 'dsh-agy-client.json'));
+    const response = await requestJson(`${server.url}/bridge/exec`, {
+      method: 'POST',
+      headers: auth(discovery.execSecret),
+      body: { command: process.execPath, args: ['--version'], cwd: hostProject },
+    });
+    assert.equal(response.status, 200, JSON.stringify(response.json));
+    assert.equal(response.json.ok, true);
+    assert.ok(ensureCalls.length >= 1, 'the host registry must be consulted');
+    assert.equal(ensureCalls[0].options.autoRegister, false, 'workspace lookup must never auto-register');
+
+    const status = await requestJson(`${server.url}/bridge/status`, {
+      headers: auth(discovery.readSecret),
+    });
+    const listed = status.json.workspaces.map((root) => path.resolve(root).toLowerCase());
+    assert.ok(
+      listed.includes(path.resolve(hostProject).toLowerCase()),
+      `host workspace must be registered: ${JSON.stringify(status.json.workspaces)}`,
+    );
+  } finally {
+    await server.close();
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+});
+
+test('handleExec still refuses credential, missing, temp and markerless directories', async () => {
+  const h = await harness();
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-agy-codex-p1d-deny-'));
+  const emptyDir = path.join(sandbox, 'unmarked-empty');
+  fs.mkdirSync(emptyDir, { recursive: true });
+
+  try {
+    for (const [label, body] of [
+      ['credential directory', { cwd: path.join(os.homedir(), '.dsh') }],
+      ['missing directory', { cwd: path.join(sandbox, 'does-not-exist') }],
+      ['temp directory', { cwd: os.tmpdir() }],
+      ['unmarked directory (cwd)', { cwd: emptyDir }],
+      ['unmarked directory (explicit workspaceRoot)', { cwd: emptyDir, workspaceRoot: emptyDir }],
+    ]) {
+      const response = await requestJson(`${h.tierA.url}/bridge/exec`, {
+        method: 'POST',
+        headers: auth(h.agyFile.execSecret),
+        body: { command: process.execPath, args: ['--version'], ...body },
+      });
+      assert.ok(
+        response.status === 400 || response.status === 403,
+        `${label}: expected 400/403, got ${response.status} ${JSON.stringify(response.json)}`,
+      );
+      assert.equal(response.json.ok, false, `${label}: must not run`);
+    }
+  } finally {
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+});
+
+test('handlePeer agy consult accepts a marked new project as a one-off read-only root without registering it', async () => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-agy-codex-p1d-peer-adopt-'));
+  const projectDir = path.join(sandbox, 'peer-project');
+  fs.mkdirSync(projectDir, { recursive: true });
+  fs.writeFileSync(path.join(projectDir, 'package.json'), '{"name":"peer-project"}\n', 'utf8');
+  const seen = [];
+
+  const server = await startUnifiedBridgeServer({
+    pluginRoot: PLUGIN_ROOT,
+    port: 0,
+    discoveryDir: path.join(sandbox, 'discovery'),
+    jobsRoot: path.join(sandbox, 'jobs'),
+    agyDriver: recordingDriver('agy', seen),
+  });
+
+  try {
+    const discovery = readJson(path.join(sandbox, 'discovery', 'dsh-agy-client.json'));
+    const response = await requestJson(`${server.url}/bridge/peer/agy/consult`, {
+      method: 'POST',
+      headers: auth(discovery.consultSecret),
+      body: { cwd: projectDir, prompt: 'hello', hopDepth: 0 },
+    });
+    assert.equal(response.status, 200, JSON.stringify(response.json));
+    assert.equal(response.json.ok, true);
+    assert.equal(seen.length, 1, 'exactly one consult turn is expected');
+    assert.equal(
+      path.resolve(seen[0].options.cwd).toLowerCase(),
+      path.resolve(projectDir).toLowerCase(),
+      'the marked project directory must be used as this consult cwd',
+    );
+    assert.equal(seen[0].options.sandboxMode, 'read-only');
+
+    const status = await requestJson(`${server.url}/bridge/status`, {
+      headers: auth(discovery.readSecret),
+    });
+    assert.deepEqual(status.json.workspaces, [], 'a consult must never register an exec workspace');
+  } finally {
+    await server.close();
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+});
+
+test('handlePeer agy consult refuses unmarked, credential, missing, temp and home paths', async () => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-agy-codex-p1d-peer-deny-'));
+  const emptyDir = path.join(sandbox, 'ws-unreg');
+  fs.mkdirSync(emptyDir, { recursive: true });
+  const seen = [];
+
+  const server = await startUnifiedBridgeServer({
+    pluginRoot: PLUGIN_ROOT,
+    port: 0,
+    discoveryDir: path.join(sandbox, 'discovery'),
+    jobsRoot: path.join(sandbox, 'jobs'),
+    agyDriver: recordingDriver('agy', seen),
+  });
+
+  try {
+    const discovery = readJson(path.join(sandbox, 'discovery', 'dsh-agy-client.json'));
+    const call = (body) =>
+      requestJson(`${server.url}/bridge/peer/agy/consult`, {
+        method: 'POST',
+        headers: auth(discovery.consultSecret),
+        body: { prompt: 'hello', hopDepth: 0, ...body },
+      });
+
+    for (const [label, body] of [
+      ['unmarked empty dir', { cwd: emptyDir }],
+      ['credential dir', { cwd: path.join(os.homedir(), '.dsh') }],
+      ['missing dir', { cwd: path.join(sandbox, 'missing-dir') }],
+      ['temp dir', { cwd: os.tmpdir() }],
+      ['home dir', { cwd: os.homedir() }],
+    ]) {
+      const response = await call(body);
+      assert.equal(response.status, 403, `${label}: ${JSON.stringify(response.json)}`);
+      assert.equal(response.json.code, 'WORKSPACE_NOT_ALLOWED', label);
+    }
+    assert.equal(seen.length, 0, 'no denied consult may reach the driver');
+
+    const status = await requestJson(`${server.url}/bridge/status`, {
+      headers: auth(discovery.readSecret),
+    });
+    assert.deepEqual(status.json.workspaces, []);
+  } finally {
+    await server.close();
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+});

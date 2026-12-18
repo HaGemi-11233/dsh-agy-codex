@@ -51,10 +51,16 @@ bridge_plan_chunks({
 ### 会话三件套
 
 ```
-dsh_create_session({ workspaceRoot, title? })   → 建一个绑定工作区的会话
+dsh_create_session({ cwd | workspaceRoot, title?, preset?, prompt?, requestId?, waitTimeoutSec?, waitId? })
+                                                → 建一个绑定工作区的会话；cwd 与 workspaceRoot 互为可选
 dsh_send_message({ sessionId, text })           → 派活，要求产出 diff / 报告
 dsh_cancel_turn({ sessionId, reason? })         → 只取消本桥拥有的在飞回合
 ```
+
+- `dsh_create_session` 的 `cwd` 与 `workspaceRoot` 互为可选（任给其一即可，不必同时提供）。
+- 短任务可带 `waitTimeoutSec`（0–150 秒）：调用会同步等待任务收口后再返回，最多等 150s；超时后按回包结果继续收敛，不要把它当成长任务通道。
+- `requestId` 是幂等键：网络重试时带同一个 `requestId`，服务端复用已创建的会话/回合，不会重复建会话。
+- `waitId` 透传服务端用于关联一次等待，按回包原样带回即可。
 
 `text` 是唯一正式字段；`message` / `prompt` 仅为兼容旧调用的别名（优先级 `text > message > prompt`）。
 
@@ -68,11 +74,13 @@ dsh_cancel_turn({ sessionId, reason? })         → 只取消本桥拥有的在�
 
 ## 5. 等待与回执
 
-- 长写入时比较同一回合的 phase、lastActivityAt、lastStreamChunkAt 和 streamedChars。计数增长或阶段变化时继续等待，超过 90 秒无活动且阶段不变才排查。不要仅凭 lastSeq 不变、未落盘或等待超时取消。
-- 单目标：`dsh_wait({ sessionId | askId | approvalId, sinceSeq?, timeoutMs? })`。
-- 多目标：`dsh_wait({ targets: [{ sessionId }], maxConcurrency? })`；客户端会自动改走 `/bridge/wait-batch`，不要自己猜路由。
+- **`dsh_wait` 是等待 DSH 会话回合结束（`turn_end`）的首选阻塞工具**：默认 `waitMode: 'turn_end'`，阻塞到回合真正结束（或收件箱产生回答/审批/通知）才返回。**严禁**用 `dsh_context` / `tri_status` 轮询来盯回合进度。
+- 单目标：`dsh_wait({ sessionId | askId | approvalId, sinceSeq?, timeoutSec?, timeoutMs?, messagesMode?, waitId? })`。`timeoutSec` 是秒级字段（默认 180，上限 270），优先于 `timeoutMs`；两者同时给出时以 `timeoutSec` 为准。
+- 多目标：`dsh_wait({ targets: [{ sessionId }], returnWhen: 'all_or_urgent', maxConcurrency? })`；客户端会自动改走 `/bridge/wait-batch`，不要自己猜路由。`returnWhen` 取值 `all`（默认）| `any` | `all_or_urgent`，批量协调优先用 `all_or_urgent`。
 - 提问用 `dsh_ask({ question, options? })` 拿 `askId`，再用 `dsh_wait({ askId })` 等回答；回答已有问题用 `dsh_ask({ askId, reply })`。
-- 可选 `waitMode: 'turn_end'`：回合仍在跑时，只有内容冻结才算 stall（默认 `legacy` 按聚合静默计时）。`compactUnsettled: false` 可强制保留未定局的空占位（默认 true 省略）。
+- `messagesMode: 'final_only' | 'all'` 控制回传消息范围；`waitId` 透传服务端便于关联单次等待，按回包原样带回。
+- 长写入时比较同一回合的 phase、lastActivityAt、lastStreamChunkAt 和 streamedChars。计数增长或阶段变化时继续等待，超过 90 秒无活动且阶段不变才排查。不要仅凭 lastSeq 不变、未落盘或等待超时取消。
+- `waitMode` 默认 `turn_end`：回合仍在跑时，只有内容冻结才算 stall；`legacy` 仅用于兼容旧行为（按聚合静默计时）。`compactUnsettled: false` 可强制保留未定局的空占位（默认 true 省略）。
 - **优先增量游标与摘要**：`dsh_context({ sessionId, sinceSeq })` 只取新增正文；回包 `unchanged: true` 表示没有新活动，立即转 `dsh_wait`，不要原地重复轮询。单条回包过大时传 `maxMessageChars` 取摘要（附 `truncated` / `originalChars`），确需全文再显式 `full: true` 展开。
 
 ## 6. 发现文件与密钥边界

@@ -425,9 +425,9 @@ describe('错误态：保守裁剪', () => {
     assert.equal(sparse.body, '{"error":"boom"}');
     assert.equal(sparse.reason, 'missing task');
     assert.deepEqual(sparse.candidates, [{ id: 'task-x' }, { id: 'task-y' }]);
-    assert.equal(sparse.taskId, '', '错误态保留空串字段');
-    assert.equal(sparse.traceId, 'trace-err', '错误态保留 traceId 便于排障');
-    assert.equal(sparse.elapsedMs, 9, '错误态保留耗时');
+    assert.equal(Object.prototype.hasOwnProperty.call(sparse, 'taskId'), false, '错误态省略空串 taskId');
+    assert.equal(Object.prototype.hasOwnProperty.call(sparse, 'traceId'), false, '错误态省略内部诊断 traceId');
+    assert.equal(Object.prototype.hasOwnProperty.call(sparse, 'elapsedMs'), false, '未超时错误态省略预算字段 elapsedMs');
 
     assert.equal(Object.prototype.hasOwnProperty.call(sparse, 'ask'), false);
     assert.equal(Object.prototype.hasOwnProperty.call(sparse, 'approval'), false);

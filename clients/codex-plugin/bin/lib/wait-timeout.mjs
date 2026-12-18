@@ -40,13 +40,55 @@ export function resolveWaitTimeoutMs(timeoutSec, options = {}) {
   return Math.min(capMs, Math.max(defaultMs, (seconds + WAIT_TIMEOUT_MARGIN_SEC) * 1000));
 }
 
-/** Map the MCP millisecond field onto the HTTP budget, including transport slack. */
+/**
+ * Map the MCP wait fields onto the HTTP budget, including transport slack.
+ *
+ * `timeoutSec` (preferred) or `timeoutMs` is normalized into both `timeoutMs`
+ * and `timeoutSec` on the payload, capped at 270s. `stallTimeoutSec` maps onto
+ * `stallTimeoutMs` unless an explicit `stallTimeoutMs` was given. `returnWhen`
+ * is trimmed and only forwarded when it is a non-empty string, so an empty or
+ * non-string value falls back to the server default (`all`).
+ *
+ * @param {Record<string, unknown>} [args]
+ */
 export function waitOptions(args = {}) {
-  const raw = args.timeoutMs;
-  const timeoutMs = Number.isFinite(raw) && raw >= 0 ? Math.min(270_000, Math.floor(raw)) : 180_000;
-  const stallTimeoutMs = args.stallTimeoutMs ?? Math.max(90_000, timeoutMs);
+  const input = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
+  let timeoutMs;
+  if (typeof input.timeoutSec === 'number' && Number.isFinite(input.timeoutSec) && input.timeoutSec >= 0) {
+    timeoutMs = Math.min(270_000, Math.floor(input.timeoutSec * 1000));
+  } else if (typeof input.timeoutMs === 'number' && Number.isFinite(input.timeoutMs) && input.timeoutMs >= 0) {
+    timeoutMs = Math.min(270_000, Math.floor(input.timeoutMs));
+  } else {
+    timeoutMs = 180_000;
+  }
+
+  let stallTimeoutMs;
+  if (
+    typeof input.stallTimeoutSec === 'number' &&
+    Number.isFinite(input.stallTimeoutSec) &&
+    input.stallTimeoutSec >= 0 &&
+    input.stallTimeoutMs == null
+  ) {
+    stallTimeoutMs = Math.floor(input.stallTimeoutSec * 1000);
+  } else {
+    stallTimeoutMs = input.stallTimeoutMs ?? Math.max(90_000, timeoutMs);
+  }
+
+  const payload = {
+    ...input,
+    timeoutMs,
+    timeoutSec: Math.round(timeoutMs / 1000),
+    stallTimeoutMs,
+  };
+
+  if (typeof input.returnWhen === 'string' && input.returnWhen.trim() !== '') {
+    payload.returnWhen = input.returnWhen.trim();
+  } else {
+    delete payload.returnWhen;
+  }
+
   return {
-    payload: { ...args, timeoutMs, stallTimeoutMs },
+    payload,
     httpMs: resolveWaitTimeoutMs(timeoutMs / 1000),
   };
 }

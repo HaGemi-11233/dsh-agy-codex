@@ -444,7 +444,7 @@ test('installed thin-client drift compares key files byte-for-byte', async () =>
   fs.cpSync(path.join(REPO_ROOT, 'clients', 'codex-plugin'), codexInstalled, { recursive: true });
 
   try {
-    // Identical bytes on both sides: 5 AGY + 5 Codex key files, nothing drifted.
+    // Identical bytes on both sides: 5 AGY + 6 Codex key files, nothing drifted.
     const clean = checkInstalledClientDrift({
       repoRoot: REPO_ROOT,
       agyTargetDir: agyInstalled,
@@ -452,7 +452,7 @@ test('installed thin-client drift compares key files byte-for-byte', async () =>
     });
     assert.equal(clean.ok, true, JSON.stringify(clean.drifted));
     assert.deepEqual(clean.drifted, []);
-    assert.equal(clean.checkedCount, 10);
+    assert.equal(clean.checkedCount, 11);
     assert.deepEqual(clean.skipped, []);
 
     // Flip exactly one byte inside one installed key file -> one precise drift entry.

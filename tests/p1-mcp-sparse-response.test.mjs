@@ -3,10 +3,10 @@
  * p1：薄客户端回包稀疏化（`clients/*-plugin/bin/lib/sparse-response.mjs`）。
  *
  * 覆盖五个契约面：
- *   1. AGY 与 Codex 两份模块是**字节级同构**且行为一致（复制部署不许漂移）；
+ *   1. 插件核心与 AGY / Codex 三份模块是**字节级同构**且行为一致（复制部署不许漂移）；
  *   2. 正常态大幅瘦身：默认否定布尔、零计、null/空串/空数组、内部诊断与预算字段；
  *   3. 超时/Stall 态保留 `timedOut: true`、`running: true` 与预算字段；
- *   4. 错误态保守裁剪：排障字段一个不丢，只掉 null 噪声与 `_timing`；
+ *   4. 错误态保守但更干净：排障字段保留，同时裁掉默认值噪声、空占位与内部元数据；
  *   5. `verbose: true` 与 `DSH_BRIDGE_VERBOSE_RESPONSE=1` 都还原完整回包。
  *
  * 纯函数模块，本测试只 import + 读源码，不 spawn 任何进程。
@@ -29,6 +29,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..');
 const AGY_MODULE = path.join(REPO_ROOT, 'clients', 'agy-plugin', 'bin', 'lib', 'sparse-response.mjs');
 const CODEX_MODULE = path.join(REPO_ROOT, 'clients', 'codex-plugin', 'bin', 'lib', 'sparse-response.mjs');
+const CORE_MODULE = path.join(REPO_ROOT, 'dsh-plugin', 'lib', 'core', 'sparse-response.mjs');
 
 const codexCompact = codexSparse.compactResponse;
 const codexIsVerbose = codexSparse.isVerboseResponse;
@@ -204,13 +205,17 @@ function deepFreeze(value) {
 }
 
 /* ------------------------------------------------------------------ *
- * 1. 两个薄客户端同名模块必须完全同构
+ * 1. 核心与两个薄客户端同名模块必须完全同构
  * ------------------------------------------------------------------ */
 
-test('both clients ship a byte-identical sparse module', () => {
+test('all sparse modules ship byte-identical copies', () => {
   const agy = readFileSync(AGY_MODULE, 'utf8');
   const codex = readFileSync(CODEX_MODULE, 'utf8');
   assert.equal(agy, codex, 'the two thin clients must be copy-deployable copies of the same module');
+  if (existsSync(CORE_MODULE)) {
+    const core = readFileSync(CORE_MODULE, 'utf8');
+    assert.equal(core, agy, 'the plugin core module and the thin clients must be byte-identical too');
+  }
 });
 
 test('both modules expose the same surface', () => {
@@ -405,7 +410,7 @@ test('timeout state keeps timedOut/running and the budget fields', () => {
  * 4. 错误态：保守裁剪，排障字段一个不丢
  * ------------------------------------------------------------------ */
 
-test('error payload keeps every troubleshooting field', () => {
+test('error payload keeps every troubleshooting field and trims noise', () => {
   const payload = {
     ok: false,
     code: 'RECURSIVE_CONSULT_DENIED',
@@ -415,12 +420,17 @@ test('error payload keeps every troubleshooting field', () => {
     exitCode: 1,
     stdout: '',
     stderr: '',
+    timedOut: false,
+    truncated: false,
     body: { ok: false, code: 'RECURSIVE_CONSULT_DENIED', detail: 'nested', ask: null, _timing: { ms: 3 }, notes: [] },
     candidates: ['a', 'b'],
     ask: null,
     approval: null,
     activeToolName: null,
     _timing: { ms: 1 },
+    _route: '/bridge/quote',
+    traceId: 'trace-err',
+    elapsedMs: 9,
     notes: [],
     warnings: [],
     errors: [],
@@ -434,25 +444,155 @@ test('error payload keeps every troubleshooting field', () => {
   assert.equal(compacted.error, 'hopDepth != 0 is refused');
   assert.equal(compacted.reason, 'hopDepth');
   assert.equal(compacted.exitCode, 1);
-  assert.equal(compacted.stdout, '');
-  assert.equal(compacted.stderr, '');
   assert.deepEqual(compacted.candidates, ['a', 'b']);
-  assert.deepEqual(compacted.notes, [], 'error state is conservative: empty arrays stay');
-  assert.deepEqual(compacted.warnings, []);
-  assert.deepEqual(compacted.errors, []);
-  // 根对象只掉 null 噪声与内部计时。
-  assert.equal('ask' in compacted, false);
-  assert.equal('approval' in compacted, false);
-  assert.equal('activeToolName' in compacted, false);
-  assert.equal('_timing' in compacted, false);
+  // 失败态下默认值噪声、空占位、空数组、内部元数据与未超时预算字段同样被裁掉。
+  for (const key of [
+    'stdout',
+    'stderr',
+    'timedOut',
+    'truncated',
+    'ask',
+    'approval',
+    'activeToolName',
+    '_timing',
+    '_route',
+    'traceId',
+    'elapsedMs',
+    'notes',
+    'warnings',
+    'errors',
+  ]) {
+    assert.equal(key in compacted, false, `${key} must be trimmed from an error payload`);
+  }
   assert.equal(compacted.body.detail, 'nested');
-  // 错误姿态按每个对象自身的 `ok` 判定：`body` 也是 `ok: false` ⇒ 同样保守，空数组保留。
-  assert.deepEqual(compacted.body.notes, [], 'a nested error body stays conservative too');
+  // 错误姿态按每个对象自身的 `ok` 判定：`body` 也是 `ok: false` ⇒ 同样裁噪声。
+  assert.equal('notes' in compacted.body, false, 'a nested error body is trimmed too');
   assert.equal('ask' in compacted.body, false);
   assert.equal('_timing' in compacted.body, false);
 });
 
-test('an errored child stays verbose even inside a successful batch', () => {
+test('dsh_exec non-zero exit keeps failure diagnostics but drops noise', () => {
+  const payload = {
+    ok: false,
+    code: 'EXEC_FAILED',
+    exitCode: 1,
+    commandFailed: true,
+    timedOut: false,
+    truncated: false,
+    reason: '',
+    taskId: '',
+    elapsedMs: 42,
+    stdout: '',
+    stderr: 'AssertionError',
+  };
+  const expected = {
+    ok: false,
+    code: 'EXEC_FAILED',
+    exitCode: 1,
+    commandFailed: true,
+    stderr: 'AssertionError',
+  };
+
+  for (const [label, compact] of [
+    ['agy', agyCompact],
+    ['codex', codexCompact],
+  ]) {
+    assert.deepEqual(
+      compact(payload),
+      expected,
+      `${label}: a completed non-zero exit must keep code/exitCode/commandFailed/stderr only`,
+    );
+  }
+});
+
+test('WORKSPACE_SCOPE_DENIED keeps quote grant fields while trimming noise', () => {
+  const payload = {
+    ok: false,
+    code: 'WORKSPACE_SCOPE_DENIED',
+    status: 403,
+    error: 'session belongs to another workspace',
+    sessionWorkspaceRoot: 'E:/projects/other',
+    grantToken: 'grant-abc',
+    grantExpiresInSec: 300,
+    actionRequired: 'CONFIRM_IN_HOST_UI',
+    grantModes: ['once', 'workspace'],
+    hint: 'Confirm in host UI',
+    candidates: ['E:/projects/other'],
+    token: 'tok-1',
+    body: {
+      ok: false,
+      code: 'WORKSPACE_SCOPE_DENIED',
+      sessionWorkspaceRoot: 'E:/projects/other',
+      grantToken: 'grant-abc',
+      ask: null,
+      notes: [],
+    },
+    timedOut: false,
+    reason: '',
+    taskId: '',
+    workspaceId: '',
+    threadOrConvId: '',
+    elapsedMs: 12,
+    _timing: { ms: 12 },
+    _route: '/bridge/quote',
+    _scope: 'read',
+    traceId: 'trace-1',
+    source: 'quote',
+    method: 'POST',
+    notes: [],
+    warnings: [],
+    errors: [],
+    ask: null,
+    approval: null,
+    activeToolName: null,
+  };
+
+  for (const [label, compact] of [
+    ['agy', agyCompact],
+    ['codex', codexCompact],
+  ]) {
+    const sparse = compact(payload);
+    assert.equal(sparse.ok, false);
+    assert.equal(sparse.code, 'WORKSPACE_SCOPE_DENIED');
+    assert.equal(sparse.status, 403);
+    assert.equal(sparse.grantToken, 'grant-abc');
+    assert.equal(sparse.sessionWorkspaceRoot, 'E:/projects/other');
+    assert.equal(sparse.actionRequired, 'CONFIRM_IN_HOST_UI');
+    assert.equal(sparse.hint, 'Confirm in host UI');
+    assert.equal(sparse.grantExpiresInSec, 300);
+    assert.deepEqual(sparse.grantModes, ['once', 'workspace']);
+    assert.deepEqual(sparse.candidates, ['E:/projects/other']);
+    assert.equal(sparse.token, 'tok-1');
+    assert.equal(sparse.body.grantToken, 'grant-abc');
+    assert.equal(sparse.body.sessionWorkspaceRoot, 'E:/projects/other');
+    assert.equal('ask' in sparse.body, false);
+    assert.equal('notes' in sparse.body, false);
+    for (const key of [
+      'timedOut',
+      'reason',
+      'taskId',
+      'workspaceId',
+      'threadOrConvId',
+      'elapsedMs',
+      '_timing',
+      '_route',
+      '_scope',
+      'traceId',
+      'source',
+      'method',
+      'notes',
+      'warnings',
+      'errors',
+      'ask',
+      'approval',
+      'activeToolName',
+    ]) {
+      assert.equal(key in sparse, false, `${label}: ${key} must be trimmed`);
+    }
+  }
+});
+
+test('an errored child stays conservative even inside a successful batch', () => {
   const compacted = agyCompact({
     ok: true,
     stalled: false,
@@ -466,7 +606,7 @@ test('an errored child stays verbose even inside a successful batch', () => {
   assert.equal(bad.ok, false);
   assert.equal(bad.stderr, 'boom', 'a failed chunk keeps its stderr');
   assert.equal(bad.reason, 'crash');
-  assert.deepEqual(bad.notes, []);
+  assert.equal('notes' in bad, false, 'empty arrays are noise in the error posture too');
   assert.equal('ask' in bad, false);
   assert.deepEqual(good, { chunkId: 'good', ok: true }, 'the successful chunk stays sparse');
 });
@@ -508,8 +648,6 @@ test(`${'DSH_BRIDGE_VERBOSE_RESPONSE'}=1 restores the full payload`, () => {
 /* ------------------------------------------------------------------ *
  * 6. 与宿主侧 S1（dsh-plugin/lib/core/sparse-response.mjs）规则一致
  * ------------------------------------------------------------------ */
-
-const CORE_MODULE = path.join(REPO_ROOT, 'dsh-plugin', 'lib', 'core', 'sparse-response.mjs');
 
 test('the clients mirror the host S1 rule set when it is present', async (t) => {
   if (!existsSync(CORE_MODULE)) {

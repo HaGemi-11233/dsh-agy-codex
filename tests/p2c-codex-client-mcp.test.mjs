@@ -697,6 +697,28 @@ test('the codex client advertises the alias and refinement knobs on existing too
   }
 });
 
+test('agy_consult and agy_review schemas expose stallTimeoutSec / executionTimeoutSec / timeoutSec', async () => {
+  const h = await harness();
+  const client = startClient({ DSH_CODEX_CLIENT_FILE: h.codexDiscoveryFile });
+
+  try {
+    const listed = await client.request('tools/list', {});
+    const tools = listed.message.result.tools;
+    for (const name of ['agy_consult', 'agy_review']) {
+      const tool = tools.find((entry) => entry.name === name);
+      assert.ok(tool, `${name} must be advertised`);
+      const props = tool.inputSchema.properties || {};
+      for (const field of ['stallTimeoutSec', 'executionTimeoutSec', 'timeoutSec']) {
+        assert.ok(props[field], `${name}.${field} must be advertised`);
+        assert.equal(props[field].type, 'number', `${name}.${field} must be a number`);
+        assert.match(String(props[field].description || ''), /\S/, `${name}.${field} needs a description`);
+      }
+    }
+  } finally {
+    await client.close();
+  }
+});
+
 /* ------------------------------------------------------------------ *
  * 8. Dialogue library + sync (Wave 3 / Chunk 3B)
  *
@@ -838,6 +860,23 @@ async function startDialogueMockBridge() {
       }
       if (url.pathname === '/bridge/quote') {
         send(200, buildDialogueQuote(body));
+        return;
+      }
+      if (url.pathname === '/bridge/exec') {
+        const command = String(body?.command ?? '');
+        if (command === 'exit-1') {
+          send(200, { ok: false, code: 'EXEC_FAILED', exitCode: 1, commandFailed: true });
+          return;
+        }
+        if (command === 'timeout') {
+          send(200, { ok: false, code: 'EXEC_TIMEOUT', exitCode: null, timedOut: true });
+          return;
+        }
+        if (command === 'http-400') {
+          send(400, { ok: false, code: 'BAD_REQUEST', error: 'bad request' });
+          return;
+        }
+        send(200, { ok: true, code: 'EXEC_OK', exitCode: 0, stdout: 'ok' });
         return;
       }
       send(404, { ok: false, code: 'NOT_FOUND', error: `mock bridge has no route ${url.pathname}` });
@@ -1143,4 +1182,141 @@ test('DSH_BRIDGE_VERBOSE_RESPONSE=1 also restores turns without touching the env
     },
     { DSH_BRIDGE_VERBOSE_RESPONSE: '1' },
   );
+});
+
+/* ------------------------------------------------------------------ *
+ * 10. Chunk 1 / codex-mcp-schema: wait / create_session / exec isError
+ * ------------------------------------------------------------------ */
+
+test('dsh_wait advertises the turn_end-first schema and waitOptions normalizes timeoutSec/returnWhen', async () => {
+  const h = await harness();
+  const client = startClient({ DSH_CODEX_CLIENT_FILE: h.codexDiscoveryFile });
+
+  try {
+    const listed = await client.request('tools/list', {});
+    const wait = listed.message.result.tools.find((entry) => entry.name === 'dsh_wait');
+    assert.ok(wait, 'dsh_wait must be advertised');
+    assert.equal(wait.title, 'Wait for DSH turn end or inbox activity');
+    assert.match(wait.description, /turn_end/);
+    assert.match(wait.description, /dsh_context/);
+    assert.match(wait.description, /tri_status/);
+    assert.match(wait.description, /all_or_urgent/);
+    assert.match(wait.description, /\/bridge\/wait-batch/);
+
+    const props = wait.inputSchema.properties || {};
+    for (const key of ['timeoutSec', 'stallTimeoutSec', 'returnWhen', 'messagesMode', 'waitId', 'mode', 'verbose']) {
+      assert.ok(props[key], `dsh_wait.${key} must be advertised`);
+    }
+    assert.equal(props.timeoutSec.type, 'number');
+    assert.deepEqual(props.returnWhen.enum, ['all', 'any', 'all_or_urgent']);
+    assert.deepEqual(props.messagesMode.enum, ['final_only', 'all']);
+    assert.deepEqual(props.waitMode.enum, ['legacy', 'turn_end']);
+    assert.equal(
+      props.waitMode.description,
+      'turn_end (default) | legacy: while the turn runs, only a frozen stream counts as stalled.',
+    );
+  } finally {
+    await client.close();
+  }
+
+  // timeoutSec wins over timeoutMs and both normalized units are written.
+  const preferred = waitOptions({ timeoutSec: 30, timeoutMs: 999_999 });
+  assert.equal(preferred.payload.timeoutMs, 30_000);
+  assert.equal(preferred.payload.timeoutSec, 30);
+  assert.equal(preferred.payload.stallTimeoutMs, 90_000);
+  assert.equal(preferred.httpMs, 45_000);
+
+  // timeoutSec is capped at 270s just like timeoutMs.
+  const capped = waitOptions({ timeoutSec: 999 });
+  assert.equal(capped.payload.timeoutMs, 270_000);
+  assert.equal(capped.payload.timeoutSec, 270);
+  assert.equal(capped.httpMs, 285_000);
+
+  // timeoutMs still works alone and mirrors timeoutSec.
+  const fallbackMs = waitOptions({ timeoutMs: 240_000 });
+  assert.equal(fallbackMs.payload.timeoutMs, 240_000);
+  assert.equal(fallbackMs.payload.timeoutSec, 240);
+
+  // stallTimeoutSec maps to stallTimeoutMs only when stallTimeoutMs is absent.
+  assert.equal(waitOptions({ timeoutSec: 60, stallTimeoutSec: 12 }).payload.stallTimeoutMs, 12_000);
+  assert.equal(
+    waitOptions({ timeoutSec: 60, stallTimeoutSec: 12, stallTimeoutMs: 34_000 }).payload.stallTimeoutMs,
+    34_000,
+  );
+
+  // returnWhen: trimmed non-empty strings survive; empty/non-string are dropped.
+  assert.equal(waitOptions({ timeoutSec: 60, returnWhen: '  all_or_urgent  ' }).payload.returnWhen, 'all_or_urgent');
+  for (const returnWhen of ['   ', '', 7, null]) {
+    const { payload } = waitOptions({ timeoutSec: 60, returnWhen });
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(payload, 'returnWhen'),
+      false,
+      `returnWhen=${JSON.stringify(returnWhen)} must be dropped so the server default applies`,
+    );
+  }
+});
+
+test('dsh_create_session advertises cwd/waitTimeoutSec/requestId/waitId with no required workspaceRoot', async () => {
+  const h = await harness();
+  const client = startClient({ DSH_CODEX_CLIENT_FILE: h.codexDiscoveryFile });
+
+  try {
+    const listed = await client.request('tools/list', {});
+    const tool = listed.message.result.tools.find((entry) => entry.name === 'dsh_create_session');
+    assert.ok(tool, 'dsh_create_session must be advertised');
+
+    const props = tool.inputSchema.properties || {};
+    for (const key of [
+      'cwd',
+      'workspaceRoot',
+      'sessionId',
+      'threadOrConvId',
+      'requestId',
+      'waitTimeoutSec',
+      'waitId',
+      'title',
+      'preset',
+      'prompt',
+      'verbose',
+    ]) {
+      assert.ok(props[key], `dsh_create_session.${key} must be advertised`);
+    }
+    assert.equal(props.cwd.type, 'string');
+    assert.equal(props.workspaceRoot.type, 'string');
+    assert.equal(props.waitTimeoutSec.type, 'number');
+    assert.equal(props.requestId.type, 'string');
+    assert.equal(props.waitId.type, 'string');
+
+    const required = tool.inputSchema.required;
+    assert.equal(
+      Array.isArray(required) && required.includes('workspaceRoot'),
+      false,
+      'workspaceRoot must not be required: cwd and workspaceRoot are an optional pair',
+    );
+  } finally {
+    await client.close();
+  }
+});
+
+test('dsh_exec: completed non-zero exit is not a tool error; timeout and HTTP 4xx still are', async () => {
+  await withDialogueClient(async ({ client, calls }) => {
+    const failed = await callTool(client, 'dsh_exec', { command: 'exit-1' });
+    assert.equal(
+      failed.isError,
+      false,
+      'HTTP 200 EXEC_FAILED with a numeric exitCode is a completed tool call, not an MCP tool error',
+    );
+    const text = String(failed.content[0].text);
+    assert.equal(text.split(String.fromCharCode(10))[0], 'HTTP 200');
+    assert.match(text, /"exitCode":1/);
+    const execCall = calls.find((call) => call.pathname === '/bridge/exec');
+    assert.ok(execCall, 'dsh_exec must reach /bridge/exec');
+    assert.equal(execCall.secret, DIALOGUE_SECRETS.exec);
+
+    const timedOut = await callTool(client, 'dsh_exec', { command: 'timeout' });
+    assert.equal(timedOut.isError, true, 'EXEC_TIMEOUT must stay a tool error');
+
+    const badRequest = await callTool(client, 'dsh_exec', { command: 'http-400' });
+    assert.equal(badRequest.isError, true, 'HTTP 400 must stay a tool error');
+  });
 });

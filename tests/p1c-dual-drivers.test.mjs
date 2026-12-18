@@ -24,7 +24,7 @@ import {
   HandoffCasPool,
   buildHandoffV2Envelope,
 } from '../dsh-plugin/lib/drivers/codex/codex-driver.mjs';
-import { probeCodexCli } from '../dsh-plugin/lib/drivers/codex/codex-bin.mjs';
+import { probeCodexCli, resolveCodexBinary, clearCodexBinaryCache } from '../dsh-plugin/lib/drivers/codex/codex-bin.mjs';
 import { classifyCodexUpstreamError, shouldRetryCodexTurn } from '../dsh-plugin/lib/drivers/codex/upstream-errors.mjs';
 import { evaluateAgyPermissionRequest } from '../dsh-plugin/lib/drivers/agy/permission-policy.mjs';
 import { probeAgyCli, normalizeAgyQuotaSnapshot } from '../dsh-plugin/lib/drivers/agy/usage-probe.mjs';
@@ -467,6 +467,101 @@ test('AGY child process strips vendor keys and every *BRIDGE* variable', async (
       assert.equal(/BRIDGE/i.test(key), false, `${key} must be stripped from the AGY child env`);
     }
   });
+});
+
+test('AgyDriver _spawnCli emits stdout/stderr onProgress events and honours AbortSignal', async () => {
+  const driver = new AgyDriver({ allowedWorkspaces: [nonGitRoot] });
+
+  const events = [];
+  const spawned = await driver._spawnCli(
+    process.execPath,
+    ['-e', 'process.stdout.write("out line\\n"); process.stderr.write("err line\\n");'],
+    {
+      cwd: nonGitRoot,
+      prompt: 'progress',
+      timeoutSec: 10,
+      onProgress: (event) => events.push(event),
+    },
+  );
+  assert.equal(spawned.exitCode, 0);
+  assert.equal(spawned.timedOut, false);
+  assert.equal(spawned.aborted, false);
+  assert.ok(
+    events.some((event) => Number.isFinite(event.eventCount) && event.eventCount > 0 && /out line/.test(String(event.progress || ''))),
+    'stdout data must emit eventCount + progress',
+  );
+  assert.ok(
+    events.some((event) => /err line/.test(String(event.stderr || ''))),
+    'stderr data must emit a stderr progress event',
+  );
+
+  const controller = new AbortController();
+  const abortEvents = [];
+  const aborted = await driver._spawnCli(
+    process.execPath,
+    ['-e', 'process.stdout.write("tick\\n"); setInterval(() => {}, 1000);'],
+    {
+      cwd: nonGitRoot,
+      prompt: 'abort',
+      timeoutSec: 10,
+      signal: controller.signal,
+      onProgress: (event) => {
+        abortEvents.push(event);
+        controller.abort();
+      },
+    },
+  );
+  assert.equal(aborted.aborted, true, 'an abort signal must stop the child process');
+  assert.ok(abortEvents.length >= 1, 'onProgress fires before the abort takes effect');
+});
+
+test('AgyDriver ACP engine forwards session/update payloads as onProgress events through runViaAcp', async () => {
+  const fakeAcp = path.join(sandboxRoot, 'fake-acp-server.cjs');
+  fs.writeFileSync(
+    fakeAcp,
+    [
+      "const readline = require('node:readline');",
+      "const rl = readline.createInterface({ input: process.stdin });",
+      "const send = (payload) => process.stdout.write(JSON.stringify(payload) + '\\n');",
+      "rl.on('line', (line) => {",
+      "  let msg;",
+      "  try { msg = JSON.parse(line); } catch { return; }",
+      "  if (msg.method === 'initialize') { send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }); return; }",
+      "  if (msg.method === 'session/new') { send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'sess-acp-1' } }); return; }",
+      "  if (msg.method === 'session/prompt') {",
+      "    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'sess-acp-1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'hello ' } } } });",
+      "    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'sess-acp-1', update: { sessionUpdate: 'agent_message_chunk', content: { text: 'world' } } } });",
+      "    send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });",
+      "  }",
+      "});",
+    ].join('\n'),
+    'utf8',
+  );
+
+  const driver = new AgyDriver({
+    allowedWorkspaces: [nonGitRoot],
+    engine: 'acp',
+    timeoutSec: 30,
+    probeFn: () => ({ available: true, provider: 'agy', binPath: process.execPath, version: 'test' }),
+  });
+  const events = [];
+  const result = await driver.consult({
+    cwd: nonGitRoot,
+    prompt: 'acp progress',
+    extraArgs: [fakeAcp],
+    onProgress: (event) => events.push(event),
+  });
+
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.engine, 'acp');
+  assert.equal(result.text, 'hello world');
+  assert.equal(events.length, 2, 'each ACP session/update must surface as one progress event');
+  assert.deepEqual(
+    events.map((event) => event.eventCount),
+    [1, 2],
+  );
+  assert.match(String(events[0].progress), /hello/);
+  assert.match(String(events[1].progress), /world/);
 });
 
 // ---------------------------------------------------------------------------
@@ -1031,3 +1126,99 @@ test('getConsultJob reports JOB_NOT_FOUND for an unknown or blank id', () => {
   assert.equal(blank.ok, false);
   assert.equal(blank.code, 'JOB_NOT_FOUND');
 });
+
+// ---------------------------------------------------------------------------
+// codex-bin.mjs: negative cache self-heal + WindowsApps EACCES config fallback
+// ---------------------------------------------------------------------------
+
+test('codex-bin negative resolution cache self-heals after the 15s TTL', () => {
+  clearCodexBinaryCache();
+  const root = fs.mkdtempSync(path.join(sandboxRoot, 'codex-bin-negcache-'));
+  const realBinary = path.join(root, 'codex.exe');
+  fs.writeFileSync(realBinary, '// fake codex\n', 'utf8');
+
+  const savedEnv = {
+    CODEX_BIN: process.env.CODEX_BIN,
+    PATH: process.env.PATH,
+    ProgramW6432: process.env.ProgramW6432,
+    ProgramFiles: process.env.ProgramFiles,
+  };
+  const savedNow = Date.now;
+  let fakeNow = savedNow();
+  Date.now = () => fakeNow;
+
+  try {
+    process.env.CODEX_BIN = path.join(root, 'missing-codex.exe');
+    process.env.PATH = path.join(root, 'empty-path');
+    process.env.ProgramW6432 = '';
+    process.env.ProgramFiles = '';
+
+    const first = resolveCodexBinary();
+    assert.equal(first.ok, false);
+
+    // The binary appears, but the negative cache still answers within the TTL.
+    process.env.CODEX_BIN = realBinary;
+    const cached = resolveCodexBinary();
+    assert.equal(cached.ok, false, 'negative cache must hold within 15s');
+
+    fakeNow += 14_999;
+    assert.equal(resolveCodexBinary().ok, false, 'still inside the 15s negative TTL');
+
+    fakeNow += 2; // 15_001 ms since the failed resolution
+    const healed = resolveCodexBinary();
+    assert.equal(healed.ok, true);
+    assert.equal(healed.binaryPath, realBinary);
+    assert.equal(healed.source, 'env');
+  } finally {
+    Date.now = savedNow;
+    for (const [key, value] of Object.entries(savedEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    clearCodexBinaryCache();
+  }
+});
+
+test(
+  'codex-bin WindowsApps EACCES/EPERM falls back to CODEX_CLI_PATH from config.toml',
+  { skip: process.platform !== 'win32' },
+  () => {
+    const root = fs.mkdtempSync(path.join(sandboxRoot, 'codex-bin-eacces-'));
+    const appsRoot = path.join(root, 'WindowsApps');
+    const codexHome = path.join(root, 'codex-home');
+    const packageDir = path.join(appsRoot, 'OpenAI.Codex_1.2.3.0', 'app', 'resources');
+    fs.mkdirSync(packageDir, { recursive: true });
+    fs.mkdirSync(codexHome, { recursive: true });
+    const cliPath = path.join(packageDir, 'codex.exe');
+    fs.writeFileSync(cliPath, '// fake codex\n', 'utf8');
+    fs.writeFileSync(
+      path.join(codexHome, 'config.toml'),
+      `CODEX_CLI_PATH = ${JSON.stringify(cliPath)}\n`,
+      'utf8',
+    );
+    const env = {
+      CODEX_HOME: codexHome,
+      PATH: path.join(root, 'empty-path'),
+    };
+
+    const originalReaddirSync = fs.readdirSync;
+    try {
+      for (const code of ['EACCES', 'EPERM']) {
+        fs.readdirSync = (...args) => {
+          if (String(args[0]) === appsRoot) {
+            const error = new Error(`${code}: permission denied, scandir '${appsRoot}'`);
+            error.code = code;
+            throw error;
+          }
+          return originalReaddirSync(...args);
+        };
+        const result = resolveCodexBinary({ env, windowsAppsRoot: appsRoot });
+        assert.equal(result.ok, true, `${code} must fall back to config.toml`);
+        assert.equal(result.binaryPath, cliPath);
+        assert.equal(result.source, 'windowsApps');
+      }
+    } finally {
+      fs.readdirSync = originalReaddirSync;
+    }
+  },
+);
