@@ -25,6 +25,7 @@ description: Codex 侧使用三方统一桥（DSH x Antigravity x Codex）的规
 - 对抗式评审：`agy_review({ diffText?, requirementText?, prompt?, files? })`。
 - **零跳铁律**：`hopDepth` 只能是 `0` 或干脆不传。传 `1`、`"1"` 或任何非零值会被服务端直接拒绝（`403 RECURSIVE_CONSULT_DENIED`），这不是故障，是防递归设计。被拒后不要换写法重试。
 - 返回里的 `provider` 是 `agy`；`403 INSUFFICIENT_SCOPE` 说明你拿的是 read 密钥，去查发现文件是否被篡改。
+- 遇到 `RATE_LIMITED`（429 / `RESOURCE_EXHAUSTED`，AGY OAuth 配额耗尽）时：需要继续用 AGY 可在桥接宿主启用 BYOK——在 `~/.gemini/antigravity-cli/settings.json` 配置 `"modelProvider": "gemini"`，并设置 `GEMINI_API_KEY` 与 `DSH_BRIDGE_ALLOW_AGY_BYOK=1`（可选 `GOOGLE_GEMINI_BASE_URL`）。该开关默认关闭，仅受控透传 `GEMINI_API_KEY`，不会放开 `OPENAI_API_KEY` / `CODEX_API_KEY` / `GOOGLE_API_KEY` / `*BRIDGE*`；不要把任何密钥写进日志或回包。
 
 ## 3. 分块契约：`bridge_plan_chunks`
 

@@ -87,6 +87,11 @@ npm run install:dry-run
    - 所有桥接工具与 HTTP 响应**默认稀疏**：省略零值、空数组与冗余诊断字段并输出紧凑 JSON，显著降低 Token 开销；排查时显式传 `verbose: true`（或 `DSH_BRIDGE_VERBOSE_RESPONSE=1`）展开全量字段。
    - 工作区鉴权：`scope: "current" | "allowed" | "all"`（默认 `current`），可见面 = 服务白名单 ∩ 调用方授权 ∩ `scope`；`all` 需服务与调用方开关同时为真，缺省失败关闭且零本机绝对路径泄露。白名单环境变量 `DSH_BRIDGE_DIALOGUE_ALLOW_ROOTS`。
    - 离线 CLI：`node scripts/sync-dialogue-library.mjs [--check-capabilities] [--dry-run] [--providers dsh,agy,codex] [--limit N] [--since 7d] [--force] [--json]`；无 zstd 解码器时显式返回 `degraded` + `ZSTD_DECODER_UNAVAILABLE` + `retryable: true`，能力恢复后增量同步自动重试。
+5. **AGY BYOK 受控透传（默认关闭）**
+   - 默认关闭：AGY 子进程环境经 `sanitizePeerSpawnEnv` 剥离 `GEMINI_API_KEY`、`OPENAI_API_KEY`、`CODEX_API_KEY`、`GOOGLE_API_KEY`、`*_AUTH_TOKEN` 与全部 `*BRIDGE*`。
+   - 显式 opt-in：仅当桥接宿主设置 `DSH_BRIDGE_ALLOW_AGY_BYOK=1`（也接受 `true` / `yes` / `on`）并在 `~/.gemini/antigravity-cli/settings.json` 配置 `"modelProvider": "gemini"` 时，AGY 子进程才受控透传 `GEMINI_API_KEY` 与可选的 `GOOGLE_GEMINI_BASE_URL`。
+   - 安全边界：`DSH_BRIDGE_ALLOW_AGY_BYOK` 自身不会进入子进程；`CodexDriver`、`ExecEngine`、`usage-probe` 不受该开关影响，仍硬剥离 `GEMINI_API_KEY`；密钥不进入日志、错误回包或 `doctor`。
+   - 错误分类：AGY 遇到 429 / `RESOURCE_EXHAUSTED` 等配额耗尽信号时统一返回 `RATE_LIMITED`（保留 `CANCELLED` / `AGY_TIMEOUT` / `SENSITIVE_PATH_DENIED` / `PEER_UNAVAILABLE`），并附可选 BYOK 配置提示。
 
 ---
 

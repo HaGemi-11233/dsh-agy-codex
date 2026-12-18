@@ -18,10 +18,10 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 
-import { sanitizePeerSpawnEnv, isSensitiveCredentialPath } from '../../core/security-policy.mjs';
+import { isSensitiveCredentialPath } from '../../core/security-policy.mjs';
 import { normaliseUsage } from '../../core/unified-ledger.mjs';
 
-import { closeAllAcpSessions, runViaAcp } from './acp-driver.mjs';
+import { buildAgySpawnEnv, closeAllAcpSessions, runViaAcp } from './acp-driver.mjs';
 import { probeAgyCli } from './usage-probe.mjs';
 
 const DEFAULT_TIMEOUT_SEC = 240;
@@ -103,18 +103,86 @@ function acpUpdateText(update) {
   return '';
 }
 
+const AGY_RATE_LIMIT_PATTERNS = [
+  /RESOURCE_EXHAUSTED/i,
+  /HTTP\s+429/i,
+  /\b429\b/,
+  /too many requests/i,
+  /rate limit/i,
+  /quota exceeded/i,
+  /quota exhausted/i,
+  /exhausted your capacity/i,
+];
+
+const AGY_RATE_LIMIT_PROTECTED_CODES = new Set([
+  'CANCELLED',
+  'AGY_TIMEOUT',
+  'SENSITIVE_PATH_DENIED',
+  'PEER_UNAVAILABLE',
+]);
+
+export const AGY_RATE_LIMIT_HINT =
+  'Hint: Antigravity CLI OAuth quota may be exhausted. For BYOK, configure ~/.gemini/antigravity-cli/settings.json ("modelProvider": "gemini") and set GEMINI_API_KEY + DSH_BRIDGE_ALLOW_AGY_BYOK=1 on the bridge host.';
+
+/**
+ * @param {unknown} text
+ * @returns {boolean}
+ */
+export function isAgyRateLimitMessage(text) {
+  if (text === undefined || text === null) return false;
+  const value = String(text);
+  if (value === '') return false;
+  return AGY_RATE_LIMIT_PATTERNS.some((pattern) => pattern.test(value));
+}
+
+/**
+ * @param {string} message
+ * @returns {string}
+ */
+function withRateLimitHint(message) {
+  const text = String(message ?? '');
+  if (text.includes('antigravity-cli/settings.json')) return text;
+  return text === '' ? AGY_RATE_LIMIT_HINT : `${text}\n${AGY_RATE_LIMIT_HINT}`;
+}
+
+/**
+ * Re-classify an error as RATE_LIMITED when its message matches an AGY quota /
+ * 429 signal, while preserving the hard-coded protected codes. The hint is a
+ * constant and never interpolates environment values.
+ *
+ * @param {Error & { code?: string }} error
+ * @returns {Error & { code?: string }}
+ */
+function classifyAgyError(error) {
+  const message = error && typeof error === 'object' ? String(error.message ?? error) : String(error);
+  const code = error && typeof error === 'object' && error.code ? String(error.code) : '';
+  if (AGY_RATE_LIMIT_PROTECTED_CODES.has(code)) return error;
+  if (!isAgyRateLimitMessage(message)) return error;
+  const classified = error instanceof Error ? error : new Error(message);
+  classified.code = 'RATE_LIMITED';
+  classified.message = withRateLimitHint(message);
+  return classified;
+}
+
 /**
  * @param {unknown} error
  * @param {string} fallbackCode
  * @returns {{ code: string, message: string }}
  */
 function toFailure(error, fallbackCode) {
+  let code = fallbackCode;
+  let message;
   if (error && typeof error === 'object') {
-    const code = String(/** @type {any} */ (error).code || fallbackCode);
-    const message = String(/** @type {any} */ (error).message || error);
-    return { code, message };
+    code = String(/** @type {any} */ (error).code || fallbackCode);
+    message = String(/** @type {any} */ (error).message || error);
+  } else {
+    message = String(error);
   }
-  return { code: fallbackCode, message: String(error) };
+  if (!AGY_RATE_LIMIT_PROTECTED_CODES.has(code) && isAgyRateLimitMessage(message)) {
+    code = 'RATE_LIMITED';
+    message = withRateLimitHint(message);
+  }
+  return { code, message };
 }
 
 /**
@@ -362,7 +430,7 @@ export class AgyDriver {
         binPath: probe.binPath,
         args,
         cwd,
-        env: sanitizePeerSpawnEnv(this._baseEnv()),
+        env: buildAgySpawnEnv(this._baseEnv()),
         prompt,
         sandboxMode: 'read-only',
         headlessDenyOnAsk: true,
@@ -414,7 +482,7 @@ export class AgyDriver {
       if (!acp || acp.ok !== true) {
         const error = new Error((acp && acp.error) || 'ACP turn failed');
         if (acp && acp.code) error.code = acp.code;
-        throw error;
+        throw classifyAgyError(error);
       }
       return {
         text: String(acp.text || ''),
@@ -446,7 +514,7 @@ export class AgyDriver {
         String(spawned.stderr || '').trim().slice(-1_000) || `agy exited with code ${spawned.exitCode}`,
       );
       error.code = 'AGY_EXEC_FAILED';
-      throw error;
+      throw classifyAgyError(error);
     }
     return { text: String(spawned.stdout || '').trim(), usage: null, engine: 'agy_cli' };
   }
@@ -465,7 +533,7 @@ export class AgyDriver {
     if (Number.isFinite(Number(exitCode)) && Number(exitCode) !== 0) {
       const error = new Error(String(record.stderr || record.error || `runner failed with code ${exitCode}`));
       error.code = String(record.errorCode || 'AGY_EXEC_FAILED');
-      throw error;
+      throw classifyAgyError(error);
     }
     const text = String(record.text ?? record.stdout ?? record.output ?? '');
     return {
@@ -522,7 +590,7 @@ export class AgyDriver {
       try {
         child = spawn(binPath, args, {
           cwd,
-          env: sanitizePeerSpawnEnv(this._baseEnv()),
+          env: buildAgySpawnEnv(this._baseEnv()),
           windowsHide: true,
           shell: false,
           stdio: ['pipe', 'pipe', 'pipe'],

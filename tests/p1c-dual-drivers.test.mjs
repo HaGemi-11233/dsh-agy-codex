@@ -28,8 +28,9 @@ import { probeCodexCli, resolveCodexBinary, clearCodexBinaryCache } from '../dsh
 import { classifyCodexUpstreamError, shouldRetryCodexTurn } from '../dsh-plugin/lib/drivers/codex/upstream-errors.mjs';
 import { evaluateAgyPermissionRequest } from '../dsh-plugin/lib/drivers/agy/permission-policy.mjs';
 import { probeAgyCli, normalizeAgyQuotaSnapshot } from '../dsh-plugin/lib/drivers/agy/usage-probe.mjs';
-import { AcpClient } from '../dsh-plugin/lib/drivers/agy/acp-driver.mjs';
+import { AcpClient, buildAgySpawnEnv, isAgyByokEnabled } from '../dsh-plugin/lib/drivers/agy/acp-driver.mjs';
 import { AgyDriver, closeAllAgySessions } from '../dsh-plugin/lib/drivers/agy/agy-driver.mjs';
+import { sanitizeCodexSpawnEnv, sanitizePeerSpawnEnv } from '../dsh-plugin/lib/core/security-policy.mjs';
 
 const sandboxRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'p1c-drivers-'));
 
@@ -406,6 +407,30 @@ function withSentinelEnv(fn) {
     });
 }
 
+/**
+ * Apply process.env overrides (undefined deletes the key) and restore after.
+ *
+ * @param {Record<string, string|undefined>} overrides
+ * @param {Function} fn
+ * @returns {Promise<unknown>}
+ */
+function withEnvOverrides(overrides, fn) {
+  const previous = new Map();
+  for (const [key, value] of Object.entries(overrides)) {
+    previous.set(key, process.env[key]);
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  return Promise.resolve()
+    .then(fn)
+    .finally(() => {
+      for (const [key, value] of previous) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    });
+}
+
 test('Codex child process strips vendor keys and every *BRIDGE* variable', async () => {
   await withSentinelEnv(async () => {
     const driver = makeCodexDriver();
@@ -467,6 +492,216 @@ test('AGY child process strips vendor keys and every *BRIDGE* variable', async (
       assert.equal(/BRIDGE/i.test(key), false, `${key} must be stripped from the AGY child env`);
     }
   });
+});
+
+test('AGY BYOK is off by default: buildAgySpawnEnv and AgyDriver strip GEMINI_API_KEY, OPENAI_API_KEY and *BRIDGE*', async () => {
+  const baseEnv = {
+    PATH: process.env.PATH || '',
+    GEMINI_API_KEY: 'test-gemini-secret',
+    OPENAI_API_KEY: 'sk-test-openai-secret',
+    CODEX_API_KEY: 'codex-test-secret',
+    DSH_BRIDGE_SECRET: 'test-bridge-secret',
+    DSH_BRIDGE_ALLOW_AGY_BYOK: '0',
+  };
+  assert.equal(isAgyByokEnabled(baseEnv), false);
+  const disabledEnv = buildAgySpawnEnv(baseEnv);
+  assert.equal(disabledEnv.GEMINI_API_KEY, undefined);
+  assert.equal(disabledEnv.OPENAI_API_KEY, undefined);
+  assert.equal(disabledEnv.CODEX_API_KEY, undefined);
+  assert.equal(disabledEnv.DSH_BRIDGE_SECRET, undefined);
+  assert.equal(disabledEnv.DSH_BRIDGE_ALLOW_AGY_BYOK, undefined);
+  for (const key of Object.keys(disabledEnv)) {
+    assert.equal(/BRIDGE/i.test(key), false, `${key} must be stripped when BYOK is off`);
+  }
+
+  for (const flag of [undefined, '0', 'false', 'off', 'no', '']) {
+    const candidate = { ...baseEnv };
+    if (flag === undefined) delete candidate.DSH_BRIDGE_ALLOW_AGY_BYOK;
+    else candidate.DSH_BRIDGE_ALLOW_AGY_BYOK = flag;
+    assert.equal(isAgyByokEnabled(candidate), false, `flag ${String(flag)} must keep BYOK off`);
+    const sanitized = buildAgySpawnEnv(candidate);
+    assert.equal(sanitized.GEMINI_API_KEY, undefined);
+  }
+
+  for (const flag of [undefined, '0', 'false']) {
+    await withEnvOverrides(
+      {
+        GEMINI_API_KEY: 'test-gemini-secret',
+        OPENAI_API_KEY: 'sk-test-openai-secret',
+        DSH_BRIDGE_SECRET: 'test-bridge-secret',
+        DSH_BRIDGE_ALLOW_AGY_BYOK: flag,
+      },
+      async () => {
+        let capturedEnv = null;
+        const driver = new AgyDriver({
+          allowedWorkspaces: [nonGitRoot],
+          probeFn: () => ({ available: true, provider: 'agy', binPath: fakeAgy, version: 'test' }),
+          runnerFn: ({ env }) => {
+            capturedEnv = env;
+            return { text: 'ok' };
+          },
+        });
+        const result = await driver.consult({ cwd: nonGitRoot, prompt: 'env' });
+        assert.equal(result.ok, true);
+        assert.ok(capturedEnv);
+        assert.equal(capturedEnv.GEMINI_API_KEY, undefined);
+        assert.equal(capturedEnv.OPENAI_API_KEY, undefined);
+        assert.equal(capturedEnv.DSH_BRIDGE_SECRET, undefined);
+        for (const key of Object.keys(capturedEnv)) {
+          assert.equal(/BRIDGE/i.test(key), false, `${key} must be stripped from the AgyDriver runner env`);
+        }
+      },
+    );
+  }
+});
+
+test('AGY BYOK opt-in forwards only GEMINI_API_KEY and GOOGLE_GEMINI_BASE_URL', async () => {
+  for (const flag of ['1', 'true', 'yes', 'on', ' TRUE ', 'Yes']) {
+    const baseEnv = {
+      PATH: process.env.PATH || '',
+      GEMINI_API_KEY: 'test-gemini-byok-secret',
+      GOOGLE_GEMINI_BASE_URL: 'https://gemini.example.invalid/v1beta',
+      OPENAI_API_KEY: 'sk-test-openai-secret',
+      CODEX_API_KEY: 'codex-test-secret',
+      GOOGLE_API_KEY: 'google-test-secret',
+      GEMINI_AUTH_TOKEN: 'auth-token-secret',
+      DSH_BRIDGE_SECRET: 'test-bridge-secret',
+      DSH_BRIDGE_ALLOW_AGY_BYOK: flag,
+    };
+    assert.equal(isAgyByokEnabled(baseEnv), true, `flag ${flag} must enable BYOK`);
+    const env = buildAgySpawnEnv(baseEnv);
+    assert.equal(env.GEMINI_API_KEY, 'test-gemini-byok-secret');
+    assert.equal(env.GOOGLE_GEMINI_BASE_URL, 'https://gemini.example.invalid/v1beta');
+    for (const key of [
+      'OPENAI_API_KEY',
+      'CODEX_API_KEY',
+      'GOOGLE_API_KEY',
+      'GEMINI_AUTH_TOKEN',
+      'DSH_BRIDGE_SECRET',
+      'DSH_BRIDGE_ALLOW_AGY_BYOK',
+    ]) {
+      assert.equal(env[key], undefined, `${key} must stay stripped even with BYOK enabled`);
+    }
+    for (const key of Object.keys(env)) {
+      assert.equal(/BRIDGE/i.test(key), false, `${key} must be stripped even with BYOK enabled`);
+      assert.equal(/_AUTH_TOKEN$/i.test(key), false, `${key} must be stripped even with BYOK enabled`);
+    }
+  }
+
+  // Case-insensitive source lookup normalizes the forwarded key names.
+  const lowercaseEnv = buildAgySpawnEnv({
+    PATH: process.env.PATH || '',
+    gemini_api_key: 'test-gemini-byok-secret',
+    google_gemini_base_url: 'https://gemini.example.invalid/v1beta',
+    dsh_bridge_allow_agy_byok: '1',
+  });
+  assert.equal(lowercaseEnv.GEMINI_API_KEY, 'test-gemini-byok-secret');
+  assert.equal(lowercaseEnv.GOOGLE_GEMINI_BASE_URL, 'https://gemini.example.invalid/v1beta');
+  assert.equal(lowercaseEnv.gemini_api_key, undefined);
+  assert.equal(lowercaseEnv.dsh_bridge_allow_agy_byok, undefined);
+
+  await withEnvOverrides(
+    {
+      GEMINI_API_KEY: 'test-gemini-byok-secret',
+      GOOGLE_GEMINI_BASE_URL: 'https://gemini.example.invalid/v1beta',
+      OPENAI_API_KEY: 'sk-test-openai-secret',
+      CODEX_API_KEY: 'codex-test-secret',
+      GOOGLE_API_KEY: 'google-test-secret',
+      DSH_BRIDGE_SECRET: 'test-bridge-secret',
+      DSH_BRIDGE_ALLOW_AGY_BYOK: 'true',
+    },
+    async () => {
+      let capturedEnv = null;
+      const driver = new AgyDriver({
+        allowedWorkspaces: [nonGitRoot],
+        probeFn: () => ({ available: true, provider: 'agy', binPath: fakeAgy, version: 'test' }),
+        runnerFn: ({ env }) => {
+          capturedEnv = env;
+          return { text: 'ok' };
+        },
+      });
+      const result = await driver.consult({ cwd: nonGitRoot, prompt: 'env' });
+      assert.equal(result.ok, true);
+      assert.ok(capturedEnv);
+      assert.equal(capturedEnv.GEMINI_API_KEY, 'test-gemini-byok-secret');
+      assert.equal(capturedEnv.GOOGLE_GEMINI_BASE_URL, 'https://gemini.example.invalid/v1beta');
+      for (const key of [
+        'OPENAI_API_KEY',
+        'CODEX_API_KEY',
+        'GOOGLE_API_KEY',
+        'DSH_BRIDGE_SECRET',
+        'DSH_BRIDGE_ALLOW_AGY_BYOK',
+      ]) {
+        assert.equal(capturedEnv[key], undefined, `${key} must be stripped from the AgyDriver runner env`);
+      }
+      for (const key of Object.keys(capturedEnv)) {
+        assert.equal(/BRIDGE/i.test(key), false, `${key} must be stripped from the AgyDriver runner env`);
+      }
+    },
+  );
+});
+
+test('BYOK opt-in never relaxes Codex / peer env sanitizers: GEMINI_API_KEY stays hard-denied', () => {
+  const env = {
+    PATH: process.env.PATH || '',
+    GEMINI_API_KEY: 'test-gemini-byok-secret',
+    GOOGLE_GEMINI_BASE_URL: 'https://gemini.example.invalid/v1beta',
+    OPENAI_API_KEY: 'sk-test-openai-secret',
+    DSH_BRIDGE_ALLOW_AGY_BYOK: '1',
+    DSH_BRIDGE_SECRET: 'test-bridge-secret',
+  };
+
+  for (const [name, sanitizer] of [
+    ['sanitizeCodexSpawnEnv', sanitizeCodexSpawnEnv],
+    ['sanitizePeerSpawnEnv', sanitizePeerSpawnEnv],
+  ]) {
+    const out = sanitizer(env);
+    assert.equal(out.GEMINI_API_KEY, undefined, `${name} must still strip GEMINI_API_KEY`);
+    assert.equal(out.OPENAI_API_KEY, undefined, `${name} must still strip OPENAI_API_KEY`);
+  }
+});
+
+test('AgyDriver classifies 429 / RESOURCE_EXHAUSTED as RATE_LIMITED with BYOK hint and no secret leak', async () => {
+  const secret = 'test-gemini-key-super-secret-value';
+  await withEnvOverrides(
+    {
+      GEMINI_API_KEY: secret,
+      DSH_BRIDGE_ALLOW_AGY_BYOK: '1',
+    },
+    async () => {
+      const exitFailure = new AgyDriver({
+        allowedWorkspaces: [nonGitRoot],
+        probeFn: () => ({ available: true, provider: 'agy', binPath: fakeAgy, version: 'test' }),
+        runnerFn: () => ({
+          stdout: '',
+          stderr: 'API error: RESOURCE_EXHAUSTED: quota exceeded for model gemini-3-pro',
+          exitCode: 1,
+        }),
+      });
+      const failed = await exitFailure.consult({ cwd: nonGitRoot, prompt: 'rate limit' });
+      assert.equal(failed.ok, false);
+      assert.equal(failed.code, 'RATE_LIMITED');
+      assert.match(String(failed.error), /antigravity-cli\/settings\.json/);
+      assert.match(String(failed.error), /DSH_BRIDGE_ALLOW_AGY_BYOK=1/);
+      assert.equal(String(failed.error).includes(secret), false, 'GEMINI_API_KEY value must not leak');
+
+      const thrownFailure = new AgyDriver({
+        allowedWorkspaces: [nonGitRoot],
+        probeFn: () => ({ available: true, provider: 'agy', binPath: fakeAgy, version: 'test' }),
+        runnerFn: () => {
+          const error = new Error('HTTP 429 Too Many Requests');
+          error.code = 'AGY_EXEC_FAILED';
+          throw error;
+        },
+      });
+      const thrown = await thrownFailure.consult({ cwd: nonGitRoot, prompt: 'rate limit' });
+      assert.equal(thrown.ok, false);
+      assert.equal(thrown.code, 'RATE_LIMITED');
+      assert.match(String(thrown.error), /antigravity-cli\/settings\.json/);
+      assert.match(String(thrown.error), /DSH_BRIDGE_ALLOW_AGY_BYOK=1/);
+      assert.equal(String(thrown.error).includes(secret), false, 'GEMINI_API_KEY value must not leak');
+    },
+  );
 });
 
 test('AgyDriver _spawnCli emits stdout/stderr onProgress events and honours AbortSignal', async () => {

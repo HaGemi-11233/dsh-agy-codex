@@ -2,8 +2,10 @@
  * `acp-driver.mjs` — hardened AGY ACP (stdio JSON-RPC) client (P1-C).
  *
  * Fused hardening over the legacy bridge client:
- *   - the child environment always passes through `sanitizePeerSpawnEnv`, so
- *     both vendors' billing keys and every `*BRIDGE*` variable are stripped;
+ *   - the child environment passes through `buildAgySpawnEnv`: by default it
+ *     strips both vendors' billing keys and every `*BRIDGE*` variable, and only
+ *     an explicit `DSH_BRIDGE_ALLOW_AGY_BYOK=1` opt-in forwards
+ *     `GEMINI_API_KEY` (+ optional `GOOGLE_GEMINI_BASE_URL`) to the AGY child;
  *   - AGY ACP runs with terminal sandboxing and no supplied MCP servers;
  *   - `session/request_permission` is answered synchronously through
  *     `evaluateAgyPermissionRequest`: in read-only / headless mode a write,
@@ -14,7 +16,7 @@
  */
 import { spawn } from 'node:child_process';
 
-import { sanitizePeerSpawnEnv } from '../../core/security-policy.mjs';
+import { sanitizePeerSpawnEnv, sanitizeSpawnEnv } from '../../core/security-policy.mjs';
 
 import { evaluateAgyPermissionRequest } from './permission-policy.mjs';
 
@@ -93,6 +95,70 @@ function updateText(update) {
 
 function defaultEnv() {
   return process.env;
+}
+
+const AGY_BYOK_ENV_FLAG = 'DSH_BRIDGE_ALLOW_AGY_BYOK';
+const AGY_BYOK_TRUTHY = new Set(['1', 'true', 'yes', 'on']);
+
+/**
+ * Case-insensitive lookup that ignores missing and blank values.
+ *
+ * @param {Record<string, string|undefined>|null|undefined} env
+ * @param {string} targetKey
+ * @returns {string|undefined}
+ */
+function lookupEnvNonEmpty(env, targetKey) {
+  if (!env || typeof env !== 'object') return undefined;
+  const wanted = String(targetKey).toUpperCase();
+  let found;
+  for (const key of Object.keys(env)) {
+    if (key.toUpperCase() !== wanted) continue;
+    const value = env[key];
+    if (value === undefined || value === null) continue;
+    const text = String(value);
+    if (text.trim() === '') continue;
+    found = text;
+  }
+  return found;
+}
+
+/**
+ * `DSH_BRIDGE_ALLOW_AGY_BYOK` opt-in gate: default off; only
+ * `1` / `true` / `yes` / `on` (trimmed, case-insensitive) enables BYOK.
+ *
+ * @param {Record<string, string|undefined>} [env]
+ * @returns {boolean}
+ */
+export function isAgyByokEnabled(env = process.env) {
+  const raw = lookupEnvNonEmpty(env, AGY_BYOK_ENV_FLAG);
+  if (raw === undefined) return false;
+  return AGY_BYOK_TRUTHY.has(raw.trim().toLowerCase());
+}
+
+/**
+ * Build the AGY child-process environment.
+ *
+ * Default (off): identical to `sanitizePeerSpawnEnv` (all vendor keys and every
+ * `*BRIDGE*` variable stripped). Explicit opt-in (`DSH_BRIDGE_ALLOW_AGY_BYOK`
+ * truthy): forwards only non-empty `GEMINI_API_KEY` and optional
+ * `GOOGLE_GEMINI_BASE_URL`; everything else remains stripped, including the
+ * opt-in flag itself.
+ *
+ * @param {Record<string, string|undefined>} [baseEnv]
+ * @returns {Record<string, string>}
+ */
+export function buildAgySpawnEnv(baseEnv = process.env) {
+  const source = baseEnv && typeof baseEnv === 'object' ? baseEnv : process.env;
+  if (!isAgyByokEnabled(source)) return sanitizePeerSpawnEnv(source);
+
+  /** @type {Record<string, string>} */
+  const extraAllowed = {};
+  const geminiApiKey = lookupEnvNonEmpty(source, 'GEMINI_API_KEY');
+  if (geminiApiKey !== undefined) extraAllowed.GEMINI_API_KEY = geminiApiKey;
+  const geminiBaseUrl = lookupEnvNonEmpty(source, 'GOOGLE_GEMINI_BASE_URL');
+  if (geminiBaseUrl !== undefined) extraAllowed.GOOGLE_GEMINI_BASE_URL = geminiBaseUrl;
+
+  return sanitizeSpawnEnv(source, { stripBridgeVars: true, extraAllowed });
 }
 
 /**
@@ -214,7 +280,7 @@ export class AcpClient {
   async #connect() {
     const args = this.buildSpawnArgs();
     const envSource = typeof this.env === 'function' ? this.env() : this.env;
-    const env = sanitizePeerSpawnEnv(
+    const env = buildAgySpawnEnv(
       envSource && typeof envSource === 'object' ? { ...process.env, ...envSource } : defaultEnv(),
     );
 
