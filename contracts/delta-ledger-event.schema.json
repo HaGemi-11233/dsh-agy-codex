@@ -161,6 +161,56 @@
         "meta": {
           "type": ["object", "null"],
           "description": "Small open extension bag for caller-supplied attribution metadata; null when absent."
+        },
+        "dedupeKey": {
+          "type": ["string", "null"],
+          "description": "Idempotency key preventing duplicate billing for the same logical request across agy / codex / dsh; null for legacy append-only rows with no dedupe key."
+        },
+        "usageQuality": {
+          "type": ["string", "null"],
+          "enum": ["measured", "estimated", null],
+          "description": "Whether the token figures are measured (provider-reported L1 usage) or estimated (deterministic L2 fallback)."
+        },
+        "usageSource": {
+          "type": ["string", "null"],
+          "description": "Origin label for the usage numbers, e.g. provider_reported or local_estimate; null when unknown."
+        },
+        "outputCost": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Output-token cost tracked independently alongside weighted input cost."
+        },
+        "emptyPollCount": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Number of empty polls observed while waiting for this request/task."
+        },
+        "emptyPollRatio": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Share of polls that were empty (0..1)."
+        },
+        "duplicateReadCount": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Number of duplicate file reads observed or avoided for this request/task."
+        },
+        "duplicateReadRatio": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Share of reads that were duplicates (0..1)."
+        },
+        "offloadedExecCount": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Number of rebuild/exec operations offloaded to a worker."
+        },
+        "totalExecCount": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Total rebuild/exec operations in scope for offload accounting."
         }
       }
     }

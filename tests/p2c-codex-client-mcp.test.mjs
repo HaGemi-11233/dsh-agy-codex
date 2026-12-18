@@ -27,7 +27,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { startUnifiedBridgeServer } from '../dsh-plugin/lib/core/bridge-server.mjs';
-import { isWaitRoute, resolveWaitTimeoutMs, waitOptions } from '../clients/codex-plugin/bin/lib/wait-timeout.mjs';
+import { isWaitRoute, resolveWaitTimeoutMs, waitOptions, clampWaitSegmentMs, WAIT_SEGMENT_MAX_MS } from '../clients/codex-plugin/bin/lib/wait-timeout.mjs';
 import { resolveWaitTimeoutMs as agyResolveWaitTimeoutMs } from '../clients/agy-plugin/bin/lib/bridge-client.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -120,6 +120,7 @@ async function harness() {
     host: '127.0.0.1',
     port: 0,
     discoveryDir: path.join(sandbox, 'discovery'),
+    jobsRoot: path.join(sandbox, 'jobs'),
     allowedWorkspaces: [workspace],
     agyDriver: recordingDriver('agy', calls),
     codexDriver: recordingDriver('codex', []),
@@ -559,7 +560,7 @@ test('manifests keep the approval ladder and point at the client package', () =>
 
   const plugin = readJson(path.join(CLIENT_DIR, '.codex-plugin', 'plugin.json'));
   assert.equal(plugin.name, 'dsh-agy-codex');
-  assert.equal(plugin.version, '0.5.4');
+  assert.equal(plugin.version, '0.6.0');
   assert.equal(plugin.mcpServers, './.mcp.json');
   assert.equal(plugin.skills, './skills/');
 
@@ -603,6 +604,14 @@ test('codex wait budget matches the agy formula, caps at 315s and only targets w
   assert.equal(isWaitRoute('/bridge/wait'), true);
   assert.equal(isWaitRoute('/bridge/wait-batch'), true);
   assert.equal(isWaitRoute('/bridge/context'), false, 'ordinary read routes must keep the short budget');
+
+  // 单次分段预算必须有天花板，绝不允许把单次 HTTP 超时拉到 1800s。
+  assert.equal(WAIT_SEGMENT_MAX_MS, 270_000);
+  assert.equal(clampWaitSegmentMs(1_800_000), 270_000);
+  assert.equal(clampWaitSegmentMs(60_000), 60_000);
+  assert.equal(clampWaitSegmentMs(0), 180_000);
+  assert.equal(clampWaitSegmentMs(-5), 180_000);
+  assert.equal(clampWaitSegmentMs(10), 1000);
 });
 
 test('client sources are self-contained and free of hardcoded local paths', () => {
@@ -871,6 +880,36 @@ async function startDialogueMockBridge() {
         return;
       }
       if (url.pathname === '/bridge/exec') {
+        if (typeof body?.jobId === 'string' && body.jobId !== '') {
+          send(200, {
+            ok: true,
+            async: true,
+            jobId: body.jobId,
+            execJobId: body.jobId,
+            status: 'completed',
+            taskStatus: 'completed',
+            settled: true,
+            exitCode: 0,
+            failed: false,
+            failureSummary: '',
+            logPath: '.dsh/jobs/job-exec-1/exec.log',
+            resultPath: '.dsh/jobs/job-exec-1/exec-result.json',
+          });
+          return;
+        }
+        if (body?.async === true) {
+          send(200, {
+            ok: true,
+            async: true,
+            jobId: 'job-exec-1',
+            execJobId: 'job-exec-1',
+            status: 'running',
+            taskStatus: 'running',
+            settled: false,
+            logPath: '.dsh/jobs/job-exec-1/exec.log',
+          });
+          return;
+        }
         const command = String(body?.command ?? '');
         if (command === 'exit-1') {
           send(200, { ok: false, code: 'EXEC_FAILED', exitCode: 1, commandFailed: true });
@@ -1327,4 +1366,102 @@ test('dsh_exec: completed non-zero exit is not a tool error; timeout and HTTP 4x
     const badRequest = await callTool(client, 'dsh_exec', { command: 'http-400' });
     assert.equal(badRequest.isError, true, 'HTTP 400 must stay a tool error');
   });
+});
+
+test('dsh_exec advertises async / jobId / waitTimeoutMs and the batched-approval hint', async () => {
+  const h = await harness();
+  const client = startClient({ DSH_CODEX_CLIENT_FILE: h.codexDiscoveryFile });
+
+  try {
+    const listed = await client.request('tools/list', {});
+    const tool = listed.message.result.tools.find((entry) => entry.name === 'dsh_exec');
+    assert.ok(tool, 'dsh_exec must be advertised');
+    const props = tool.inputSchema.properties || {};
+    assert.equal(props.async.type, 'boolean');
+    assert.equal(props.jobId.type, 'string');
+    assert.equal(props.waitTimeoutMs.type, 'number');
+    for (const field of ['async', 'jobId', 'waitTimeoutMs']) {
+      assert.match(String(props[field].description || ''), /\S/, `dsh_exec.${field} needs a description`);
+    }
+    assert.match(tool.description, /async/);
+    assert.match(tool.description, /jobId/);
+    assert.match(tool.description, /git diff --stat/);
+    assert.match(tool.description, /single approval/i);
+    assert.match(tool.description, /logPath/);
+  } finally {
+    await client.close();
+  }
+});
+
+test('dsh_exec async submit and jobId claim forward async/jobId/waitTimeoutMs and keep logPath', async () => {
+  await withDialogueClient(async ({ client, calls }) => {
+    const submitted = parseBridgeResult(
+      await callTool(client, 'dsh_exec', { command: 'build', async: true, timeoutSec: 300 }),
+    );
+    assert.equal(submitted.status, 200);
+    assert.equal(submitted.body.async, true);
+    assert.equal(submitted.body.jobId, 'job-exec-1');
+    assert.equal(submitted.body.status, 'running');
+    const submitCall = calls.at(-1);
+    assert.equal(submitCall.pathname, '/bridge/exec');
+    assert.equal(submitCall.secret, DIALOGUE_SECRETS.exec, 'async submit stays exec-scope');
+    assert.equal(submitCall.body.async, true);
+    assert.equal(submitCall.body.jobId, undefined);
+
+    const claimed = parseBridgeResult(
+      await callTool(client, 'dsh_exec', { jobId: 'job-exec-1', waitTimeoutMs: 1500 }),
+    );
+    assert.equal(claimed.status, 200);
+    assert.equal(claimed.body.settled, true);
+    assert.equal(claimed.body.exitCode, 0);
+    assert.equal(claimed.body.logPath, '.dsh/jobs/job-exec-1/exec.log');
+    assert.equal(claimed.body.failureSummary, '');
+    const claimCall = calls.at(-1);
+    assert.equal(claimCall.pathname, '/bridge/exec');
+    assert.equal(claimCall.secret, DIALOGUE_SECRETS.exec);
+    assert.equal(claimCall.body.jobId, 'job-exec-1');
+    assert.equal(claimCall.body.waitTimeoutMs, 1500);
+  });
+});
+
+test('dsh_exec async job through the real bridge returns execJobId and claims exitCode + logPath', async () => {
+  const h = await harness();
+  const client = startClient({ DSH_CODEX_CLIENT_FILE: h.codexDiscoveryFile });
+
+  try {
+    const submitted = parseBridgeResult(
+      await callTool(client, 'dsh_exec', {
+        command: process.execPath,
+        args: ['-e', "process.stdout.write('async-exec-ok')"],
+        cwd: h.workspace,
+        async: true,
+      }),
+    );
+    assert.equal(submitted.status, 200);
+    assert.equal(submitted.body.ok, true);
+    assert.equal(submitted.body.async, true);
+    assert.equal(typeof submitted.body.jobId, 'string');
+    assert.ok(submitted.body.jobId.length > 0);
+    assert.equal(submitted.body.execJobId, submitted.body.jobId);
+    assert.ok(typeof submitted.body.logPath === 'string' && submitted.body.logPath !== '');
+    assert.equal(
+      submitted.body.logPath.startsWith(path.resolve(path.join(h.sandbox, 'jobs'))),
+      true,
+      'logPath lives under the bridge jobsRoot',
+    );
+
+    const claimed = parseBridgeResult(
+      await callTool(client, 'dsh_exec', { jobId: submitted.body.jobId, waitTimeoutMs: 15_000 }),
+    );
+    assert.equal(claimed.status, 200);
+    assert.equal(claimed.body.settled, true);
+    assert.equal(claimed.body.status, 'completed');
+    assert.equal(claimed.body.exitCode, 0);
+    assert.equal(claimed.body.logPath, submitted.body.logPath);
+    assert.equal(claimed.body.stdout, undefined, 'default claim must not echo full stdout');
+    const logText = fs.readFileSync(claimed.body.logPath, 'utf8');
+    assert.match(logText, /async-exec-ok/);
+  } finally {
+    await client.close();
+  }
 });

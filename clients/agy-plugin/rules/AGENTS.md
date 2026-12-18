@@ -1,6 +1,6 @@
 # DSH 三端桥接规则（AGY 视角）
 
-本插件（`dsh-bridge` 0.5.4）是统一桥的 AGY 侧**薄客户端**：MCP 工具名统一挂在 `dsh` server 下，
+本插件（`dsh-bridge` 0.6.0）是统一桥的 AGY 侧**薄客户端**：MCP 工具名统一挂在 `dsh` server 下，
 参数细节以工具 schema 为准。**禁止**为了确认调用方式去翻 DSH 宿主源码——读 schema 一轮即可。
 
 ## 一、三方分工红线（违反即收敛）
@@ -48,6 +48,8 @@
 | `dsh_create_session` | 建/复用会话（`cwd` 必填，自动注册工作区；**已知 `cwd` 直接派，失败再查 `tri_status`**） | `dsh_create_session({ cwd, title?, prompt?, sessionId? })` |
 | `dsh_dispatch_chunks` | 校验分块契约并并发派发 Wave 0（≤3 路）；返回 `targets` 可直接喂给 `dsh_wait`；Wave 0 每块 `prompt` 必填 | `dsh_dispatch_chunks({ cwd?, workspaceRoot?, titlePrefix?, maxConcurrency?, chunks:[{chunkId, ownedFiles, readOnlyRefs?, verifyCmd?, dependsOn?, prompt, title?, sessionId?}] })` |
 | `dsh_wait` | 等回合或收延迟回复；**非空 `targets` 自动走批量**（≤8 路，共享 deadline；`returnWhen` 决定收口策略：`all`（默认）/ `any` / `all_or_urgent`） | `dsh_wait({ sessionId?, sinceSeq?, targets?:[{chunkId?,sessionId,sinceSeq?}], mode?:"all", returnWhen?:"all"\|"any"\|"all_or_urgent", runId?, timeoutSec? })` |
+| `codex_consult` / `codex_review` | **复杂分析/评审一律异步**：默认 `async: true`（可被环境变量退回），调用方给 `requestId`（缺省客户端自动补齐幂等键）立即拿 `jobId`；显式 `async: false` 仅保留极短同步兼容；异步绝不回填 120/180 同步预算 | `codex_consult({ question, cwd?, files?, async?: true, requestId? })` / `codex_review({ requirementText?, diffText?, files?, cwd?, async?: true, requestId? })` |
+| `codex_status` / `codex_wait` / `codex_cancel` | 句柄查询 / 阻塞等待（支持 `timeoutSec` 与 `timeoutMs`，上限 600s）/ 显式取消。**超时只返 `waitStatus:"timeout"` + `jobId`，绝不取消后台任务、绝不重发第二次 consult**；Steer 中断 ≤2s 返回 `waitStatus:"steer_interrupted"` 且保留 `jobId` 供后续领取 | `codex_wait({ jobId, timeoutSec?, timeoutMs? })` |
 | `dsh_exec` | 宿主执行；**优先 `{file, args, cwd}`**（`file` 传绝对路径），按 `exitCode` 判成败 | `dsh_exec({ file, args?, cwd?, timeoutSec? })` |
 | `bridge_plan_chunks` | 校验分块契约并排波次（单波并发 ≤3） | `bridge_plan_chunks({ chunks:[{chunkId, ownedFiles, readOnlyRefs?, verifyCmd?, dependsOn?}], maxConcurrency? })` |
 | `dsh_context` | 无 `sessionId` 做发现（默认 compact）；带 `sessionId` + `sinceSeq` 增量读 | `dsh_context({ sessionId?, sinceSeq?, compact?, full?, maxMessageChars? })` |
@@ -64,8 +66,9 @@
 长写入等待时，AGY 的 timeoutSec 默认 120、上限 240。超时后按原 sinceSeq 续等。对比同一回合的 phase、lastActivityAt、lastStreamChunkAt 和 streamedChars。计数增长或阶段变化时禁止因静默取消。超过 90 秒无活动且阶段不变才排查，缺少流事件、文件未落盘、lastSeq 不变或 stalled 均不能单独作为取消依据。
 
 - **短任务等待**：≤150s 可直接在 `dsh_create_session` 传 `waitTimeoutSec` + 唯一 `requestId`；返回 `waitCompleted: true` 或 `receiptStatus === 'completed'` 后**禁止**再重复调用 `dsh_wait`。
-- **自动无思考续等**：`PostToolUse(dsh_wait)` 仅对 `receiptStatus === 'still_running_budget'` 自动续等并合并结果（`overwriteResult`）；其余状态直接透传。现已同时支持 `dsh_create_session(waitTimeoutSec)` 续等、共享绝对 `cacheDeadlineAt`（不击穿 5 分钟缓存窗口）以及用户 Steer 中断秒停；最终回包默认走稀疏压缩（`verbose: true` 或 `DSH_BRIDGE_VERBOSE_RESPONSE=1` 展开）。
-- **一键退回**：需要原始 `dsh_wait` 行为时设 `DSH_BRIDGE_HOOK_WAIT_CONTINUE=off`（也支持 `0/false/no/disabled`）；Steer 感知可用 `DSH_BRIDGE_HOOK_STEER_CHECK=off` 单独关闭。
+- **自动无思考续等**：`PostToolUse(dsh_wait)` 仅对 `receiptStatus === 'still_running_budget'` 自动续等并合并结果（`overwriteResult`）；其余状态直接透传。现已同时支持 `dsh_create_session(waitTimeoutSec)` 与 `codex_wait`（`waitStatus === 'timeout'` 且任务仍在运行、未触缓存窗口上限时由 `PostToolUse` 续等并合并；Steer 中断秒停并保留 `jobId`，绝不取消后台任务）以及共享绝对 `cacheDeadlineAt`（不击穿 5 分钟缓存窗口）、用户 Steer 中断秒停；最终回包默认走稀疏压缩（`verbose: true` 或 `DSH_BRIDGE_VERBOSE_RESPONSE=1` 展开）。
+- **超时与重发红线**：`codex_consult` / `codex_review` 异步作业超时后**禁止重发第二次 consult**；只拿同一 `jobId` 继续 `codex_wait` 或做其他工作。需要真取消才用 `codex_cancel`。
+- **一键退回**：需要原始 `dsh_wait` 行为时设 `DSH_BRIDGE_HOOK_WAIT_CONTINUE=off`（也支持 `0/false/no/disabled`）；Steer 感知可用 `DSH_BRIDGE_HOOK_STEER_CHECK=off` 单独关闭；异步默认退回可设 `DSH_BRIDGE_AGY_CODEX_ASYNC_DEFAULT=off`。
 
 **Token 用量可视化（Backlog-1）**：`PostInvocation` 钩子 `hook-post-invocation.mjs` 按 `DSH_BRIDGE_TOKEN_USAGE_MODE`（默认 `both`，可选 `turn` / `step` / `off`，也接受 `0/false/no/disabled`）把每步/每轮 token 用量（缓存、新输入、输出、命中率）注入 AGY 原生会话界面；转录缺失或内部异常一律 fail-open 输出 `{}`，不阻断调用。`both` 默认模式采用护心流策略：纯思考/工具调用且无正文输出的中间步不注入，仅在当前步有正文输出或轮末注入；无正文输出时不加 `---` 分隔符（仅当前步有正文输出时才加 `---\n`）。
 
@@ -100,10 +103,15 @@
 2. 派发给 DSH 的 prompt 强制附加「**写完即停、禁止多轮静态通读自检、禁止调用 `ask_user_question`（遇范围冲突或歧义直接书面汇报并结束回合交由主控裁决）**」；编译/单测/构建验收一律交宿主 `dsh_exec`。
 3. 复杂写入/多步命令**合并为单脚本**走 `dsh_exec({file, args, cwd})`，禁止逐条转发琐碎命令（每次都吃全量上下文）。验收优先在 `dsh_exec` 末尾附带 `git diff --stat` / 关键 diff，避免整文件重读。
 4. **跨仓盲搜上限**：查 DSH 宿主根因最多 2 轮 `batch_search`（排除 `backups/`、`payloads/`、`android/`），未命中立即改用 `dsh_ask`。
-5. **轮次、上下文与换仓红线（先到者触发）**：
-   - Carbon：轮次 8 预警 / 12 止损；Neon：15 / 20；Hydrogen：20 / 25；上下文全档 **120k 预警 / 150k 止损**。
-   - **跨任务或闲置 >5 分钟必换仓 / 开新会话**（KV 缓存过期会整包按 uncached input 重算）；单会话写码尽量控制在 <4 分钟以保 5 分钟 KV 缓存。
-   - **预算前置交接**：`hook-pre-tool-use.mjs` 在阈值前（默认 80% 预警 / 100% `handoff-required`）注入落盘指令；命中后**先落盘再冷切新会话**，禁止在旧会话堆轮次「补完」。开关：`DSH_BRIDGE_HOOK_BUDGET=off`。
+5. **轮次、分端 TTL、两层水位与换仓红线（先到者触发）**：
+   - Carbon：轮次 8 预警 / 12 止损；Neon：15 / 20；Hydrogen：20 / 25。
+   - **分端 TTL**：AGY 为 **5min（300s）** 缓存窗口；Codex Astra 为 **30min（1800s）读取续期 TTL**，跨端等待/读取按 30min 校准，**废止 Codex 侧 5min 换仓焦虑**。AGY 侧跨任务或自身闲置 >5 分钟宜开新会话；单会话写码尽量控制在 <4 分钟以保 5 分钟 KV 缓存。
+   - **两层上下文水位门禁**（`hook-pre-tool-use.mjs`，读 hook 输入 `contextTokens` 或环境变量 `DSH_BRIDGE_CONTEXT_TOKENS`，默认软预警 `65000`–`80000`、硬止损 `120000`–`150000`）：
+     - `65k–80k` **软预警**（`<120k`）：仅注入温和提示——建议收口、把重构建/全量测试/批量脚本卸载给 DSH、禁止开新支线；**严禁打断在途 Step A 任务**，不触发 `handoff-required`、不阻断 tool call。
+     - `>=120k` **硬止损**（`120k–150k`）：触发 `handoff-required`，先落盘 **≤4k 瘦交接包**（目标、`file:L1-L2` 锚点、证据、未决项、验收命令），再冷切新会话。
+     - 阈值可用 `DSH_BRIDGE_CONTEXT_SOFT_TOKENS` / `DSH_BRIDGE_CONTEXT_HARD_TOKENS` 覆盖；一键整体退回仍用 `DSH_BRIDGE_HOOK_BUDGET=off`。
+   - **换仓经济学**：$K^* = 24 \cdot U / J$（`U=U_re-read`、`J=J_dropped`），$K^*$ 回本步数内硬换仓净亏；**废弃 60k–65k 一刀切强切**，仅在「主控压出 ≤4k 瘦交接包（Worker 免探索直做）」或「TTL 过期 / 触及 120k–150k 硬止损」时换仓；**禁止盲目强拆强依赖任务**。
+   - **预算前置交接**：`hook-pre-tool-use.mjs` 在轮次/预算阈值前（默认 80% 预警 / 100% `handoff-required`）注入落盘指令；命中后**先落盘再冷切新会话**，禁止在旧会话堆轮次「补完」。开关：`DSH_BRIDGE_HOOK_BUDGET=off`。
 6. **Windows `workspace-write` 沙箱执行白名单**：
    - 沙箱内仅允许：内置文件读写、`node --check`、单进程静态检查、不含 `child_process` 的 `node --test --test-isolation=none <单文件>`。
    - 严禁在沙箱内运行：`npm test`、默认 `node --test`、`npm run build:ui`（`esbuild`）、`npm ci`/`install`、`gate-and-sync.mjs`、`pack-release.mjs`、`doctor.mjs` 及任何含 `spawn`/`execFile` 的测试——均由主控走宿主 `dsh_exec` 收口。
@@ -118,3 +126,7 @@
 9. **轮次压制与 W2 Read Guard（强制）**：
    - 独立只读操作必须同轮并发发出，压制单工具串行轮次；`update_focus` / `update_steps` 禁止单独占工具轮次，必须与实质工具同轮并行（1–2 步简单任务直接跳过）。
    - 原生 `read_file` 无 `StartLine`/`EndLine` 且文件 >16KB（非多媒体）会被 `PreToolUse` 拦截（`deny`），改道 `quick_outline` / `batch_search` 定位后分段读；一键退回开关 `DSH_BRIDGE_HOOK_READ_GUARD=off`（阈值 `DSH_BRIDGE_READ_GUARD_MAX_BYTES`，默认 `16384`）；范围片段同时受 `DSH_BRIDGE_READ_GUARD_RANGED_MAX_BYTES`（默认同上限）约束，同会话重复读取未修改文件/片段会被去重拦截（`DSH_BRIDGE_READ_GUARD_DEDUP=off` 可关）。
+10. **反模式红线（全局强制，触发即收敛）**：
+    - **禁心跳保缓存**：禁止为保 KV Cache 发送无意义心跳/空轮询请求；等待一律用单次阻塞 `dsh_wait` / `codex_wait`。
+    - **禁取消 exec 审批**：禁止为降摩擦全局取消或绕过 Codex/宿主的 exec 审批边界；仅允许把同一验收链「构建 + 测试 + `git diff --stat`」合并为单次 `dsh_exec` 审批。
+    - **禁盲目强拆**：禁止无视 $K^* = 24 \cdot U / J$ 强行拆分强依赖任务；禁止把单次 HTTP/MCP 超时粗暴拉到 `1800s`；同步 `codex_consult` 超时后禁止盲目重发第二次 consult（复杂任务一律 `async: true` + `codex_wait`）。

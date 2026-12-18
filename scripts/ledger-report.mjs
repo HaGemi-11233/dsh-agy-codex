@@ -16,6 +16,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
+  ASTRA_INPUT_COST_FORMULA,
   DEFAULT_SQLITE_LEDGER_FILENAME,
   SqliteDeltaLedger,
 } from '../dsh-plugin/lib/core/sqlite-ledger.mjs';
@@ -43,7 +44,8 @@ function asText(value) {
  * @param {string[]} [argv]
  * @returns {{
  *   dbPath: string, provider: string, limit: number, ab: boolean,
- *   splitAtMs: number|null, experimentTag: string, readGuardMetricsPath: string, json: boolean,
+ *   splitAtMs: number|null, experimentTag: string, readGuardMetricsPath: string,
+ *   taskId: string, json: boolean,
  * }}
  */
 export function parseLedgerReportArgs(argv = []) {
@@ -56,6 +58,7 @@ export function parseLedgerReportArgs(argv = []) {
     splitAtMs: null,
     experimentTag: '',
     readGuardMetricsPath: '',
+    taskId: '',
     json: false,
   };
 
@@ -114,6 +117,13 @@ export function parseLedgerReportArgs(argv = []) {
         options.readGuardMetricsPath = nextValue(i, arg).trim();
         i += 1;
         break;
+      case '--task-id': {
+        const value = nextValue(i, arg).trim();
+        if (value === '') throw new Error('invalid --task-id: empty');
+        options.taskId = value;
+        i += 1;
+        break;
+      }
       case '--json':
         options.json = true;
         break;
@@ -162,14 +172,16 @@ function cell(value, fallback = '-') {
  * @param {string} provider
  * @param {number} limit
  * @param {string} dbPath
+ * @param {string} [taskId]
  * @returns {string}
  */
-function formatHumanReport({ summary, deltas, provider, limit, dbPath }) {
+function formatHumanReport({ summary, deltas, provider, limit, dbPath, taskId = '' }) {
   const lines = [];
   const totals = (summary && summary.totals) || {};
   lines.push('=== Delta Ledger Report ===');
   lines.push(`db: ${dbPath}`);
   lines.push(`provider filter: ${provider || 'all'}`);
+  if (taskId !== '') lines.push(`taskId: ${taskId}`);
   lines.push(`总请求数: ${summary ? summary.totalRequests : 0}`);
   lines.push(`总 turn: ${summary ? summary.totalTurns : 0}`);
   lines.push(`平均请求/turn: ${summary ? summary.avgRequestsPerTurn : 0}`);
@@ -178,6 +190,45 @@ function formatHumanReport({ summary, deltas, provider, limit, dbPath }) {
     lines.push(`  ${label}: ${Number(totals[key]) || 0}`);
   }
   lines.push(`缓存命中率: ${formatPercent(totals.cacheHitRate)}`);
+  lines.push(`成本口径: ${ASTRA_INPUT_COST_FORMULA}`);
+  lines.push(`加权输入成本: ${Number(totals.weightedInputCost) || 0}`);
+  lines.push(`未命中输入成本: ${Number(totals.uncachedInputCost) || 0}`);
+  lines.push(`缓存读取成本: ${Number(totals.cachedInputCost) || 0}`);
+  lines.push(`缓存读取成本占比: ${formatPercent(totals.cachedCostShare)}`);
+  lines.push(`输出成本: ${Number(totals.outputCost) || 0}`);
+  lines.push(`三端总成本: ${Number(totals.totalCost) || 0}`);
+  lines.push(`实测/估算请求: ${Number(totals.measuredRequests) || 0} / ${Number(totals.estimatedRequests) || 0}`);
+  lines.push(`空轮询占比: ${formatPercent(totals.emptyPollRatio)}`);
+  lines.push(`重复读率: ${formatPercent(totals.duplicateReadRatio)}`);
+  lines.push(`卸载率: ${formatPercent(totals.offloadRate)}`);
+  lines.push(
+    `任务耗时 P50/P95: ${Number(totals.p50DurationMs) || 0} ms / ${Number(totals.p95DurationMs) || 0} ms`,
+  );
+
+  if (taskId !== '') {
+    const byProvider = (summary && summary.byProvider) || {};
+    lines.push('');
+    lines.push(`=== 三端汇总 (taskId=${taskId}) ===`);
+    for (const providerKey of ['agy', 'codex', 'dsh']) {
+      const bucket = byProvider[providerKey] || {};
+      const quality = bucket.byUsageQuality || {};
+      const measured = quality.measured || {};
+      const estimated = quality.estimated || {};
+      lines.push(
+        `${providerKey}: requests=${Number(bucket.requests) || 0} input=${Number(bucket.inputTokens) || 0} cached=${Number(bucket.cachedInputTokens) || 0} output=${Number(bucket.outputTokens) || 0} weightedInputCost=${Number(bucket.weightedInputCost) || 0} 输出成本=${Number(bucket.outputCost) || 0} 实测=${Number(measured.requests) || 0} 估算=${Number(estimated.requests) || 0} 空轮询占比=${formatPercent(bucket.emptyPollRatio)} 重复读率=${formatPercent(bucket.duplicateReadRatio)} 卸载率=${formatPercent(bucket.offloadRate)} P50=${Number(bucket.p50DurationMs) || 0}ms P95=${Number(bucket.p95DurationMs) || 0}ms`,
+      );
+    }
+    const coverage = (summary && summary.coverage) || {};
+    if (coverage.complete === false) {
+      const missing = Array.isArray(coverage.missingProviders)
+        ? coverage.missingProviders.join(', ')
+        : '';
+      lines.push(`覆盖缺口: 未计量 provider=[${missing}] ${coverage.warning || ''}`.trim());
+    } else {
+      lines.push('覆盖缺口: 无（agy/codex/dsh 均已计量）');
+    }
+  }
+
   lines.push('');
   lines.push(`最近 ${Math.min(limit, deltas.length)} 条请求明细:`);
   if (deltas.length === 0) {
@@ -241,19 +292,94 @@ function formatAbReport(comparison) {
       ),
     ],
     [
+      'weightedInputCost',
+      baseline.totals ? baseline.totals.weightedInputCost ?? 0 : 0,
+      treatment.totals ? treatment.totals.weightedInputCost ?? 0 : 0,
+      formatDeltaPct(delta.weightedInputCostPct),
+    ],
+    [
+      'cachedInputCost',
+      baseline.totals ? baseline.totals.cachedInputCost ?? 0 : 0,
+      treatment.totals ? treatment.totals.cachedInputCost ?? 0 : 0,
+      '-',
+    ],
+    [
+      'cachedCostShare',
+      formatPercent(baseline.cachedCostShare),
+      formatPercent(treatment.cachedCostShare),
+      formatDeltaPct(
+        Number.isFinite(Number(delta.cachedCostShareDiff))
+          ? Number(delta.cachedCostShareDiff) * 100
+          : NaN,
+      ),
+    ],
+    [
       'elapsedMsPerTurn',
       baseline.elapsedMsPerTurn ?? 0,
       treatment.elapsedMsPerTurn ?? 0,
       formatDeltaPct(delta.elapsedMsPerTurnPct),
     ],
+    [
+      'totalCost',
+      baseline.totals ? baseline.totals.totalCost ?? 0 : 0,
+      treatment.totals ? treatment.totals.totalCost ?? 0 : 0,
+      formatDeltaPct(delta.totalCostPct),
+    ],
+    [
+      'outputCost',
+      baseline.totals ? baseline.totals.outputCost ?? 0 : 0,
+      treatment.totals ? treatment.totals.outputCost ?? 0 : 0,
+      formatDeltaPct(delta.outputCostPct),
+    ],
+    [
+      'successRate',
+      formatPercent(baseline.successRate),
+      formatPercent(treatment.successRate),
+      delta.successRateDelta === null || delta.successRateDelta === undefined
+        ? 'n/a'
+        : String(delta.successRateDelta),
+    ],
+    [
+      'p95DurationMs',
+      baseline.p95DurationMs ?? 0,
+      treatment.p95DurationMs ?? 0,
+      formatDeltaPct(delta.p95DurationPct),
+    ],
   ];
   const lines = ['', '=== A/B 对比 (baseline vs treatment) ==='];
+  lines.push(`成本口径: ${ASTRA_INPUT_COST_FORMULA}`);
   lines.push('指标 | baseline | treatment | delta');
   for (const row of rows) lines.push(row.join(' | '));
   const readGuard = comparison.externalMetrics && comparison.externalMetrics.readGuard;
   if (readGuard) {
     lines.push(
       `readGuard: total=${readGuard.total ?? 0} denied=${readGuard.denied ?? 0} denyRate=${formatPercent(readGuard.denyRate)} recoveredByRange=${readGuard.recoveredByRangeCount ?? 0}`,
+    );
+  }
+  const gate = comparison.regressionGate;
+  if (gate) {
+    const checks = gate.checks || {};
+    const costCheck = checks.costReduction || {};
+    const successCheck = checks.successRate || {};
+    const durationCheck = checks.p95Duration || {};
+    const numeric = (value) =>
+      value === null || value === undefined || !Number.isFinite(Number(value))
+        ? null
+        : Number(value);
+    const costActual = numeric(costCheck.actual ?? gate.costReductionPct);
+    const successActual = numeric(successCheck.actual ?? gate.successRateDelta);
+    const durationActual = numeric(durationCheck.actual ?? gate.p95DurationIncreasePct);
+    lines.push('');
+    lines.push('=== A/B 回归门禁 (regressionGate) ===');
+    lines.push(`regressionGate: ${gate.passed ? 'PASS' : 'FAIL'}`);
+    lines.push(
+      `costReductionPct: ${costActual === null ? 'n/a' : `${costActual.toFixed(2)}%`} (阈值 >= 25%) ${costCheck.passed ? 'PASS' : 'FAIL'}`,
+    );
+    lines.push(
+      `successRateDelta: ${successActual === null ? 'n/a' : successActual.toFixed(4)} (阈值 >= 0) ${successCheck.passed ? 'PASS' : 'FAIL'}`,
+    );
+    lines.push(
+      `p95DurationIncreasePct: ${durationActual === null ? 'n/a' : `${durationActual.toFixed(2)}%`} (阈值 <= 10%) ${durationCheck.passed ? 'PASS' : 'FAIL'}`,
     );
   }
   return lines.join('\n');
@@ -266,7 +392,7 @@ function formatAbReport(comparison) {
  * @returns {{
  *   ok: boolean, dbPath: string, provider: string, limit: number, ab: boolean,
  *   splitAtMs: number|null, experimentTag: string, readGuardMetricsPath: string,
- *   summary: any, deltas: any[], comparison: any, output: string,
+ *   taskId: string, summary: any, deltas: any[], comparison: any, output: string,
  * }}
  */
 export function runLedgerReport(options = {}) {
@@ -286,6 +412,7 @@ export function runLedgerReport(options = {}) {
   const splitAtMs = normalizeSplitAt(opts.splitAtMs ?? opts.splitAt);
   const experimentTag = asText(opts.experimentTag ?? opts.experiment).trim();
   const readGuardMetricsPath = asText(opts.readGuardMetricsPath ?? opts.readGuard).trim();
+  const taskId = asText(opts.taskId ?? opts.task_id).trim();
   const json = opts.json === true;
 
   if (dbPath !== ':memory:' && !fs.existsSync(dbPath)) {
@@ -294,8 +421,13 @@ export function runLedgerReport(options = {}) {
 
   const ledger = new SqliteDeltaLedger(dbPath !== ':memory:' ? { dbPath } : { inMemory: true });
   try {
-    const filter = provider !== '' ? { provider } : {};
-    const summary = ledger.summarize(filter);
+    const filter = {};
+    if (provider !== '') filter.provider = provider;
+    if (taskId !== '') filter.taskId = taskId;
+    const summary =
+      taskId !== ''
+        ? ledger.summarizeTask(taskId, provider !== '' ? { provider } : {})
+        : ledger.summarize(filter);
     const allDeltas = ledger.queryDeltas(filter);
     const deltas = Array.isArray(allDeltas) ? allDeltas.slice(-limit) : [];
 
@@ -303,6 +435,7 @@ export function runLedgerReport(options = {}) {
     if (ab) {
       comparison = ledger.compareAB({
         ...(provider !== '' ? { provider } : {}),
+        ...(taskId !== '' ? { taskId } : {}),
         ...(experimentTag !== '' ? { experimentTag } : {}),
         ...(splitAtMs !== null ? { splitAtMs } : {}),
         ...(readGuardMetricsPath !== '' ? { readGuardMetricsPath } : {}),
@@ -317,6 +450,7 @@ export function runLedgerReport(options = {}) {
       splitAtMs,
       experimentTag,
       readGuardMetricsPath,
+      taskId,
     };
 
     let output;
@@ -325,19 +459,29 @@ export function runLedgerReport(options = {}) {
         {
           ok: true,
           ...resolved,
+          costFormula: ASTRA_INPUT_COST_FORMULA,
           summary,
           deltas,
           ...(ab ? { comparison } : {}),
+          ...(ab && comparison ? { regressionGate: comparison.regressionGate } : {}),
         },
         null,
         2,
       );
     } else {
-      output = formatHumanReport({ summary, deltas, provider, limit, dbPath });
+      output = formatHumanReport({ summary, deltas, provider, limit, dbPath, taskId });
       if (ab && comparison) output += `\n${formatAbReport(comparison)}`;
     }
 
-    return { ok: true, ...resolved, summary, deltas, comparison, output };
+    return {
+      ok: true,
+      ...resolved,
+      costFormula: ASTRA_INPUT_COST_FORMULA,
+      summary,
+      deltas,
+      comparison,
+      output,
+    };
   } finally {
     ledger.close();
   }

@@ -25,6 +25,7 @@ import {
   sanitizeHostExecEnv,
   scanArgsForDeniedPaths,
 } from './security-policy.mjs';
+import { getSharedRuntime, isTerminalStatus, resolveJobsRoot } from './job-runtime.mjs';
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 const MAX_TIMEOUT_MS = 600_000;
@@ -32,6 +33,12 @@ const MIN_TIMEOUT_MS = 50;
 const DEFAULT_MAX_OUTPUT_CHARS = 20_000;
 const MIN_MAX_OUTPUT_CHARS = 500;
 const MAX_MAX_OUTPUT_CHARS = 100_000;
+/** Async exec: log file capture cap (bytes) and default/max job wait budgets. */
+const MAX_LOG_BYTES = 8 * 1024 * 1024;
+const MAX_EXEC_JOB_WAIT_MS = 600_000;
+const DEFAULT_EXEC_JOB_WAIT_MS = 120_000;
+const EXEC_JOB_LOG_FILE = 'exec.log';
+const EXEC_JOB_RESULT_FILE = 'exec-result.json';
 
 /** 明显破坏性的命令，执行前直接拒绝（不属于路径策略，单独一层）。 */
 const DESTRUCTIVE_COMMAND_PATTERNS = Object.freeze([
@@ -381,6 +388,70 @@ function findDestructiveCommand(command) {
 }
 
 /* ------------------------------------------------------------------ *
+ * 异步 exec 落盘小工具
+ * ------------------------------------------------------------------ */
+
+let execTempCounter = 0;
+
+/** 同目录 `.tmp` + rename 的原子文本写（对齐 job-runtime 的落盘语义）。 */
+function atomicWriteTextSync(filePath, content) {
+  const directory = path.dirname(filePath);
+  fs.mkdirSync(directory, { recursive: true });
+  execTempCounter = (execTempCounter + 1) % 1_000_000;
+  const tempPath = path.join(
+    directory,
+    `.${path.basename(filePath)}.${process.pid.toString(36)}${execTempCounter.toString(36)}.tmp`,
+  );
+  fs.writeFileSync(tempPath, content, 'utf8');
+  try {
+    fs.renameSync(tempPath, filePath);
+  } catch (error) {
+    try {
+      fs.unlinkSync(tempPath);
+    } catch {
+      /* 临时文件已不存在 */
+    }
+    throw error;
+  }
+}
+
+function readJsonFileSafe(filePath) {
+  try {
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function fileSizeSafe(filePath) {
+  try {
+    return fs.statSync(filePath).size;
+  } catch {
+    return null;
+  }
+}
+
+/** 默认只回传的失败摘要：reason + 输出尾部最多 600 字符，总长封顶 1500。 */
+function summarizeExecFailure(result) {
+  if (!result || result.ok === true) return '';
+  const parts = [];
+  const reason = typeof result.reason === 'string' ? result.reason.trim() : '';
+  if (reason !== '') parts.push(reason);
+  const tail = (text, limit) => {
+    const trimmed = String(text ?? '').trim();
+    if (trimmed === '') return '';
+    return trimmed.length > limit ? `…${trimmed.slice(-limit)}` : trimmed;
+  };
+  const stderrTail = tail(result.stderr, 600);
+  const stdoutTail = tail(result.stdout, 600);
+  if (stderrTail !== '') parts.push(`stderr: ${stderrTail}`);
+  else if (stdoutTail !== '') parts.push(`stdout: ${stdoutTail}`);
+  let summary = parts.join(' | ');
+  if (summary === '' && typeof result.exitCode === 'number') summary = `exit code ${result.exitCode}`;
+  return summary.length > 1500 ? summary.slice(0, 1500) : summary;
+}
+
+/* ------------------------------------------------------------------ *
  * 执行引擎
  * ------------------------------------------------------------------ */
 
@@ -395,6 +466,30 @@ export class ExecEngine {
     const opts = options && typeof options === 'object' ? options : {};
     this.allowedWorkspaces = normalizeRoots(opts.allowedWorkspaces);
     this.defaultTimeoutMs = clampInt(opts.defaultTimeoutMs, DEFAULT_TIMEOUT_MS, MIN_TIMEOUT_MS, MAX_TIMEOUT_MS);
+    this.jobsRoot = resolveJobsRoot(opts.jobsRoot);
+    this.jobRuntime =
+      opts.jobRuntime && typeof opts.jobRuntime === 'object' && typeof opts.jobRuntime.submitJob === 'function'
+        ? opts.jobRuntime
+        : null;
+  }
+
+  _runtime() {
+    if (this.jobRuntime) return this.jobRuntime;
+    this.jobRuntime = getSharedRuntime({ jobsRoot: this.jobsRoot });
+    return this.jobRuntime;
+  }
+
+  _resolveRoots(req) {
+    const requestRoots = normalizeRoots(req.allowedWorkspaces);
+    let roots = requestRoots.length > 0 ? requestRoots : this.allowedWorkspaces.slice();
+    if (roots.length === 0) {
+      const fallbackRoot =
+        (typeof req.workspaceRoot === 'string' && req.workspaceRoot.trim()) ||
+        (typeof req.cwd === 'string' && req.cwd.trim()) ||
+        process.cwd();
+      roots = [String(fallbackRoot).trim()];
+    }
+    return roots;
   }
 
   /**
@@ -418,8 +513,19 @@ export class ExecEngine {
    * @returns {Promise<object>}
    */
   async exec(request = {}) {
+    const reqInput = request && typeof request === 'object' ? request : {};
+    // 异步执行与结果领取复用同一入口，同步路径保持不变。
+    if (typeof reqInput.jobId === 'string' && reqInput.jobId.trim() !== '') {
+      return this.getExecJob(reqInput.jobId, {
+        waitTimeoutMs: reqInput.waitTimeoutMs,
+        action: reqInput.action,
+      });
+    }
+    if (reqInput.async === true) {
+      return this.submitExecAsync(reqInput);
+    }
     const startedAtMs = Date.now();
-    const req = request && typeof request === 'object' ? request : {};
+    const req = reqInput;
     const taskId = typeof req.taskId === 'string' ? req.taskId : '';
 
     /** @param {string} code @param {string} reason @param {Record<string, unknown>} [extra] */
@@ -438,15 +544,7 @@ export class ExecEngine {
     });
 
     // ---- 根目录：请求级覆盖 > 实例级；都没有则退到请求自己的工作区。 ----
-    const requestRoots = normalizeRoots(req.allowedWorkspaces);
-    let roots = requestRoots.length > 0 ? requestRoots : this.allowedWorkspaces.slice();
-    if (roots.length === 0) {
-      const fallbackRoot =
-        (typeof req.workspaceRoot === 'string' && req.workspaceRoot.trim()) ||
-        (typeof req.cwd === 'string' && req.cwd.trim()) ||
-        process.cwd();
-      roots = [String(fallbackRoot).trim()];
-    }
+    const roots = this._resolveRoots(req);
 
     const cwdInput =
       typeof req.cwd === 'string' && req.cwd.trim() !== '' ? req.cwd.trim() : roots[0];
@@ -536,6 +634,9 @@ export class ExecEngine {
       req.env && typeof req.env === 'object' ? req.env : process.env,
     );
 
+    const logFilePath = typeof req.logFilePath === 'string' && req.logFilePath.trim() !== '' ? req.logFilePath : '';
+    const abortSignal = req.signal && typeof req.signal.addEventListener === 'function' ? req.signal : null;
+
     return new Promise((resolve) => {
       let settled = false;
       let killRequested = false;
@@ -545,11 +646,73 @@ export class ExecEngine {
       const stdoutChunks = [];
       const stderrChunks = [];
       let timer = null;
+      let logFd = null;
+      let logBytes = 0;
+      let logTruncated = false;
+      let lastLoggedStream = '';
+      let onAbort = null;
 
       const maxBytesPerStream = maxOutputChars * 4 + 16;
       const elapsedMs = () => Date.now() - startedAtMs;
       const decodeStdout = () => decodeProcessOutput(Buffer.concat(stdoutChunks), { byteTruncated: truncated });
       const decodeStderr = () => decodeProcessOutput(Buffer.concat(stderrChunks), { byteTruncated: truncated });
+
+      const openLog = () => {
+        if (logFilePath === '' || logFd !== null) return;
+        try {
+          fs.mkdirSync(path.dirname(logFilePath), { recursive: true });
+          logFd = fs.openSync(logFilePath, 'w');
+        } catch {
+          logFd = null;
+        }
+      };
+
+      const writeLogChunk = (stream, chunk) => {
+        if (logFd === null || chunk.length === 0) return;
+        try {
+          if (stream !== lastLoggedStream) {
+            const marker = Buffer.from(
+              lastLoggedStream === '' ? `--- ${stream} ---\n` : `\n--- ${stream} ---\n`,
+              'utf8',
+            );
+            const markerRoom = MAX_LOG_BYTES - logBytes;
+            if (markerRoom <= 0) {
+              logTruncated = true;
+              return;
+            }
+            const keptMarker = marker.length > markerRoom ? marker.subarray(0, markerRoom) : marker;
+            fs.writeSync(logFd, keptMarker);
+            logBytes += keptMarker.length;
+            if (keptMarker.length < marker.length) {
+              logTruncated = true;
+              return;
+            }
+            lastLoggedStream = stream;
+          }
+          const room = MAX_LOG_BYTES - logBytes;
+          if (room <= 0) {
+            logTruncated = true;
+            return;
+          }
+          const kept = chunk.length > room ? chunk.subarray(0, room) : chunk;
+          fs.writeSync(logFd, kept);
+          logBytes += kept.length;
+          if (kept.length < chunk.length) logTruncated = true;
+        } catch {
+          /* 日志失败不得影响执行结果 */
+        }
+      };
+
+      const closeLog = () => {
+        if (logFd !== null) {
+          try {
+            fs.closeSync(logFd);
+          } catch {
+            /* ignore close failure */
+          }
+          logFd = null;
+        }
+      };
 
       /** @param {object} result */
       const settle = (result) => {
@@ -559,7 +722,20 @@ export class ExecEngine {
           clearTimeout(timer);
           timer = null;
         }
-        resolve(result);
+        if (abortSignal && onAbort) {
+          try {
+            abortSignal.removeEventListener('abort', onAbort);
+          } catch {
+            /* ignore */
+          }
+          onAbort = null;
+        }
+        closeLog();
+        resolve(
+          logFilePath === ''
+            ? result
+            : { ...result, logPath: logFilePath, logBytes, logTruncated },
+        );
       };
 
       /**
@@ -567,6 +743,8 @@ export class ExecEngine {
        * @param {Buffer} chunk
        */
       const collect = (stream, chunk) => {
+        // 日志文件收全量（直到 MAX_LOG_BYTES），回传仍按 maxOutputChars 截断。
+        writeLogChunk(stream, chunk);
         const used = stream === 'stdout' ? stdoutBytes : stderrBytes;
         const room = maxBytesPerStream - used;
         if (room <= 0) {
@@ -586,6 +764,7 @@ export class ExecEngine {
 
       let child;
       try {
+        openLog();
         child = spawn(plan.command, plan.args, {
           cwd: resolvedCwd,
           env: spawnEnv,
@@ -609,6 +788,22 @@ export class ExecEngine {
           taskId,
         });
         return;
+      }
+
+      if (typeof req.onSpawn === 'function') {
+        try {
+          req.onSpawn(child.pid);
+        } catch {
+          /* 登记失败不影响执行 */
+        }
+      }
+      if (abortSignal) {
+        onAbort = () => {
+          killRequested = true;
+          killProcessTree(child.pid);
+        };
+        if (abortSignal.aborted) onAbort();
+        else abortSignal.addEventListener('abort', onAbort, { once: true });
       }
 
       if (child.stdout) child.stdout.on('data', (chunk) => collect('stdout', toBuffer(chunk)));
@@ -684,6 +879,276 @@ export class ExecEngine {
         });
       });
     });
+  }
+
+  /**
+   * 异步提交：把执行交给共享 JobRuntime（状态机/原子落盘与 `job-runtime.mjs`
+   * 对齐），立即返回 `jobId` / `execJobId`、状态与日志路径引用。
+   *
+   * @param {Record<string, any>} [request]
+   * @returns {Record<string, any>}
+   */
+  submitExecAsync(request = {}) {
+    const req = request && typeof request === 'object' ? request : {};
+    const startedAtMs = Date.now();
+    const roots = this._resolveRoots(req);
+    if (roots.length === 0) {
+      return {
+        ok: false,
+        code: 'WORKSPACE_NOT_ALLOWED',
+        exitCode: null,
+        reason: 'no workspace root is available for async exec',
+      };
+    }
+    const runtime = this._runtime();
+    const jobsRoot = runtime.jobsRoot || this.jobsRoot;
+    const timeoutMs = clampInt(
+      req.timeoutMs ?? (req.timeoutSec === undefined ? undefined : Number(req.timeoutSec) * 1000),
+      this.defaultTimeoutMs,
+      MIN_TIMEOUT_MS,
+      MAX_TIMEOUT_MS,
+    );
+    const promptText = JSON.stringify({
+      command: typeof req.command === 'string' ? req.command : '',
+      file: typeof req.file === 'string' ? req.file : '',
+      args: Array.isArray(req.args) ? req.args : [],
+      cwd: typeof req.cwd === 'string' ? req.cwd : '',
+      taskId: typeof req.taskId === 'string' ? req.taskId : '',
+    });
+    const submitted = runtime.submitJob({
+      provider: 'dsh',
+      action: 'exec',
+      workspaceRoot: roots[0],
+      prompt: promptText,
+      metadata: {
+        source: 'bridge_exec_async',
+        ...(typeof req.taskId === 'string' && req.taskId !== '' ? { taskId: req.taskId } : {}),
+      },
+      // 执行超时由 exec 自己的硬超时收口；禁掉 JobRuntime 的失速计时器，
+      // 避免长构建在无输出阶段被误判为 timed_out。
+      budgets: {
+        stallTimeoutSec: 0,
+        executionTimeoutSec: Math.ceil(timeoutMs / 1000) + 10,
+      },
+      includePrompt: false,
+      run: (jobCtx) => this._runAsyncExecJob(req, jobCtx, jobsRoot),
+    });
+    if (!submitted || submitted.ok !== true) {
+      const code = submitted && submitted.code ? submitted.code : 'EXEC_JOB_SUBMIT_FAILED';
+      const detail = submitted && (submitted.detail || submitted.error) ? String(submitted.detail || submitted.error) : 'async exec submit failed';
+      return {
+        ok: false,
+        code,
+        jobId: submitted && submitted.jobId ? submitted.jobId : null,
+        exitCode: null,
+        reason: detail,
+      };
+    }
+    const jobId = submitted.jobId;
+    const status = typeof submitted.status === 'string' ? submitted.status : 'running';
+    const jobDir = path.join(jobsRoot, jobId);
+    return {
+      ok: true,
+      async: true,
+      jobId,
+      execJobId: jobId,
+      status,
+      taskStatus: status,
+      settled: false,
+      waitStatus: status,
+      logPath: path.join(jobDir, EXEC_JOB_LOG_FILE),
+      resultPath: path.join(jobDir, EXEC_JOB_RESULT_FILE),
+      ...(typeof req.taskId === 'string' && req.taskId !== '' ? { taskId: req.taskId } : {}),
+      reused: submitted.reused === true,
+      elapsedMs: Date.now() - startedAtMs,
+    };
+  }
+
+  /** @param {Record<string, any>} req @param {object} jobCtx @param {string} jobsRoot */
+  async _runAsyncExecJob(req, jobCtx, jobsRoot) {
+    const jobDir = path.join(jobsRoot, jobCtx.jobId);
+    const logPath = path.join(jobDir, EXEC_JOB_LOG_FILE);
+    const resultPath = path.join(jobDir, EXEC_JOB_RESULT_FILE);
+    let result;
+    try {
+      const syncReq = { ...req };
+      delete syncReq.async;
+      delete syncReq.jobId;
+      delete syncReq.waitTimeoutMs;
+      delete syncReq.action;
+      delete syncReq.jobsRoot;
+      delete syncReq.logFilePath;
+      delete syncReq.signal;
+      delete syncReq.onSpawn;
+      // 内部日志/中断钩子由引擎注入，外部请求无法伪造（桥端只挑白名单字段）。
+      syncReq.logFilePath = logPath;
+      syncReq.signal = jobCtx && jobCtx.signal ? jobCtx.signal : undefined;
+      syncReq.onSpawn = (pid) => {
+        try {
+          jobCtx.registerPid(pid);
+        } catch {
+          /* 登记失败不影响执行 */
+        }
+      };
+      result = await this.exec(syncReq);
+    } catch (error) {
+      result = {
+        ok: false,
+        code: 'EXEC_INTERNAL_ERROR',
+        exitCode: null,
+        timedOut: false,
+        stdout: '',
+        stderr: '',
+        truncated: false,
+        reason: error && error.message ? error.message : String(error),
+        elapsedMs: 0,
+        taskId: typeof req.taskId === 'string' ? req.taskId : '',
+      };
+    }
+    const failureSummary = summarizeExecFailure(result);
+    // 校验/pre-spawn 失败不会创建日志文件：补一份最小失败日志引用。
+    if (!fs.existsSync(logPath)) {
+      try {
+        atomicWriteTextSync(logPath, `${failureSummary || result.reason || 'exec produced no output'}\n`);
+      } catch {
+        /* 日志写失败不改变任务结果 */
+      }
+    }
+    const compact = {
+      ok: result.ok === true,
+      code: result.code,
+      exitCode: typeof result.exitCode === 'number' ? result.exitCode : null,
+      timedOut: result.timedOut === true,
+      truncated: result.truncated === true,
+      elapsedMs: result.elapsedMs,
+      taskId: typeof result.taskId === 'string' ? result.taskId : '',
+      failureSummary,
+      logPath,
+      logBytes: Number.isFinite(result.logBytes) ? result.logBytes : fileSizeSafe(logPath) ?? 0,
+      logTruncated: result.logTruncated === true || result.truncated === true,
+      resultPath,
+    };
+    try {
+      atomicWriteTextSync(resultPath, `${JSON.stringify(compact, null, 2)}\n`);
+    } catch {
+      /* 结果快照写失败时仍可由 meta/error 还原状态 */
+    }
+    if (compact.ok) return { ok: true, ...compact };
+    return {
+      ok: false,
+      code: compact.code || 'EXEC_FAILED',
+      message: failureSummary || result.reason || 'exec failed',
+      exitCode: compact.exitCode,
+      ...compact,
+    };
+  }
+
+  /**
+   * 查询异步 exec 状态 / 领取结果（可选等待完成）。
+   *
+   * @param {string} jobId
+   * @param {{ waitTimeoutMs?: number, action?: string }} [options]
+   * @returns {Promise<Record<string, any>>}
+   */
+  async getExecJob(jobId, options = {}) {
+    const id = typeof jobId === 'string' ? jobId.trim() : '';
+    if (id === '') {
+      return { ok: false, code: 'EXEC_JOB_ID_REQUIRED', jobId: null, error: 'jobId is required' };
+    }
+    const runtime = this._runtime();
+    const found = runtime.getJob(id, { includePrompt: false });
+    if (!found || found.ok !== true) {
+      return { ok: false, code: 'EXEC_JOB_NOT_FOUND', jobId: id, error: `unknown exec job: ${id}` };
+    }
+    let job = found.job && typeof found.job === 'object' ? found.job : found;
+    let status = typeof job.status === 'string' ? job.status : 'unknown';
+    const opts = options && typeof options === 'object' ? options : {};
+    const action = typeof opts.action === 'string' ? opts.action.trim().toLowerCase() : '';
+    let waitMs = 0;
+    if (opts.waitTimeoutMs !== undefined && opts.waitTimeoutMs !== null && opts.waitTimeoutMs !== '') {
+      const numeric = Number(opts.waitTimeoutMs);
+      if (Number.isFinite(numeric) && numeric > 0) {
+        waitMs = Math.min(MAX_EXEC_JOB_WAIT_MS, Math.floor(numeric));
+      }
+    } else if (action === 'wait') {
+      waitMs = DEFAULT_EXEC_JOB_WAIT_MS;
+    }
+
+    let settled = isTerminalStatus(status);
+    let waitStatus = status;
+    if (!settled && waitMs > 0) {
+      const waited = await runtime.waitJob(id, { timeoutMs: waitMs, includePrompt: false });
+      if (waited && waited.ok === true) {
+        if (waited.job && typeof waited.job === 'object') job = waited.job;
+        status =
+          typeof waited.taskStatus === 'string'
+            ? waited.taskStatus
+            : typeof job.status === 'string'
+              ? job.status
+              : status;
+        settled = isTerminalStatus(status);
+        waitStatus = settled ? status : 'timeout';
+      }
+    } else if (!settled) {
+      waitStatus = status;
+    }
+
+    const jobsRoot = runtime.jobsRoot || this.jobsRoot;
+    const jobDir = path.join(jobsRoot, id);
+    const logPath = path.join(jobDir, EXEC_JOB_LOG_FILE);
+    const defaultResultPath = path.join(jobDir, EXEC_JOB_RESULT_FILE);
+
+    if (!settled) {
+      return {
+        ok: true,
+        async: true,
+        jobId: id,
+        execJobId: id,
+        status,
+        taskStatus: status,
+        settled: false,
+        waitStatus: waitStatus === 'timeout' ? 'timeout' : status,
+        logPath,
+        resultPath: defaultResultPath,
+        ...(job.error ? { error: { ...job.error } } : {}),
+      };
+    }
+
+    const compactRaw = readJsonFileSafe(defaultResultPath);
+    const compact = compactRaw && typeof compactRaw === 'object' && !Array.isArray(compactRaw) ? compactRaw : {};
+    const exitCode = typeof compact.exitCode === 'number' ? compact.exitCode : null;
+    const timedOut = compact.timedOut === true || status === 'timed_out';
+    const jobError = job.error && typeof job.error === 'object' ? job.error : null;
+    const failureSummary =
+      typeof compact.failureSummary === 'string'
+        ? compact.failureSummary
+        : jobError && typeof jobError.message === 'string'
+          ? jobError.message
+          : '';
+    const failed = status !== 'completed' || (typeof exitCode === 'number' && exitCode !== 0) || timedOut;
+    const resultPath =
+      typeof found.resultPath === 'string' && found.resultPath !== '' ? found.resultPath : defaultResultPath;
+    return {
+      ok: true,
+      async: true,
+      jobId: id,
+      execJobId: id,
+      status,
+      taskStatus: status,
+      settled: true,
+      waitStatus: status === 'completed' ? 'completed' : status,
+      exitCode,
+      timedOut,
+      failed,
+      code: compact.code || (jobError && jobError.code) || (status === 'completed' ? 'OK' : 'EXEC_FAILED'),
+      failureSummary,
+      elapsedMs: Number.isFinite(job.durationMs) ? job.durationMs : Number.isFinite(compact.elapsedMs) ? compact.elapsedMs : null,
+      logPath,
+      logBytes: typeof compact.logBytes === 'number' ? compact.logBytes : fileSizeSafe(logPath),
+      logTruncated: compact.logTruncated === true,
+      resultPath,
+      ...(failed && status !== 'cancelled' ? { commandFailed: true } : {}),
+    };
   }
 }
 

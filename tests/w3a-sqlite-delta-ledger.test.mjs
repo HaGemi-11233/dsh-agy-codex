@@ -11,10 +11,13 @@ import {
   attributeRequestTokens,
 } from '../dsh-plugin/lib/core/token-estimator.mjs';
 import {
+  ASTRA_INPUT_COST_FORMULA,
+  computeAstraInputCost,
   DEFAULT_SQLITE_LEDGER_FILENAME,
   isSqliteAvailable,
   SqliteDeltaLedger,
 } from '../dsh-plugin/lib/core/sqlite-ledger.mjs';
+import { parseLedgerReportArgs, runLedgerReport } from '../scripts/ledger-report.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -162,7 +165,28 @@ test('delta-ledger contract schema is closed and path-free', () => {
     'meta',
   ];
   assert.deepEqual([...event.required].sort(), [...expectedRequired].sort());
-  assert.deepEqual(Object.keys(event.properties).sort(), [...expectedRequired].sort());
+  const expectedOptional = [
+    'dedupeKey',
+    'usageQuality',
+    'usageSource',
+    'outputCost',
+    'emptyPollCount',
+    'emptyPollRatio',
+    'duplicateReadCount',
+    'duplicateReadRatio',
+    'offloadedExecCount',
+    'totalExecCount',
+  ];
+  assert.deepEqual(
+    Object.keys(event.properties).sort(),
+    [...expectedRequired, ...expectedOptional].sort(),
+  );
+  assert.deepEqual(event.properties.usageQuality.enum, ['measured', 'estimated', null]);
+  assert.equal(event.properties.outputCost.minimum, 0);
+  assert.equal(event.properties.emptyPollRatio.maximum, 1);
+  assert.equal(event.properties.duplicateReadRatio.maximum, 1);
+  assert.ok(event.properties.dedupeKey.type.includes('null'));
+  assert.ok(event.properties.usageSource.type.includes('null'));
 
   // 零本机绝对路径硬编码（排除 URL 的 // 形态）
   const absPathPattern = new RegExp(
@@ -623,5 +647,756 @@ test(
     }
 
     ledger.close();
+  },
+);
+
+test('Astra input cost formula: weights and three-session baseline 72.9% share', () => {
+  assert.equal(ASTRA_INPUT_COST_FORMULA, '1.25 * uncached + 0.05 * cached');
+  const cost = computeAstraInputCost(277300, 18640000);
+  assert.equal(cost.uncachedInputCost, 346625);
+  assert.equal(cost.cachedInputCost, 932000);
+  assert.equal(cost.weightedInputCost, 1278625);
+  assert.equal(cost.cachedCostShare, 0.7289);
+  assert.equal(`${(Math.round(cost.cachedCostShare * 1000) / 10).toFixed(1)}%`, '72.9%');
+  assert.deepEqual(computeAstraInputCost(0, 0), {
+    uncachedInputCost: 0,
+    cachedInputCost: 0,
+    weightedInputCost: 0,
+    cachedCostShare: 0,
+  });
+});
+
+test(
+  'SqliteDeltaLedger summarize/compareAB and ledger-report expose weighted input cost fields',
+  { skip: !isSqliteAvailable() },
+  () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w3a-astra-cost-'));
+    try {
+      const dbPath = path.join(dir, 'ledger.sqlite');
+      const ledger = new SqliteDeltaLedger({ dbPath });
+      const delta = ledger.recordRequestDelta({
+        provider: 'codex',
+        timestamp: '2026-07-01T00:00:00.000Z',
+        sessionId: 's-astra',
+        turnId: 't-astra',
+        cohort: 'baseline',
+        model: 'gpt-6.3-astra',
+        usage: {
+          inputTokens: 18917300,
+          cachedInputTokens: 18640000,
+          uncachedInputTokens: 277300,
+          outputTokens: 1000,
+        },
+      });
+      assert.equal(delta.writeError, undefined);
+
+      const summary = ledger.summarize();
+      assert.equal(summary.totals.uncachedInputTokens, 277300);
+      assert.equal(summary.totals.cachedInputTokens, 18640000);
+      assert.equal(summary.totals.uncachedInputCost, 346625);
+      assert.equal(summary.totals.cachedInputCost, 932000);
+      assert.equal(summary.totals.weightedInputCost, 1278625);
+      assert.equal(summary.totals.cachedCostShare, 0.7289);
+      assert.equal(summary.costFormula, ASTRA_INPUT_COST_FORMULA);
+      // 既有字段向后兼容：cacheHitRate 仍按 cached / input 原口径计算
+      assert.equal(summary.totals.cacheHitRate, 0.9853);
+
+      const ab = ledger.compareAB();
+      assert.equal(ab.baseline.totals.weightedInputCost, 1278625);
+      assert.equal(ab.baseline.totals.cachedInputCost, 932000);
+      assert.equal(ab.baseline.cachedCostShare, 0.7289);
+      assert.equal(ab.baseline.weightedInputCostPerTurn, 1278625);
+      assert.equal(ab.costFormula, ASTRA_INPUT_COST_FORMULA);
+      ledger.close();
+
+      const human = runLedgerReport({ dbPath, limit: 1 });
+      assert.equal(human.ok, true);
+      assert.ok(human.output.includes(ASTRA_INPUT_COST_FORMULA));
+      assert.ok(human.output.includes('加权输入成本: 1278625'));
+      assert.ok(human.output.includes('缓存读取成本: 932000'));
+      assert.ok(human.output.includes('缓存读取成本占比: 72.9%'));
+
+      const abReport = runLedgerReport({ dbPath, limit: 1, ab: true });
+      assert.ok(abReport.output.includes('A/B 对比'));
+      assert.ok(abReport.output.includes('weightedInputCost'));
+      assert.ok(abReport.output.includes('cachedCostShare'));
+      assert.ok(abReport.output.includes('72.9%'));
+
+      const jsonReport = runLedgerReport({ dbPath, limit: 1, json: true });
+      const parsed = JSON.parse(jsonReport.output);
+      assert.equal(parsed.costFormula, ASTRA_INPUT_COST_FORMULA);
+      assert.equal(parsed.summary.totals.weightedInputCost, 1278625);
+      assert.equal(parsed.summary.totals.cachedInputCost, 932000);
+      assert.equal(parsed.summary.totals.cachedCostShare, 0.7289);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  'SqliteDeltaLedger summarizeTask: taskId spans agy/codex/dsh with measured/estimated split',
+  { skip: !isSqliteAvailable() },
+  () => {
+    const ledger = new SqliteDeltaLedger({ inMemory: true });
+
+    const agyRow = ledger.recordRequestDelta({
+      provider: 'agy',
+      timestamp: '2026-08-01T00:00:00.000Z',
+      sessionId: 's-agy',
+      turnId: 't-agy',
+      taskId: 'task-tri',
+      model: 'gemini-x',
+      inputTokens: 1000,
+      cachedInputTokens: 200,
+      outputTokens: 100,
+      elapsedMs: 100,
+      taskSuccess: true,
+    });
+    assert.equal(agyRow.writeError, undefined);
+    assert.equal(agyRow.usageQuality, 'measured');
+    assert.equal(agyRow.usageSource, 'provider_reported');
+    assert.equal(agyRow.outputCost, 100);
+
+    const codexRow = ledger.recordRequestDelta({
+      provider: 'codex',
+      timestamp: '2026-08-01T00:00:01.000Z',
+      sessionId: 's-codex',
+      turnId: 't-codex',
+      taskId: 'task-tri',
+      model: 'codex-mini',
+      promptText: 'Implement a task ledger across three providers.',
+      completionText: 'Done with implementation and verification.',
+      elapsedMs: 300,
+      taskSuccess: true,
+    });
+    assert.equal(codexRow.writeError, undefined);
+    assert.equal(codexRow.sourceLayer, 'L2_estimate');
+    assert.equal(codexRow.usageQuality, 'estimated');
+    assert.equal(codexRow.usageSource, 'local_estimate');
+    assert.equal(codexRow.outputCost, codexRow.outputTokens);
+
+    const dshRow = ledger.recordRequestDelta({
+      provider: 'dsh',
+      timestamp: '2026-08-01T00:00:02.000Z',
+      sessionId: 's-dsh',
+      turnId: 't-dsh',
+      taskId: 'task-tri',
+      model: 'deepseek',
+      inputTokens: 500,
+      cachedInputTokens: 100,
+      outputTokens: 50,
+      elapsedMs: 200,
+      taskSuccess: true,
+    });
+    assert.equal(dshRow.usageQuality, 'measured');
+
+    ledger.recordRequestDelta({
+      provider: 'agy',
+      taskId: 'task-other',
+      sessionId: 's-other',
+      turnId: 't-other',
+      inputTokens: 9999,
+      cachedInputTokens: 0,
+      outputTokens: 999,
+      elapsedMs: 10,
+    });
+
+    const task = ledger.summarizeTask('task-tri');
+    assert.equal(task.taskId, 'task-tri');
+    assert.equal(task.totalRequests, 3);
+    assert.equal(task.byProvider.agy.requests, 1);
+    assert.equal(task.byProvider.codex.requests, 1);
+    assert.equal(task.byProvider.dsh.requests, 1);
+    assert.equal(task.byProvider.agy.inputTokens, 1000);
+    assert.equal(task.byProvider.agy.weightedInputCost, 1010);
+    assert.equal(task.byProvider.agy.outputCost, 100);
+    assert.equal(task.byProvider.codex.inputTokens, codexRow.inputTokens);
+    assert.equal(task.byProvider.dsh.weightedInputCost, 505);
+    assert.equal(task.byProvider.dsh.outputCost, 50);
+    assert.equal(task.totals.inputTokens, 1000 + codexRow.inputTokens + 500);
+    assert.equal(task.totals.cachedInputTokens, 300);
+    assert.equal(task.totals.weightedInputCost, 1010 + codexRow.uncachedInputTokens * 1.25 + 505);
+    assert.equal(
+      task.totals.outputCost,
+      100 + codexRow.outputTokens + 50,
+    );
+    assert.equal(
+      task.totals.totalCost,
+      task.totals.weightedInputCost + task.totals.outputCost,
+    );
+    assert.equal(task.totals.inputTokens, 1000 + codexRow.inputTokens + 500);
+
+    assert.equal(task.byUsageQuality.measured.requests, 2);
+    assert.equal(task.byUsageQuality.estimated.requests, 1);
+    assert.equal(task.byUsageQuality.measured.ratio, 0.6667);
+    assert.equal(task.byUsageQuality.estimated.ratio, 0.3333);
+    assert.equal(task.byUsageQuality.measured.weightedInputCost, 1515);
+    assert.equal(task.byUsageQuality.measured.outputCost, 150);
+    assert.equal(task.byUsageQuality.estimated.outputCost, codexRow.outputTokens);
+    assert.equal(task.byProvider.agy.byUsageQuality.measured.requests, 1);
+    assert.equal(task.byProvider.codex.byUsageQuality.estimated.requests, 1);
+    assert.equal(task.byProvider.dsh.byUsageQuality.measured.requests, 1);
+
+    assert.equal(task.coverage.complete, true);
+    assert.deepEqual(task.coverage.missingProviders, []);
+    assert.equal(task.coverage.dshTracked, true);
+    assert.equal(task.coverage.dshMeasuredRequests, 1);
+    assert.equal(task.coverage.estimatedShare, 0.3333);
+
+    const summarized = ledger.summarize({ taskId: 'task-tri' });
+    assert.equal(summarized.taskId, 'task-tri');
+    assert.equal(summarized.totalRequests, 3);
+    assert.equal(summarized.totals.offloadRate, 0);
+    assert.equal(summarized.totals.p50DurationMs, task.totals.p50DurationMs);
+    assert.equal(summarized.totals.p95DurationMs, task.totals.p95DurationMs);
+
+    ledger.recordRequestDelta({
+      provider: 'agy',
+      taskId: 'task-no-dsh',
+      sessionId: 's-nd',
+      turnId: 't-nd',
+      inputTokens: 100,
+      outputTokens: 10,
+      elapsedMs: 50,
+    });
+    ledger.recordRequestDelta({
+      provider: 'codex',
+      taskId: 'task-no-dsh',
+      sessionId: 's-nd2',
+      turnId: 't-nd2',
+      promptText: 'Estimate this task without a DSH entry.',
+      completionText: 'Estimated.',
+      elapsedMs: 60,
+    });
+    const noDsh = ledger.summarizeTask('task-no-dsh');
+    assert.equal(noDsh.byProvider.dsh.requests, 0);
+    assert.equal(noDsh.coverage.complete, false);
+    assert.deepEqual(noDsh.coverage.missingProviders, ['dsh']);
+    assert.equal(noDsh.coverage.dshTracked, false);
+    assert.equal(typeof noDsh.coverage.warning, 'string');
+    assert.ok(noDsh.coverage.warning.includes('DSH'));
+    assert.equal(noDsh.byProvider.agy.byUsageQuality.measured.requests, 1);
+    assert.equal(noDsh.byProvider.codex.byUsageQuality.estimated.requests, 1);
+    assert.equal(noDsh.totals.measuredRequests, 1);
+    assert.equal(noDsh.totals.estimatedRequests, 1);
+
+    assert.throws(() => ledger.summarizeTask(''), /non-empty taskId/);
+    ledger.close();
+  },
+);
+
+test(
+  'SqliteDeltaLedger dedupeKey: idempotent billing, requestId fallback and legacy append-only',
+  { skip: !isSqliteAvailable() },
+  () => {
+    const ledger = new SqliteDeltaLedger({ inMemory: true });
+
+    const first = ledger.recordRequestDelta({
+      provider: 'agy',
+      taskId: 'task-d',
+      sessionId: 's-d1',
+      turnId: 't-d1',
+      dedupeKey: 'task-d:req-1',
+      inputTokens: 1000,
+      cachedInputTokens: 0,
+      outputTokens: 100,
+      elapsedMs: 100,
+    });
+    assert.equal(first.writeError, undefined);
+    assert.equal(first.dedupeKey, 'task-d:req-1');
+    assert.equal(first.deduplicated, undefined);
+
+    const duplicate = ledger.recordRequestDelta({
+      provider: 'agy',
+      taskId: 'task-d',
+      sessionId: 's-d1',
+      turnId: 't-d1',
+      dedupeKey: 'task-d:req-1',
+      inputTokens: 5000,
+      cachedInputTokens: 0,
+      outputTokens: 500,
+      elapsedMs: 999,
+    });
+    assert.equal(duplicate.deduplicated, true);
+    assert.equal(duplicate.id, first.id);
+    assert.equal(duplicate.inputTokens, 1000);
+    assert.equal(duplicate.outputTokens, 100);
+    assert.equal(ledger.queryDeltas({ taskId: 'task-d' }).length, 1);
+    assert.equal(ledger.queryDeltas({ dedupeKey: 'task-d:req-1' }).length, 1);
+    assert.equal(ledger.summarizeTask('task-d').totals.inputTokens, 1000);
+
+    const byRequestId = ledger.recordRequestDelta({
+      provider: 'codex',
+      taskId: 'task-d',
+      requestId: 'rid-1',
+      turnId: 'turn-1',
+      inputTokens: 200,
+      outputTokens: 20,
+    });
+    assert.equal(byRequestId.dedupeKey, 'codex:rid-1:turn-1');
+    const byRequestIdDuplicate = ledger.recordRequestDelta({
+      provider: 'codex',
+      taskId: 'task-d',
+      requestId: 'rid-1',
+      turnId: 'turn-1',
+      inputTokens: 777,
+      outputTokens: 77,
+    });
+    assert.equal(byRequestIdDuplicate.deduplicated, true);
+    assert.equal(byRequestIdDuplicate.id, byRequestId.id);
+
+    const otherProvider = ledger.recordRequestDelta({
+      provider: 'dsh',
+      taskId: 'task-d',
+      requestId: 'rid-1',
+      turnId: 'turn-1',
+      inputTokens: 200,
+      outputTokens: 20,
+    });
+    assert.equal(otherProvider.deduplicated, undefined);
+    assert.notEqual(otherProvider.id, byRequestId.id);
+    assert.equal(otherProvider.dedupeKey, 'dsh:rid-1:turn-1');
+
+    const otherTurn = ledger.recordRequestDelta({
+      provider: 'codex',
+      taskId: 'task-d',
+      requestId: 'rid-1',
+      turnId: 'turn-2',
+      inputTokens: 200,
+      outputTokens: 20,
+    });
+    assert.equal(otherTurn.deduplicated, undefined);
+    assert.equal(otherTurn.dedupeKey, 'codex:rid-1:turn-2');
+    assert.equal(ledger.queryDeltas({ taskId: 'task-d' }).length, 4);
+
+    const legacyA = ledger.recordRequestDelta({
+      provider: 'agy',
+      taskId: 'task-legacy',
+      inputTokens: 10,
+      outputTokens: 1,
+    });
+    const legacyB = ledger.recordRequestDelta({
+      provider: 'agy',
+      taskId: 'task-legacy',
+      inputTokens: 10,
+      outputTokens: 1,
+    });
+    assert.equal(legacyA.dedupeKey, null);
+    assert.equal(legacyB.dedupeKey, null);
+    assert.equal(legacyA.deduplicated, undefined);
+    assert.equal(legacyB.deduplicated, undefined);
+    assert.notEqual(legacyA.id, legacyB.id);
+    assert.equal(ledger.queryDeltas({ taskId: 'task-legacy' }).length, 2);
+
+    ledger.close();
+  },
+);
+
+test(
+  'SqliteDeltaLedger extended metrics: outputCost, poll/read ratios, offloadRate, p50/p95',
+  { skip: !isSqliteAvailable() },
+  () => {
+    const ledger = new SqliteDeltaLedger({ inMemory: true });
+
+    ledger.recordRequestDelta({
+      provider: 'agy',
+      taskId: 'eff-1',
+      sessionId: 's-e1',
+      turnId: 't-e1',
+      inputTokens: 100,
+      outputTokens: 10,
+      elapsedMs: 100,
+      emptyPollCount: 1,
+      emptyPollRatio: 0.5,
+      duplicateReadCount: 2,
+      duplicateReadRatio: 0.5,
+      offloadedExecCount: 1,
+      totalExecCount: 2,
+      taskSuccess: true,
+    });
+    ledger.recordRequestDelta({
+      provider: 'codex',
+      taskId: 'eff-2',
+      sessionId: 's-e2',
+      turnId: 't-e2',
+      inputTokens: 100,
+      outputTokens: 20,
+      elapsedMs: 200,
+      emptyPollCount: 1,
+      emptyPollRatio: 0.25,
+      duplicateReadCount: 1,
+      duplicateReadRatio: 0.5,
+      offloadedExecCount: 1,
+      totalExecCount: 1,
+      taskSuccess: true,
+    });
+    ledger.recordRequestDelta({
+      provider: 'dsh',
+      taskId: 'eff-3',
+      sessionId: 's-e3',
+      turnId: 't-e3',
+      inputTokens: 100,
+      outputTokens: 30,
+      elapsedMs: 300,
+      offloadedExecCount: 1,
+      totalExecCount: 1,
+      taskSuccess: true,
+    });
+    ledger.recordRequestDelta({
+      provider: 'agy',
+      taskId: 'eff-4',
+      sessionId: 's-e4',
+      turnId: 't-e4',
+      inputTokens: 100,
+      outputTokens: 40,
+      elapsedMs: 400,
+      taskSuccess: false,
+    });
+
+    const summary = ledger.summarize();
+    assert.equal(summary.totalRequests, 4);
+    assert.equal(summary.totals.weightedInputCost, 500);
+    assert.equal(summary.totals.outputCost, 100);
+    assert.equal(summary.totals.totalCost, 600);
+    assert.equal(summary.totals.emptyPollCount, 2);
+    assert.equal(summary.totals.emptyPollRatio, 0.3333);
+    assert.equal(summary.totals.duplicateReadCount, 3);
+    assert.equal(summary.totals.duplicateReadRatio, 0.5);
+    assert.equal(summary.totals.offloadedExecCount, 3);
+    assert.equal(summary.totals.totalExecCount, 4);
+    assert.equal(summary.totals.offloadRate, 0.75);
+    assert.equal(summary.totals.taskCount, 4);
+    assert.equal(summary.totals.p50DurationMs, 200);
+    assert.equal(summary.totals.p95DurationMs, 400);
+    assert.equal(summary.totals.successRate, 0.75);
+    assert.equal(summary.outputCost, 100);
+    assert.equal(summary.totalCost, 600);
+    assert.equal(summary.emptyPollRatio, 0.3333);
+    assert.equal(summary.duplicateReadRatio, 0.5);
+    assert.equal(summary.offloadRate, 0.75);
+    assert.equal(summary.p50DurationMs, 200);
+    assert.equal(summary.p95DurationMs, 400);
+    assert.equal(summary.totals.measuredRequests, 4);
+    assert.equal(summary.totals.estimatedRequests, 0);
+    assert.equal(summary.byProvider.agy.emptyPollRatio, 0.5);
+    assert.equal(summary.byProvider.codex.offloadRate, 1);
+    assert.equal(summary.byProvider.dsh.offloadRate, 1);
+
+    ledger.recordRequestDelta({
+      provider: 'dsh',
+      taskId: 'eff-explicit',
+      inputTokens: 100,
+      outputTokens: 10,
+      outputCost: 7.5,
+      elapsedMs: 50,
+      taskSuccess: true,
+    });
+    const explicit = ledger.summarizeTask('eff-explicit');
+    assert.equal(explicit.totals.outputTokens, 10);
+    assert.equal(explicit.totals.outputCost, 7.5);
+    assert.equal(explicit.totals.weightedInputCost, 125);
+    assert.equal(explicit.totals.totalCost, 132.5);
+
+    ledger.close();
+  },
+);
+
+test(
+  'SqliteDeltaLedger compareAB regressionGate: PASS and FAIL per metric threshold',
+  { skip: !isSqliteAvailable() },
+  () => {
+    const ledger = new SqliteDeltaLedger({ inMemory: true });
+    const providers = ['agy', 'codex', 'dsh', 'agy'];
+    const recordArm = (tag, cohort, spec) => {
+      for (let i = 0; i < 4; i += 1) {
+        ledger.recordRequestDelta({
+          provider: providers[i],
+          cohort,
+          experimentTag: tag,
+          taskId: `${tag}-${cohort}-${i + 1}`,
+          sessionId: `${tag}-${cohort}-s${i + 1}`,
+          turnId: `${tag}-${cohort}-t${i + 1}`,
+          timestamp: `2026-10-0${i + 1}T00:00:00.000Z`,
+          inputTokens: spec.inputTokens,
+          cachedInputTokens: 0,
+          outputTokens: spec.outputTokens,
+          elapsedMs:
+            typeof spec.elapsedMs === 'function' ? spec.elapsedMs(i) : spec.elapsedMs,
+          taskSuccess:
+            typeof spec.taskSuccess === 'function' ? spec.taskSuccess(i) : spec.taskSuccess,
+        });
+      }
+    };
+
+    // PASS: cost -50%, success delta 0, p95 +10% (at threshold boundary)
+    recordArm('gate-pass', 'baseline', {
+      inputTokens: 1000,
+      outputTokens: 100,
+      elapsedMs: 100,
+      taskSuccess: true,
+    });
+    recordArm('gate-pass', 'treatment', {
+      inputTokens: 500,
+      outputTokens: 50,
+      elapsedMs: 110,
+      taskSuccess: true,
+    });
+
+    // FAIL cost: only 10% reduction
+    recordArm('gate-fail-cost', 'baseline', {
+      inputTokens: 1000,
+      outputTokens: 0,
+      elapsedMs: 100,
+      taskSuccess: true,
+    });
+    recordArm('gate-fail-cost', 'treatment', {
+      inputTokens: 900,
+      outputTokens: 0,
+      elapsedMs: 100,
+      taskSuccess: true,
+    });
+
+    // FAIL success: treatment success rate drops to 3/4
+    recordArm('gate-fail-success', 'baseline', {
+      inputTokens: 1000,
+      outputTokens: 0,
+      elapsedMs: 100,
+      taskSuccess: true,
+    });
+    recordArm('gate-fail-success', 'treatment', {
+      inputTokens: 500,
+      outputTokens: 0,
+      elapsedMs: 100,
+      taskSuccess: (i) => i !== 3,
+    });
+
+    // FAIL p95: duration increase 11% > 10%
+    recordArm('gate-fail-p95', 'baseline', {
+      inputTokens: 1000,
+      outputTokens: 0,
+      elapsedMs: 100,
+      taskSuccess: true,
+    });
+    recordArm('gate-fail-p95', 'treatment', {
+      inputTokens: 500,
+      outputTokens: 0,
+      elapsedMs: 111,
+      taskSuccess: true,
+    });
+
+    const passAb = ledger.compareAB({ experimentTag: 'gate-pass' });
+    assert.equal(passAb.baseline.totals.totalCost, 5400);
+    assert.equal(passAb.treatment.totals.totalCost, 2700);
+    assert.equal(passAb.baseline.p95DurationMs, 100);
+    assert.equal(passAb.treatment.p95DurationMs, 110);
+    assert.equal(passAb.regressionGate.passed, true);
+    assert.equal(passAb.regressionGate.costReductionPct, 50);
+    assert.equal(passAb.regressionGate.successRateDelta, 0);
+    assert.equal(passAb.regressionGate.p95DurationIncreasePct, 10);
+    assert.equal(passAb.regressionGate.checks.costReduction.passed, true);
+    assert.equal(passAb.regressionGate.checks.successRate.passed, true);
+    assert.equal(passAb.regressionGate.checks.p95Duration.passed, true);
+
+    const failCost = ledger.compareAB({ experimentTag: 'gate-fail-cost' });
+    assert.equal(failCost.regressionGate.passed, false);
+    assert.equal(failCost.regressionGate.costReductionPct, 10);
+    assert.equal(failCost.regressionGate.checks.costReduction.passed, false);
+    assert.equal(failCost.regressionGate.checks.successRate.passed, true);
+    assert.equal(failCost.regressionGate.checks.p95Duration.passed, true);
+
+    const failSuccess = ledger.compareAB({ experimentTag: 'gate-fail-success' });
+    assert.equal(failSuccess.regressionGate.passed, false);
+    assert.equal(failSuccess.regressionGate.successRateDelta, -0.25);
+    assert.equal(failSuccess.regressionGate.checks.costReduction.passed, true);
+    assert.equal(failSuccess.regressionGate.checks.successRate.passed, false);
+    assert.equal(failSuccess.regressionGate.checks.p95Duration.passed, true);
+
+    const failDuration = ledger.compareAB({ experimentTag: 'gate-fail-p95' });
+    assert.equal(failDuration.regressionGate.passed, false);
+    assert.equal(failDuration.regressionGate.p95DurationIncreasePct, 11);
+    assert.equal(failDuration.regressionGate.checks.costReduction.passed, true);
+    assert.equal(failDuration.regressionGate.checks.successRate.passed, true);
+    assert.equal(failDuration.regressionGate.checks.p95Duration.passed, false);
+
+    ledger.close();
+  },
+);
+
+test(
+  'ledger-report --task-id and A/B regressionGate output (human and JSON)',
+  { skip: !isSqliteAvailable() },
+  () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w3a-ledger-report-w3-'));
+    try {
+      const dbPath = path.join(dir, 'ledger.sqlite');
+      const ledger = new SqliteDeltaLedger({ dbPath });
+
+      ledger.recordRequestDelta({
+        provider: 'agy',
+        taskId: 'report-task',
+        timestamp: '2026-09-01T00:00:00.000Z',
+        sessionId: 'rs-agy',
+        turnId: 'rt-agy',
+        inputTokens: 1000,
+        cachedInputTokens: 200,
+        outputTokens: 100,
+        elapsedMs: 120,
+        emptyPollCount: 1,
+        emptyPollRatio: 0.5,
+        duplicateReadCount: 1,
+        duplicateReadRatio: 0.25,
+        offloadedExecCount: 2,
+        totalExecCount: 4,
+        taskSuccess: true,
+      });
+      ledger.recordRequestDelta({
+        provider: 'codex',
+        taskId: 'report-task',
+        timestamp: '2026-09-01T00:00:01.000Z',
+        sessionId: 'rs-codex',
+        turnId: 'rt-codex',
+        promptText: 'Report an estimated task across providers.',
+        completionText: 'Estimated completion for report.',
+        elapsedMs: 200,
+        taskSuccess: true,
+      });
+      ledger.recordRequestDelta({
+        provider: 'dsh',
+        taskId: 'report-task',
+        timestamp: '2026-09-01T00:00:02.000Z',
+        sessionId: 'rs-dsh',
+        turnId: 'rt-dsh',
+        inputTokens: 400,
+        cachedInputTokens: 100,
+        outputTokens: 50,
+        elapsedMs: 80,
+        offloadedExecCount: 1,
+        totalExecCount: 1,
+        taskSuccess: true,
+      });
+
+      const providers = ['agy', 'codex', 'dsh', 'agy'];
+      const recordArm = (tag, cohort, spec) => {
+        for (let i = 0; i < 4; i += 1) {
+          ledger.recordRequestDelta({
+            provider: providers[i],
+            cohort,
+            experimentTag: tag,
+            taskId: `${tag}-${cohort}-${i + 1}`,
+            timestamp: `2026-11-0${i + 1}T00:00:00.000Z`,
+            sessionId: `${tag}-${cohort}-s${i + 1}`,
+            turnId: `${tag}-${cohort}-t${i + 1}`,
+            inputTokens: spec.inputTokens,
+            cachedInputTokens: 0,
+            outputTokens: spec.outputTokens,
+            elapsedMs: spec.elapsedMs,
+            taskSuccess: true,
+          });
+        }
+      };
+      recordArm('report-ab', 'baseline', {
+        inputTokens: 1000,
+        outputTokens: 100,
+        elapsedMs: 100,
+      });
+      recordArm('report-ab', 'treatment', {
+        inputTokens: 500,
+        outputTokens: 50,
+        elapsedMs: 110,
+      });
+      recordArm('report-ab-fail', 'baseline', {
+        inputTokens: 1000,
+        outputTokens: 0,
+        elapsedMs: 100,
+      });
+      recordArm('report-ab-fail', 'treatment', {
+        inputTokens: 1000,
+        outputTokens: 0,
+        elapsedMs: 120,
+      });
+      ledger.close();
+
+      const parsedArgs = parseLedgerReportArgs([
+        '--db',
+        dbPath,
+        '--task-id',
+        'report-task',
+      ]);
+      assert.equal(parsedArgs.taskId, 'report-task');
+      assert.throws(() => parseLedgerReportArgs(['--task-id']), /missing value for --task-id/);
+
+      const report = runLedgerReport({ dbPath, taskId: 'report-task' });
+      assert.equal(report.ok, true);
+      assert.equal(report.taskId, 'report-task');
+      assert.equal(report.summary.taskId, 'report-task');
+      assert.equal(report.summary.totalRequests, 3);
+      assert.equal(report.summary.byProvider.agy.requests, 1);
+      assert.equal(report.summary.byProvider.codex.requests, 1);
+      assert.equal(report.summary.byProvider.dsh.requests, 1);
+      assert.equal(report.summary.byUsageQuality.measured.requests, 2);
+      assert.equal(report.summary.byUsageQuality.estimated.requests, 1);
+      assert.equal(report.summary.coverage.complete, true);
+      assert.ok(report.output.includes('taskId: report-task'));
+      assert.ok(report.output.includes('=== 三端汇总 (taskId=report-task) ==='));
+      assert.ok(report.output.includes('实测='));
+      assert.ok(report.output.includes('估算='));
+      assert.ok(report.output.includes('输出成本'));
+      assert.ok(report.output.includes('空轮询占比'));
+      assert.ok(report.output.includes('重复读率'));
+      assert.ok(report.output.includes('卸载率'));
+      assert.ok(report.output.includes('P50='));
+      assert.ok(report.output.includes('P95='));
+      assert.ok(report.output.includes('agy:'));
+      assert.ok(report.output.includes('codex:'));
+      assert.ok(report.output.includes('dsh:'));
+
+      const jsonReport = runLedgerReport({ dbPath, taskId: 'report-task', json: true });
+      const parsedReport = JSON.parse(jsonReport.output);
+      assert.equal(parsedReport.taskId, 'report-task');
+      assert.equal(parsedReport.summary.taskId, 'report-task');
+      assert.equal(parsedReport.summary.byProvider.dsh.requests, 1);
+      assert.equal(parsedReport.summary.byUsageQuality.measured.requests, 2);
+      assert.equal(parsedReport.summary.byUsageQuality.estimated.requests, 1);
+
+      const abHuman = runLedgerReport({ dbPath, ab: true, experimentTag: 'report-ab' });
+      assert.ok(abHuman.output.includes('=== A/B 回归门禁 (regressionGate) ==='));
+      assert.ok(abHuman.output.includes('regressionGate: PASS'));
+      assert.ok(abHuman.output.includes('costReductionPct'));
+      assert.ok(abHuman.output.includes('successRateDelta'));
+      assert.ok(abHuman.output.includes('p95DurationIncreasePct'));
+
+      const abJson = runLedgerReport({
+        dbPath,
+        ab: true,
+        experimentTag: 'report-ab',
+        json: true,
+      });
+      const parsedAb = JSON.parse(abJson.output);
+      assert.equal(parsedAb.regressionGate.passed, true);
+      assert.equal(parsedAb.comparison.regressionGate.passed, true);
+      assert.equal(parsedAb.regressionGate.checks.costReduction.passed, true);
+      assert.equal(parsedAb.regressionGate.checks.successRate.passed, true);
+      assert.equal(parsedAb.regressionGate.checks.p95Duration.passed, true);
+
+      const abFailHuman = runLedgerReport({
+        dbPath,
+        ab: true,
+        experimentTag: 'report-ab-fail',
+      });
+      assert.ok(abFailHuman.output.includes('regressionGate: FAIL'));
+
+      const abFailJson = JSON.parse(
+        runLedgerReport({
+          dbPath,
+          ab: true,
+          experimentTag: 'report-ab-fail',
+          json: true,
+        }).output,
+      );
+      assert.equal(abFailJson.regressionGate.passed, false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   },
 );

@@ -25,15 +25,20 @@ import {
   CLIENT_WAIT_TOTAL_BUDGET_MS,
   DEFAULT_CONTEXT_MAX_CHARS,
   LIVE_PREVIEW_MAX_CHARS,
+  advanceBatchWaitCursors,
   createEconomyState,
   isAutoContinueEnabled,
   isAutoCursorEnabled,
+  mergeWaitPayloads,
   prepareContextArgs,
   prepareWaitArgs,
+  recordBatchDeliveredCursors,
   recordDeliveredCursor,
   resolveContextDefaultMaxChars,
   shapeWaitResponse,
+  shouldAutoContinueBatchWait,
   shouldAutoContinueWait,
+  waitTargetKey,
 } from '../clients/codex-plugin/bin/lib/economy-guard.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -474,6 +479,183 @@ test('shouldAutoContinueWait requires active progress, budget and attempt headro
   assert.equal(shouldAutoContinueWait(prev, { ...prev, streamedChars: 9 }, options), false);
 });
 
+test('waitTargetKey and batch prepareWaitArgs inject independent per-target cursors', () => {
+  assert.equal(waitTargetKey({ sessionId: ' sess-1 ' }), 'sess-1');
+  assert.equal(waitTargetKey({ chunkId: 'chunk-a' }), 'chunk:chunk-a');
+  assert.equal(waitTargetKey({ runId: 'run-1', chunkId: 'chunk-a' }), 'chunk:run-1:chunk-a');
+  assert.equal(waitTargetKey({ askId: 'ask-1' }), 'ask:ask-1');
+  assert.equal(waitTargetKey({ approvalId: 'apr-1' }), 'approval:apr-1');
+  assert.equal(waitTargetKey({}), '');
+
+  const state = createEconomyState();
+  state.cursors.set('sess-a', 12);
+  state.cursors.set('chunk:run-1:chunk-b', 4);
+  state.cursors.set('sess-c', 9);
+
+  const targets = [
+    { sessionId: 'sess-a' },
+    { runId: 'run-1', chunkId: 'chunk-b' },
+    { sessionId: 'sess-c', sinceSeq: 1 },
+    { sessionId: 'sess-new' },
+  ];
+  const input = { targets };
+  const prepared = prepareWaitArgs(input, state, {});
+  assert.equal(prepared.waitMode, 'turn_end');
+  assert.equal(prepared.sinceSeq, undefined, 'batch keeps cursors per target only');
+  assert.equal(prepared.targets[0].sinceSeq, 12);
+  assert.equal(prepared.targets[1].sinceSeq, 4);
+  assert.equal(prepared.targets[2].sinceSeq, 1, 'explicit target sinceSeq wins');
+  assert.equal(prepared.targets[3].sinceSeq, undefined, 'unknown target gets no cursor');
+  assert.equal(targets[0].sinceSeq, undefined, 'input targets must not be mutated');
+  assert.equal(targets[1].sinceSeq, undefined);
+
+  const off = prepareWaitArgs({ targets }, state, { DSH_BRIDGE_CLIENT_AUTO_CURSOR: 'off' });
+  assert.equal(off.targets[0].sinceSeq, undefined);
+  assert.equal(off.targets[1].sinceSeq, undefined);
+});
+
+test('recordBatchDeliveredCursors advances each target independently from delivered messages only', () => {
+  const state = createEconomyState();
+  recordBatchDeliveredCursors(state, {
+    ok: true,
+    results: [
+      { sessionId: 'sess-a', status: 'still_running', lastSeq: 999, nextSeq: 999, messages: [{ seq: 2 }, { seq: 5 }] },
+      { sessionId: 'sess-b', status: 'still_running', lastSeq: 777, nextSeq: 777, messages: [] },
+      { runId: 'run-1', chunkId: 'chunk-c', status: 'still_running', messages: [{ seq: 3 }] },
+      { sessionId: 'sess-done', status: 'completed', replyReceived: true, nextSeq: 20, messages: [{ seq: 7 }] },
+    ],
+  });
+  assert.equal(state.cursors.get('sess-a'), 5);
+  assert.equal(state.cursors.has('sess-b'), false, 'lastSeq/nextSeq alone never move a batch cursor');
+  assert.equal(state.cursors.get('chunk:run-1:chunk-c'), 3);
+  assert.equal(state.cursors.get('sess-done'), 20);
+
+  // Failed payloads are ignored entirely.
+  recordBatchDeliveredCursors(state, {
+    ok: false,
+    results: [{ sessionId: 'sess-a', status: 'completed', nextSeq: 99, messages: [{ seq: 99 }] }],
+  });
+  assert.equal(state.cursors.get('sess-a'), 5);
+
+  // advanceBatchWaitCursors rewrites only the target whose cursor moved.
+  const nextPayload = advanceBatchWaitCursors(
+    state,
+    { targets: [{ sessionId: 'sess-a' }, { sessionId: 'sess-b' }, { runId: 'run-1', chunkId: 'chunk-c' }] },
+    { ok: true, results: [{ sessionId: 'sess-a', status: 'still_running', messages: [{ seq: 8 }] }] },
+  );
+  assert.equal(nextPayload.targets[0].sinceSeq, 8);
+  assert.equal(nextPayload.targets[1].sinceSeq, undefined);
+  assert.equal(nextPayload.targets[2].sinceSeq, undefined);
+});
+
+test('shouldAutoContinueBatchWait continues only when every target is active with progress', () => {
+  const active = {
+    ok: true,
+    results: [
+      { sessionId: 'sess-a', status: 'still_running', streamedChars: 10, phase: 'thinking' },
+      { sessionId: 'sess-b', status: 'still_running', streamedChars: 4, lastActivityAt: 100 },
+    ],
+  };
+  const options = { attempt: 0, maxExtraAttempts: 2, remainingBudgetMs: 60_000 };
+  assert.equal(shouldAutoContinueBatchWait(null, active, options), true);
+  assert.equal(
+    shouldAutoContinueBatchWait(null, { ok: true, results: [{ sessionId: 'sess-a', status: 'still_running' }] }, options),
+    false,
+    'still_running with no progress signal must not continue (no empty wakeups)',
+  );
+  assert.equal(shouldAutoContinueBatchWait(null, active, { ...options, attempt: 2 }), false);
+  assert.equal(shouldAutoContinueBatchWait(null, active, { ...options, remainingBudgetMs: 14_999 }), false);
+  assert.equal(shouldAutoContinueBatchWait(null, { ...active, ok: false }, options), false);
+
+  // Immediate return on human-blocking / approval / ask / terminal / error states.
+  const immediateCases = [
+    [{ sessionId: 'sess-a', status: 'waiting_for_user', running: true }],
+    [{ sessionId: 'sess-a', status: 'still_running', blockedOnUserQuestion: true }],
+    [{ sessionId: 'sess-a', status: 'still_running', pendingApprovalsCount: 1 }],
+    [{ sessionId: 'sess-a', status: 'still_running', pendingAsksCount: 1 }],
+    [{ sessionId: 'sess-a', status: 'completed', replyReceived: true }],
+    [{ sessionId: 'sess-a', status: 'still_running', failed: true }],
+    [{ sessionId: 'sess-a', status: 'still_running', ok: false }],
+    [{ sessionId: 'sess-a', status: 'still_running', stalled: true }],
+    [{ sessionId: 'sess-a', status: 'incomplete' }],
+    [{ sessionId: 'sess-a', status: 'still_running', timedOut: true }],
+  ];
+  for (const results of immediateCases) {
+    assert.equal(
+      shouldAutoContinueBatchWait(null, { ok: true, results: [active.results[0], ...results] }, options),
+      false,
+      `must return immediately for ${JSON.stringify(results[0])}`,
+    );
+  }
+
+  // Frozen progress across rounds must not continue.
+  assert.equal(shouldAutoContinueBatchWait(active, JSON.parse(JSON.stringify(active)), options), false);
+  assert.equal(
+    shouldAutoContinueBatchWait(
+      active,
+      {
+        ok: true,
+        results: [
+          { sessionId: 'sess-a', status: 'still_running', streamedChars: 11, phase: 'thinking' },
+          { sessionId: 'sess-b', status: 'still_running', streamedChars: 4, lastActivityAt: 100 },
+        ],
+      },
+      options,
+    ),
+    true,
+  );
+});
+
+test('mergeWaitPayloads merges per-target messages/previews across auto-continue rounds', () => {
+  const rounds = [
+    {
+      ok: true,
+      results: [
+        { sessionId: 'sess-a', status: 'still_running', streamedChars: 10, liveTextPreview: 'preview-1', messages: [{ seq: 1, text: 'a1' }] },
+        { sessionId: 'sess-b', status: 'still_running', streamedChars: 2, liveTextPreview: 'b-preview-1' },
+      ],
+    },
+    {
+      ok: true,
+      results: [
+        { sessionId: 'sess-a', status: 'still_running', streamedChars: 20, liveTextPreview: 'preview-2', messages: [{ seq: 1, text: 'a1' }, { seq: 2, text: 'a2' }] },
+        { sessionId: 'sess-b', status: 'still_running', streamedChars: 5, liveTextPreview: 'b-preview-2', messages: [{ seq: 3, text: 'b1' }] },
+      ],
+    },
+    {
+      ok: true,
+      results: [
+        { sessionId: 'sess-a', status: 'completed', replyReceived: true, nextSeq: 4, messages: [{ seq: 2, text: 'a2' }, { seq: 4, text: 'a3' }] },
+        { sessionId: 'sess-b', status: 'completed', replyReceived: true, nextSeq: 5, messages: [{ seq: 5, text: 'b2' }] },
+      ],
+    },
+  ];
+  const merged = mergeWaitPayloads(rounds);
+  assert.equal(merged.results.length, 2);
+  const a = merged.results[0];
+  assert.deepEqual(a.messages.map((m) => m.seq), [1, 2, 4], 'all delivered messages kept, seq deduped');
+  assert.equal(a.status, 'completed');
+  assert.deepEqual(a.liveTextPreviews, ['preview-1', 'preview-2']);
+  assert.equal(a.liveTextPreview, 'preview-2');
+  const b = merged.results[1];
+  assert.deepEqual(b.messages.map((m) => m.seq), [3, 5]);
+  assert.deepEqual(b.liveTextPreviews, ['b-preview-1', 'b-preview-2']);
+
+  // Single-target continuation merges messages and previews too.
+  const single = mergeWaitPayloads([
+    { ok: true, status: 'still_running', sessionId: 's', liveTextPreview: 'p1', messages: [{ seq: 1, text: 'm1' }] },
+    { ok: true, status: 'completed', sessionId: 's', replyReceived: true, nextSeq: 3, messages: [{ seq: 2, text: 'm2' }] },
+  ]);
+  assert.deepEqual(single.messages.map((m) => m.seq), [1, 2]);
+  assert.deepEqual(single.liveTextPreviews, ['p1']);
+  assert.equal(single.status, 'completed');
+
+  // All-failed / empty input yields null, single valid round passes through.
+  assert.equal(mergeWaitPayloads([]), null);
+  assert.equal(mergeWaitPayloads([{ ok: false }]), null);
+  assert.equal(mergeWaitPayloads([rounds[0]]), rounds[0]);
+});
+
 /* ------------------------------------------------------------------ *
  * Real stdio MCP integration tests against a tiny local bridge
  * ------------------------------------------------------------------ */
@@ -731,4 +913,150 @@ test('MCP dsh_wait auto-continue is disabled by DSH_BRIDGE_CLIENT_AUTO_CONTINUE=
       }
     },
   );
+});
+
+test('MCP dsh_wait batch auto-continues with per-target cursors and merges messages/previews', async () => {
+  let batchCalls = 0;
+  const replies = [
+    {
+      ok: true,
+      results: [
+        {
+          sessionId: 'sess-a',
+          status: 'still_running',
+          streamedChars: 10,
+          liveTextPreview: 'pre-a-1',
+          messages: [{ seq: 2, text: 'a-part-1' }],
+        },
+        { sessionId: 'sess-b', status: 'still_running', streamedChars: 5, liveTextPreview: 'pre-b-1' },
+      ],
+    },
+    {
+      ok: true,
+      results: [
+        {
+          sessionId: 'sess-a',
+          status: 'still_running',
+          streamedChars: 20,
+          liveTextPreview: 'pre-a-2',
+          messages: [{ seq: 5, text: 'a-part-2' }],
+        },
+        {
+          sessionId: 'sess-b',
+          status: 'still_running',
+          streamedChars: 9,
+          liveTextPreview: 'pre-b-2',
+          messages: [{ seq: 1, text: 'b-part-1' }],
+        },
+      ],
+    },
+    {
+      ok: true,
+      results: [
+        {
+          sessionId: 'sess-a',
+          status: 'completed',
+          replyReceived: true,
+          nextSeq: 8,
+          messages: [{ seq: 8, text: 'a-final' }],
+        },
+        {
+          sessionId: 'sess-b',
+          status: 'completed',
+          replyReceived: true,
+          nextSeq: 4,
+          messages: [{ seq: 4, text: 'b-final' }],
+        },
+      ],
+    },
+  ];
+
+  await withBridge(
+    (count, url) => {
+      if (url !== '/bridge/wait-batch') return { ok: false, error: `unexpected route ${url}` };
+      batchCalls += 1;
+      return replies[Math.min(batchCalls - 1, replies.length - 1)];
+    },
+    async ({ requests, discoveryFile }) => {
+      const client = startMcpClient({ DSH_CODEX_CLIENT_FILE: discoveryFile });
+      try {
+        const result = await client.callTool('dsh_wait', {
+          targets: [{ sessionId: 'sess-a' }, { sessionId: 'sess-b' }],
+          timeoutMs: 1000,
+        });
+        assert.equal(result.isError, false);
+        const batchRequests = requests.filter((entry) => entry.url === '/bridge/wait-batch');
+        assert.equal(batchRequests.length, 3, 'initial wait plus two auto-continue rounds');
+        assert.equal(batchRequests[0].body.targets[0].sinceSeq, undefined);
+        assert.equal(batchRequests[0].body.targets[1].sinceSeq, undefined);
+        assert.equal(batchRequests[1].body.targets[0].sinceSeq, 2, 'sess-a advances independently');
+        assert.equal(batchRequests[1].body.targets[1].sinceSeq, undefined, 'sess-b had no delivered messages');
+        assert.equal(batchRequests[2].body.targets[0].sinceSeq, 5);
+        assert.equal(batchRequests[2].body.targets[1].sinceSeq, 1);
+
+        const text = String(result.content[0].text);
+        assert.match(text, /^HTTP 200\n/);
+        const body = JSON.parse(text.slice(text.indexOf('\n') + 1));
+        const itemA = body.results.find((item) => item.sessionId === 'sess-a');
+        const itemB = body.results.find((item) => item.sessionId === 'sess-b');
+        assert.deepEqual(
+          itemA.messages.map((message) => message.seq).sort((left, right) => left - right),
+          [2, 5, 8],
+          'every message from every round survives',
+        );
+        assert.deepEqual(
+          itemB.messages.map((message) => message.seq).sort((left, right) => left - right),
+          [1, 4],
+        );
+        assert.deepEqual(itemA.liveTextPreviews, ['pre-a-1', 'pre-a-2']);
+        assert.deepEqual(itemB.liveTextPreviews, ['pre-b-1', 'pre-b-2']);
+      } finally {
+        await client.close();
+      }
+    },
+  );
+});
+
+test('MCP dsh_wait batch returns immediately on approval / waiting_for_user', async () => {
+  const scenarios = [
+    {
+      label: 'approval',
+      results: [
+        { sessionId: 'sess-run', status: 'still_running', streamedChars: 10, phase: 'p1' },
+        { sessionId: 'sess-block', status: 'still_running', pendingApprovalsCount: 1, liveTextPreview: 'need approval' },
+      ],
+      pattern: /pendingApprovalsCount/,
+    },
+    {
+      label: 'waiting_for_user',
+      results: [
+        { sessionId: 'sess-run', status: 'still_running', streamedChars: 10, phase: 'p1' },
+        { sessionId: 'sess-block', status: 'waiting_for_user', blockedOnUserQuestion: true },
+      ],
+      pattern: /waiting_for_user/,
+    },
+  ];
+
+  for (const scenario of scenarios) {
+    await withBridge(
+      () => ({ ok: true, results: scenario.results }),
+      async ({ requests, discoveryFile }) => {
+        const client = startMcpClient({ DSH_CODEX_CLIENT_FILE: discoveryFile });
+        try {
+          const result = await client.callTool('dsh_wait', {
+            targets: [{ sessionId: 'sess-run' }, { sessionId: 'sess-block' }],
+            timeoutMs: 1000,
+          });
+          assert.equal(
+            requests.filter((entry) => entry.url === '/bridge/wait-batch').length,
+            1,
+            `${scenario.label} must return immediately without auto-continue`,
+          );
+          assert.match(String(result.content[0].text), scenario.pattern);
+        } finally {
+          await client.close();
+        }
+      },
+    );
+  }
 });

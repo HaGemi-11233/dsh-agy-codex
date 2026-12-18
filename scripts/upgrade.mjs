@@ -17,8 +17,29 @@ const cache = join(codexHome, 'plugins', 'cache', market, plugin, BRIDGE_VERSION
 const samePath = (a,b) => pathKey(realpathSync(a)) === pathKey(realpathSync(b));
 const matches = (src,dst) => collectFiles(src).every(file => sameContent(join(src,file),join(dst,file)));
 
+function resolveCodexBin() {
+  if (process.env.CODEX_BIN && existsSync(process.env.CODEX_BIN)) return process.env.CODEX_BIN;
+  if (process.platform === 'win32') {
+    const probe = spawnSync('where.exe', ['codex'], { encoding: 'utf8', windowsHide: true, timeout: 5_000 });
+    if (probe.status === 0 && probe.stdout) {
+      const first = probe.stdout.split(/\r?\n/).map(s => s.trim()).find(Boolean);
+      if (first && existsSync(first)) return first;
+    }
+    const appx = spawnSync('powershell.exe', [
+      '-NoProfile', '-Command',
+      "(Get-AppxPackage -Name 'OpenAI.Codex' | Select-Object -First 1 -ExpandProperty InstallLocation)",
+    ], { encoding: 'utf8', windowsHide: true, timeout: 10_000 });
+    const loc = (appx.stdout || '').trim();
+    if (loc) {
+      const candidate = join(loc, 'app', 'resources', 'codex.exe');
+      if (existsSync(candidate)) return candidate;
+    }
+  }
+  return 'codex';
+}
+
 function cli(...args) {
-  const result = spawnSync('codex', ['plugin', ...args], {
+  const result = spawnSync(resolveCodexBin(), ['plugin', ...args], {
     cwd: REPO_ROOT, encoding:'utf8', windowsHide:true, timeout:60_000,
   });
   if (result.error || result.status !== 0) throw result.error || new Error(result.stderr || 'Codex plugin failed');

@@ -20,6 +20,12 @@
  *      （dsh_create_session 极小改动）越界信号，仅把提示合入 reason；
  *      enforce 模式达到阈值时才 deny。所有异常内部吞掉，绝不影响安全判定；
  *      `DSH_BRIDGE_CIRCUIT_BREAKER_MODE=off` 可一键关闭。
+ *   F. W2-B 两层上下文水位门禁：从 hook 输入 `contextTokens` 或环境变量
+ *      `DSH_BRIDGE_CONTEXT_TOKENS` 读取当前上下文用量；默认 65k–80k 软预警
+ *      只注入温和提示（绝不打断在途任务、不改 decision），>=120k 硬止损触发
+ *      `handoff-required` 并落盘 ≤4k 瘦交接包。阈值可用
+ *      `DSH_BRIDGE_CONTEXT_SOFT_TOKENS` / `DSH_BRIDGE_CONTEXT_HARD_TOKENS` 覆盖，
+ *      `DSH_BRIDGE_HOOK_BUDGET=off` 仍一键整体退回。
  *
  * 注意 AGY 的 PreToolUse 走严格 protojson 反序列化：顶层只允许
  * `decision` / `reason` / `permissionOverrides` / `overwrite`，
@@ -240,6 +246,29 @@ export function matchCreateSessionWaitTool(toolCall) {
   return null;
 }
 
+export const CODEX_WAIT_STATE_PREFIX = 'codex_wait:';
+
+/**
+ * 识别本桥 codex_wait（安全判定保持 ask，仅用于记录共享 cacheDeadlineAt 供 PostToolUse 无思考续等）。
+ * @returns {{server: string, tool: 'codex_wait', form: 'lazy' | 'direct'} | null}
+ */
+export function matchCodexWaitTool(toolCall) {
+  if (!toolCall || typeof toolCall !== 'object') return null;
+  const rawName = String(toolCall.name || '').trim();
+  const args = toolCall.args && typeof toolCall.args === 'object' ? toolCall.args : {};
+
+  const serverArg = String(args.ServerName ?? args.serverName ?? '').trim();
+  const toolArg = String(args.ToolName ?? args.toolName ?? '').trim();
+  if (['call_mcp_tool', 'mcp_tool', 'mcp'].includes(rawName) && ALLOWED_SERVERS.has(serverArg) && toolArg === 'codex_wait') {
+    return { server: serverArg, tool: 'codex_wait', form: 'lazy' };
+  }
+  const match = /^(?:mcp_+)?(dsh-bridge_dsh|dsh-agy-bridge_dsh|dsh)(?:__|[_:/])([a-z][a-z0-9_]*)$/i.exec(rawName);
+  if (match && match[2].toLowerCase() === 'codex_wait') {
+    return { server: match[1], tool: 'codex_wait', form: 'direct' };
+  }
+  return null;
+}
+
 /** dsh_wait 始终需要 waitId/截止状态；dsh_create_session 仅 waitTimeoutSec>0 时需要。 */
 export function isWaitDeadlineCandidate(toolCall, matched) {
   if (!matched || typeof matched !== 'object') return false;
@@ -374,6 +403,112 @@ function shortSha(value) {
   return /^[0-9a-f]{7,40}$/i.test(raw) ? raw.slice(0, 7) : null;
 }
 
+/* ------------------------------------------------------------------ *
+ * B2. 两层上下文水位门禁（W2-B）
+ * ------------------------------------------------------------------ */
+
+export const CONTEXT_WATERMARK_DEFAULTS = Object.freeze({
+  softWarnTokens: 65000,
+  softWarnMaxTokens: 80000,
+  hardStopTokens: 120000,
+  hardStopMaxTokens: 150000,
+  slimHandoffMaxBytes: 4096,
+});
+
+const CONTEXT_TOKEN_INPUT_FIELDS = ['contextTokens', 'context_tokens'];
+
+function readNonNegativeInt(value) {
+  if (value === undefined || value === null) return null;
+  const text = String(value).trim();
+  if (text === '') return null;
+  const numeric = Number(text);
+  if (!Number.isFinite(numeric) || numeric < 0) return null;
+  return Math.floor(numeric);
+}
+
+function readPositiveInt(value, fallback) {
+  const parsed = readNonNegativeInt(value);
+  return parsed !== null && parsed > 0 ? parsed : fallback;
+}
+
+/** 读取 contextTokens：hook 输入优先，其次 DSH_BRIDGE_CONTEXT_TOKENS。 */
+export function resolveContextTokens(input, env = process.env) {
+  const safeInput = input && typeof input === 'object' ? input : {};
+  for (const field of CONTEXT_TOKEN_INPUT_FIELDS) {
+    const value = readNonNegativeInt(safeInput[field]);
+    if (value !== null) return value;
+  }
+  return readNonNegativeInt(env && env.DSH_BRIDGE_CONTEXT_TOKENS);
+}
+
+export function readContextWatermarkConfig(env = process.env) {
+  const e = env && typeof env === 'object' ? env : {};
+  const softRaw =
+    e.DSH_BRIDGE_CONTEXT_SOFT_TOKENS ??
+    e.DSH_BRIDGE_CONTEXT_SOFT_WARN_TOKENS ??
+    e.DSH_BRIDGE_CONTEXT_SOFT_THRESHOLD;
+  const hardRaw =
+    e.DSH_BRIDGE_CONTEXT_HARD_TOKENS ??
+    e.DSH_BRIDGE_CONTEXT_HARD_STOP_TOKENS ??
+    e.DSH_BRIDGE_CONTEXT_HARD_THRESHOLD;
+  const softWarnTokens = readPositiveInt(softRaw, CONTEXT_WATERMARK_DEFAULTS.softWarnTokens);
+  let hardStopTokens = readPositiveInt(hardRaw, CONTEXT_WATERMARK_DEFAULTS.hardStopTokens);
+  if (hardStopTokens <= softWarnTokens) hardStopTokens = softWarnTokens + 1;
+  return {
+    softWarnTokens,
+    softWarnMaxTokens: CONTEXT_WATERMARK_DEFAULTS.softWarnMaxTokens,
+    hardStopTokens,
+    hardStopMaxTokens: CONTEXT_WATERMARK_DEFAULTS.hardStopMaxTokens,
+    slimHandoffMaxBytes: CONTEXT_WATERMARK_DEFAULTS.slimHandoffMaxBytes,
+  };
+}
+
+function renderContextSoftPrompt(info) {
+  return [
+    `[上下文水位 · 软预警 · contextTokens=${info.contextTokens} (soft>=${info.softWarnTokens}, hard>=${info.hardStopTokens})]`,
+    '建议收口当前任务：暂停开新支线；重构建/全量测试/批量脚本卸载给宿主 dsh_exec；必要时落盘 ≤4k 瘦交接包（目标、file:L1-L2 锚点、证据、未决项、验收命令）。',
+    '本条仅为温和提示：不打断在途 Step A 任务，不阻断工具调用。',
+  ].join('\n');
+}
+
+/**
+ * 两层水位判定：
+ * - < softWarnTokens：none；
+ * - [softWarnTokens, hardStopTokens)：soft（仅温和提示，非 handoff-required）；
+ * - >= hardStopTokens：hard（触发 handoff-required）。
+ */
+export function evaluateContextWatermark(contextTokens, env = process.env) {
+  const config = readContextWatermarkConfig(env);
+  const tokens = readNonNegativeInt(contextTokens);
+  const base = {
+    contextTokens: tokens,
+    softWarnTokens: config.softWarnTokens,
+    softWarnMaxTokens: config.softWarnMaxTokens,
+    hardStopTokens: config.hardStopTokens,
+    hardStopMaxTokens: config.hardStopMaxTokens,
+  };
+  if (tokens === null || tokens < config.softWarnTokens) {
+    return { ...base, level: 'none', trigger: 'none', escalation: 'none', prompt: '' };
+  }
+  if (tokens >= config.hardStopTokens) {
+    return {
+      ...base,
+      level: 'hard',
+      trigger: 'context_hard',
+      escalation: 'handoff-required',
+      prompt: '',
+    };
+  }
+  const soft = {
+    ...base,
+    level: 'soft',
+    trigger: 'context_soft',
+    escalation: 'handoff-recommended',
+  };
+  soft.prompt = renderContextSoftPrompt(soft);
+  return soft;
+}
+
 function readConfig(env) {
   const rawState = String(env.DSH_BRIDGE_HOOK_STATE || '').trim();
   return {
@@ -383,6 +518,11 @@ function readConfig(env) {
     contractHead: shortSha(env.DSH_BRIDGE_CONTRACT_HEAD),
     handoffDir: String(env.DSH_BRIDGE_HANDOFF_DIR || '').trim() || null,
     statePath: rawState || null,
+    goal: String(env.DSH_BRIDGE_HANDOFF_GOAL || '').trim() || null,
+    anchors: String(env.DSH_BRIDGE_HANDOFF_ANCHORS || '').trim() || null,
+    evidence: String(env.DSH_BRIDGE_HANDOFF_EVIDENCE || '').trim() || null,
+    openItems: String(env.DSH_BRIDGE_HANDOFF_OPEN_ITEMS || '').trim() || null,
+    verifyCommands: String(env.DSH_BRIDGE_HANDOFF_VERIFY_CMDS || '').trim() || null,
     /** 宿主直接给轮次时优先于自身计数器。 */
     roundsExternal: env.DSH_BRIDGE_TOOL_ROUNDS === undefined ? null : toInt(env.DSH_BRIDGE_TOOL_ROUNDS, null),
     roundLimit: env.DSH_BRIDGE_ROUND_LIMIT === undefined ? null : toInt(env.DSH_BRIDGE_ROUND_LIMIT, null),
@@ -421,6 +561,40 @@ function saveState(statePath, state) {
   }
 }
 
+function writeTextAtomic(filePath, text) {
+  try {
+    mkdirSync(dirname(filePath), { recursive: true });
+    const temporary = `${filePath}.${process.pid}.tmp`;
+    writeFileSync(temporary, text, { encoding: 'utf8', mode: 0o600 });
+    renameSync(temporary, filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function truncateUtf8(text, maxBytes) {
+  const value = String(text ?? '');
+  if (maxBytes <= 0 || value === '') return '';
+  if (Buffer.byteLength(value, 'utf8') <= maxBytes) return value;
+  const suffix = '…(截断)';
+  const budget = Math.max(0, maxBytes - Buffer.byteLength(suffix, 'utf8'));
+  let low = 0;
+  let high = value.length;
+  let best = '';
+  while (low <= high) {
+    const mid = Math.floor((low + high) / 2);
+    const slice = value.slice(0, mid);
+    if (Buffer.byteLength(slice, 'utf8') <= budget) {
+      best = slice;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return `${best}${suffix}`;
+}
+
 function evaluateThresholds({ rounds, roundLimit, budgetUsedUsd, budgetLimitUsd, warnRatio }) {
   const triggers = [];
   let escalation = 'none';
@@ -456,39 +630,148 @@ const HANDOFF_STEPS = [
   '3) 写入原文契约指针：contractRef.path（+ gitHead）。新会话第一个动作是读原文契约，禁止摘要、改写或凭记忆重建。',
 ];
 
+const SLIM_HANDOFF_DEFAULTS = Object.freeze({
+  goal: '（冷切前补齐）一句话目标',
+  anchors: '（冷切前补齐）path/to/file.ext:L10-L20',
+  evidence: '（冷切前补齐）命令 / 回包摘要 / sha',
+  openItems: '（冷切前补齐）chunkId + 缺什么 + 核对方式',
+  verifyCommands: '（冷切前补齐）git diff --stat && node --check <changed-file>',
+});
+
+function pickHandoffText(...candidates) {
+  for (const candidate of candidates) {
+    if (isNonEmptyString(candidate)) return candidate.trim();
+  }
+  return '';
+}
+
+/**
+ * 生成 ≤4k 瘦交接包：目标、file:L1-L2 锚点、证据、未决项、验收命令。
+ * 以 UTF-8 字节数硬约束 ≤ 4096，超长字段按字节截断。
+ */
+export function buildSlimHandoffPackage({
+  config = {},
+  state = {},
+  context = {},
+  runId = null,
+  handoffDir = '',
+  generatedAt = new Date().toISOString(),
+} = {}) {
+  const safeConfig = config && typeof config === 'object' ? config : {};
+  const safeState = state && typeof state === 'object' ? state : {};
+  const safeContext = context && typeof context === 'object' ? context : {};
+  const goal = pickHandoffText(safeConfig.goal, safeState.handoffGoal) || SLIM_HANDOFF_DEFAULTS.goal;
+  const anchors = pickHandoffText(safeConfig.anchors, safeState.handoffAnchors) || SLIM_HANDOFF_DEFAULTS.anchors;
+  const evidence = pickHandoffText(safeConfig.evidence, safeState.handoffEvidence) || SLIM_HANDOFF_DEFAULTS.evidence;
+  const openItems = pickHandoffText(safeConfig.openItems, safeState.handoffOpenItems) || SLIM_HANDOFF_DEFAULTS.openItems;
+  const verifyCommands =
+    pickHandoffText(safeConfig.verifyCommands, safeState.handoffVerifyCommands) || SLIM_HANDOFF_DEFAULTS.verifyCommands;
+
+  const header = [
+    '# 瘦交接包（≤4k）· handoff-required',
+    `- generatedAt: ${generatedAt}`,
+    `- runId: ${runId || '(未设置 DSH_BRIDGE_RUN_ID)'}`,
+    `- trigger: ${safeContext.trigger || 'context_hard'} · contextTokens=${safeContext.contextTokens ?? 'n/a'} · soft>=${safeContext.softWarnTokens ?? CONTEXT_WATERMARK_DEFAULTS.softWarnTokens} · hard>=${safeContext.hardStopTokens ?? CONTEXT_WATERMARK_DEFAULTS.hardStopTokens}`,
+    `- contract: ${safeConfig.contractPath || '(未设置 DSH_BRIDGE_CONTRACT_REF)'}${
+      safeConfig.contractHead ? ` @ ${safeConfig.contractHead}` : ''
+    }`,
+  ].join('\n');
+
+  const sections = [
+    ['goal', '## 目标', goal],
+    ['anchors', '## file:L1-L2 锚点', anchors],
+    ['evidence', '## 证据', evidence],
+    ['openItems', '## 未决项', openItems],
+    ['verifyCommands', '## 验收命令', verifyCommands],
+  ];
+  const maxBytes = CONTEXT_WATERMARK_DEFAULTS.slimHandoffMaxBytes;
+  const fixedBytes =
+    Buffer.byteLength(header, 'utf8') +
+    sections.reduce((sum, [, title]) => sum + Buffer.byteLength(`\n\n${title}\n`, 'utf8'), 0);
+  const bodyBudget = Math.max(96, Math.floor((maxBytes - fixedBytes) / sections.length));
+  const fields = {};
+  const parts = [header];
+  for (const [key, title, raw] of sections) {
+    const clamped = truncateUtf8(raw, bodyBudget);
+    fields[key] = clamped;
+    parts.push(`${title}\n${clamped}`);
+  }
+  let markdown = parts.join('\n\n');
+  if (Buffer.byteLength(markdown, 'utf8') > maxBytes) {
+    markdown = truncateUtf8(markdown, maxBytes);
+  }
+  const dir = handoffDir || join(process.cwd(), '.dsh-bridge', 'handoff');
+  return {
+    path: join(dir, `${runId || 'run_unnamed'}.handoff.md`),
+    maxBytes,
+    bytes: Buffer.byteLength(markdown, 'utf8'),
+    fields,
+    markdown,
+  };
+}
+
 function renderHandoffPrompt(record) {
   const rounds = `${record.rounds.used}/${record.rounds.limit || 'off'}`;
   const budget =
     record.budget.limitUsd > 0
       ? `$${record.budget.usedUsd.toFixed(2)}/$${record.budget.limitUsd.toFixed(2)}`
       : '$off';
+  const header =
+    record.trigger === 'context_hard'
+      ? `[上下文水位硬止损 · trigger=${record.trigger} · escalation=handoff-required]`
+      : `[预算前置交接 · trigger=${record.trigger} · escalation=${record.escalation}]`;
+  const contractLine = `契约指针：${record.contractRef.path || '(未设置 DSH_BRIDGE_CONTRACT_REF)'}${
+    record.contractRef.gitHead ? ` @ ${record.contractRef.gitHead}` : ''
+  }`;
+  if (record.slimHandoff) {
+    return [
+      header,
+      `上下文 contextTokens=${record.context ? record.context.contextTokens : 'n/a'} · soft>=${record.context ? record.context.softWarnTokens : CONTEXT_WATERMARK_DEFAULTS.softWarnTokens} · hard>=${record.context ? record.context.hardStopTokens : CONTEXT_WATERMARK_DEFAULTS.hardStopTokens}`,
+      `已落盘 ≤4k 瘦交接包：${record.slimHandoff.path}`,
+      '在发起下一次工具调用前，补齐并落盘以下五项，再冷切到新会话接续（禁止在旧会话继续堆工具轮次）：',
+      '1) 目标（一句话）',
+      '2) file:L1-L2 锚点',
+      '3) 证据（命令 / 回包摘要）',
+      '4) 未决项（chunkId + 缺什么 + 核对方式）',
+      '5) 验收命令（构建 / 测试 / git diff --stat）',
+      contractLine,
+      `runId 状态文件：${record.stateFileHint}`,
+      '不得用本条提示替代落盘文件；也不得在旧会话里继续堆工具轮次来「补完」。',
+    ].join('\n');
+  }
   return [
-    `[预算前置交接 · trigger=${record.trigger} · escalation=${record.escalation}]`,
+    header,
     `轮次 ${rounds} · 预算 ${budget} · runId=${record.runId || '(未设置 DSH_BRIDGE_RUN_ID)'}`,
     '在发起下一次工具调用前，先完成三步落盘，再冷切到新会话接续：',
     ...HANDOFF_STEPS,
-    `契约指针：${record.contractRef.path || '(未设置 DSH_BRIDGE_CONTRACT_REF)'}${
-      record.contractRef.gitHead ? ` @ ${record.contractRef.gitHead}` : ''
-    }`,
+    contractLine,
     `runId 状态文件：${record.stateFileHint}`,
     '不得用本条提示替代落盘文件；也不得在旧会话里继续堆工具轮次来「补完」。',
   ].join('\n');
 }
 
-function buildHandoff(config, state, rounds) {
+function buildHandoff(config, state, rounds, context = null) {
   const roundLimit = config.roundLimit ?? toInt(state.roundLimit, DEFAULT_ROUND_LIMIT);
   const warnRatio = config.warnRatio ?? toFloat(state.warnRatio, DEFAULT_WARN_RATIO);
   const budgetLimitUsd = config.budgetLimitUsd ?? toFloat(state.budgetLimitUsd, 0);
   const budgetUsedUsd = config.budgetUsedUsd ?? toFloat(state.budgetUsedUsd, 0);
   const repeatEvery = config.repeatEvery ?? toInt(state.repeatEvery, DEFAULT_REPEAT_EVERY);
 
-  const { triggers, escalation, primaryTrigger } = evaluateThresholds({
+  const thresholds = evaluateThresholds({
     rounds,
     roundLimit,
     budgetUsedUsd,
     budgetLimitUsd,
     warnRatio,
   });
+  const triggers = thresholds.triggers;
+  let escalation = thresholds.escalation;
+  let primaryTrigger = thresholds.primaryTrigger;
+  if (context && context.level === 'hard') {
+    triggers.unshift('context_hard');
+    escalation = 'handoff-required';
+    primaryTrigger = 'context_hard';
+  }
   if (primaryTrigger === 'none') return null;
 
   const lastTrigger = String(state.lastHandoffTrigger || '');
@@ -522,18 +805,40 @@ function buildHandoff(config, state, rounds) {
     steps: HANDOFF_STEPS.slice(),
   };
 
+  if (context && context.level === 'hard') {
+    record.context = {
+      contextTokens: context.contextTokens,
+      softWarnTokens: context.softWarnTokens,
+      hardStopTokens: context.hardStopTokens,
+      level: 'hard',
+      escalation: 'handoff-required',
+    };
+    record.slimHandoff = buildSlimHandoffPackage({
+      config,
+      state,
+      context,
+      runId,
+      handoffDir,
+      generatedAt: record.generatedAt,
+    });
+  }
+
   record.prompt = renderHandoffPrompt(record);
   return record;
 }
 
 /** 计数 → 判阈值 → 必要时生成交接。任何异常都吞掉，绝不影响安全判定。 */
-function observeBudget(conversationId, env = process.env) {
+function observeBudget(conversationId, env = process.env, input = {}) {
   try {
     const config = readConfig(env);
-    if (!config.enabled) return null;
+    if (!config.enabled) {
+      return { handoff: null, context: evaluateContextWatermark(null, env) };
+    }
 
     const statePath = resolveStatePath(config);
     const state = loadState(statePath);
+    const contextTokens = resolveContextTokens(input, env);
+    const context = evaluateContextWatermark(contextTokens, env);
 
     const conversation = String(conversationId || process.env.ANTIGRAVITY_CONVERSATION_ID || '').trim() || null;
     if (conversation && state.conversationId && state.conversationId !== conversation && config.roundsExternal === null) {
@@ -544,7 +849,13 @@ function observeBudget(conversationId, env = process.env) {
     }
 
     const rounds = config.roundsExternal !== null ? config.roundsExternal : toInt(state.toolRounds, 0) + 1;
-    const handoff = buildHandoff(config, state, rounds);
+    const handoff = buildHandoff(config, state, rounds, context);
+
+    if (handoff && handoff.slimHandoff) {
+      const persisted = writeTextAtomic(handoff.slimHandoff.path, handoff.slimHandoff.markdown);
+      handoff.slimHandoff.persisted = persisted;
+      delete handoff.slimHandoff.markdown;
+    }
 
     if (conversation) state.conversationId = conversation;
     if (rounds > 0) state.toolRounds = rounds;
@@ -560,7 +871,7 @@ function observeBudget(conversationId, env = process.env) {
     }
     saveState(statePath, state);
 
-    return handoff;
+    return { handoff, context };
   } catch {
     return null;
   }
@@ -593,8 +904,12 @@ function joinReasonParts(parts) {
 
 export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
   const safeInput = input && typeof input === 'object' ? input : {};
-  // 计数在放行判定之前：非 DSH 工具同样占用 AGY 的工具轮次。
-  const handoff = observeBudget(safeInput.conversationId, env);
+  // 计数与水位判定在放行判定之前：非 DSH 工具同样占用 AGY 的工具轮次。
+  const budgetObservation = observeBudget(safeInput.conversationId, env, safeInput);
+  const handoff = budgetObservation && budgetObservation.handoff ? budgetObservation.handoff : null;
+  const context = budgetObservation && budgetObservation.context ? budgetObservation.context : null;
+  const contextNotice = context && context.level === 'soft' ? context.prompt : '';
+  const advice = joinReasonParts([handoff ? handoff.prompt : '', contextNotice]);
 
   // W2：原生 read_file 拦截（严格 protojson：read_file 绝不输出 ask）。
   const guard = evaluateReadFileGuard(safeInput.toolCall, env, deps);
@@ -629,12 +944,12 @@ export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
       const reason = joinReasonParts([
         guard.decision === 'deny' ? guard.reason : '',
         circuitForwardDeny ? circuit.reason : '',
-        handoff ? handoff.prompt : '',
+        advice,
       ]);
       return { decision: 'deny', reason };
     }
     const reason = joinReasonParts([
-      handoff ? handoff.prompt : '',
+      advice,
       circuitTriggered ? circuit.reason : '',
     ]);
     return reason !== '' ? { decision: 'allow', reason } : { decision: 'allow' };
@@ -649,15 +964,30 @@ export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
     // 非本桥允许列表工具：dsh_create_session 仍属敏感工具，安全判定保持 ask；
     // 仅在 waitTimeoutSec>0 且开关开启时注入 waitId 并记录共享绝对 cacheDeadlineAt。
     const createMatched = matchCreateSessionWaitTool(safeInput.toolCall);
+    const codexWaitMatched = matchCodexWaitTool(safeInput.toolCall);
+    if (codexWaitMatched && isWaitContinueHookEnabled(env)) {
+      const effective = effectiveWaitArgs(safeInput.toolCall, codexWaitMatched).inner;
+      const jobId = isNonEmptyString(effective.jobId) ? effective.jobId.trim() : '';
+      if (jobId !== '') {
+        recordWaitDeadlineState(
+          `${CODEX_WAIT_STATE_PREFIX}${jobId}`,
+          {
+            cacheDeadlineAt: resolveCacheDeadlineAt(safeInput.toolCall, codexWaitMatched, env, safeNowMs),
+            startedAt: safeNowMs,
+            toolName: 'codex_wait',
+          },
+          env,
+          deps,
+        );
+      }
+    }
     const reverseTriggered = Boolean(circuit && circuit.direction === 'reverse' && circuit.triggered && circuit.reason);
     if (createMatched && circuit && circuit.direction === 'reverse' && circuit.action === 'deny') {
-      const parts = [circuit.reason];
-      if (handoff) parts.push(handoff.prompt);
+      const parts = [circuit.reason, advice];
       return { decision: 'deny', reason: joinReasonParts(parts) };
     }
     if (circuitForwardDeny) {
-      const parts = [circuit.reason];
-      if (handoff) parts.push(handoff.prompt);
+      const parts = [circuit.reason, advice];
       return { decision: 'deny', reason: joinReasonParts(parts) };
     }
     if (
@@ -684,21 +1014,27 @@ export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
       }
       const payload = { decision: 'ask' };
       if (createOverwrite) payload.overwrite = createOverwrite;
-      if (reverseTriggered) payload.reason = circuit.reason;
+      const askReason = joinReasonParts([reverseTriggered ? circuit.reason : '', advice]);
+      if (askReason !== '') payload.reason = askReason;
       return payload;
     }
     const askPayload = { decision: 'ask' };
-    if (reverseTriggered) askPayload.reason = circuit.reason;
-    else if (circuitTriggered && circuit.direction === 'forward') askPayload.reason = circuit.reason;
+    const askReason = joinReasonParts([
+      reverseTriggered ? circuit.reason : '',
+      circuitTriggered && circuit.direction === 'forward' ? circuit.reason : '',
+      advice,
+    ]);
+    if (askReason !== '') askPayload.reason = askReason;
     return askPayload;
   }
 
   // exec 域的 dsh_dispatch_chunks 虽已识别为本桥工具，但不在自动放行白名单：
   // 保持宿主审批（forward 熔断仍可硬拒）。
   if (APPROVAL_REQUIRED_DSH_TOOLS.has(matched.tool)) {
-    if (circuitForwardDeny) return { decision: 'deny', reason: circuit.reason };
+    if (circuitForwardDeny) return { decision: 'deny', reason: joinReasonParts([circuit.reason, advice]) };
     const askPayload = { decision: 'ask' };
-    if (circuitTriggered) askPayload.reason = circuit.reason;
+    const askReason = joinReasonParts([circuitTriggered ? circuit.reason : '', advice]);
+    if (askReason !== '') askPayload.reason = askReason;
     return askPayload;
   }
 
@@ -709,9 +1045,7 @@ export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
     circuit.direction === 'reverse' &&
     circuit.action === 'deny'
   ) {
-    const parts = [circuit.reason];
-    if (handoff) parts.push(handoff.prompt);
-    return { decision: 'deny', reason: joinReasonParts(parts) };
+    return { decision: 'deny', reason: joinReasonParts([circuit.reason, advice]) };
   }
 
   const payload = {
@@ -724,6 +1058,9 @@ export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
   if (handoff) {
     // 严格 protojson：交接提示只能合入 reason，不能另开顶层字段。
     payload.reason += `\n${handoff.prompt}`;
+  }
+  if (contextNotice !== '') {
+    payload.reason += `\n${contextNotice}`;
   }
   if (circuitTriggered) {
     payload.reason += `\n${circuit.reason}`;

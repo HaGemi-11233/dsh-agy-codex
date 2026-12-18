@@ -661,6 +661,90 @@ test('hook-pre-tool-use: circuit reverse enforce + strict protojson, waitId and 
   );
 });
 
+test('hook-pre-tool-use: two-tier context watermark gate (soft warn vs hard slim handoff)', (t) => {
+  const dir = makeTempDir(t);
+  const allowCall = { name: 'dsh-bridge_dsh__tri_status', args: {} };
+  const baseEnv = {
+    DSH_BRIDGE_READ_GUARD_METRICS: 'off',
+    DSH_BRIDGE_CIRCUIT_BREAKER_MODE: 'off',
+    DSH_BRIDGE_HOOK_WAIT_CONTINUE: 'off',
+  };
+
+  // < 65k: no context reminder and no handoff escalation.
+  const below = handlePreToolUse(
+    { conversationId: 'cid-ctx-below', toolCall: allowCall, contextTokens: 64000 },
+    { ...baseEnv, DSH_BRIDGE_HOOK_STATE: path.join(dir, 'below.json') },
+  );
+  assert.equal(below.decision, 'allow');
+  assert.equal(String(below.reason || '').includes('上下文水位'), false);
+  assert.equal(String(below.reason || '').includes('handoff-required'), false);
+
+  // 70k (65k-80k): gentle soft warning only; in-flight tool call stays allowed.
+  const soft = handlePreToolUse(
+    { conversationId: 'cid-ctx-soft', toolCall: allowCall, contextTokens: 70000 },
+    { ...baseEnv, DSH_BRIDGE_HOOK_STATE: path.join(dir, 'soft.json') },
+  );
+  assert.equal(soft.decision, 'allow');
+  assert.equal(soft.permissionOverrides[0], 'mcp(dsh-bridge_dsh/tri_status)');
+  assert.match(soft.reason || '', /\[上下文水位 · 软预警/);
+  assert.equal(String(soft.reason || '').includes('handoff-required'), false);
+
+  // Environment fallback DSH_BRIDGE_CONTEXT_TOKENS also enters soft warning.
+  const softFromEnv = handlePreToolUse(
+    { conversationId: 'cid-ctx-soft-env', toolCall: allowCall },
+    {
+      ...baseEnv,
+      DSH_BRIDGE_CONTEXT_TOKENS: '70000',
+      DSH_BRIDGE_HOOK_STATE: path.join(dir, 'soft-env.json'),
+    },
+  );
+  assert.equal(softFromEnv.decision, 'allow');
+  assert.match(softFromEnv.reason || '', /\[上下文水位 · 软预警/);
+
+  // 125k (120k-150k): hard stop -> handoff-required + <=4k slim handoff file.
+  const runId = 'run-ctx-hard';
+  const hardEnv = {
+    ...baseEnv,
+    DSH_BRIDGE_HOOK_STATE: path.join(dir, 'hard-state.json'),
+    DSH_BRIDGE_HANDOFF_DIR: dir,
+    DSH_BRIDGE_RUN_ID: runId,
+    DSH_BRIDGE_HANDOFF_GOAL: '完成 Wave 2-B 水位门禁',
+    DSH_BRIDGE_HANDOFF_ANCHORS: 'clients/agy-plugin/bin/hook-pre-tool-use.mjs:L1-L20',
+    DSH_BRIDGE_HANDOFF_EVIDENCE: 'node --check passed',
+    DSH_BRIDGE_HANDOFF_OPEN_ITEMS: '等待主控统一验收',
+    DSH_BRIDGE_HANDOFF_VERIFY_CMDS: 'node --check hook && node --test',
+  };
+  const hard = handlePreToolUse(
+    { conversationId: 'cid-ctx-hard', toolCall: allowCall, contextTokens: 125000 },
+    hardEnv,
+  );
+  assert.equal(hard.decision, 'allow');
+  assert.match(hard.reason || '', /handoff-required/);
+  assert.match(hard.reason || '', /瘦交接包/);
+  const handoffPath = path.join(dir, `${runId}.handoff.md`);
+  assert.equal(fs.existsSync(handoffPath), true);
+  const slim = fs.readFileSync(handoffPath, 'utf8');
+  assert.ok(Buffer.byteLength(slim, 'utf8') <= 4096);
+  for (const section of ['## 目标', '## file:L1-L2 锚点', '## 证据', '## 未决项', '## 验收命令']) {
+    assert.ok(slim.includes(section), `missing section ${section}`);
+  }
+  const state = JSON.parse(fs.readFileSync(hardEnv.DSH_BRIDGE_HOOK_STATE, 'utf8'));
+  assert.equal(state.lastHandoff.trigger, 'context_hard');
+  assert.equal(state.lastHandoff.slimHandoff.persisted, true);
+
+  // DSH_BRIDGE_HOOK_BUDGET=off still disables the whole gate (backward compatible).
+  const off = handlePreToolUse(
+    { conversationId: 'cid-ctx-off', toolCall: allowCall, contextTokens: 125000 },
+    {
+      ...baseEnv,
+      DSH_BRIDGE_HOOK_BUDGET: 'off',
+      DSH_BRIDGE_HOOK_STATE: path.join(dir, 'off.json'),
+    },
+  );
+  assert.equal(off.decision, 'allow');
+  assert.equal(String(off.reason || '').includes('handoff-required'), false);
+});
+
 /* ------------------------------------------------------------------ *
  * 4. read-guard double bypass + CLI contract
  * ------------------------------------------------------------------ */

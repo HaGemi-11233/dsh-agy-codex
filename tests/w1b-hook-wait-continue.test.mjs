@@ -17,7 +17,9 @@ import { fileURLToPath } from 'node:url';
 import { WaitReceiptStore } from '../dsh-plugin/lib/core/wait-receipt.mjs';
 import {
   buildWaitIdOverwrite,
+  handlePreToolUse,
   isWaitContinueHookEnabled,
+  matchCodexWaitTool,
   matchDshTool,
 } from '../clients/agy-plugin/bin/hook-pre-tool-use.mjs';
 import {
@@ -57,7 +59,9 @@ async function createMockBridge(t) {
   const store = new WaitReceiptStore();
   const requests = [];
   const scripts = new Map();
+  const codexWaitScripts = new Map();
   let receiptHandler = null;
+  let codexStatusView = null;
 
   const server = http.createServer(async (req, res) => {
     const send = (status, payload) => {
@@ -124,6 +128,42 @@ async function createMockBridge(t) {
         return;
       }
 
+      if (pathname === '/bridge/peer/codex/status') {
+        const jobId = String(body?.jobId || '').trim();
+        const custom = typeof codexStatusView === 'function' ? await codexStatusView(body || {}) : codexStatusView;
+        send(200, {
+          ok: true,
+          provider: 'codex',
+          jobId,
+          waitStatus: 'still_running',
+          taskStatus: 'running',
+          ...(custom && typeof custom === 'object' ? custom : {}),
+        });
+        return;
+      }
+
+      if (pathname === '/bridge/peer/codex/wait') {
+        const jobId = String(body?.jobId || '').trim();
+        const script = codexWaitScripts.get(jobId);
+        if (!script || script.length === 0) {
+          send(500, { ok: false, code: 'NO_CODEX_WAIT_SCRIPT', error: 'no scripted codex wait response' });
+          return;
+        }
+        const next = script.length > 1 ? script.shift() : script[0];
+        const responseBody = typeof next === 'function' ? await next(body) : next;
+        if (!responseBody || responseBody.ok === false) {
+          send(400, responseBody || { ok: false, code: 'BAD_SCRIPT' });
+          return;
+        }
+        send(200, { provider: 'codex', jobId, ...responseBody });
+        return;
+      }
+
+      if (pathname === '/bridge/peer/codex/cancel') {
+        send(200, { ok: true, provider: 'codex', jobId: body?.jobId || null, taskStatus: 'cancelled' });
+        return;
+      }
+
       send(404, { ok: false, code: 'NOT_FOUND' });
     } catch (error) {
       send(500, { ok: false, code: 'MOCK_ERROR', error: String(error?.message || error) });
@@ -156,11 +196,20 @@ async function createMockBridge(t) {
       }),
   );
 
+  const signalFile = path.join(discoveryDir, 'steer-interrupt.json');
+  const deadlineStateFile = path.join(discoveryDir, 'wait-deadline-state.json');
+
   return {
     store,
     requests,
     discoveryFile,
-    baseEnv: { DSH_AGY_CLIENT_FILE: discoveryFile },
+    signalFile,
+    deadlineStateFile,
+    baseEnv: {
+      DSH_AGY_CLIENT_FILE: discoveryFile,
+      DSH_BRIDGE_STEER_SIGNAL_FILE: signalFile,
+      DSH_BRIDGE_WAIT_DEADLINE_STATE_FILE: deadlineStateFile,
+    },
     record(waitId, kind, response, targets) {
       return store.record({
         waitId,
@@ -173,6 +222,21 @@ async function createMockBridge(t) {
     },
     scriptWait(waitId, ...responses) {
       scripts.set(waitId, responses);
+    },
+    scriptCodexWait(jobId, ...responses) {
+      codexWaitScripts.set(jobId, responses);
+    },
+    setCodexStatus(view) {
+      codexStatusView = view;
+    },
+    codexWaitRequests() {
+      return requests.filter((item) => item.path === '/bridge/peer/codex/wait');
+    },
+    codexStatusRequests() {
+      return requests.filter((item) => item.path === '/bridge/peer/codex/status');
+    },
+    codexCancelRequests() {
+      return requests.filter((item) => item.path === '/bridge/peer/codex/cancel');
     },
     setReceiptHandler(handler) {
       receiptHandler = handler;
@@ -196,6 +260,17 @@ function singleWaitToolCall(waitId, args = {}) {
       ServerName: 'dsh-bridge_dsh',
       ToolName: 'dsh_wait',
       Arguments: { sessionId: 'session-1', sinceSeq: 0, ...args, ...(waitId ? { waitId } : {}) },
+    },
+  };
+}
+
+function codexWaitToolCall(jobId, args = {}) {
+  return {
+    name: 'call_mcp_tool',
+    args: {
+      ServerName: 'dsh-bridge_dsh',
+      ToolName: 'codex_wait',
+      Arguments: { jobId, ...args },
     },
   };
 }
@@ -812,6 +887,228 @@ test('PostToolUse: deadline margin stops new requests and slices stay within rem
   assert.equal(waits.length, 1);
   assert.equal(waits[0].body.timeoutSec, 1);
   assert.equal(waits[0].body.timeoutMs, 1000);
+});
+
+/* ------------------------------------------------------------------ *
+ * 7. codex_wait continuation + Steer stop (W1b+)
+ * ------------------------------------------------------------------ */
+
+test('PreToolUse: codex_wait records shared cache deadline state without changing ask decision', () => {
+  const call = codexWaitToolCall('job-pre-1');
+  assert.equal(matchCodexWaitTool(call)?.tool, 'codex_wait');
+  assert.equal(matchDshTool(call), null, 'codex_wait stays outside the auto-approve allowlist');
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-w1b-pre-'));
+  const statePath = path.join(dir, 'wait-deadline-state.json');
+  try {
+    const env = {
+      DSH_BRIDGE_WAIT_DEADLINE_STATE_FILE: statePath,
+      DSH_BRIDGE_HOOK_BUDGET: 'off',
+      DSH_BRIDGE_CACHE_TTL_SEC: '270',
+    };
+    const payload = handlePreToolUse({ toolCall: call }, env, { now: () => 1_000_000 });
+    assert.equal(payload.decision, 'ask');
+    assert.equal(payload.overwrite, undefined, 'codex_wait must not be rewritten with a waitId');
+    const state = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    assert.ok(state['codex_wait:job-pre-1'], 'state must be keyed by codex_wait:<jobId>');
+    assert.equal(state['codex_wait:job-pre-1'].cacheDeadlineAt, 1_000_000 + 270_000);
+    assert.equal(state['codex_wait:job-pre-1'].toolName, 'codex_wait');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('PostToolUse: codex_wait timeout + running continues with consult secret and merges result', async (t) => {
+  const bridge = await createMockBridge(t);
+  bridge.scriptCodexWait(
+    'job-1',
+    { ok: true, waitStatus: 'timeout', taskStatus: 'running', job: { jobId: 'job-1', status: 'running' } },
+    {
+      ok: true,
+      waitStatus: 'completed',
+      taskStatus: 'completed',
+      job: { jobId: 'job-1', status: 'completed', resultPath: '.dsh/jobs/job-1/result.md' },
+    },
+  );
+  const env = {
+    ...bridge.baseEnv,
+    DSH_BRIDGE_HOOK_WAIT_MAX_CONTINUES: '2',
+    DSH_BRIDGE_HOOK_WAIT_SLICE_SEC: '1',
+  };
+  const result = await runPostToolUse(
+    {
+      toolCall: codexWaitToolCall('job-1', { timeoutSec: 30 }),
+      result: {
+        structuredContent: { ok: true, waitStatus: 'timeout', taskStatus: 'running', jobId: 'job-1' },
+      },
+    },
+    { env },
+  );
+  assert.equal(typeof result.overwriteResult, 'string');
+  const payload = JSON.parse(result.overwriteResult);
+  assert.equal(payload.waitStatus, 'completed');
+  assert.equal(payload.jobId, 'job-1');
+  assert.equal(payload.hookContinued, true);
+  assert.equal(bridge.codexWaitRequests().length, 2, 'two continuation calls for timeout then scripted completion');
+  const sent = bridge.codexWaitRequests()[0];
+  assert.equal(sent.body.jobId, 'job-1');
+  assert.equal(sent.body.timeoutMs, 1_000, 'continuation uses the configured slice budget');
+  assert.equal(sent.headers.authorization, `Bearer ${'c'.repeat(64)}`, 'codex_wait must ride the consult secret');
+  assert.equal(bridge.codexCancelRequests().length, 0, 'continuation must never cancel the job');
+  assert.equal(
+    bridge.requests.filter((item) => item.path.includes('/consult')).length,
+    0,
+    'continuation must never resend codex_consult',
+  );
+});
+
+test('PostToolUse: codex_wait without explicit result checks status then continues only while running', async (t) => {
+  const bridge = await createMockBridge(t);
+  bridge.scriptCodexWait('job-2', {
+    ok: true,
+    waitStatus: 'completed',
+    taskStatus: 'completed',
+    job: { jobId: 'job-2', status: 'completed' },
+  });
+  const env = {
+    ...bridge.baseEnv,
+    DSH_BRIDGE_HOOK_WAIT_MAX_CONTINUES: '1',
+    DSH_BRIDGE_HOOK_WAIT_SLICE_SEC: '1',
+  };
+  const result = await runPostToolUse({ toolCall: codexWaitToolCall('job-2') }, { env });
+  assert.equal(typeof result.overwriteResult, 'string');
+  assert.equal(JSON.parse(result.overwriteResult).waitStatus, 'completed');
+  assert.equal(bridge.codexStatusRequests().length, 1);
+  assert.equal(bridge.codexWaitRequests().length, 1);
+
+  // A completed/failed job status must fail open with zero wait requests.
+  const completedBridge = await createMockBridge(t);
+  completedBridge.setCodexStatus({ waitStatus: 'completed', taskStatus: 'completed' });
+  const passthrough = await runPostToolUse(
+    { toolCall: codexWaitToolCall('job-done') },
+    { env: { ...completedBridge.baseEnv } },
+  );
+  assert.deepEqual(passthrough, {});
+  assert.equal(completedBridge.codexWaitRequests().length, 0);
+});
+
+test('PostToolUse: codex_wait non-timeout result passes through untouched', async (t) => {
+  const bridge = await createMockBridge(t);
+  const result = await runPostToolUse(
+    {
+      toolCall: codexWaitToolCall('job-completed'),
+      result: {
+        structuredContent: { ok: true, waitStatus: 'completed', taskStatus: 'completed', jobId: 'job-completed' },
+      },
+    },
+    { env: { ...bridge.baseEnv } },
+  );
+  assert.deepEqual(result, {});
+  assert.equal(bridge.requests.length, 0, 'a completed wait must not trigger any continuation request');
+});
+
+test('PostToolUse: codex_wait Steer interrupt stops immediately, keeps jobId and never cancels', async (t) => {
+  const bridge = await createMockBridge(t);
+  bridge.scriptCodexWait(
+    'job-steer',
+    async () => {
+      fs.writeFileSync(
+        bridge.signalFile,
+        JSON.stringify({ timestamp: Date.now(), consumed: false, reason: 'user steer' }),
+        'utf8',
+      );
+      return { ok: true, waitStatus: 'timeout', taskStatus: 'running', job: { jobId: 'job-steer', status: 'running' } };
+    },
+    { ok: true, waitStatus: 'completed', taskStatus: 'completed', job: { jobId: 'job-steer', status: 'completed' } },
+  );
+  const env = {
+    ...bridge.baseEnv,
+    DSH_BRIDGE_HOOK_WAIT_MAX_CONTINUES: '3',
+    DSH_BRIDGE_HOOK_WAIT_SLICE_SEC: '1',
+  };
+  const result = await runPostToolUse(
+    {
+      toolCall: codexWaitToolCall('job-steer', { timeoutSec: 60 }),
+      result: { structuredContent: { waitStatus: 'timeout', taskStatus: 'running', jobId: 'job-steer' } },
+    },
+    { env },
+  );
+  assert.equal(typeof result.overwriteResult, 'string');
+  const payload = JSON.parse(result.overwriteResult);
+  assert.equal(payload.waitStatus, 'steer_interrupted');
+  assert.equal(payload.jobId, 'job-steer', 'steer stop must return the jobId untouched');
+  assert.equal(payload.steerInterrupted, true);
+  assert.equal(payload._hookContinue?.stoppedReason, 'user_steer_interrupt');
+  assert.equal(bridge.codexWaitRequests().length, 1, 'no further wait call after the steer signal appears');
+  assert.equal(bridge.codexCancelRequests().length, 0, 'steer must never cancel the background job');
+});
+
+test('PostToolUse: codex_wait timeout keeps timeout+jobId without cancel; switches off work', async (t) => {
+  const bridge = await createMockBridge(t);
+  bridge.scriptCodexWait('job-timeout', {
+    ok: true,
+    waitStatus: 'timeout',
+    taskStatus: 'running',
+    job: { jobId: 'job-timeout', status: 'running' },
+  });
+  const env = {
+    ...bridge.baseEnv,
+    DSH_BRIDGE_HOOK_WAIT_MAX_CONTINUES: '1',
+    DSH_BRIDGE_HOOK_WAIT_SLICE_SEC: '1',
+  };
+  const result = await runPostToolUse(
+    {
+      toolCall: codexWaitToolCall('job-timeout'),
+      result: { structuredContent: { waitStatus: 'timeout', taskStatus: 'running', jobId: 'job-timeout' } },
+    },
+    { env },
+  );
+  assert.equal(typeof result.overwriteResult, 'string');
+  const payload = JSON.parse(result.overwriteResult);
+  assert.equal(payload.waitStatus, 'timeout');
+  assert.equal(payload.jobId, 'job-timeout');
+  assert.equal(payload.hookContinued, true);
+  assert.equal(bridge.codexWaitRequests().length, 1);
+  assert.equal(bridge.codexCancelRequests().length, 0);
+
+  // wait-continue switch off: zero requests.
+  const offBridge = await createMockBridge(t);
+  const offResult = await runPostToolUse(
+    { toolCall: codexWaitToolCall('job-off') },
+    { env: { ...offBridge.baseEnv, DSH_BRIDGE_HOOK_WAIT_CONTINUE: 'off' } },
+  );
+  assert.deepEqual(offResult, {});
+  assert.equal(offBridge.requests.length, 0);
+
+  // steer-check switch off: continuation proceeds despite a fresh steer signal.
+  const noSteerBridge = await createMockBridge(t);
+  fs.writeFileSync(
+    noSteerBridge.signalFile,
+    JSON.stringify({ timestamp: Date.now() + 60_000, consumed: false }),
+    'utf8',
+  );
+  noSteerBridge.scriptCodexWait('job-nosteer', {
+    ok: true,
+    waitStatus: 'completed',
+    taskStatus: 'completed',
+    job: { jobId: 'job-nosteer', status: 'completed' },
+  });
+  const noSteer = await runPostToolUse(
+    {
+      toolCall: codexWaitToolCall('job-nosteer'),
+      result: { structuredContent: { waitStatus: 'timeout', taskStatus: 'running', jobId: 'job-nosteer' } },
+    },
+    {
+      env: {
+        ...noSteerBridge.baseEnv,
+        DSH_BRIDGE_HOOK_STEER_CHECK: 'off',
+        DSH_BRIDGE_HOOK_WAIT_MAX_CONTINUES: '1',
+        DSH_BRIDGE_HOOK_WAIT_SLICE_SEC: '1',
+      },
+    },
+  );
+  assert.equal(typeof noSteer.overwriteResult, 'string');
+  assert.equal(JSON.parse(noSteer.overwriteResult).waitStatus, 'completed');
 });
 
 test('wait-continue config defaults and bounds are clamped', () => {

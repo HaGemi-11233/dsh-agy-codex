@@ -15,7 +15,7 @@ description: Codex 侧使用三方统一桥（DSH x Antigravity x Codex）的规
 | consult | `agy_consult`、`agy_review`、`bridge_plan_chunks` | `consultSecret` | 否 |
 | exec | `dsh_exec`、`dsh_create_session`、`dsh_send_message`、`dsh_cancel_turn`、`dsh_dialogue_sync`、`dsh_dispatch_chunks` | `execSecret` | **每次调用都弹审批** |
 
-特权工具在 `.mcp.json` 里显式配置了 `"approval_mode": "prompt"`，其余工具走 `"default_tools_approval_mode": "approve"` 免弹窗。**不要为了减少弹窗把多次执行合并成一次**：一次审批对应一件事。
+特权工具在 `.mcp.json` 里显式配置了 `"approval_mode": "prompt"`，其余工具走 `"default_tools_approval_mode": "approve"` 免弹窗。**严禁为降摩擦全局取消或绕过 exec 审批**；但允许把同一条验收链「构建 + 测试 + `git diff --stat`」合并为单次 `dsh_exec` 审批（一次审批对应一件事，不要把无关操作硬塞在一起）。
 
 ## 2. 只读问诊：`agy_consult` / `agy_review`
 
@@ -136,3 +136,31 @@ dsh_cancel_turn({ sessionId, reason? })         → 只取消本桥拥有的在�
 - `scope: "current" | "allowed" | "all"`（默认 `current`）决定可见工作区：可见面 = 服务白名单 ∩ 调用方授权 ∩ `scope`；`all` 需服务与调用方开关同时为真，否则失败关闭，且响应不含本机绝对路径。白名单：`DSH_BRIDGE_DIALOGUE_ALLOW_ROOTS`。
 - **跨区读取确认（强制）**：当 `dsh_quote_session` 返回 `403 WORKSPACE_SCOPE_DENIED` 且包含 `grantToken` 与 `sessionWorkspaceRoot` 时，**禁止**模型私自传 `grantToken` 重试；必须立刻在用户贴 Session ID 的当前宿主就地弹窗确认（AGY 用 `ask_question`、DSH 用 `ask_user_question`、Codex 向用户显式确认），提供「仅本次读取（`once`）」「永久信任该工作区并热生效（`workspace`）」「拒绝」三个选项；只有用户确认后才允许带回 `grantToken` + `grantMode` 重试。
 - 无 zstd 解码器时对话库返回 `degraded` + `ZSTD_DECODER_UNAVAILABLE` + `retryable: true`：不是空库、也不是永久失败，能力恢复后增量同步自动重试；离线自检用 `node scripts/sync-dialogue-library.mjs --check-capabilities`（可加 `--dry-run` / `--json`）。
+
+## 9. 分端 TTL、两层水位、瘦交接与防退化规范（Wave 2-B）
+
+### 9.1 分端 TTL
+
+- **Codex Astra 读取续期 TTL 为 30min（1800s）**（写约 `1.25x` / 读约 `0.05x`），**废止 5min 换仓焦虑**：不要为了追 5 分钟窗口而高频重开会话、重复派发或发无意义心跳。
+- **AGY 为 5min（300s）** 缓存窗口；跨端调用时按各自 TTL 校准，不要把单次 HTTP/MCP 传输超时粗暴拉到 `1800s`。
+- **禁心跳保缓存**：禁止发送空心跳、空轮询或重复 `dsh_context` / `tri_status` 来"保缓存"；等待一律用单次阻塞 `dsh_wait` / `codex_wait`，超时只续等同一 `jobId` / 游标，绝不重发 consult。
+
+### 9.2 两层上下文水位门禁
+
+- `65k–80k` **软预警**（`<120k`）：只做温和提示——建议立即收口当前任务、把重构建/全量测试/批量脚本卸载给 `dsh_exec`、**禁止开新支线**；**严禁打断在途任务**（不触发 `handoff-required`、不阻断已有 tool call）。
+- `120k–150k` **硬止损**（`>=120k`）：触发 `handoff-required`，先落盘 **≤4k 瘦交接包**，再冷切新会话；硬止损后禁止在旧会话继续堆工具轮次"补完"。
+- 水位数据来自桥注入的 `contextTokens` / `DSH_BRIDGE_CONTEXT_TOKENS`；阈值可用 `DSH_BRIDGE_CONTEXT_SOFT_TOKENS` / `DSH_BRIDGE_CONTEXT_HARD_TOKENS` 覆盖。
+
+### 9.3 $K^*$ 换仓经济学与 ≤4k 瘦交接
+
+- 换仓回本步数 **$K^* = 24 \cdot U / J$**（`U=U_re-read`，`J=J_dropped`）：在 $K^*$ 回本步数内硬换仓净亏，**禁止盲目强拆强依赖任务**；废弃 `60k–65k` 一刀切强切。
+- 仅在「主控压出 ≤4k 瘦交接包（Worker 免探索直做）」或「TTL 过期 / 触及 `120k–150k` 硬止损」时换仓。
+- **瘦交接包 ≤4k** 必须包含五项：**目标、`file:L1-L2` 锚点、证据、未决项、验收命令**；新会话先读交接包与原文契约，禁止凭记忆重建。
+
+### 9.4 Codex 防退化规范
+
+- **多 pattern 合并 `rg`**：一次 `rg` 用 `-e pat1 -e pat2` 或正则 alternation 合并多个检索词，禁止为每个 pattern 各起一轮命令；优先带路径/类型过滤（`-g`、`--glob`）缩小回包。
+- **文件哈希/内容去重**：重复读取前先比对文件哈希（mtime/尺寸/sha）或已有内容缓存，同一文件未变更禁止重复整读；大文件只读必要片段与 `file:L1-L2` 锚点。
+- **`apply_patch` 优先修改**：需要落盘改动时优先用 `apply_patch` 做精确小补丁，避免整文件重写与全量重读；改完附 `git diff --stat` 验收。
+- **重构建/全量测试/批量脚本卸载给 `dsh_exec`**：构建、全量测试、跨文件扫描、批量脚本一律交宿主 `dsh_exec`，只回传退出码、失败摘要与日志引用；允许把「**构建 + 测试 + `git diff --stat`**」合并为单次 exec 审批，但不得取消既有审批边界。
+- **静默长任务**：派发后用单次阻塞等待收口，禁止 2s 高频轮询；遇到审批/提问/故障应秒醒处理。

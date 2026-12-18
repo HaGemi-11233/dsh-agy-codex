@@ -31,22 +31,26 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 
-import { isWaitRoute, waitOptions } from './lib/wait-timeout.mjs';
+import { clampWaitSegmentMs, isWaitRoute, waitOptions } from './lib/wait-timeout.mjs';
 import { compactResponse, isVerboseResponse } from './lib/sparse-response.mjs';
 import {
   CLIENT_WAIT_MAX_EXTRA_ATTEMPTS,
   CLIENT_WAIT_TOTAL_BUDGET_MS,
+  advanceBatchWaitCursors,
   createEconomyState,
   isAutoContinueEnabled,
+  mergeWaitPayloads,
   prepareContextArgs,
   prepareWaitArgs,
+  recordBatchDeliveredCursors,
   recordDeliveredCursor,
   shapeWaitResponse,
+  shouldAutoContinueBatchWait,
   shouldAutoContinueWait,
 } from './lib/economy-guard.mjs';
 
 const SERVER_NAME = 'tri-codex-bridge';
-const SERVER_VERSION = '0.5.4';
+const SERVER_VERSION = '0.6.0';
 const DEFAULT_PROTOCOL_VERSION = '2025-06-18';
 
 const BRIDGE_CLIENT_HEADER = `${SERVER_NAME}/${SERVER_VERSION}`;
@@ -454,7 +458,9 @@ const TOOLS = [
     timeoutMs: EXEC_TIMEOUT_MS,
     title: 'Run a workspace-scoped command in DSH',
     description:
-      'Execute one file or command inside the registered workspace with the host environment sanitized. Requires the exec secret and an explicit user approval prompt on the Codex side.',
+      'Execute one file or command inside the registered workspace with the host environment sanitized. Requires the exec secret and an explicit user approval prompt on the Codex side. ' +
+      'Merge `build + test + git diff --stat` into one exec script so a single approval covers all of them. ' +
+      'For long builds pass `async: true` to get `execJobId`/`jobId` immediately, then claim with `jobId` (+ `waitTimeoutMs`); the default result returns only exitCode, a short failure summary and logPath to keep tokens low.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -466,6 +472,18 @@ const TOOLS = [
         interpreter: { type: 'string', description: 'auto | node | powershell | python (default auto).' },
         timeoutSec: { type: 'number', description: 'Hard timeout in seconds (default 60).' },
         maxOutputChars: { type: 'number', description: 'stdout/stderr capture cap (default 20000).' },
+        async: {
+          type: 'boolean',
+          description: 'Run as a background job and return {execJobId, jobId, status, logPath} immediately; claim later with jobId + waitTimeoutMs.',
+        },
+        jobId: {
+          type: 'string',
+          description: 'Async exec job id from a previous async:true call: return current status, and once terminal, exitCode + failure summary + logPath reference.',
+        },
+        waitTimeoutMs: {
+          type: 'number',
+          description: 'With jobId: block up to this many milliseconds for completion before returning the current status (default 0 = status only).',
+        },
         taskId: { type: 'string', description: 'Bridge task id this execution belongs to.' },
         execTicket: { type: 'string', description: 'One-shot exec ticket for tier-B bridges (requireServerTicket).' },
       },
@@ -930,11 +948,16 @@ function compactQuotePayload(payload, options = {}) {
 }
 
 /**
- * `/bridge/wait` 单目标请求的省流自动续等（P0-1）。
+ * `/bridge/wait` 与 `/bridge/wait-batch` 请求的省流自动续等（P0-1 / Wave 1）。
  *
- * 服务端回 `still_running` 且仍在产出（streamedChars/phase/lastActivityAt 有进展）
- * 时，在单次 MCP 总预算 240s 内最多再等 2 次；每次按剩余预算收缩 timeoutMs。
- * 只有在本次真的交付了 `messages[]` 时才安全推进 `sinceSeq`，绝不读 `lastSeq`。
+ * 服务端回 `still_running` 且仍在产出（streamedChars/phase/lastActivityAt/
+ * nextSeq/messages 有进展）时，在单次 MCP 总预算 240s 内最多再等 2 次；
+ * 每轮都受分段上限（270s）约束，不把单次 HTTP 超时拉长到 1800s。
+ *
+ * 单会话按 sessionId、批量按每个 target（sessionId / runId+chunkId）独立推进
+ * `sinceSeq`；只在本次真的交付了 `messages[]` 时推进，绝不读 `lastSeq`。
+ * 批量遇到 waiting_for_user / 审批 / 提问 / 终态 / 错误立即返回；多轮的
+ * 新消息与中间预览合并后一次性交还模型，绝不丢消息。
  *
  * @param {string} baseUrl
  * @param {'GET'|'POST'} method
@@ -952,17 +975,28 @@ async function requestWaitWithAutoContinue(
   initialPayload,
   initialTimeoutMs,
 ) {
+  const isBatch = routePath === '/bridge/wait-batch' || Array.isArray(initialPayload?.targets);
   const deadline = Date.now() + CLIENT_WAIT_TOTAL_BUDGET_MS;
   let payload = initialPayload;
   let timeoutMs = initialTimeoutMs;
   let prevPayload = null;
   let attempt = 0;
   let lastResponse = null;
+  const rounds = [];
 
   for (;;) {
     const remainingBefore = deadline - Date.now();
-    const requestTimeoutMs = Math.max(1000, Math.min(timeoutMs, remainingBefore));
-    const response = await requestBridge(baseUrl, method, routePath, secret, payload, requestTimeoutMs);
+    const requestTimeoutMs = clampWaitSegmentMs(
+      Math.min(timeoutMs, remainingBefore > 0 ? remainingBefore : 1000),
+    );
+    let response;
+    try {
+      response = await requestBridge(baseUrl, method, routePath, secret, payload, requestTimeoutMs);
+    } catch (error) {
+      // 首轮失败按原样抛给调用方；续等轮失败则保留已经拿到的消息，绝不丢。
+      if (rounds.length === 0) throw error;
+      break;
+    }
     lastResponse = response;
 
     let parsed;
@@ -972,44 +1006,69 @@ async function requestWaitWithAutoContinue(
       break;
     }
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) break;
+    rounds.push(parsed);
 
     const remainingBudgetMs = deadline - Date.now();
-    if (
-      !shouldAutoContinueWait(prevPayload, parsed, {
-        attempt,
-        maxExtraAttempts: CLIENT_WAIT_MAX_EXTRA_ATTEMPTS,
-        remainingBudgetMs,
-      })
-    ) {
-      break;
-    }
+    const shouldContinue = isBatch
+      ? shouldAutoContinueBatchWait(prevPayload, parsed, {
+          attempt,
+          maxExtraAttempts: CLIENT_WAIT_MAX_EXTRA_ATTEMPTS,
+          remainingBudgetMs,
+        })
+      : shouldAutoContinueWait(prevPayload, parsed, {
+          attempt,
+          maxExtraAttempts: CLIENT_WAIT_MAX_EXTRA_ATTEMPTS,
+          remainingBudgetMs,
+        });
+    if (!shouldContinue) break;
 
     // 只根据本次真实交付的 messages[] 推进游标；无新消息时沿用原 sinceSeq。
-    const sid = payload?.sessionId || parsed.sessionId || parsed.transcript?.sessionId;
-    const beforeCursor = sid ? economyState.cursors.get(sid) : undefined;
-    if (sid) recordDeliveredCursor(economyState, sid, parsed);
-    const afterCursor = sid ? economyState.cursors.get(sid) : undefined;
-
-    const nextPayload = { ...payload };
-    if (sid && afterCursor !== undefined && afterCursor !== beforeCursor) {
-      nextPayload.sinceSeq = afterCursor;
+    let nextPayload;
+    if (isBatch) {
+      nextPayload = advanceBatchWaitCursors(economyState, payload, parsed);
+    } else {
+      const sid = payload?.sessionId || parsed.sessionId || parsed.transcript?.sessionId;
+      const beforeCursor = sid ? economyState.cursors.get(sid) : undefined;
+      if (sid) recordDeliveredCursor(economyState, sid, parsed);
+      const afterCursor = sid ? economyState.cursors.get(sid) : undefined;
+      nextPayload = { ...payload };
+      if (sid && afterCursor !== undefined && afterCursor !== beforeCursor) {
+        nextPayload.sinceSeq = afterCursor;
+      }
     }
 
     const nextRemaining = deadline - Date.now();
     if (nextRemaining <= 0) break;
     const requestedMs = Number(payload.timeoutMs);
     const baseRequestedMs = Number.isFinite(requestedMs) && requestedMs > 0 ? requestedMs : 180_000;
-    nextPayload.timeoutMs = Math.max(1000, Math.min(baseRequestedMs, nextRemaining));
+    nextPayload.timeoutMs = clampWaitSegmentMs(Math.min(baseRequestedMs, nextRemaining));
+    nextPayload.timeoutSec = Math.max(1, Math.round(nextPayload.timeoutMs / 1000));
     if (Number.isFinite(Number(nextPayload.stallTimeoutMs))) {
       nextPayload.stallTimeoutMs = Math.min(Number(nextPayload.stallTimeoutMs), nextPayload.timeoutMs);
+    }
+    if (isBatch && Array.isArray(nextPayload.targets)) {
+      nextPayload.targets = nextPayload.targets.map((target) => {
+        if (!target || typeof target !== 'object' || Array.isArray(target)) return target;
+        const copy = { ...target };
+        if (Number.isFinite(Number(copy.stallTimeoutMs))) {
+          copy.stallTimeoutMs = Math.min(Number(copy.stallTimeoutMs), nextPayload.timeoutMs);
+        }
+        return copy;
+      });
     }
 
     prevPayload = parsed;
     payload = nextPayload;
-    timeoutMs = Math.max(1000, Math.min(timeoutMs, nextRemaining));
+    timeoutMs = clampWaitSegmentMs(Math.min(timeoutMs, nextRemaining));
     attempt += 1;
   }
 
+  if (rounds.length > 1) {
+    const merged = mergeWaitPayloads(rounds);
+    if (merged && lastResponse) {
+      return { status: lastResponse.status, text: JSON.stringify(merged) };
+    }
+  }
   return lastResponse;
 }
 
@@ -1073,9 +1132,15 @@ async function callTool(name, args) {
   } else if (name === 'dsh_create_session' && Number.isFinite(Number(callArgs.waitTimeoutSec)) && Number(callArgs.waitTimeoutSec) > 0) {
     // 同步等待短任务收口：服务端最多等 150s，客户端预算给足余量并封顶 180s。
     timeoutMs = Math.min(180_000, Math.ceil(Math.min(150, Number(callArgs.waitTimeoutSec))) * 1000 + 25_000);
-  } else if (name === 'dsh_exec' && Number.isFinite(Number(callArgs.timeoutSec)) && Number(callArgs.timeoutSec) > 0) {
-    // 长命令：服务端最多等 600s，客户端预算必须比服务端晚放手，封顶 615s。
-    timeoutMs = Math.min(615_000, Math.max(1, Math.min(600, Number(callArgs.timeoutSec))) * 1000 + 15_000);
+  } else if (name === 'dsh_exec') {
+    // 长命令 / 异步领取等待：服务端最多等 600s，客户端预算必须比服务端晚放手，封顶 615s。
+    if (Number.isFinite(Number(callArgs.timeoutSec)) && Number(callArgs.timeoutSec) > 0) {
+      timeoutMs = Math.min(615_000, Math.max(1, Math.min(600, Number(callArgs.timeoutSec))) * 1000 + 15_000);
+    }
+    if (Number.isFinite(Number(callArgs.waitTimeoutMs)) && Number(callArgs.waitTimeoutMs) > 0) {
+      const waitBudget = Math.min(615_000, Math.min(600_000, Math.floor(Number(callArgs.waitTimeoutMs))) + 15_000);
+      timeoutMs = Math.max(timeoutMs, waitBudget);
+    }
   } else if (spec.jobWait === true) {
     const requested = Number(callArgs.timeoutMs);
     const waitMs =
@@ -1087,7 +1152,7 @@ async function callTool(name, args) {
   let response;
   try {
     response =
-      routePath === '/bridge/wait' && isAutoContinueEnabled()
+      (routePath === '/bridge/wait' || routePath === '/bridge/wait-batch') && isAutoContinueEnabled()
         ? await requestWaitWithAutoContinue(discovery.baseUrl, method, routePath, secret, payload, timeoutMs)
         : await requestBridge(discovery.baseUrl, method, routePath, secret, payload, timeoutMs);
   } catch (error) {
@@ -1117,6 +1182,7 @@ async function callTool(name, args) {
     }
     if (name === 'dsh_wait') {
       recordDeliveredCursor(economyState, deliveredSid, parsed);
+      recordBatchDeliveredCursors(economyState, parsed);
     }
     // 稀疏化只影响「回给模型的那份」：状态码与 ok 判定仍按原始 body 计算。
     const sparse = compactResponse(parsed, { verbose });

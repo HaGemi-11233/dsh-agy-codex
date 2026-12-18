@@ -569,6 +569,82 @@ describe('exec-engine', () => {
     assert.equal(blocked.ok, false);
     assert.equal(blocked.code, 'PATH_OUTSIDE_WORKSPACE');
   });
+
+  test('异步 exec：提交返回 jobId、状态查询、等待领取与日志引用摘要', async () => {
+    const dir = freshDir('exec-async');
+    const jobsRoot = freshDir('exec-async-jobs');
+    writeFile(
+      path.join(dir, 'slow.mjs'),
+      "setTimeout(() => { process.stdout.write('SLOW-DONE'); }, 300);\n",
+    );
+    writeFile(
+      path.join(dir, 'fail.mjs'),
+      "process.stderr.write('boom-line\\n'); process.exit(3);\n",
+    );
+    writeFile(
+      path.join(dir, 'big.mjs'),
+      "process.stdout.write('HEAD-' + 'x'.repeat(60000) + '-TAIL'); process.exit(0);\n",
+    );
+
+    const engine = new ExecEngine({ allowedWorkspaces: [dir], jobsRoot, defaultTimeoutMs: 10_000 });
+    const submitted = await engine.exec({ file: 'slow.mjs', cwd: dir, async: true });
+    assert.equal(submitted.ok, true);
+    assert.equal(submitted.async, true);
+    assert.equal(typeof submitted.jobId, 'string');
+    assert.ok(submitted.jobId.length > 0);
+    assert.equal(submitted.execJobId, submitted.jobId);
+    assert.ok(typeof submitted.logPath === 'string' && submitted.logPath.startsWith(path.resolve(jobsRoot)));
+    assert.ok(['queued', 'starting', 'running'].includes(submitted.status));
+
+    // Immediate status query must not block and must report an active job.
+    const status = await engine.exec({ jobId: submitted.jobId, action: 'status' });
+    assert.equal(status.ok, true);
+    assert.equal(status.async, true);
+    assert.equal(status.settled, false);
+    assert.ok(['queued', 'starting', 'running'].includes(status.status));
+
+    // Claim with waitTimeoutMs blocks until terminal and returns exitCode + logPath.
+    const claimed = await engine.exec({ jobId: submitted.jobId, waitTimeoutMs: 15_000 });
+    assert.equal(claimed.ok, true);
+    assert.equal(claimed.settled, true);
+    assert.equal(claimed.status, 'completed');
+    assert.equal(claimed.exitCode, 0);
+    assert.equal(claimed.failureSummary, '');
+    assert.equal(claimed.stdout, undefined, 'default claim must not echo full stdout');
+    assert.match(fs.readFileSync(claimed.logPath, 'utf8'), /SLOW-DONE/);
+
+    // job-runtime disk layout alignment (meta.json + exec result snapshot).
+    assert.equal(fs.existsSync(path.join(jobsRoot, submitted.jobId, 'meta.json')), true);
+    assert.equal(fs.existsSync(path.join(jobsRoot, submitted.jobId, 'exec-result.json')), true);
+
+    // Non-zero exit: failed job with exitCode + short failure summary + log reference.
+    const failSubmitted = await engine.exec({ file: 'fail.mjs', cwd: dir, async: true });
+    const failed = await engine.getExecJob(failSubmitted.jobId, { waitTimeoutMs: 15_000 });
+    assert.equal(failed.ok, true);
+    assert.equal(failed.settled, true);
+    assert.equal(failed.status, 'failed');
+    assert.equal(failed.exitCode, 3);
+    assert.equal(failed.failed, true);
+    assert.match(failed.failureSummary, /boom-line/);
+    assert.equal(failed.stdout, undefined);
+    assert.match(fs.readFileSync(failed.logPath, 'utf8'), /boom-line/);
+
+    // Long output goes to the log file; the default result stays compact.
+    const bigSubmitted = await engine.exec({ file: 'big.mjs', cwd: dir, async: true });
+    const big = await engine.getExecJob(bigSubmitted.jobId, { action: 'wait', waitTimeoutMs: 15_000 });
+    assert.equal(big.ok, true);
+    assert.equal(big.status, 'completed');
+    assert.equal(big.exitCode, 0);
+    assert.equal(big.stdout, undefined);
+    const logText = fs.readFileSync(big.logPath, 'utf8');
+    assert.equal(logText.includes('HEAD-'), true);
+    assert.equal(logText.includes('-TAIL'), true);
+    assert.ok(logText.length > 60_000, 'long output stays in the log file, not in the result payload');
+
+    const missing = await engine.getExecJob('job_missing_123');
+    assert.equal(missing.ok, false);
+    assert.equal(missing.code, 'EXEC_JOB_NOT_FOUND');
+  });
 });
 
 /* ================================================================== *

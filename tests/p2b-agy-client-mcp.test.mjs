@@ -3,7 +3,7 @@
  *
  * 覆盖契约 §1–§6：
  *   1. 0 运行时外部依赖：客户端所有 import 只能是 `node:` 内置或客户端目录内的相对路径。
- *   2. 无缝接管命名：plugin.json name=dsh-bridge / version=0.5.4，mcp_config 指向 tri-agy-mcp.mjs。
+ *   2. 无缝接管命名：plugin.json name=dsh-bridge / version=0.6.0，mcp_config 指向 tri-agy-mcp.mjs。
  *   3. 三域密钥自动路由：read / consult / exec 各自命中正确路由，越域 403。
  *   4. stdio JSON-RPC：initialize + tools/list（21 个工具）+ NDJSON / Content-Length 双帧兼容。
  *   5. zero-hop：codex_consult 正常往返；hopDepth:1 被服务端 403 RECURSIVE_CONSULT_DENIED。
@@ -304,7 +304,7 @@ after(async () => {
 test('initialize handshake identifies the thin client and echoes the protocol version', () => {
   assert.equal(fixture.initResult.protocolVersion, '2025-06-18');
   assert.equal(fixture.initResult.serverInfo.name, 'dsh-bridge-tri-agy-mcp');
-  assert.equal(fixture.initResult.serverInfo.version, '0.5.4');
+  assert.equal(fixture.initResult.serverInfo.version, '0.6.0');
   assert.equal(fixture.initResult.capabilities.tools?.listChanged, false);
   // 面板资源存在 ⇒ 必须声明 resources 能力。
   assert.ok(fixture.initResult.capabilities.resources, 'resources capability must be declared');
@@ -387,9 +387,9 @@ test('dsh_wait client budget always outlives the server wait window', () => {
  * 4. consult 域（零跳 + 防递归）
  * ------------------------------------------------------------------ */
 
-test('consult scope: codex_consult round-trips with zero DSH LLM hops', async () => {
+test('consult scope: explicit async:false codex_consult round-trips with zero DSH LLM hops', async () => {
   const before = fixture.codexCalls.length;
-  const result = await fixture.client.callTool('codex_consult', { question: 'is 2+2=4?' });
+  const result = await fixture.client.callTool('codex_consult', { question: 'is 2+2=4?', async: false });
 
   assert.notEqual(result.isError, true, `codex_consult failed: ${JSON.stringify(result)}`);
   const body = result.structuredContent;
@@ -442,15 +442,106 @@ test('async consult: the client must not backfill the sync 120s timeoutSec into 
     `async execution budget must exceed the sync default, got ${forwarded.timeoutSec}`,
   );
 
-  // 同步调用未传 timeoutSec 时保持原有默认：consult=120、review=180。
+  // 显式 async:false 的同步调用未传 timeoutSec 时保持原有默认：review=180。
   const syncBefore = fixture.codexCalls.length;
   const syncResult = await fixture.client.callTool('codex_review', {
     cwd: fixture.workspace,
     requirementText: 'sync budget probe?',
+    async: false,
   });
   assert.notEqual(syncResult.isError, true, `sync codex_review failed: ${JSON.stringify(syncResult)}`);
   assert.equal(fixture.codexCalls.length, syncBefore + 1, 'the sync review must reach the driver exactly once');
   assert.equal(fixture.codexCalls.at(-1).request.timeoutSec, 180, 'sync review keeps the 180s default');
+});
+
+test('async consult: omitted async defaults to async:true with an auto requestId; env can opt out', async () => {
+  const before = fixture.codexCalls.length;
+  const result = await fixture.client.callTool('codex_consult', {
+    cwd: fixture.workspace,
+    question: 'default async probe?',
+  });
+  assert.notEqual(result.isError, true, `default async consult failed: ${JSON.stringify(result)}`);
+  const body = result.structuredContent;
+  assert.equal(body.ok, true);
+  assert.equal(body.async, true);
+  assert.ok(typeof body.jobId === 'string' && body.jobId !== '', 'omitted async must still return a jobId');
+  assert.match(String(body.requestId || ''), /^cxs_/, 'async calls auto-fill a requestId idempotency key');
+
+  const deadline = Date.now() + 10_000;
+  let forwarded = null;
+  while (Date.now() < deadline) {
+    forwarded = fixture.codexCalls
+      .slice(before)
+      .map((call) => call.request)
+      .find((request) => request && typeof request.jobId === 'string' && request.jobId !== '');
+    if (forwarded) break;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.ok(forwarded, 'the default async job must reach the mock driver');
+  assert.notEqual(forwarded.timeoutSec, 120, 'default async must not inherit the sync 120s default');
+});
+
+test('codex_wait: timeoutSec (including >=200) and timeoutMs are honoured, clamped and never cancel', async () => {
+  await withCodexMockFixture(
+    async ({ client, calls }) => {
+      const first = await client.callTool('codex_wait', { jobId: 'job-t1', timeoutSec: 200 });
+      assert.notEqual(first.isError, true, `codex_wait timeoutSec=200 failed: ${JSON.stringify(first)}`);
+      assert.equal(first.structuredContent.waitStatus, 'timeout');
+      assert.equal(first.structuredContent.jobId, 'job-t1');
+      assert.equal(calls.at(-1).body.timeoutMs, 200_000, 'timeoutSec=200 must reach the bridge as 200000ms');
+
+      const clamped = await client.callTool('codex_wait', { jobId: 'job-t2', timeoutSec: 1000 });
+      assert.equal(clamped.structuredContent.waitStatus, 'timeout');
+      assert.equal(calls.at(-1).body.timeoutMs, 600_000, 'timeoutSec is capped at 600s');
+
+      const byMs = await client.callTool('codex_wait', { jobId: 'job-t3', timeoutMs: 500 });
+      assert.equal(byMs.structuredContent.waitStatus, 'timeout');
+      assert.equal(calls.at(-1).body.timeoutMs, 500, 'timeoutMs keeps precedence');
+
+      assert.equal(
+        calls.filter((call) => call.pathname === '/bridge/peer/codex/cancel').length,
+        0,
+        'a timeout must never cancel the background Codex job',
+      );
+      assert.equal(
+        calls.filter((call) => call.pathname === '/bridge/peer/codex/consult').length,
+        0,
+        'codex_wait must never resend codex_consult',
+      );
+    },
+    { DSH_BRIDGE_HOOK_STEER_CHECK: 'off' },
+  );
+});
+
+test('codex_wait: Steer interrupt returns waitStatus=steer_interrupted promptly and keeps jobId', async () => {
+  await withCodexMockFixture(async ({ client, calls, signalFile }) => {
+    const startedAt = Date.now();
+    const pending = client.callTool('codex_wait', { jobId: 'job-steer', timeoutSec: 5 });
+    setTimeout(() => {
+      fs.writeFileSync(
+        signalFile,
+        JSON.stringify({ timestamp: Date.now(), consumed: false, reason: 'user steer' }),
+        'utf8',
+      );
+    }, 150);
+    const result = await pending;
+    const elapsed = Date.now() - startedAt;
+    assert.notEqual(result.isError, true, `steer-interrupted codex_wait failed: ${JSON.stringify(result)}`);
+    assert.ok(elapsed < 4_000, `Steer interrupt must stop the wait within ~2s, took ${elapsed}ms`);
+    assert.equal(result.structuredContent.waitStatus, 'steer_interrupted');
+    assert.equal(result.structuredContent.jobId, 'job-steer', 'steer interrupt must preserve the jobId');
+    assert.equal(result.structuredContent.steerInterrupted, true);
+    assert.equal(
+      calls.filter((call) => call.pathname === '/bridge/peer/codex/cancel').length,
+      0,
+      'Steer interrupt must never cancel the background Codex job',
+    );
+    assert.equal(
+      calls.filter((call) => call.pathname === '/bridge/peer/codex/consult').length,
+      0,
+      'Steer interrupt must never resend codex_consult',
+    );
+  });
 });
 
 test('consult scope: hopDepth != 0 is refused by the server with 403 RECURSIVE_CONSULT_DENIED', async () => {
@@ -627,7 +718,7 @@ test('the client is self-contained: node: builtins or in-tree relative imports o
 test('the manifests keep the seamless dsh-bridge takeover naming', () => {
   const plugin = JSON.parse(fs.readFileSync(path.join(CLIENT_ROOT, 'plugin.json'), 'utf8'));
   assert.equal(plugin.name, 'dsh-bridge');
-  assert.equal(plugin.version, '0.5.4');
+  assert.equal(plugin.version, '0.6.0');
 
   const mcpConfig = JSON.parse(fs.readFileSync(path.join(CLIENT_ROOT, 'mcp_config.json'), 'utf8'));
   assert.deepEqual(Object.keys(mcpConfig.mcpServers), ['dsh']);
@@ -987,6 +1078,179 @@ async function withDialogueFixture(fn, extraEnv = {}) {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 }
+
+/**
+ * 最小 Codex peer mock：wait 按请求预算延迟（上限 1.5s）返回 timeout/running，
+ * consult/review 回显请求体，cancel 单独记录以便断言「绝不取消」。
+ */
+async function startCodexWaitMockBridge() {
+  const calls = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      let body = null;
+      try {
+        body = raw ? JSON.parse(raw) : null;
+      } catch {
+        body = { __raw: raw };
+      }
+      const pathname = new URL(req.url || '/', 'http://127.0.0.1').pathname;
+      calls.push({ pathname, method: req.method, body, authorization: req.headers.authorization });
+      const send = (status, payload) => {
+        const text = JSON.stringify(payload);
+        res.writeHead(status, {
+          'content-type': 'application/json',
+          'content-length': String(Buffer.byteLength(text)),
+        });
+        res.end(text);
+      };
+      if (pathname === '/bridge/peer/codex/wait') {
+        const jobId = body?.jobId || '';
+        const requested = Number(body?.timeoutMs);
+        const delay = Number.isFinite(requested) ? Math.min(1500, Math.max(0, requested)) : 0;
+        const finish = () => {
+          try {
+            send(200, {
+              ok: true,
+              provider: 'codex',
+              jobId,
+              waitStatus: 'timeout',
+              taskStatus: 'running',
+              requestedWaitMs: requested,
+              effectiveWaitMs: requested,
+              clamped: false,
+            });
+          } catch {
+            /* client may have already disconnected */
+          }
+        };
+        if (delay > 0) setTimeout(finish, delay);
+        else finish();
+        return;
+      }
+      if (pathname === '/bridge/peer/codex/consult' || pathname === '/bridge/peer/codex/review') {
+        const isAsync = body?.async === true;
+        send(200, {
+          ok: true,
+          async: isAsync,
+          provider: 'codex',
+          action: pathname.endsWith('/review') ? 'review' : 'consult',
+          ...(isAsync ? { jobId: 'job-mock-async' } : {}),
+          requestId: body?.requestId ?? null,
+          question: body?.question ?? null,
+          requirementText: body?.requirementText ?? null,
+          sandboxMode: 'read-only',
+        });
+        return;
+      }
+      if (pathname === '/bridge/peer/codex/status') {
+        send(200, {
+          ok: true,
+          provider: 'codex',
+          jobId: body?.jobId || null,
+          waitStatus: 'still_running',
+          taskStatus: 'running',
+        });
+        return;
+      }
+      if (pathname === '/bridge/peer/codex/cancel') {
+        send(200, { ok: true, provider: 'codex', jobId: body?.jobId || null, taskStatus: 'cancelled' });
+        return;
+      }
+      send(404, { ok: false, code: 'NOT_FOUND' });
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return {
+    port: server.address().port,
+    calls,
+    close: () => new Promise((resolve) => server.close(resolve)),
+  };
+}
+
+async function withCodexMockFixture(fn, extraEnv = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-p2b-codexwait-'));
+  const bridge = await startCodexWaitMockBridge();
+  const discoveryFile = path.join(dir, 'dsh-agy-client.json');
+  const signalFile = path.join(dir, 'steer-interrupt.json');
+  fs.writeFileSync(
+    discoveryFile,
+    JSON.stringify({
+      clientId: 'agy',
+      host: '127.0.0.1',
+      port: bridge.port,
+      readSecret: DIALOGUE_SECRETS.read,
+      consultSecret: DIALOGUE_SECRETS.consult,
+      execSecret: DIALOGUE_SECRETS.exec,
+    }),
+    'utf8',
+  );
+  const child = spawn(process.execPath, [CLIENT_BIN], {
+    cwd: REPO_ROOT,
+    env: {
+      ...process.env,
+      DSH_BRIDGE_VERBOSE_RESPONSE: '',
+      DSH_AGY_CLIENT_FILE: discoveryFile,
+      DSH_BRIDGE_DSH_HOME: '',
+      DSH_BRIDGE_STEER_SIGNAL_FILE: signalFile,
+      ...extraEnv,
+    },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const client = new McpStdioClient(child);
+  try {
+    const init = await client.request('initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {},
+      clientInfo: { name: 'p2b-codexwait-harness', version: '1.0.0' },
+    });
+    assert.ok(init.result, `initialize failed: ${JSON.stringify(init)}`);
+    client.notify('notifications/initialized');
+    await fn({ client, calls: bridge.calls, signalFile });
+  } finally {
+    try {
+      client.close();
+    } catch {
+      /* best effort */
+    }
+    await bridge.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('codex async default env opt-out keeps explicit sync fallback; explicit async:false stays sync', async () => {
+  await withCodexMockFixture(
+    async ({ client, calls }) => {
+      const sync = await client.callTool('codex_consult', { question: 'env-off sync?' });
+      assert.notEqual(sync.isError, true, `env-off sync consult failed: ${JSON.stringify(sync)}`);
+      assert.equal(calls.at(-1).body.async, undefined, 'env opt-out must not force async:true');
+      assert.equal(calls.at(-1).body.timeoutSec, 120, 'sync consult keeps the 120s default');
+      assert.equal(calls.at(-1).body.requestId, undefined, 'sync calls do not auto-fill requestId');
+
+      const review = await client.callTool('codex_review', { requirementText: 'env-off review?' });
+      assert.equal(calls.at(-1).body.async, undefined);
+      assert.equal(calls.at(-1).body.timeoutSec, 180, 'sync review keeps the 180s default');
+      assert.notEqual(review.isError, true);
+    },
+    { DSH_BRIDGE_AGY_CODEX_ASYNC_DEFAULT: 'off' },
+  );
+
+  await withCodexMockFixture(async ({ client, calls }) => {
+    const explicitSync = await client.callTool('codex_consult', { question: 'explicit sync?', async: false });
+    assert.notEqual(explicitSync.isError, true, `explicit sync failed: ${JSON.stringify(explicitSync)}`);
+    assert.equal(calls.at(-1).body.async, false);
+    assert.equal(calls.at(-1).body.timeoutSec, 120);
+    assert.equal(calls.at(-1).body.requestId, undefined);
+
+    const auto = await client.callTool('codex_review', { requirementText: 'auto async review?' });
+    assert.notEqual(auto.isError, true, `auto async review failed: ${JSON.stringify(auto)}`);
+    assert.equal(calls.at(-1).body.async, true);
+    assert.match(String(calls.at(-1).body.requestId || ''), /^crs_/, 'async review auto-fills requestId');
+    assert.equal(calls.at(-1).body.timeoutSec, undefined, 'async never backfills the 180s sync budget');
+  });
+});
 
 test('dialogue tools are advertised: read library, exec sync, and a force-free sync schema', async () => {
   const response = await fixture.client.request('tools/list', {});

@@ -18,7 +18,9 @@
  */
 
 import { readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { callBridge, readClientDiscovery, waitOptions } from './lib/bridge-client.mjs';
@@ -298,7 +300,7 @@ const TOOLS = [
   {
     name: 'codex_consult',
     description:
-      'Consult Codex directly (zero DSH LLM hops, server-locked read-only). Optional hopDepth is forwarded for the server recursion guard.',
+      'Consult Codex directly (zero DSH LLM hops, server-locked read-only). Defaults to async: true and returns a jobId immediately; pass async: false for the legacy synchronous call, then collect with codex_wait. Complex analysis should always use async + requestId + codex_wait. Optional hopDepth is forwarded for the server recursion guard.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -307,11 +309,11 @@ const TOOLS = [
         sessionKey: { type: 'string', description: 'Reuse a consult session in this workspace.' },
         files: { type: 'array', items: { type: 'string' }, description: 'Files Codex may read (read-only).' },
         cwd: { type: 'string' },
-        timeoutSec: { type: 'number', description: 'Seconds (def 120).' },
-        async: { type: 'boolean', description: 'Launch and return a jobId immediately instead of blocking.' },
+        timeoutSec: { type: 'number', description: 'Sync only: seconds (def 120). Ignored for async so the job keeps the server 900s budget.' },
+        async: { type: 'boolean', description: 'Defaults to true (returns jobId immediately); explicit false keeps the legacy synchronous call.' },
         requestId: {
           type: 'string',
-          description: 'Idempotency key: same id + same input reuses one async job; a different payload yields 409 IDEMPOTENCY_CONFLICT.',
+          description: 'Idempotency key: same id + same input reuses one async job; a different payload yields 409 IDEMPOTENCY_CONFLICT. Auto-filled for async calls when omitted.',
         },
         threadId: { type: 'string', description: 'Reuse one in-flight consult on this thread (same-thread dedupe).' },
         jobId: { type: 'string', description: 'Poll one async consult job; returns its view without spending a turn.' },
@@ -322,7 +324,8 @@ const TOOLS = [
   },
   {
     name: 'codex_review',
-    description: 'Blind read-only adversarial review by Codex (zero DSH LLM hops).',
+    description:
+      'Blind read-only adversarial review by Codex (zero DSH LLM hops). Defaults to async: true and returns a jobId immediately; pass async: false for the legacy synchronous call. Complex reviews should always use async + requestId + codex_wait.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -330,9 +333,9 @@ const TOOLS = [
         diffText: { type: 'string' },
         files: { type: 'array', items: { type: 'string' } },
         cwd: { type: 'string' },
-        timeoutSec: { type: 'number', description: 'Seconds (def 180).' },
-        async: { type: 'boolean', description: 'Launch the review as a background job and return a jobId immediately.' },
-        requestId: { type: 'string', description: 'Idempotency key for the async review job.' },
+        timeoutSec: { type: 'number', description: 'Sync only: seconds (def 180). Ignored for async so the job keeps the server 900s budget.' },
+        async: { type: 'boolean', description: 'Defaults to true (returns jobId immediately); explicit false keeps the legacy synchronous call.' },
+        requestId: { type: 'string', description: 'Idempotency key for the async review job (auto-filled when omitted).' },
         jobId: { type: 'string', description: 'Return one async review job view instead of starting a new review.' },
         hopDepth: { type: 'number', description: 'Recursion guard; any non-zero value is refused by the server.' },
       },
@@ -355,13 +358,13 @@ const TOOLS = [
   {
     name: 'codex_wait',
     description:
-      'Block up to timeoutMs on one async Codex job. A timeout returns waitStatus="timeout" with the job still running and never cancels it; the budget is reported as requestedWaitMs / effectiveWaitMs / clamped / clampReason.',
+      'Block up to timeoutMs / timeoutSec on one async Codex job (default 120s, capped at 600s). A timeout returns waitStatus="timeout" with the job still running and never cancels it; a local user Steer interrupt returns waitStatus="steer_interrupted" within ~2s while keeping jobId (the background job is never cancelled). Never resend codex_consult after a timeout: wait on the same jobId again.',
     inputSchema: {
       type: 'object',
       properties: {
         jobId: { type: 'string', description: 'Job id returned by codex_consult / codex_review with async: true.' },
-        timeoutMs: { type: 'number', description: 'Blocking budget in milliseconds (default 120000, floored at 1000).' },
-        timeoutSec: { type: 'number', description: 'Same budget expressed in seconds.' },
+        timeoutMs: { type: 'number', description: 'Blocking budget in milliseconds (default 120000, capped at 600000).' },
+        timeoutSec: { type: 'number', description: 'Same budget expressed in seconds (e.g. 200; capped at 600).' },
       },
       required: ['jobId'],
       additionalProperties: false,
@@ -788,6 +791,210 @@ function dialogueLibraryStatusQuery(payload, verbose) {
   return pairs.join('&');
 }
 
+/* ------------------------------------------------------------------ *
+ * Codex async defaults + codex_wait budget / Steer competition
+ * ------------------------------------------------------------------ */
+
+const DISABLED_SWITCH = new Set(['off', '0', 'false', 'no', 'disabled']);
+const CODEX_WAIT_DEFAULT_MS = 120_000;
+const CODEX_WAIT_MAX_MS = 600_000;
+const CODEX_WAIT_STEER_SLICE_MS = 1_500;
+const STEER_SIGNAL_FILE = 'steer-interrupt.json';
+
+function isDisabledSwitch(value) {
+  return DISABLED_SWITCH.has(String(value ?? '').trim().toLowerCase());
+}
+
+/** codex_consult / codex_review 默认异步；off/0/false/no/disabled 退回同步默认。 */
+export function isCodexAsyncDefaultEnabled(env = process.env) {
+  const raw =
+    env && env.DSH_BRIDGE_AGY_CODEX_ASYNC_DEFAULT !== undefined
+      ? env.DSH_BRIDGE_AGY_CODEX_ASYNC_DEFAULT
+      : env && env.DSH_BRIDGE_CODEX_ASYNC_DEFAULT;
+  return !isDisabledSwitch(raw);
+}
+
+/** Steer 中断感知开关：默认开启；与 hook-post-tool-use 的 DSH_BRIDGE_HOOK_STEER_CHECK 对齐。 */
+export function isSteerCheckEnabled(env = process.env) {
+  return !isDisabledSwitch(env && env.DSH_BRIDGE_HOOK_STEER_CHECK);
+}
+
+export function resolveSteerSignalPath(env = process.env) {
+  const explicit =
+    env && typeof env.DSH_BRIDGE_STEER_SIGNAL_FILE === 'string'
+      ? env.DSH_BRIDGE_STEER_SIGNAL_FILE.trim()
+      : '';
+  return explicit !== '' ? explicit : join(homedir(), '.dsh', STEER_SIGNAL_FILE);
+}
+
+function parseSignalTimestamp(value) {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value === 'string') {
+    const text = value.trim();
+    if (text === '') return null;
+    const numeric = Number(text);
+    if (Number.isFinite(numeric)) return numeric;
+    const parsed = Date.parse(text);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    for (const key of ['timestamp', 'ts', 'at', 'time', 'createdAt', 'steerAt', 'epochMs', 'signalAt', 'interruptedAt']) {
+      if (value[key] !== undefined && value[key] !== null && value[key] !== '') {
+        const ts = parseSignalTimestamp(value[key]);
+        if (ts !== null) return ts;
+      }
+    }
+  }
+  return null;
+}
+
+function isUnconsumedSignal(entry) {
+  if (entry.consumed === true || entry.acknowledged === true || entry.handled === true || entry.dismissed === true) {
+    return false;
+  }
+  for (const key of ['consumedAt', 'acknowledgedAt', 'handledAt']) {
+    if (entry[key] !== undefined && entry[key] !== null && entry[key] !== '') return false;
+  }
+  return true;
+}
+
+/** 读取轻量 Steer 中断标志文件；不存在/解析失败/已消费一律视为无中断。 */
+export function readSteerInterruptSignal(signalPath, startedAt) {
+  try {
+    if (typeof signalPath !== 'string' || signalPath.trim() === '') return false;
+    const raw = readFileSync(signalPath.trim(), 'utf8');
+    if (raw.trim() === '') return false;
+    const parsed = JSON.parse(raw);
+    const threshold = Number(startedAt);
+    if (!Number.isFinite(threshold)) return false;
+    const entries = Array.isArray(parsed)
+      ? parsed
+      : Array.isArray(parsed && parsed.signals)
+        ? parsed.signals
+        : [parsed];
+    for (const entry of entries) {
+      if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+        if (!isUnconsumedSignal(entry)) continue;
+        const ts = parseSignalTimestamp(entry);
+        if (ts !== null && ts >= threshold) return true;
+      } else {
+        const ts = parseSignalTimestamp(entry);
+        if (ts !== null && ts >= threshold) return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function clampCodexWaitMs(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return CODEX_WAIT_DEFAULT_MS;
+  return Math.min(CODEX_WAIT_MAX_MS, Math.floor(ms));
+}
+
+/** timeoutMs 优先；缺省时读 timeoutSec（>=200 有效），统一封顶 600s。 */
+export function resolveCodexWaitMs(payload = {}) {
+  const source = payload && typeof payload === 'object' ? payload : {};
+  const rawMs = source.timeoutMs;
+  if (rawMs !== undefined && rawMs !== null && rawMs !== '') {
+    const ms = Number(rawMs);
+    if (Number.isFinite(ms)) return clampCodexWaitMs(ms);
+  }
+  const rawSec = source.timeoutSec;
+  if (rawSec !== undefined && rawSec !== null && rawSec !== '') {
+    const sec = Number(rawSec);
+    if (Number.isFinite(sec)) return clampCodexWaitMs(sec * 1000);
+  }
+  return CODEX_WAIT_DEFAULT_MS;
+}
+
+function codexWaitOutputPayload(base, requests) {
+  return {
+    ...(base && typeof base === 'object' ? base : {}),
+    ok: true,
+    provider: 'codex',
+    jobId: (base && base.jobId) || requests.jobId || null,
+    requestedWaitMs: requests.requestedWaitMs,
+    effectiveWaitMs: requests.requestedWaitMs,
+    clamped: false,
+    clampReason: '',
+    waitedMs: Math.max(0, Date.now() - requests.startedAt),
+  };
+}
+
+async function dispatchCodexWait(toolName, route, payload, verbose) {
+  const waitMs = resolveCodexWaitMs(payload);
+  const jobId = typeof payload.jobId === 'string' ? payload.jobId.trim() : '';
+  const body = { ...payload, timeoutMs: waitMs };
+  if (payload.timeoutMs === undefined && payload.timeoutSec !== undefined) {
+    body.timeoutSec = waitMs / 1000;
+  }
+  const steerEnabled = isSteerCheckEnabled(process.env);
+  const startedAt = Date.now();
+  const requests = { jobId, requestedWaitMs: waitMs, startedAt };
+
+  // 关闭 Steer 感知或 0 预算：单次请求，保持原语义。
+  if (!steerEnabled || waitMs === 0) {
+    const result = await callBridge(route.path, {
+      scope: route.scope,
+      method: route.method,
+      body,
+      timeoutMs: Math.min(615_000, Math.max(waitMs + 20_000, 20_000)),
+    });
+    const sparse = compactResponse(result, { verbose });
+    return okResult({ ...sparse, _route: route.path, _scope: route.scope });
+  }
+
+  const signalPath = resolveSteerSignalPath(process.env);
+  const deadline = startedAt + waitMs;
+  let last = null;
+  for (;;) {
+    if (readSteerInterruptSignal(signalPath, startedAt)) {
+      const payloadOut = {
+        ...codexWaitOutputPayload(last, requests),
+        waitStatus: 'steer_interrupted',
+        taskStatus: (last && last.taskStatus) || 'running',
+        steerInterrupted: true,
+      };
+      const sparse = compactResponse(payloadOut, { verbose });
+      return okResult({ ...sparse, _route: route.path, _scope: route.scope });
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      const payloadOut = {
+        ...codexWaitOutputPayload(last, requests),
+        waitStatus: 'timeout',
+        taskStatus: (last && last.taskStatus) || 'running',
+      };
+      const sparse = compactResponse(payloadOut, { verbose });
+      return okResult({ ...sparse, _route: route.path, _scope: route.scope });
+    }
+    const sliceMs = Math.min(CODEX_WAIT_STEER_SLICE_MS, remaining);
+    const response = await callBridge(route.path, {
+      scope: route.scope,
+      method: route.method,
+      body: { ...body, timeoutMs: sliceMs },
+      timeoutMs: Math.max(5_000, sliceMs + 15_000),
+    });
+    last = response && typeof response === 'object' ? response : null;
+    const waitStatus = last && typeof last.waitStatus === 'string' ? last.waitStatus : '';
+    if (waitStatus !== 'timeout') {
+      const sparse = compactResponse(last || response, { verbose });
+      return okResult({ ...sparse, _route: route.path, _scope: route.scope });
+    }
+    if (Date.now() >= deadline) {
+      const payloadOut = {
+        ...codexWaitOutputPayload(last, requests),
+        waitStatus: 'timeout',
+        taskStatus: (last && last.taskStatus) || 'running',
+      };
+      const sparse = compactResponse(payloadOut, { verbose });
+      return okResult({ ...sparse, _route: route.path, _scope: route.scope });
+    }
+  }
+}
+
 async function dispatchTool(toolName, args) {
   const payload = args && typeof args === 'object' ? { ...args } : {};
   // `verbose` 是纯客户端开关：先摘掉，绝不下发给 HTTP 桥（后端 schema 会拒绝多余字段）。
@@ -856,20 +1063,9 @@ async function dispatchTool(toolName, args) {
     return failResult({ tool: toolName, code: 'UNKNOWN_ROUTE', error: `no route is mapped for tool ${toolName}` });
   }
 
-  // `/bridge/peer/codex/wait` blocks server-side, so the HTTP budget must outlive
-  // the request instead of using the fixed short default.
+  // `/bridge/peer/codex/wait` blocks server-side; segmented + Steer-aware dispatch.
   if (toolName === 'codex_wait') {
-    const requested = Number(payload.timeoutMs);
-    const waitMs =
-      Number.isFinite(requested) && requested >= 0 ? Math.min(600_000, Math.floor(requested)) : 120_000;
-    const result = await callBridge(route.path, {
-      scope: route.scope,
-      method: route.method,
-      body: { ...payload, timeoutMs: waitMs },
-      timeoutMs: Math.min(615_000, Math.max(waitMs + 20_000, 20_000)),
-    });
-    const sparse = compactResponse(result, { verbose });
-    return okResult({ ...sparse, _route: route.path, _scope: route.scope });
+    return dispatchCodexWait(toolName, route, payload, verbose);
   }
 
   // GET 路由不能带 body；其余一律 JSON body。
@@ -877,10 +1073,24 @@ async function dispatchTool(toolName, args) {
   // `async: true` 时执行预算归服务端 JobRuntime 管：`submitPeerJob` 只有在调用方
   // 没给显式 `timeoutSec`/`timeoutMs` 时才使用 JobRuntime 默认预算（900s），所以
   // 客户端绝不能把同步默认的 120/180 回填进 body——那会把异步执行预算压回 120s。
-  // 只有调用方显式传了正数 `timeoutSec` 才透传；同步调用保持原有默认逻辑不变。
-  const isAsyncPeerCall =
-    (toolName === 'codex_consult' || toolName === 'codex_review') && payload.async === true;
-  if (toolName === 'codex_consult' || toolName === 'codex_review') {
+  // codex_consult / codex_review 默认异步（可用环境变量退回同步），显式 async:false
+  // 完整保留同步兼容；异步调用自动补齐 requestId 幂等键，绝不自动重发 consult。
+  const isPeerConsultTool = toolName === 'codex_consult' || toolName === 'codex_review';
+  const hasJobHandle = typeof payload.jobId === 'string' && payload.jobId.trim() !== '';
+  let isAsyncPeerCall = false;
+  if (isPeerConsultTool && !hasJobHandle) {
+    if (payload.async === false) {
+      isAsyncPeerCall = false;
+    } else if (payload.async === true || isCodexAsyncDefaultEnabled(process.env)) {
+      payload.async = true;
+      isAsyncPeerCall = true;
+      const existingRequestId = typeof payload.requestId === 'string' ? payload.requestId.trim() : '';
+      payload.requestId = existingRequestId !== ''
+        ? existingRequestId
+        : `${toolName === 'codex_consult' ? 'cxs' : 'crs'}_${randomUUID()}`;
+    } else {
+      isAsyncPeerCall = false;
+    }
     const fallback = toolName === 'codex_consult' ? 120 : 180;
     const explicit = Number.isFinite(payload.timeoutSec) && payload.timeoutSec > 0;
     if (explicit) {
@@ -904,10 +1114,10 @@ async function dispatchTool(toolName, args) {
         ? Math.min(180_000, Math.ceil(Math.min(150, createWaitTimeoutSec)) * 1000 + 25_000)
         : toolName === 'dsh_ask' || toolName === 'dsh_approve'
           ? askTimeoutMs(payload)
-          : toolName === 'codex_consult' || toolName === 'codex_review'
-            ? isAsyncPeerCall
-              // 异步提交秒级返回 jobId：HTTP 预算只需覆盖提交，不必按 120/900s 阻塞。
-              ? Math.max(15_000, 30_000)
+          : isPeerConsultTool
+            ? isAsyncPeerCall || hasJobHandle
+              // 异步提交/句柄查询秒级返回 jobId：HTTP 预算只需覆盖提交，不必按 120/900s 阻塞。
+              ? 30_000
               : payload.timeoutSec * 1000 + 15_000
             : toolName === 'tri_status' || toolName === 'dsh_quote_session'
               ? 10_000
@@ -956,7 +1166,7 @@ function readAppHtml() {
 
 startMcpStdioServer({
   name: 'dsh-bridge-tri-agy-mcp',
-  version: '0.5.4',
+  version: '0.6.0',
   tools: TOOLS,
   async listResources() {
     const discovery = readClientDiscovery();

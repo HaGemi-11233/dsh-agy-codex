@@ -412,7 +412,10 @@ export async function startUnifiedBridgeServer(options = {}) {
   const engine =
     opts.engine && typeof opts.engine === 'object'
       ? opts.engine
-      : new ExecEngine({ allowedWorkspaces: configuredWorkspaces });
+      : new ExecEngine({
+          allowedWorkspaces: configuredWorkspaces,
+          ...(asText(opts.jobsRoot).trim() !== '' ? { jobsRoot: path.resolve(asText(opts.jobsRoot).trim()) } : {}),
+        });
 
   // ---- P0-E/P0-F: one shared async Job runtime per bridge ----
   // `options.jobRuntime` lets the host (and `dsh-tools.mjs`) share a single
@@ -2512,11 +2515,24 @@ export async function startUnifiedBridgeServer(options = {}) {
       maxOutputChars: body.maxOutputChars,
       env: body.env,
       taskId: body.taskId,
+      // Async exec: submit returns a jobId immediately; jobId claims status/result
+      // (optionally waiting waitTimeoutMs). Sync callers leave both unset.
+      ...(body.async === true ? { async: true } : {}),
+      ...(asText(body.jobId).trim() !== '' ? { jobId: asText(body.jobId).trim() } : {}),
+      ...(body.waitTimeoutMs !== undefined && body.waitTimeoutMs !== null
+        ? { waitTimeoutMs: body.waitTimeoutMs }
+        : {}),
+      ...(asText(body.action).trim() !== '' ? { action: asText(body.action).trim() } : {}),
       // The caller can never widen the boundary: roots come from the server.
       allowedWorkspaces: roots,
     };
 
     const result = await engine.exec(request);
+    // Async exec claim: an unknown jobId is 404, while a valid job handle is 200
+    // (including still-running or a command that exited non-zero).
+    if (result && result.ok === false && result.code === 'EXEC_JOB_NOT_FOUND') {
+      return { status: 404, body: result };
+    }
     // A child that actually started and exited non-zero is a command result,
     // not a bridge/executor failure: return HTTP 200 with commandFailed: true so
     // callers can tell "the command ran and failed" from "the bridge refused".

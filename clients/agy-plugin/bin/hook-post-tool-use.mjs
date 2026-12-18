@@ -7,6 +7,10 @@
  * 唯一 `waitId` 非破坏性读取回执，必要时在同一 waitId 上无思考续等并输出
  * `overwriteResult`（合并后的完整结果）。
  *
+ * 同机制也覆盖 `codex_wait`：`waitStatus === 'timeout'` 且任务仍在运行时按分段
+ * 调用 `/bridge/peer/codex/wait` 无思考续等并合并；Steer 中断秒停并保留 `jobId`，
+ * 绝不调用 `/bridge/peer/codex/cancel`，也绝不重发 consult。
+ *
  * 红线：
  *   1. 只看精确 waitId 回执；缺失 / 404 / waitId 不匹配 / 桥异常一律 `{}` fail-open，
  *      绝不按 sessionId + sinceSeq 或「最近回执」猜测。
@@ -172,6 +176,7 @@ export function matchWaitTool(toolCall) {
   const toolArg = String(args.ToolName ?? args.toolName ?? '').trim();
   if (LAZY_DISPATCHER_NAMES.has(rawName) && ALLOWED_SERVERS.has(serverArg)) {
     if (toolArg === 'dsh_wait') return { server: serverArg, tool: 'dsh_wait', form: 'lazy' };
+    if (toolArg === 'codex_wait') return { server: serverArg, tool: 'codex_wait', form: 'lazy' };
     if (toolArg === 'dsh_create_session') return matchCreateSession(serverArg, 'lazy');
   }
 
@@ -179,6 +184,7 @@ export function matchWaitTool(toolCall) {
   if (match) {
     const tool = match[2].toLowerCase();
     if (tool === 'dsh_wait') return { server: match[1], tool: 'dsh_wait', form: 'direct' };
+    if (tool === 'codex_wait') return { server: match[1], tool: 'codex_wait', form: 'direct' };
     if (tool === 'dsh_create_session') return matchCreateSession(match[1], 'direct');
   }
 
@@ -738,6 +744,233 @@ export function buildMergedBatchPayload(receipt, waitId) {
 }
 
 /* ------------------------------------------------------------------ *
+ * W1b+: codex_wait (async Codex job) no-thinking continuation
+ * ------------------------------------------------------------------ */
+
+const CODEX_WAIT_STATE_PREFIX = 'codex_wait:';
+const CODEX_TERMINAL_TASK_STATUSES = new Set(['completed', 'cancelled', 'failed', 'orphaned', 'timed_out']);
+
+function extractCodexWaitPayload(input) {
+  const source = asObject(input) || {};
+  const candidates = [source.result, source.toolResult, source.toolResponse, source.output, source.response];
+  for (const candidate of candidates) {
+    if (candidate === undefined || candidate === null) continue;
+    let value = candidate;
+    if (typeof value === 'string') {
+      const text = value.trim();
+      if (text === '') continue;
+      try {
+        value = JSON.parse(text);
+      } catch {
+        continue;
+      }
+    }
+    const obj = asObject(value);
+    if (!obj) continue;
+    const structured = asObject(obj.structuredContent);
+    if (structured && (structured.waitStatus || structured.jobId)) return structured;
+    const content = Array.isArray(obj.content) ? obj.content : null;
+    if (content) {
+      for (const part of content) {
+        if (part && part.type === 'text' && typeof part.text === 'string') {
+          try {
+            const parsed = asObject(JSON.parse(part.text));
+            if (parsed && (parsed.waitStatus || parsed.jobId)) return parsed;
+          } catch {
+            /* not JSON text */
+          }
+        }
+      }
+    }
+    if (obj.waitStatus || obj.jobId) return obj;
+  }
+  return null;
+}
+
+function normalizeCodexWaitStatus(value) {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function isCodexJobRunning(statusView) {
+  const view = asObject(statusView) || {};
+  const waitStatus = normalizeCodexWaitStatus(view.waitStatus);
+  if (waitStatus === 'still_running' || waitStatus === 'timeout') return true;
+  const taskStatus =
+    normalizeCodexWaitStatus(view.taskStatus) ||
+    normalizeCodexWaitStatus(view.status) ||
+    normalizeCodexWaitStatus(view.job && view.job.status);
+  if (taskStatus === '') return false;
+  if (CODEX_TERMINAL_TASK_STATUSES.has(taskStatus)) return false;
+  if (waitStatus === 'completed' || waitStatus === 'interrupted' || waitStatus === 'error' || waitStatus === 'stalled') {
+    return false;
+  }
+  return true;
+}
+
+async function readCodexJobStatus(jobId, { env, timeoutMs, callBridgeImpl }) {
+  try {
+    const response = await callBridgeImpl('/bridge/peer/codex/status', {
+      scope: 'consult',
+      method: 'POST',
+      body: { jobId },
+      timeoutMs,
+      env,
+    });
+    if (!response || typeof response !== 'object' || response.ok === false) return null;
+    return response;
+  } catch {
+    return null;
+  }
+}
+
+function mergeCodexWaitPayload(initial, latest, jobId) {
+  const first = asObject(initial) || {};
+  const last = asObject(latest) || {};
+  return {
+    ...first,
+    ...last,
+    ok: last.ok !== undefined ? last.ok : first.ok !== undefined ? first.ok : true,
+    provider: 'codex',
+    jobId: last.jobId || first.jobId || jobId,
+    hookContinued: true,
+  };
+}
+
+async function runCodexWaitContinuation(
+  source,
+  matched,
+  effectiveArgs,
+  outerArgs,
+  config,
+  opts,
+  env,
+  callBridgeImpl,
+  now,
+) {
+  const initial = extractCodexWaitPayload(source);
+  const jobId = asText(effectiveArgs.jobId) || asText(outerArgs.jobId) || asText(initial && initial.jobId);
+  if (jobId === '') return {};
+  if (initial) {
+    const initialWaitStatus = normalizeCodexWaitStatus(initial.waitStatus);
+    if (initialWaitStatus !== '' && initialWaitStatus !== 'timeout' && initialWaitStatus !== 'still_running') {
+      return {};
+    }
+  }
+  const startedAt = Number(now());
+  const cacheDeadlineAt = resolveSharedCacheDeadlineAt(
+    effectiveArgs,
+    outerArgs,
+    `${CODEX_WAIT_STATE_PREFIX}${jobId}`,
+    env,
+    opts,
+    config,
+    startedAt,
+  );
+  const deadlineByConfig = startedAt + config.deadlineSec * 1000;
+  const effectiveDeadlineMs = cacheDeadlineAt ? Math.min(deadlineByConfig, cacheDeadlineAt) : deadlineByConfig;
+  const cacheDeadlineBinding = Number.isFinite(cacheDeadlineAt) && cacheDeadlineAt <= deadlineByConfig;
+
+  const steerContext = (round) => ({
+    waitId: `${CODEX_WAIT_STATE_PREFIX}${jobId}`,
+    jobId,
+    startedAt,
+    now: Number(now()),
+    toolName: 'codex_wait',
+    round,
+  });
+
+  if (
+    initial &&
+    normalizeCodexWaitStatus(initial.waitStatus) === 'timeout' &&
+    config.steerCheckEnabled &&
+    (await detectSteerInterrupt(opts, env, steerContext(0)))
+  ) {
+    const steerPayload = {
+      ...mergeCodexWaitPayload(initial, null, jobId),
+      waitStatus: 'steer_interrupted',
+      taskStatus: asText(initial.taskStatus) || 'running',
+      steerInterrupted: true,
+      _hookContinue: { stoppedReason: 'user_steer_interrupt', hookContinued: false },
+    };
+    const verbose = effectiveArgs.verbose === true || outerArgs.verbose === true;
+    return { overwriteResult: JSON.stringify(compactResponse(steerPayload, { verbose, env })) };
+  }
+
+  const statusView = await readCodexJobStatus(jobId, {
+    env,
+    timeoutMs: Math.max(1_000, config.receiptTimeoutMs),
+    callBridgeImpl,
+  });
+  if (!statusView || !isCodexJobRunning(statusView)) return {};
+
+  let latest = initial || null;
+  let completedContinues = 0;
+  let stoppedReason = null;
+
+  for (let round = 0; round < config.maxContinues; round += 1) {
+    if (config.steerCheckEnabled) {
+      const interrupted = await detectSteerInterrupt(opts, env, steerContext(round));
+      if (interrupted) {
+        stoppedReason = 'user_steer_interrupt';
+        break;
+      }
+    }
+    const loopNow = Number(now());
+    const remainingSec = (effectiveDeadlineMs - loopNow) / 1000;
+    if (!(remainingSec > config.marginSec)) {
+      if (cacheDeadlineBinding) stoppedReason = 'cache_deadline';
+      break;
+    }
+    const sliceSec = Math.max(1, Math.min(config.sliceSec, Math.floor(remainingSec - config.marginSec)));
+    const httpMs = Math.min(
+      Math.max(5_000, (sliceSec + 15) * 1000),
+      Math.max(2_000, effectiveDeadlineMs - loopNow),
+    );
+    let response;
+    try {
+      response = await callBridgeImpl('/bridge/peer/codex/wait', {
+        scope: 'consult',
+        method: 'POST',
+        body: { jobId, timeoutMs: sliceSec * 1000, timeoutSec: sliceSec },
+        timeoutMs: httpMs,
+        env,
+      });
+    } catch {
+      break;
+    }
+    if (!response || typeof response !== 'object' || response.ok === false) break;
+    completedContinues += 1;
+    latest = response;
+    const waitStatus = normalizeCodexWaitStatus(response.waitStatus);
+    if (waitStatus !== 'timeout' && waitStatus !== 'still_running') break;
+  }
+
+  if (stoppedReason === 'user_steer_interrupt') {
+    const steerPayload = {
+      ...mergeCodexWaitPayload(initial, latest, jobId),
+      waitStatus: 'steer_interrupted',
+      taskStatus: asText(latest && latest.taskStatus) || asText(initial && initial.taskStatus) || 'running',
+      steerInterrupted: true,
+      _hookContinue: { stoppedReason: 'user_steer_interrupt', hookContinued: completedContinues > 0 },
+    };
+    const verbose = effectiveArgs.verbose === true || outerArgs.verbose === true;
+    return { overwriteResult: JSON.stringify(compactResponse(steerPayload, { verbose, env })) };
+  }
+
+  if (completedContinues === 0) return {};
+  const merged = mergeCodexWaitPayload(initial, latest, jobId);
+  if (stoppedReason) {
+    merged._hookContinue = {
+      stoppedReason,
+      ...(stoppedReason === 'cache_deadline' ? { cacheDeadlineAt } : {}),
+      hookContinued: true,
+    };
+  }
+  const verbose = effectiveArgs.verbose === true || outerArgs.verbose === true;
+  return { overwriteResult: JSON.stringify(compactResponse(merged, { verbose, env })) };
+}
+
+/* ------------------------------------------------------------------ *
  * Core entry (exported for tests)
  * ------------------------------------------------------------------ */
 
@@ -763,10 +996,22 @@ export async function runPostToolUse(input, options = {}) {
 
   const context = extractWaitContext(source.toolCall, matched);
   const waitId = context.waitId;
-  if (waitId === '') return {};
-
   const effectiveArgs = asObject(context.effectiveArgs) || {};
   const outerArgs = asObject(source.toolCall && source.toolCall.args) || {};
+  if (matched.tool === 'codex_wait') {
+    return runCodexWaitContinuation(
+      source,
+      matched,
+      effectiveArgs,
+      outerArgs,
+      config,
+      opts,
+      env,
+      callBridgeImpl,
+      now,
+    );
+  }
+  if (waitId === '') return {};
   const startedAt = Number(now());
   const cacheDeadlineAt = resolveSharedCacheDeadlineAt(
     effectiveArgs,

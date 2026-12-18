@@ -17,6 +17,12 @@ export const WAIT_TIMEOUT_DEFAULT_MS = 30_000;
 export const WAIT_TIMEOUT_FALLBACK_SEC = 30;
 /** 客户端必须比服务端多留的余量。 */
 export const WAIT_TIMEOUT_MARGIN_SEC = 15;
+/**
+ * 单次等待分段的服务端/HTTP 预算上限：30min 是缓存参数而非传输超时，
+ * 单次 HTTP 请求最多只等 270s（+15s 余量到 285s，仍低于 315s 硬上限），
+ * 更长的活跃等待由客户端内部自动续等分段完成，绝不唤醒模型空轮询。
+ */
+export const WAIT_SEGMENT_MAX_MS = 270_000;
 
 /**
  * `/bridge/wait` 与 `/bridge/wait-batch` 的客户端 HTTP 超时预算。
@@ -38,6 +44,26 @@ export function resolveWaitTimeoutMs(timeoutSec, options = {}) {
   const raw = Number(timeoutSec);
   const seconds = Number.isFinite(raw) && raw > 0 ? raw : WAIT_TIMEOUT_FALLBACK_SEC;
   return Math.min(capMs, Math.max(defaultMs, (seconds + WAIT_TIMEOUT_MARGIN_SEC) * 1000));
+}
+
+/**
+ * 约束单次等待分段（服务端 timeoutMs 与本次 HTTP 预算）：
+ * 下限 1s、上限 270s（WAIT_SEGMENT_MAX_MS）。任何自动续等轮次都不得把
+ * 单次传输超时拉长到 1800s，只能在客户端内部按段续等。
+ *
+ * @param {unknown} valueMs
+ * @param {{ fallbackMs?: number, capMs?: number }} [options]
+ * @returns {number}
+ */
+export function clampWaitSegmentMs(valueMs, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const fallbackRaw = Number(opts.fallbackMs);
+  const fallbackMs = Number.isFinite(fallbackRaw) && fallbackRaw > 0 ? fallbackRaw : 180_000;
+  const capRaw = Number(opts.capMs);
+  const capMs = Number.isFinite(capRaw) && capRaw > 0 ? Math.min(WAIT_SEGMENT_MAX_MS, capRaw) : WAIT_SEGMENT_MAX_MS;
+  const raw = Number(valueMs);
+  if (!Number.isFinite(raw) || raw <= 0) return Math.max(1000, Math.min(capMs, fallbackMs));
+  return Math.max(1000, Math.min(capMs, Math.floor(raw)));
 }
 
 /**
