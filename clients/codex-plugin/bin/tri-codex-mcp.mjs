@@ -40,6 +40,7 @@ import {
   createEconomyState,
   isAutoContinueEnabled,
   mergeWaitPayloads,
+  paginateMessagePayload,
   prepareContextArgs,
   prepareWaitArgs,
   recordBatchDeliveredCursors,
@@ -96,6 +97,15 @@ const TOOLS = [
           type: 'number',
           description: 'Explicit positive cap on one assistant body (adds truncated/originalChars). Omit for full text.',
         },
+        messageSeq: {
+          type: 'number',
+          description: 'Sequence number of the oversized message to continue (from a truncated page metadata).',
+        },
+        messageOffset: {
+          type: 'number',
+          description: 'Character offset inside that message to continue reading (value of nextOffset).',
+        },
+        offset: { type: 'number', description: 'Alias of messageOffset.' },
         full: { type: 'boolean', description: 'Bypass the incremental cursor dedupe and return the full payload.' },
       },
     },
@@ -169,6 +179,15 @@ const TOOLS = [
         approvalId: { type: 'string', description: 'Wait for this approval id to be decided.' },
         completionMarker: { type: 'string', description: 'Require this exact last line in the final assistant reply.' },
         sinceSeq: { type: 'number', description: 'Return only items after this sequence number.' },
+        messageSeq: {
+          type: 'number',
+          description: 'Sequence number of the oversized message to continue (from a truncated page metadata).',
+        },
+        messageOffset: {
+          type: 'number',
+          description: 'Character offset inside that message to continue reading (value of nextOffset).',
+        },
+        offset: { type: 'number', description: 'Alias of messageOffset.' },
         runId: {type:'string'},
         chunkId: {type:'string'},
         traceId: {type:'string'},
@@ -976,6 +995,12 @@ async function requestWaitWithAutoContinue(
   initialTimeoutMs,
 ) {
   const isBatch = routePath === '/bridge/wait-batch' || Array.isArray(initialPayload?.targets);
+  // 中间轮次只推进本次续等用的临时游标；全局游标等最终分页结果确定后再提交，
+  // 避免中间消息在最终输出里被截断时已被提前跳过。
+  const cursorState = {
+    cursors: new Map(economyState.cursors),
+    lastPreviews: economyState.lastPreviews,
+  };
   const deadline = Date.now() + CLIENT_WAIT_TOTAL_BUDGET_MS;
   let payload = initialPayload;
   let timeoutMs = initialTimeoutMs;
@@ -1025,12 +1050,12 @@ async function requestWaitWithAutoContinue(
     // 只根据本次真实交付的 messages[] 推进游标；无新消息时沿用原 sinceSeq。
     let nextPayload;
     if (isBatch) {
-      nextPayload = advanceBatchWaitCursors(economyState, payload, parsed);
+      nextPayload = advanceBatchWaitCursors(cursorState, payload, parsed);
     } else {
       const sid = payload?.sessionId || parsed.sessionId || parsed.transcript?.sessionId;
-      const beforeCursor = sid ? economyState.cursors.get(sid) : undefined;
-      if (sid) recordDeliveredCursor(economyState, sid, parsed);
-      const afterCursor = sid ? economyState.cursors.get(sid) : undefined;
+      const beforeCursor = sid ? cursorState.cursors.get(sid) : undefined;
+      if (sid) recordDeliveredCursor(cursorState, sid, parsed);
+      const afterCursor = sid ? cursorState.cursors.get(sid) : undefined;
       nextPayload = { ...payload };
       if (sid && afterCursor !== undefined && afterCursor !== beforeCursor) {
         nextPayload.sinceSeq = afterCursor;
@@ -1108,6 +1133,16 @@ async function callTool(name, args) {
   if (name === 'dsh_context') callArgs = prepareContextArgs(callArgs, economyState);
   if (name === 'dsh_wait') callArgs = prepareWaitArgs(callArgs, economyState);
 
+  // P0 [201] 单条超限消息的 offset 续读：显式带 messageSeq / messageOffset
+  // （offset 为别名）时，目标消息必须拿全文；否则服务端 maxMessageChars 会把
+  // 续读请求再次截成摘要，后半段永远读不到。
+  const pagingMessageSeq = callArgs.messageSeq;
+  const pagingOffsetRaw = callArgs.messageOffset !== undefined ? callArgs.messageOffset : callArgs.offset;
+  const pagingActive =
+    pagingMessageSeq !== undefined ||
+    (Number.isFinite(Number(pagingOffsetRaw)) && Number(pagingOffsetRaw) > 0);
+  if (name === 'dsh_context' && pagingActive) delete callArgs.maxMessageChars;
+
   const routePath = typeof spec.route === 'function' ? spec.route(callArgs, { verbose }) : spec.route;
   const method = typeof spec.method === 'function' ? spec.method(callArgs) : spec.method;
 
@@ -1177,13 +1212,6 @@ async function callTool(name, args) {
         ? parsed.transcript.sessionId
         : '');
     const successStatus = response.status >= 200 && response.status < 300;
-    if (name === 'dsh_context' && successStatus) {
-      recordDeliveredCursor(economyState, deliveredSid, parsed);
-    }
-    if (name === 'dsh_wait') {
-      recordDeliveredCursor(economyState, deliveredSid, parsed);
-      recordBatchDeliveredCursors(economyState, parsed);
-    }
     // 稀疏化只影响「回给模型的那份」：状态码与 ok 判定仍按原始 body 计算。
     const sparse = compactResponse(parsed, { verbose });
     // A 403 WORKSPACE_SCOPE_DENIED must keep its host-confirmation grant fields
@@ -1205,7 +1233,38 @@ async function callTool(name, args) {
       name === 'dsh_wait'
         ? shapeWaitResponse(sparse, economyState, { sessionId: deliveredSid, verbose })
         : sparse;
-    pretty = JSON.stringify(compactQuotePayload(shaped, { tool: name, verbose }));
+    const quoted = compactQuotePayload(shaped, { tool: name, verbose });
+    let finalPayload = quoted;
+    let pagination = null;
+    if (
+      (name === 'dsh_context' || name === 'dsh_wait') &&
+      finalPayload &&
+      typeof finalPayload === 'object' &&
+      !Array.isArray(finalPayload)
+    ) {
+      const envelopeLength = `HTTP ${response.status}\\n`.length;
+      pagination = paginateMessagePayload(finalPayload, {
+        maxChars: Math.max(1, MAX_RESULT_CHARS - envelopeLength),
+        messageSeq: pagingMessageSeq,
+        offset: pagingOffsetRaw,
+      });
+      finalPayload = pagination.payload;
+    }
+    // 只有「完整交给模型」的消息才能推进游标。分页发生截断/续读时改用
+    // delivered 副本（只含完整消息且不带 completed/nextSeq 跳变）；未截断
+    // 时保持原有 parsed 语义（含 completed nextSeq）。
+    const useDelivered =
+      pagination !== null &&
+      (pagination.truncated || pagination.missingTarget || pagination.needsFullText);
+    const cursorPayload = useDelivered ? pagination.delivered : parsed;
+    if (name === 'dsh_context' && successStatus) {
+      recordDeliveredCursor(economyState, deliveredSid, cursorPayload);
+    }
+    if (name === 'dsh_wait') {
+      recordDeliveredCursor(economyState, deliveredSid, cursorPayload);
+      recordBatchDeliveredCursors(economyState, cursorPayload);
+    }
+    pretty = JSON.stringify(finalPayload);
     if (parsed && typeof parsed === 'object' && parsed.ok === false) bodyOk = false;
     // 正常跑完但退出码非零的命令仍是「工具调用成功」：桥回
     // { ok:false, code:'EXEC_FAILED', exitCode:N, timedOut:false }。

@@ -11,15 +11,23 @@
  *   - 绝不从 payload.lastSeq 推进游标（那只说明服务端位置，不代表模型看到了）；
  *   - 没有实际交付 messages[] 时绝不推进游标；
  *   - 纯函数风格（除显式传入的 state 外无副作用），不 import `dsh-plugin/`，
- *     保证 Codex 插件自包含性测试与独立复制运行。
+ *     保证 Codex 插件自包含性测试与独立复制运行；共享常量与 LRU 逻辑取自
+ *     同目录 byte-identical 的 `./economy-core.mjs`。
  */
+
+import {
+  CURSOR_MAP_MAX_ENTRIES,
+  LIVE_PREVIEW_MAX_CHARS,
+  PREVIEW_HISTORY_MAX_ITEMS,
+  touchLruEntry,
+} from './economy-core.mjs';
+
+export { CURSOR_MAP_MAX_ENTRIES, LIVE_PREVIEW_MAX_CHARS, PREVIEW_HISTORY_MAX_ITEMS };
 
 /** 单次 MCP dsh_wait 调用（含自动续等）的总预算上限。 */
 export const CLIENT_WAIT_TOTAL_BUDGET_MS = 240_000;
 /** 第一次等待之后最多额外续等的次数。 */
 export const CLIENT_WAIT_MAX_EXTRA_ATTEMPTS = 2;
-/** still_running.liveTextPreview 回传给模型的最大字符数。 */
-export const LIVE_PREVIEW_MAX_CHARS = 240;
 /** dsh_context 默认单条正文上限。 */
 export const DEFAULT_CONTEXT_MAX_CHARS = 3000;
 
@@ -96,9 +104,62 @@ export function isAutoContinueEnabled(env = process.env) {
   return !DISABLE_VALUES.has(value);
 }
 
+function resolveCursorMapMaxEntries(env = process.env) {
+  const raw = readEnvRaw(env, 'DSH_BRIDGE_CURSOR_MAP_MAX_ENTRIES');
+  if (raw === undefined || raw === null) return CURSOR_MAP_MAX_ENTRIES;
+  const value = String(raw).trim();
+  if (/^[1-9][0-9]*$/.test(value)) {
+    const parsed = Number(value);
+    if (Number.isSafeInteger(parsed) && parsed > 0) return parsed;
+  }
+  return CURSOR_MAP_MAX_ENTRIES;
+}
+
+function mapMaxEntriesFor(state) {
+  if (
+    state &&
+    typeof state === 'object' &&
+    Number.isSafeInteger(state.maxEntries) &&
+    state.maxEntries > 0
+  ) {
+    return state.maxEntries;
+  }
+  const env = typeof process !== 'undefined' && process.env ? process.env : {};
+  return resolveCursorMapMaxEntries(env);
+}
+
+function refreshMapEntry(map, key) {
+  if (!(map instanceof Map) || !map.has(key)) return undefined;
+  const value = map.get(key);
+  touchLruEntry(map, key, value, map.size);
+  return value;
+}
+
+function setBoundedMapEntry(map, key, value, maxEntries) {
+  if (!(map instanceof Map)) return;
+  if (map.has(key) && value === undefined) map.delete(key);
+  const limit =
+    Number.isSafeInteger(maxEntries) && maxEntries > 0 ? maxEntries : Number.MAX_SAFE_INTEGER;
+  touchLruEntry(map, key, value, limit);
+}
+
 /** 进程级经济护栏状态（cursors: targetKey -> 最后交付 seq；lastPreviews: targetKey -> 上次预览）。 */
-export function createEconomyState() {
-  return { cursors: new Map(), lastPreviews: new Map() };
+export function createEconomyState(options = {}) {
+  const opts = options && typeof options === 'object' && !Array.isArray(options) ? options : {};
+  const explicit = toFiniteNumber(opts.maxEntries);
+  const env = typeof process !== 'undefined' && process.env ? process.env : {};
+  const maxEntries =
+    explicit !== null && Number.isSafeInteger(explicit) && explicit > 0
+      ? explicit
+      : resolveCursorMapMaxEntries(env);
+  const state = { cursors: new Map(), lastPreviews: new Map() };
+  Object.defineProperty(state, 'maxEntries', {
+    value: maxEntries,
+    enumerable: false,
+    writable: true,
+    configurable: true,
+  });
+  return state;
 }
 
 /**
@@ -179,7 +240,7 @@ export function recordDeliveredCursor(state, sessionId, payload) {
   if (!Number.isFinite(candidate) || candidate < 0) return;
   const previous = state.cursors.get(sid);
   const previousValue = typeof previous === 'number' && Number.isFinite(previous) ? previous : -1;
-  state.cursors.set(sid, Math.max(previousValue, candidate));
+  setBoundedMapEntry(state.cursors, sid, Math.max(previousValue, candidate), mapMaxEntriesFor(state));
 }
 
 /**
@@ -226,7 +287,7 @@ export function prepareContextArgs(args, state, env = process.env) {
     cursors &&
     cursors.has(sid)
   ) {
-    base.sinceSeq = cursors.get(sid);
+    base.sinceSeq = refreshMapEntry(cursors, sid);
   }
 
   const defaultMax = resolveContextDefaultMaxChars(env);
@@ -267,7 +328,7 @@ export function prepareWaitArgs(args, state, env = process.env) {
     cursors &&
     cursors.has(sid)
   ) {
-    base.sinceSeq = cursors.get(sid);
+    base.sinceSeq = refreshMapEntry(cursors, sid);
   }
 
   // 批量等待：逐个 target 注入自己独立的 sinceSeq（浅拷贝 target，不改入参）。
@@ -277,7 +338,7 @@ export function prepareWaitArgs(args, state, env = process.env) {
       const copy = { ...target };
       const key = waitTargetKey(copy);
       if (copy.full !== true && copy.sinceSeq === undefined && key !== '' && cursors.has(key)) {
-        copy.sinceSeq = cursors.get(key);
+        copy.sinceSeq = refreshMapEntry(cursors, key);
       }
       return copy;
     });
@@ -316,15 +377,20 @@ function omitLiveTextPreview(entry) {
   return rest;
 }
 
-function shapeLiveTextPreview(entry, sid, previews) {
+function shapeLiveTextPreview(entry, sid, previews, state) {
   const preview = entry.liveTextPreview;
   if (messagesContainPreview(entry.messages, preview)) return omitLiveTextPreview(entry);
-  if (sid !== '' && previews && previews.get(sid) === preview) return omitLiveTextPreview(entry);
-  if (sid !== '' && previews) previews.set(sid, preview);
+  if (sid !== '' && previews) {
+    const previous = refreshMapEntry(previews, sid);
+    if (previous === preview) return omitLiveTextPreview(entry);
+  }
   const shaped =
     preview.length > LIVE_PREVIEW_MAX_CHARS
       ? `…${preview.slice(-(LIVE_PREVIEW_MAX_CHARS - 1))}`
       : preview;
+  if (sid !== '' && previews) {
+    setBoundedMapEntry(previews, sid, preview, mapMaxEntriesFor(state));
+  }
   return { ...entry, liveTextPreview: shaped };
 }
 
@@ -348,7 +414,7 @@ export function shapeWaitResponse(payload, state, options = {}) {
         return item;
       }
       if (item.status !== 'still_running' || typeof item.liveTextPreview !== 'string') return item;
-      return shapeLiveTextPreview(item, itemKey, previews);
+      return shapeLiveTextPreview(item, itemKey, previews, state);
     });
     return { ...payload, results };
   }
@@ -362,7 +428,7 @@ export function shapeWaitResponse(payload, state, options = {}) {
 
   if (payload.status !== 'still_running' || typeof payload.liveTextPreview !== 'string') return payload;
 
-  return shapeLiveTextPreview(payload, sid, previews);
+  return shapeLiveTextPreview(payload, sid, previews, state);
 }
 
 /**
@@ -563,26 +629,67 @@ function mergeMessageLists(messageLists) {
   return merged;
 }
 
+function clipPreviewHistoryEntry(preview) {
+  if (typeof preview !== 'string' || preview === '') return '';
+  if (preview.length > LIVE_PREVIEW_MAX_CHARS) {
+    return `…${preview.slice(-(LIVE_PREVIEW_MAX_CHARS - 1))}`;
+  }
+  return preview;
+}
+
 function mergePreviewHistory(items) {
   const previews = [];
+  const seen = new Set();
+  const appendPreview = (raw) => {
+    const clipped = clipPreviewHistoryEntry(raw);
+    if (clipped === '' || seen.has(clipped)) return;
+    seen.add(clipped);
+    previews.push(clipped);
+  };
   for (const item of items) {
     if (!item || typeof item !== 'object') continue;
     if (Array.isArray(item.liveTextPreviews)) {
-      for (const preview of item.liveTextPreviews) {
-        if (typeof preview === 'string' && preview !== '' && !previews.includes(preview)) {
-          previews.push(preview);
-        }
-      }
+      for (const preview of item.liveTextPreviews) appendPreview(preview);
     }
-    if (
-      typeof item.liveTextPreview === 'string' &&
-      item.liveTextPreview !== '' &&
-      !previews.includes(item.liveTextPreview)
-    ) {
-      previews.push(item.liveTextPreview);
-    }
+    if (typeof item.liveTextPreview === 'string') appendPreview(item.liveTextPreview);
   }
-  return previews;
+  return previews.slice(-PREVIEW_HISTORY_MAX_ITEMS);
+}
+
+function collectMergedMessageList(merged) {
+  const messages = [];
+  if (Array.isArray(merged.messages)) messages.push(...merged.messages);
+  if (
+    merged.transcript &&
+    typeof merged.transcript === 'object' &&
+    Array.isArray(merged.transcript.messages)
+  ) {
+    messages.push(...merged.transcript.messages);
+  }
+  return messages;
+}
+
+function previewCoveredByMergedMessages(messages, preview) {
+  if (messagesContainPreview(messages, preview)) return true;
+  if (preview.startsWith('…') && preview.length > 1) {
+    return messagesContainPreview(messages, preview.slice(1));
+  }
+  return false;
+}
+
+function applyMergedPreviewFields(merged, rounds) {
+  const messages = collectMergedMessageList(merged);
+  const previews = mergePreviewHistory(rounds).filter(
+    (preview) => !previewCoveredByMergedMessages(messages, preview),
+  );
+  if (previews.length === 0) {
+    delete merged.liveTextPreviews;
+    delete merged.liveTextPreview;
+    return merged;
+  }
+  merged.liveTextPreviews = previews;
+  merged.liveTextPreview = previews[previews.length - 1];
+  return merged;
 }
 
 function mergeSingleWaitPayloads(validRounds, last) {
@@ -600,13 +707,7 @@ function mergeSingleWaitPayloads(validRounds, last) {
     const transcript = last.transcript && typeof last.transcript === 'object' ? last.transcript : {};
     merged.transcript = { ...transcript, messages: mergeMessageLists(transcriptLists) };
   }
-  const previews = mergePreviewHistory(validRounds);
-  if (previews.length > 0) merged.liveTextPreviews = previews;
-  if (typeof merged.liveTextPreview !== 'string' || merged.liveTextPreview === '') {
-    const lastPreview = previews.length > 0 ? previews[previews.length - 1] : '';
-    if (lastPreview !== '') merged.liveTextPreview = lastPreview;
-  }
-  return merged;
+  return applyMergedPreviewFields(merged, validRounds);
 }
 
 function mergeBatchWaitPayloads(validRounds, last) {
@@ -632,13 +733,7 @@ function mergeBatchWaitPayloads(validRounds, last) {
     const merged = { ...latest };
     const messageLists = items.map((item) => item.messages).filter((list) => Array.isArray(list));
     if (messageLists.length > 0) merged.messages = mergeMessageLists(messageLists);
-    const previews = mergePreviewHistory(items);
-    if (previews.length > 0) merged.liveTextPreviews = previews;
-    if (typeof merged.liveTextPreview !== 'string' || merged.liveTextPreview === '') {
-      const lastPreview = previews.length > 0 ? previews[previews.length - 1] : '';
-      if (lastPreview !== '') merged.liveTextPreview = lastPreview;
-    }
-    results.push(merged);
+    results.push(applyMergedPreviewFields(merged, items));
   }
   return { ...last, results };
 }
@@ -696,11 +791,397 @@ export function advanceBatchWaitCursors(state, payload, deliveredPayload) {
   return next;
 }
 
+/* ------------------------------------------------------------------ *
+ * 消息分页（P0 [201]）
+ *
+ * 模型可见输出有硬上限（客户端 MAX_RESULT_CHARS = 24000）。以前游标按
+ * 截断前的 parsed 回包推进，而整包 JSON 随后被截断，导致：
+ *   1. 多条消息时，被切掉的消息 seq 也被推进，后续 sinceSeq 永久跳过它们；
+ *   2. 单条消息本身超限时被切在正文中间，游标却已越过它，后半段永久丢失。
+ *
+ * 这里在序列化之前按「完整消息」分页：
+ *   - 页面只装能完整放进 maxChars 的消息；
+ *   - 单条消息本身超过预算时，按字符 offset 切成连续片段，附
+ *     `truncated / offset / nextOffset / originalChars`，调用方带
+ *     `messageOffset` + `messageSeq` 续读；未读完前不推进该消息的 seq；
+ *   - 服务端因 maxMessageChars 截断的消息（带 originalChars）同样按
+ *     offset 续读，不把摘要当成全文交付；
+ *   - 返回的 `delivered` 只含已完整交付的消息（且故意不带 completed /
+ *     nextSeq），供 recordDeliveredCursor / recordBatchDeliveredCursors 使用。
+ * ------------------------------------------------------------------ */
+
+const SERVER_TRUNCATED_SUFFIX = '…[truncated]';
+const BATCH_IDENTITY_KEYS = ['sessionId', 'runId', 'chunkId', 'askId', 'approvalId'];
+
+function isPlainRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function cloneJson(value) {
+  return JSON.parse(JSON.stringify(value));
+}
+
+function collectMessageSlots(payload) {
+  /** @type {{ kind: string, owner: Record<string, unknown>, list: unknown[] }[]} */
+  const slots = [];
+  if (Array.isArray(payload.results)) {
+    for (const item of payload.results) {
+      if (isPlainRecord(item) && Array.isArray(item.messages)) {
+        slots.push({ kind: 'batch', owner: item, list: item.messages });
+      }
+    }
+    return slots;
+  }
+  if (Array.isArray(payload.messages)) {
+    slots.push({ kind: 'top', owner: payload, list: payload.messages });
+  }
+  if (isPlainRecord(payload.transcript) && Array.isArray(payload.transcript.messages)) {
+    slots.push({ kind: 'transcript', owner: payload.transcript, list: payload.transcript.messages });
+  }
+  return slots;
+}
+
+function pickBatchIdentity(owner) {
+  const out = {};
+  for (const key of BATCH_IDENTITY_KEYS) {
+    if (owner && owner[key] !== undefined) out[key] = owner[key];
+  }
+  return out;
+}
+
+function buildDeliveredPayload(original, slots, completeBySlot) {
+  const delivered = { ok: true };
+  if (Array.isArray(original.results)) {
+    const byOwner = new Map();
+    slots.forEach((slot, index) => {
+      if (slot.kind === 'batch') byOwner.set(slot.owner, completeBySlot[index] || []);
+    });
+    delivered.results = original.results.map((item) => {
+      if (!isPlainRecord(item)) return item;
+      const copy = pickBatchIdentity(item);
+      copy.messages = byOwner.get(item) || [];
+      return copy;
+    });
+    return delivered;
+  }
+  for (let index = 0; index < slots.length; index += 1) {
+    const slot = slots[index];
+    if (slot.kind === 'top') delivered.messages = completeBySlot[index] || [];
+    if (slot.kind === 'transcript') delivered.transcript = { messages: completeBySlot[index] || [] };
+  }
+  if (!Object.prototype.hasOwnProperty.call(delivered, 'messages')) delivered.messages = [];
+  return delivered;
+}
+
+function describeMessageForPaging(message) {
+  const obj = isPlainRecord(message) ? message : {};
+  const rawText = typeof obj.text === 'string' ? obj.text : '';
+  const declaredOriginal = toFiniteNumber(obj.originalChars);
+  const serverTruncated =
+    obj.truncated === true && declaredOriginal !== null && declaredOriginal > rawText.length;
+  let usable = rawText;
+  let total = rawText.length;
+  let headOnly = false;
+  if (serverTruncated) {
+    if (usable.endsWith(SERVER_TRUNCATED_SUFFIX)) {
+      usable = usable.slice(0, -SERVER_TRUNCATED_SUFFIX.length);
+    }
+    total = Math.max(declaredOriginal, usable.length);
+    headOnly = usable.length < total;
+  }
+  return { usable, total, headOnly };
+}
+
+function buildChunkedMessage(message, chunkText, startOffset, total) {
+  const out = { ...(isPlainRecord(message) ? message : {}) };
+  out.text = chunkText;
+  delete out.nextOffset;
+  const end = startOffset + chunkText.length;
+  const partial = end < total;
+  out.originalChars = total;
+  out.offset = startOffset;
+  if (partial) {
+    out.truncated = true;
+    out.nextOffset = end;
+  } else if (out.truncated === true) {
+    delete out.truncated;
+  }
+  return out;
+}
+
+function measurePageWithCandidate(page, list, candidate) {
+  list.push(candidate);
+  const length = JSON.stringify(page).length;
+  list.pop();
+  return length;
+}
+
+function adjustSurrogateStart(text, start, length, total) {
+  if (length <= 0 || start + length >= total) return length;
+  const code = text.charCodeAt(start + length - 1);
+  if (code >= 0xd800 && code <= 0xdbff) return length - 1;
+  return length;
+}
+
+/**
+ * 按 maxChars（JSON 字符预算）对回包里的消息分页，并返回只能用于推进游标的
+ * `delivered` 副本。纯函数，不修改入参。
+ *
+ * options:
+ *   - maxChars: JSON.stringify(payload).length 的上限。
+ *   - messageSeq: 续读目标消息的 seq（可选；省略且 offset>0 时取首条消息）。
+ *   - offset: 目标消息正文的起始字符偏移（默认 0）。
+ *
+ * @param {unknown} input
+ * @param {{ maxChars?: number, messageSeq?: unknown, offset?: unknown }} [options]
+ * @returns {{
+ *   payload: unknown,
+ *   delivered: Record<string, unknown>,
+ *   truncated: boolean,
+ *   empty: boolean,
+ *   missingTarget: boolean,
+ *   needsFullText: boolean,
+ *   pending: null | { seq: number | null, offset: number, nextOffset: number, originalChars: number },
+ *   messageSeq: number | null,
+ *   offset: number,
+ * }}
+ */
+export function paginateMessagePayload(input, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const maxCharsRaw = toFiniteNumber(opts.maxChars);
+  const maxChars = maxCharsRaw !== null && maxCharsRaw > 0 ? Math.floor(maxCharsRaw) : Infinity;
+  const requestedSeq = toFiniteNumber(opts.messageSeq);
+  const requestedOffsetRaw = toFiniteNumber(opts.offset);
+  const requestedOffset =
+    requestedOffsetRaw !== null && requestedOffsetRaw > 0 ? Math.floor(requestedOffsetRaw) : 0;
+
+  const baseResult = {
+    payload: input,
+    delivered: { ok: true, messages: [] },
+    truncated: false,
+    empty: true,
+    missingTarget: false,
+    needsFullText: false,
+    pending: null,
+    messageSeq: requestedSeq,
+    offset: requestedOffset,
+  };
+  if (!isPlainRecord(input)) return baseResult;
+
+  const original = input;
+  const slots = collectMessageSlots(original);
+  const page = cloneJson(original);
+  const pageSlots = collectMessageSlots(page);
+  for (const slot of pageSlots) slot.list.length = 0;
+
+  const entries = [];
+  for (let slotIndex = 0; slotIndex < slots.length; slotIndex += 1) {
+    const slot = slots[slotIndex];
+    for (let index = 0; index < slot.list.length; index += 1) {
+      entries.push({ slotIndex, message: slot.list[index] });
+    }
+  }
+  const completeBySlot = slots.map(() => []);
+
+  if (entries.length === 0) {
+    const delivered = buildDeliveredPayload(original, slots, completeBySlot);
+    return { ...baseResult, payload: page, delivered, empty: true };
+  }
+
+  let targetIndex = -1;
+  if (requestedSeq !== null) {
+    targetIndex = entries.findIndex(
+      (entry) => toFiniteNumber(entry.message?.seq) === requestedSeq,
+    );
+    if (targetIndex === -1) {
+      const delivered = buildDeliveredPayload(original, slots, completeBySlot);
+      return {
+        ...baseResult,
+        payload: page,
+        delivered,
+        empty: true,
+        missingTarget: true,
+      };
+    }
+  } else if (requestedOffset > 0) {
+    targetIndex = 0;
+  }
+
+  const startIndex = targetIndex === -1 ? 0 : targetIndex;
+  let truncated = false;
+  let includedAny = false;
+  let pending = null;
+  let needsFullText = false;
+
+  for (let entryIndex = startIndex; entryIndex < entries.length; entryIndex += 1) {
+    const entry = entries[entryIndex];
+    const pageList = pageSlots[entry.slotIndex].list;
+    const message = entry.message;
+    const isTarget = entryIndex === targetIndex;
+    const desc = describeMessageForPaging(message);
+    const startOffset = isTarget && requestedOffset > 0 ? Math.min(requestedOffset, desc.total) : 0;
+    const isPlainMessage = isPlainRecord(message);
+
+    // Boundary: the requested offset is already at/after the end of the message.
+    if (startOffset >= desc.total) {
+      const candidate = buildChunkedMessage(
+        isPlainMessage ? message : { text: '' },
+        '',
+        startOffset,
+        desc.total,
+      );
+      const length = measurePageWithCandidate(page, pageList, candidate);
+      if (length <= maxChars) {
+        pageList.push(candidate);
+        completeBySlot[entry.slotIndex].push(message);
+        includedAny = true;
+        continue;
+      }
+      truncated = true;
+      break;
+    }
+
+    // Fast path: complete, unmodified message (no offset, not server-capped).
+    if (startOffset === 0 && !desc.headOnly && isPlainMessage) {
+      const candidate = cloneJson(message);
+      const length = measurePageWithCandidate(page, pageList, candidate);
+      if (length <= maxChars) {
+        pageList.push(candidate);
+        completeBySlot[entry.slotIndex].push(message);
+        includedAny = true;
+        continue;
+      }
+    } else if (startOffset > 0 && !desc.headOnly) {
+      // Continuation: try to deliver the entire remainder in this page.
+      const remainder = desc.usable.slice(startOffset);
+      const candidate = buildChunkedMessage(
+        isPlainMessage ? message : { text: '' },
+        remainder,
+        startOffset,
+        desc.total,
+      );
+      const length = measurePageWithCandidate(page, pageList, candidate);
+      if (length <= maxChars) {
+        pageList.push(candidate);
+        completeBySlot[entry.slotIndex].push(message);
+        includedAny = true;
+        continue;
+      }
+    } else if (desc.headOnly && startOffset === 0) {
+      // Server-capped message: head is known but the tail needs a full re-fetch.
+      const maxChunk = Math.min(desc.usable.length, desc.total);
+      const candidate = buildChunkedMessage(
+        isPlainMessage ? message : { text: '' },
+        desc.usable.slice(0, maxChunk),
+        0,
+        desc.total,
+      );
+      const length = measurePageWithCandidate(page, pageList, candidate);
+      if (length <= maxChars && maxChunk > 0) {
+        pageList.push(candidate);
+        truncated = true;
+        pending = {
+          seq: toFiniteNumber(message?.seq),
+          offset: 0,
+          nextOffset: maxChunk,
+          originalChars: desc.total,
+        };
+        includedAny = true;
+        break;
+      }
+    }
+
+    // The complete message does not fit (or this is an inherently partial head).
+    if (includedAny) {
+      truncated = true;
+      break;
+    }
+
+    // First message on the page cannot fit whole: split it at maxChars.
+    const availableChars = Math.max(0, desc.usable.length - startOffset);
+    const remainingChars = Math.max(0, desc.total - startOffset);
+    const maxChunk = Math.min(availableChars, remainingChars);
+    if (maxChunk <= 0) {
+      needsFullText = desc.headOnly && startOffset < desc.total;
+      truncated = true;
+      break;
+    }
+
+    let lo = 0;
+    let hi = maxChunk;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      const candidate = buildChunkedMessage(
+        isPlainMessage ? message : { text: '' },
+        desc.usable.slice(startOffset, startOffset + mid),
+        startOffset,
+        desc.total,
+      );
+      if (measurePageWithCandidate(page, pageList, candidate) <= maxChars) lo = mid;
+      else hi = mid - 1;
+    }
+    let chunkLength = adjustSurrogateStart(desc.usable, startOffset, lo, desc.total);
+    while (chunkLength > 0) {
+      const candidate = buildChunkedMessage(
+        isPlainMessage ? message : { text: '' },
+        desc.usable.slice(startOffset, startOffset + chunkLength),
+        startOffset,
+        desc.total,
+      );
+      if (measurePageWithCandidate(page, pageList, candidate) <= maxChars) break;
+      chunkLength -= 1;
+    }
+    if (chunkLength <= 0) {
+      needsFullText = desc.headOnly && startOffset < desc.total;
+      truncated = true;
+      break;
+    }
+    const chunkText = desc.usable.slice(startOffset, startOffset + chunkLength);
+    const candidate = buildChunkedMessage(
+      isPlainMessage ? message : { text: '' },
+      chunkText,
+      startOffset,
+      desc.total,
+    );
+    pageList.push(candidate);
+    includedAny = true;
+    const end = startOffset + chunkLength;
+    if (end < desc.total) {
+      truncated = true;
+      pending = {
+        seq: toFiniteNumber(message?.seq),
+        offset: startOffset,
+        nextOffset: end,
+        originalChars: desc.total,
+      };
+      break;
+    }
+    completeBySlot[entry.slotIndex].push(message);
+  }
+
+  if (!includedAny && entries.slice(startIndex).length > 0 && !pending) truncated = true;
+
+  const delivered = buildDeliveredPayload(original, slots, completeBySlot);
+  return {
+    payload: page,
+    delivered,
+    truncated,
+    empty: false,
+    missingTarget: false,
+    needsFullText,
+    pending,
+    messageSeq: requestedSeq,
+    offset: requestedOffset,
+  };
+}
+
 export default {
   CLIENT_WAIT_TOTAL_BUDGET_MS,
   CLIENT_WAIT_MAX_EXTRA_ATTEMPTS,
   LIVE_PREVIEW_MAX_CHARS,
   DEFAULT_CONTEXT_MAX_CHARS,
+  PREVIEW_HISTORY_MAX_ITEMS,
+  CURSOR_MAP_MAX_ENTRIES,
   isAutoCursorEnabled,
   resolveContextDefaultMaxChars,
   isAutoContinueEnabled,
@@ -715,4 +1196,5 @@ export default {
   shouldAutoContinueBatchWait,
   mergeWaitPayloads,
   advanceBatchWaitCursors,
+  paginateMessagePayload,
 };
