@@ -6,16 +6,73 @@
  * Mode is controlled by `DSH_BRIDGE_TOKEN_USAGE_MODE` (default `both`,
  * also `turn` / `step` / `off`).
  *
+ * Incremental byte-offset cursor:
+ *   - Cache: `${DSH_BRIDGE_POST_INVOCATION_CURSOR_DIR || tmpdir()/dsh-bridge/
+ *     post-invocation-cursors}/${sha1(transcriptPath)}.json`
+ *   - Disable with `DSH_BRIDGE_POST_INVOCATION_CURSOR=off` (or 0/false/no/disabled)
+ *     to fall back to full-file parsing.
+ *   - Cursor only advances past complete newline-terminated lines; partial
+ *     trailing lines are re-read on the next invocation.
+ *   - Missing / corrupt / truncated cursors fail open to a full read + rebuild.
+ *
  * Fail-open by design: missing transcript, malformed stdin, or any internal
  * error yields `{}` and never blocks the invocation.
  */
 
-import { readFileSync } from 'node:fs';
+import {
+  closeSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { createHash } from 'node:crypto';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
   buildPostInvocationMarkdown,
+  buildPostInvocationMarkdownFromEntries,
   normalizeTokenMode,
+  summarizeTranscriptLine,
 } from './lib/token-usage-format.mjs';
+
+const CURSOR_VERSION = 1;
+const DISABLED_VALUES = new Set(['off', '0', 'false', 'no', 'disabled']);
+
+function normalizeFlag(value) {
+  return value == null ? '' : String(value).trim().toLowerCase();
+}
+
+function isCursorEnabled(env) {
+  const raw = normalizeFlag(env && env.DSH_BRIDGE_POST_INVOCATION_CURSOR);
+  return !DISABLED_VALUES.has(raw);
+}
+
+function resolveCursorDir(env) {
+  const override = env && env.DSH_BRIDGE_POST_INVOCATION_CURSOR_DIR;
+  if (typeof override === 'string' && override.trim() !== '') return override.trim();
+  return join(tmpdir(), 'dsh-bridge', 'post-invocation-cursors');
+}
+
+function resolveCursorPath(transcriptPath, env) {
+  const hash = createHash('sha1').update(transcriptPath).digest('hex');
+  return join(resolveCursorDir(env), `${hash}.json`);
+}
+
+/**
+ * Normalize the transcript path input; returns null when unusable.
+ *
+ * @param {unknown} transcriptPath
+ * @returns {string | null}
+ */
+function normalizeTranscriptPath(transcriptPath) {
+  if (typeof transcriptPath !== 'string') return null;
+  const trimmed = transcriptPath.trim();
+  return trimmed === '' ? null : trimmed;
+}
 
 /**
  * Read transcript.jsonl text; returns null when the path is unusable/missing.
@@ -24,11 +81,231 @@ import {
  * @returns {string | null}
  */
 function readTranscriptText(transcriptPath) {
-  if (typeof transcriptPath !== 'string') return null;
-  const trimmed = transcriptPath.trim();
-  if (trimmed === '') return null;
+  const normalized = normalizeTranscriptPath(transcriptPath);
+  if (normalized === null) return null;
   try {
-    return readFileSync(trimmed, 'utf8');
+    return readFileSync(normalized, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+function isValidCursorEntry(entry) {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
+  if (!Number.isInteger(entry.index) || entry.index < 0) return false;
+  if (entry.kind === 'other' || entry.kind === 'user') return true;
+  if (entry.kind !== 'planner') return false;
+  if (!entry.usage || typeof entry.usage !== 'object' || Array.isArray(entry.usage)) {
+    return false;
+  }
+  const { cacheReadTokens, newInputTokens, outputTokens } = entry.usage;
+  for (const value of [cacheReadTokens, newInputTokens, outputTokens]) {
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return false;
+  }
+  if (entry.stepIndex !== null
+    && (typeof entry.stepIndex !== 'number' || !Number.isFinite(entry.stepIndex))) {
+    return false;
+  }
+  if (typeof entry.hasVisibleText !== 'boolean') return false;
+  if (typeof entry.isFinal !== 'boolean') return false;
+  return true;
+}
+
+function parseCursor(rawText, transcriptPath) {
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  if (parsed.version !== CURSOR_VERSION) return null;
+  if (parsed.path !== transcriptPath) return null;
+  if (!Number.isInteger(parsed.size) || parsed.size < 0) return null;
+  if (!Number.isInteger(parsed.offset) || parsed.offset < 0 || parsed.offset > parsed.size) {
+    return null;
+  }
+  if (!Number.isInteger(parsed.lineCount) || parsed.lineCount < 0) return null;
+  if (!Array.isArray(parsed.entries)) return null;
+  for (let index = 0; index < parsed.entries.length; index += 1) {
+    const entry = parsed.entries[index];
+    if (!isValidCursorEntry(entry) || entry.index !== index) return null;
+  }
+  return parsed;
+}
+
+function loadCursor(cursorPath, transcriptPath) {
+  try {
+    const raw = readFileSync(cursorPath, 'utf8');
+    return parseCursor(raw, transcriptPath);
+  } catch {
+    return null;
+  }
+}
+
+function saveCursor(cursorPath, cursor) {
+  try {
+    mkdirSync(dirname(cursorPath), { recursive: true });
+    writeFileSync(cursorPath, JSON.stringify(cursor), 'utf8');
+  } catch {
+    // Cursor persistence is best-effort; never fail the hook because of it.
+  }
+}
+
+/**
+ * Read bytes appended after `offset` up to `size` using openSync + readSync.
+ *
+ * @param {string} filePath
+ * @param {number} offset
+ * @param {number} size
+ * @returns {Buffer}
+ */
+function readNewBytes(filePath, offset, size) {
+  if (size <= offset) return Buffer.alloc(0);
+  const length = size - offset;
+  const fd = openSync(filePath, 'r');
+  try {
+    const buffer = Buffer.alloc(length);
+    let total = 0;
+    while (total < length) {
+      const read = readSync(fd, buffer, total, length - total, offset + total);
+      if (!read || read <= 0) break;
+      total += read;
+    }
+    return total === length ? buffer : buffer.subarray(0, total);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Append compact summaries for complete (newline-terminated) lines in `buffer`.
+ * Incomplete trailing bytes are left unconsumed so they are re-read later.
+ *
+ * @param {Array<Record<string, unknown>>} entries
+ * @param {number} lineCount
+ * @param {Buffer} buffer
+ * @returns {{ entries: Array<Record<string, unknown>>, lineCount: number, consumedBytes: number }}
+ */
+function appendEntriesFromBuffer(entries, lineCount, buffer) {
+  if (!buffer || buffer.length === 0) {
+    return { entries, lineCount, consumedBytes: 0 };
+  }
+  const lastNewline = buffer.lastIndexOf(0x0a);
+  if (lastNewline < 0) {
+    return { entries, lineCount, consumedBytes: 0 };
+  }
+  const completeText = buffer.subarray(0, lastNewline + 1).toString('utf8');
+  const rawLines = completeText.split(/\r?\n/);
+  if (rawLines.length > 0 && rawLines[rawLines.length - 1] === '') rawLines.pop();
+  const nextEntries = entries.slice();
+  let nextLineCount = lineCount;
+  let nextIndex = nextEntries.length;
+  for (const rawLine of rawLines) {
+    nextLineCount += 1;
+    const summary = summarizeTranscriptLine(rawLine, nextIndex);
+    if (summary) {
+      nextEntries.push(summary);
+      nextIndex += 1;
+    }
+  }
+  return {
+    entries: nextEntries,
+    lineCount: nextLineCount,
+    consumedBytes: lastNewline + 1,
+  };
+}
+
+/**
+ * Rebuild cursor entries from the full file buffer. A trailing line without a
+ * newline is treated as complete only when it is a valid JSON object (so the
+ * rebuilt result matches full-text parsing), otherwise it stays unconsumed.
+ *
+ * @param {Buffer} buffer
+ * @returns {{ entries: Array<Record<string, unknown>>, lineCount: number, offset: number }}
+ */
+function buildEntriesFromFullBuffer(buffer) {
+  const entries = [];
+  let lineCount = 0;
+  let offset = 0;
+  const lastNewline = buffer.lastIndexOf(0x0a);
+  const completeEnd = lastNewline + 1;
+  if (completeEnd > 0) {
+    const complete = appendEntriesFromBuffer([], 0, buffer.subarray(0, completeEnd));
+    entries.push(...complete.entries);
+    lineCount = complete.lineCount;
+    offset = completeEnd;
+  }
+  if (completeEnd < buffer.length) {
+    const tailText = buffer.subarray(completeEnd).toString('utf8');
+    const summary = summarizeTranscriptLine(tailText, entries.length);
+    if (summary) {
+      entries.push(summary);
+      lineCount += 1;
+      offset = buffer.length;
+    }
+  }
+  return { entries, lineCount, offset };
+}
+
+/**
+ * Incremental cursor path. Returns null on any cursor-path failure so the caller
+ * can fall back to the original full-file parser.
+ *
+ * @param {string} transcriptPath
+ * @param {Record<string, unknown>} payload
+ * @param {'both' | 'step' | 'turn' | 'off'} mode
+ * @param {Record<string, string | undefined>} env
+ * @returns {string | null}
+ */
+function tryBuildWithCursor(transcriptPath, payload, mode, env) {
+  try {
+    const stat = statSync(transcriptPath);
+    const cursorPath = resolveCursorPath(transcriptPath, env);
+    const cursor = loadCursor(cursorPath, transcriptPath);
+    if (cursor && stat.size >= cursor.offset) {
+      try {
+        const newBytes = readNewBytes(transcriptPath, cursor.offset, stat.size);
+        const appended = appendEntriesFromBuffer(cursor.entries, cursor.lineCount, newBytes);
+        const nextCursor = {
+          version: CURSOR_VERSION,
+          path: transcriptPath,
+          size: stat.size,
+          offset: cursor.offset + appended.consumedBytes,
+          lineCount: appended.lineCount,
+          entries: appended.entries,
+        };
+        if (nextCursor.offset !== cursor.offset
+          || nextCursor.size !== cursor.size
+          || nextCursor.lineCount !== cursor.lineCount) {
+          saveCursor(cursorPath, nextCursor);
+        }
+        return buildPostInvocationMarkdownFromEntries({
+          entries: nextCursor.entries,
+          initialNumSteps: payload.initialNumSteps,
+          mode,
+        });
+      } catch {
+        // Fall through to full-file rebuild.
+      }
+    }
+
+    const buffer = readFileSync(transcriptPath);
+    const rebuilt = buildEntriesFromFullBuffer(buffer);
+    const nextCursor = {
+      version: CURSOR_VERSION,
+      path: transcriptPath,
+      size: buffer.length,
+      offset: rebuilt.offset,
+      lineCount: rebuilt.lineCount,
+      entries: rebuilt.entries,
+    };
+    saveCursor(cursorPath, nextCursor);
+    return buildPostInvocationMarkdown({
+      transcriptText: buffer.toString('utf8'),
+      initialNumSteps: payload.initialNumSteps,
+      mode,
+    });
   } catch {
     return null;
   }
@@ -52,14 +329,22 @@ export function processPostInvocation(input = {}, env = process.env) {
     const payload = input && typeof input === 'object' && !Array.isArray(input)
       ? input
       : {};
-    const transcriptText = readTranscriptText(payload.transcriptPath);
-    if (transcriptText === null) return {};
+    const transcriptPath = normalizeTranscriptPath(payload.transcriptPath);
+    if (transcriptPath === null) return {};
 
-    const markdown = buildPostInvocationMarkdown({
-      transcriptText,
-      initialNumSteps: payload.initialNumSteps,
-      mode,
-    });
+    let markdown = null;
+    if (isCursorEnabled(envSource)) {
+      markdown = tryBuildWithCursor(transcriptPath, payload, mode, envSource);
+    }
+    if (markdown === null) {
+      const transcriptText = readTranscriptText(transcriptPath);
+      if (transcriptText === null) return {};
+      markdown = buildPostInvocationMarkdown({
+        transcriptText,
+        initialNumSteps: payload.initialNumSteps,
+        mode,
+      });
+    }
     if (!markdown) return {};
 
     return {

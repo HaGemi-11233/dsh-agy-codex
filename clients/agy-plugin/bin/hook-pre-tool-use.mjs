@@ -37,10 +37,20 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { evaluateReadFileGuard, hashFilePath, recordReadGuardMetric } from './read-guard.mjs';
 import { observeCircuitBreaker } from './lib/circuit-breaker.mjs';
+import {
+  CONTEXT_WATERMARKS,
+  PROVIDER_CACHE_TTL_SEC,
+  SLIM_HANDOFF_MAX_BYTES,
+  SLIM_HANDOFF_TOKEN_BUDGET,
+  readContextWatermarkConfig,
+  resolveProviderCacheTtlSec,
+} from './lib/economy-core.mjs';
+
+export { readContextWatermarkConfig };
 
 /** 本桥自动放行的 15 个工具（与 tri-agy-mcp.mjs 的 TOOLS 对应）。 */
 const ALLOWED_DSH_TOOLS = new Set([
@@ -176,7 +186,12 @@ export function buildWaitIdOverwrite(toolCall, matched, env = process.env, makeW
  * ------------------------------------------------------------------ */
 
 export const WAIT_DEADLINE_DEFAULTS = Object.freeze({
-  defaultCacheTtlSec: 270,
+  // Stay 30s below the provider cache TTL so the shared deadline expires
+  // before AGY's prompt cache does (economy-core owns the provider TTL).
+  defaultCacheTtlSec: Math.max(
+    30,
+    Math.min(resolveProviderCacheTtlSec('agy'), PROVIDER_CACHE_TTL_SEC.agy) - 30,
+  ),
   minCacheTtlSec: 30,
   maxCacheTtlSec: 600,
   stateFileName: 'wait-deadline-state.json',
@@ -408,12 +423,14 @@ function shortSha(value) {
  * ------------------------------------------------------------------ */
 
 export const CONTEXT_WATERMARK_DEFAULTS = Object.freeze({
-  softWarnTokens: 65000,
-  softWarnMaxTokens: 80000,
-  hardStopTokens: 120000,
-  hardStopMaxTokens: 150000,
-  slimHandoffMaxBytes: 4096,
+  softWarnTokens: CONTEXT_WATERMARKS.softWarnMin,
+  softWarnMaxTokens: CONTEXT_WATERMARKS.softWarnMax,
+  hardStopTokens: CONTEXT_WATERMARKS.hardStopMin,
+  hardStopMaxTokens: CONTEXT_WATERMARKS.hardStopMax,
+  slimHandoffMaxBytes: SLIM_HANDOFF_MAX_BYTES,
 });
+
+const SLIM_HANDOFF_BUDGET_LABEL = `${SLIM_HANDOFF_TOKEN_BUDGET / 1000}k`;
 
 const CONTEXT_TOKEN_INPUT_FIELDS = ['contextTokens', 'context_tokens'];
 
@@ -426,11 +443,6 @@ function readNonNegativeInt(value) {
   return Math.floor(numeric);
 }
 
-function readPositiveInt(value, fallback) {
-  const parsed = readNonNegativeInt(value);
-  return parsed !== null && parsed > 0 ? parsed : fallback;
-}
-
 /** 读取 contextTokens：hook 输入优先，其次 DSH_BRIDGE_CONTEXT_TOKENS。 */
 export function resolveContextTokens(input, env = process.env) {
   const safeInput = input && typeof input === 'object' ? input : {};
@@ -441,32 +453,10 @@ export function resolveContextTokens(input, env = process.env) {
   return readNonNegativeInt(env && env.DSH_BRIDGE_CONTEXT_TOKENS);
 }
 
-export function readContextWatermarkConfig(env = process.env) {
-  const e = env && typeof env === 'object' ? env : {};
-  const softRaw =
-    e.DSH_BRIDGE_CONTEXT_SOFT_TOKENS ??
-    e.DSH_BRIDGE_CONTEXT_SOFT_WARN_TOKENS ??
-    e.DSH_BRIDGE_CONTEXT_SOFT_THRESHOLD;
-  const hardRaw =
-    e.DSH_BRIDGE_CONTEXT_HARD_TOKENS ??
-    e.DSH_BRIDGE_CONTEXT_HARD_STOP_TOKENS ??
-    e.DSH_BRIDGE_CONTEXT_HARD_THRESHOLD;
-  const softWarnTokens = readPositiveInt(softRaw, CONTEXT_WATERMARK_DEFAULTS.softWarnTokens);
-  let hardStopTokens = readPositiveInt(hardRaw, CONTEXT_WATERMARK_DEFAULTS.hardStopTokens);
-  if (hardStopTokens <= softWarnTokens) hardStopTokens = softWarnTokens + 1;
-  return {
-    softWarnTokens,
-    softWarnMaxTokens: CONTEXT_WATERMARK_DEFAULTS.softWarnMaxTokens,
-    hardStopTokens,
-    hardStopMaxTokens: CONTEXT_WATERMARK_DEFAULTS.hardStopMaxTokens,
-    slimHandoffMaxBytes: CONTEXT_WATERMARK_DEFAULTS.slimHandoffMaxBytes,
-  };
-}
-
 function renderContextSoftPrompt(info) {
   return [
     `[上下文水位 · 软预警 · contextTokens=${info.contextTokens} (soft>=${info.softWarnTokens}, hard>=${info.hardStopTokens})]`,
-    '建议收口当前任务：暂停开新支线；重构建/全量测试/批量脚本卸载给宿主 dsh_exec；必要时落盘 ≤4k 瘦交接包（目标、file:L1-L2 锚点、证据、未决项、验收命令）。',
+    `建议收口当前任务：暂停开新支线；重构建/全量测试/批量脚本卸载给宿主 dsh_exec；必要时落盘 ≤${SLIM_HANDOFF_BUDGET_LABEL} 瘦交接包（目标、file:L1-L2 锚点、证据、未决项、验收命令）。`,
     '本条仅为温和提示：不打断在途 Step A 任务，不阻断工具调用。',
   ].join('\n');
 }
@@ -534,9 +524,16 @@ function readConfig(env) {
   };
 }
 
-function resolveStatePath(config) {
+function shortHash(value) {
+  return createHash('sha256').update(String(value ?? '')).digest('hex').slice(0, 16);
+}
+
+function resolveStatePath(config, conversation = null) {
   if (config.statePath) return config.statePath;
-  return join(tmpdir(), 'dsh-bridge', 'hook-budget.json');
+  // Default: one state file per conversation, so independent sessions never
+  // race on a whole-file rewrite.
+  const key = conversation || 'default';
+  return join(tmpdir(), 'dsh-bridge', 'hook-budget', `${shortHash(key)}.json`);
 }
 
 function loadState(statePath) {
@@ -548,11 +545,15 @@ function loadState(statePath) {
   }
 }
 
-/** 原子写（tmp + rename）；只读沙箱里预算守卫退化为「无状态」，不影响放行。 */
+function uniqueTemporaryPath(target) {
+  return `${target}.${process.pid}.${Date.now().toString(36)}.${randomUUID().replace(/-/g, '').slice(0, 12)}.tmp`;
+}
+
+/** 原子写（唯一 tmp + rename）；只读沙箱里预算守卫退化为「无状态」，不影响放行。 */
 function saveState(statePath, state) {
   try {
     mkdirSync(dirname(statePath), { recursive: true });
-    const temporary = `${statePath}.${process.pid}.tmp`;
+    const temporary = uniqueTemporaryPath(statePath);
     writeFileSync(temporary, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
     renameSync(temporary, statePath);
     return true;
@@ -564,7 +565,7 @@ function saveState(statePath, state) {
 function writeTextAtomic(filePath, text) {
   try {
     mkdirSync(dirname(filePath), { recursive: true });
-    const temporary = `${filePath}.${process.pid}.tmp`;
+    const temporary = uniqueTemporaryPath(filePath);
     writeFileSync(temporary, text, { encoding: 'utf8', mode: 0o600 });
     renameSync(temporary, filePath);
     return true;
@@ -668,7 +669,7 @@ export function buildSlimHandoffPackage({
     pickHandoffText(safeConfig.verifyCommands, safeState.handoffVerifyCommands) || SLIM_HANDOFF_DEFAULTS.verifyCommands;
 
   const header = [
-    '# 瘦交接包（≤4k）· handoff-required',
+    `# 瘦交接包（≤${SLIM_HANDOFF_BUDGET_LABEL}）· handoff-required`,
     `- generatedAt: ${generatedAt}`,
     `- runId: ${runId || '(未设置 DSH_BRIDGE_RUN_ID)'}`,
     `- trigger: ${safeContext.trigger || 'context_hard'} · contextTokens=${safeContext.contextTokens ?? 'n/a'} · soft>=${safeContext.softWarnTokens ?? CONTEXT_WATERMARK_DEFAULTS.softWarnTokens} · hard>=${safeContext.hardStopTokens ?? CONTEXT_WATERMARK_DEFAULTS.hardStopTokens}`,
@@ -684,7 +685,7 @@ export function buildSlimHandoffPackage({
     ['openItems', '## 未决项', openItems],
     ['verifyCommands', '## 验收命令', verifyCommands],
   ];
-  const maxBytes = CONTEXT_WATERMARK_DEFAULTS.slimHandoffMaxBytes;
+  const maxBytes = SLIM_HANDOFF_MAX_BYTES;
   const fixedBytes =
     Buffer.byteLength(header, 'utf8') +
     sections.reduce((sum, [, title]) => sum + Buffer.byteLength(`\n\n${title}\n`, 'utf8'), 0);
@@ -727,7 +728,7 @@ function renderHandoffPrompt(record) {
     return [
       header,
       `上下文 contextTokens=${record.context ? record.context.contextTokens : 'n/a'} · soft>=${record.context ? record.context.softWarnTokens : CONTEXT_WATERMARK_DEFAULTS.softWarnTokens} · hard>=${record.context ? record.context.hardStopTokens : CONTEXT_WATERMARK_DEFAULTS.hardStopTokens}`,
-      `已落盘 ≤4k 瘦交接包：${record.slimHandoff.path}`,
+      `已落盘 ≤${SLIM_HANDOFF_BUDGET_LABEL} 瘦交接包：${record.slimHandoff.path}`,
       '在发起下一次工具调用前，补齐并落盘以下五项，再冷切到新会话接续（禁止在旧会话继续堆工具轮次）：',
       '1) 目标（一句话）',
       '2) file:L1-L2 锚点',
@@ -827,6 +828,84 @@ function buildHandoff(config, state, rounds, context = null) {
   return record;
 }
 
+const LEGACY_CONVERSATION_FIELDS = [
+  'toolRounds',
+  'lastHandoffTrigger',
+  'lastHandoffRounds',
+  'handoffCount',
+  'lastHandoffAt',
+  'lastHandoff',
+  'runId',
+  'schemaVersion',
+  'updatedAt',
+];
+
+/** 将紧凑的单会话旧文件或显式共享文件规范化为 conversations 分桶，保留各自计数。 */
+function normalizeConversationState(state, conversationId) {
+  const safeState = state && typeof state === 'object' && !Array.isArray(state) ? state : {};
+  if (
+    !safeState.conversations ||
+    typeof safeState.conversations !== 'object' ||
+    Array.isArray(safeState.conversations)
+  ) {
+    safeState.conversations = {};
+  }
+
+  const legacyId =
+    typeof safeState.conversationId === 'string' && safeState.conversationId.trim() !== ''
+      ? safeState.conversationId.trim()
+      : null;
+  if (legacyId && !safeState.conversations[legacyId]) {
+    const hasLegacyFields = LEGACY_CONVERSATION_FIELDS.some((field) =>
+      Object.prototype.hasOwnProperty.call(safeState, field),
+    );
+    if (hasLegacyFields) {
+      const migrated = { conversationId: legacyId };
+      for (const field of LEGACY_CONVERSATION_FIELDS) {
+        if (Object.prototype.hasOwnProperty.call(safeState, field)) migrated[field] = safeState[field];
+      }
+      safeState.conversations[legacyId] = migrated;
+    }
+  }
+
+  const key = conversationId || legacyId || 'default';
+  let bucket = safeState.conversations[key];
+  if (!bucket || typeof bucket !== 'object' || Array.isArray(bucket)) {
+    bucket = { conversationId: key, toolRounds: 0, lastHandoffTrigger: '', handoffCount: 0 };
+    safeState.conversations[key] = bucket;
+  }
+  if (typeof bucket.conversationId !== 'string' || bucket.conversationId.trim() === '') {
+    bucket.conversationId = key;
+  }
+  return { state: safeState, bucket };
+}
+
+/** 同步顶层字段以兼容旧读者；conversations 才是各会话的权威计数。 */
+function mirrorConversationToTopLevel(state, bucket, conversation) {
+  state.schemaVersion = BUDGET_SCHEMA_VERSION;
+  state.updatedAt = bucket.updatedAt;
+  if (conversation) state.conversationId = conversation;
+  state.toolRounds = toInt(bucket.toolRounds, 0);
+  state.lastHandoffTrigger = typeof bucket.lastHandoffTrigger === 'string' ? bucket.lastHandoffTrigger : '';
+  state.handoffCount = toInt(bucket.handoffCount, 0);
+  if (Number.isFinite(Number(bucket.lastHandoffRounds))) {
+    state.lastHandoffRounds = toInt(bucket.lastHandoffRounds, 0);
+  } else {
+    delete state.lastHandoffRounds;
+  }
+  if (Object.prototype.hasOwnProperty.call(bucket, 'lastHandoffAt')) {
+    state.lastHandoffAt = bucket.lastHandoffAt;
+  } else {
+    delete state.lastHandoffAt;
+  }
+  if (Object.prototype.hasOwnProperty.call(bucket, 'lastHandoff')) {
+    state.lastHandoff = bucket.lastHandoff;
+  } else {
+    delete state.lastHandoff;
+  }
+  if (Object.prototype.hasOwnProperty.call(bucket, 'runId')) state.runId = bucket.runId;
+}
+
 /** 计数 → 判阈值 → 必要时生成交接。任何异常都吞掉，绝不影响安全判定。 */
 function observeBudget(conversationId, env = process.env, input = {}) {
   try {
@@ -835,21 +914,14 @@ function observeBudget(conversationId, env = process.env, input = {}) {
       return { handoff: null, context: evaluateContextWatermark(null, env) };
     }
 
-    const statePath = resolveStatePath(config);
-    const state = loadState(statePath);
+    const conversation = String(conversationId || process.env.ANTIGRAVITY_CONVERSATION_ID || '').trim() || null;
+    const statePath = resolveStatePath(config, conversation);
+    const { state, bucket } = normalizeConversationState(loadState(statePath), conversation);
     const contextTokens = resolveContextTokens(input, env);
     const context = evaluateContextWatermark(contextTokens, env);
 
-    const conversation = String(conversationId || process.env.ANTIGRAVITY_CONVERSATION_ID || '').trim() || null;
-    if (conversation && state.conversationId && state.conversationId !== conversation && config.roundsExternal === null) {
-      state.toolRounds = 0;
-      state.lastHandoffTrigger = '';
-      delete state.lastHandoffRounds;
-      state.handoffCount = 0;
-    }
-
-    const rounds = config.roundsExternal !== null ? config.roundsExternal : toInt(state.toolRounds, 0) + 1;
-    const handoff = buildHandoff(config, state, rounds, context);
+    const rounds = config.roundsExternal !== null ? config.roundsExternal : toInt(bucket.toolRounds, 0) + 1;
+    const handoff = buildHandoff(config, bucket, rounds, context);
 
     if (handoff && handoff.slimHandoff) {
       const persisted = writeTextAtomic(handoff.slimHandoff.path, handoff.slimHandoff.markdown);
@@ -857,18 +929,19 @@ function observeBudget(conversationId, env = process.env, input = {}) {
       delete handoff.slimHandoff.markdown;
     }
 
-    if (conversation) state.conversationId = conversation;
-    if (rounds > 0) state.toolRounds = rounds;
-    state.schemaVersion = BUDGET_SCHEMA_VERSION;
-    state.updatedAt = new Date().toISOString();
-    if (config.runId) state.runId = config.runId;
+    if (conversation) bucket.conversationId = conversation;
+    if (rounds > 0) bucket.toolRounds = rounds;
+    bucket.schemaVersion = BUDGET_SCHEMA_VERSION;
+    bucket.updatedAt = new Date().toISOString();
+    if (config.runId) bucket.runId = config.runId;
     if (handoff) {
-      state.lastHandoffAt = handoff.generatedAt;
-      state.lastHandoffTrigger = handoff.trigger;
-      state.lastHandoffRounds = rounds;
-      state.handoffCount = toInt(state.handoffCount, 0) + 1;
-      state.lastHandoff = handoff;
+      bucket.lastHandoffAt = handoff.generatedAt;
+      bucket.lastHandoffTrigger = handoff.trigger;
+      bucket.lastHandoffRounds = rounds;
+      bucket.handoffCount = toInt(bucket.handoffCount, 0) + 1;
+      bucket.lastHandoff = handoff;
     }
+    mirrorConversationToTopLevel(state, bucket, conversation);
     saveState(statePath, state);
 
     return { handoff, context };

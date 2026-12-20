@@ -245,6 +245,130 @@ function hasVisibleModelOutput(ev) {
 }
 
 /**
+ * Build a compact per-line summary for one parsed transcript event.
+ * Stores only what invocation usage reconstruction needs (never raw content).
+ *
+ * @param {Record<string, unknown>} event
+ * @param {number} index Event index among valid JSON object lines.
+ * @returns {{ index: number, kind: 'planner' | 'user' | 'other', [key: string]: unknown }}
+ */
+function summarizeTranscriptEvent(event, index) {
+  if (event.type === 'PLANNER_RESPONSE') {
+    const metrics = computeTokenMetrics(readPlannerUsage(event));
+    const toolCalls = event.tool_calls ?? event.toolCalls;
+    return {
+      index,
+      kind: 'planner',
+      stepIndex: readStepIndex(event),
+      isFinal: Array.isArray(toolCalls) ? toolCalls.length === 0 : true,
+      hasUsage: metrics.cacheReadTokens > 0
+        || metrics.newInputTokens > 0
+        || metrics.outputTokens > 0,
+      hasVisibleText: hasVisibleModelOutput(event),
+      usage: {
+        cacheReadTokens: metrics.cacheReadTokens,
+        newInputTokens: metrics.newInputTokens,
+        outputTokens: metrics.outputTokens,
+      },
+    };
+  }
+  if (event.type === 'USER_INPUT') return { index, kind: 'user' };
+  return { index, kind: 'other' };
+}
+
+/**
+ * Parse one transcript.jsonl line into a compact summary entry.
+ * Mirrors `parseTranscriptEvents` tolerance: blank / corrupt / non-object lines
+ * yield `null` and must not consume an event index.
+ *
+ * @param {unknown} rawLine
+ * @param {number} index Event index to assign when the line is a valid event.
+ * @returns {{ index: number, kind: 'planner' | 'user' | 'other', [key: string]: unknown } | null}
+ */
+export function summarizeTranscriptLine(rawLine, index = 0) {
+  if (typeof rawLine !== 'string') return null;
+  const line = rawLine.trim();
+  if (line === '') return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  return summarizeTranscriptEvent(parsed, index);
+}
+
+function metricsFromSummaryEntry(entry) {
+  const usage = entry && entry.usage && typeof entry.usage === 'object' ? entry.usage : {};
+  return computeTokenMetrics({
+    cacheReadTokens: usage.cacheReadTokens,
+    inputTokens: usage.newInputTokens,
+    outputTokens: usage.outputTokens,
+  });
+}
+
+/**
+ * Extract invocation usage from compact entries produced by
+ * `summarizeTranscriptLine`. Byte-for-byte equivalent to
+ * `extractInvocationUsage` for the same transcript content.
+ *
+ * @param {unknown} entries
+ * @param {unknown} initialNumSteps
+ * @returns {ReturnType<typeof extractInvocationUsage>}
+ */
+export function extractInvocationUsageFromEntries(entries, initialNumSteps) {
+  const list = Array.isArray(entries) ? entries : [];
+  const plannerEntries = [];
+  let lastUserInputIndex = -1;
+
+  for (const entry of list) {
+    if (!entry || typeof entry !== 'object') continue;
+    if (entry.kind === 'planner') plannerEntries.push(entry);
+    if (entry.kind === 'user') lastUserInputIndex = entry.index;
+  }
+
+  let stepPlanner = null;
+  if (plannerEntries.length > 0) {
+    if (Number.isFinite(initialNumSteps)) {
+      const matched = plannerEntries.filter((entry) => {
+        const stepIndex = entry.stepIndex;
+        return stepIndex !== null && stepIndex !== undefined && stepIndex >= initialNumSteps;
+      });
+      stepPlanner = matched.length > 0 ? matched[matched.length - 1] : null;
+    } else {
+      stepPlanner = plannerEntries[plannerEntries.length - 1];
+    }
+  }
+
+  const stepMetrics = stepPlanner ? metricsFromSummaryEntry(stepPlanner) : null;
+
+  const turnEntries = plannerEntries.filter((entry) => (
+    lastUserInputIndex < 0 ? true : entry.index > lastUserInputIndex
+  ));
+  const turnTotals = { inputTokens: 0, cacheReadTokens: 0, outputTokens: 0 };
+  for (const entry of turnEntries) {
+    const metrics = metricsFromSummaryEntry(entry);
+    turnTotals.inputTokens += metrics.newInputTokens;
+    turnTotals.cacheReadTokens += metrics.cacheReadTokens;
+    turnTotals.outputTokens += metrics.outputTokens;
+  }
+  const turnMetrics = computeTokenMetrics(turnTotals);
+
+  const isFinalStep = stepPlanner ? stepPlanner.isFinal === true : false;
+
+  return {
+    stepPlanner,
+    stepMetrics,
+    turnMetrics,
+    turnStepCount: turnEntries.length,
+    isFinalStep,
+    hasTextOutput: stepPlanner ? stepPlanner.hasVisibleText === true : false,
+    hasNewStep: stepPlanner !== null,
+  };
+}
+
+/**
  * Extract this invocation's step usage and the current turn's accumulated usage
  * from raw transcript.jsonl text.
  *
@@ -362,12 +486,7 @@ function formatTurnLine(usage) {
  * @param {{ transcriptText?: unknown, initialNumSteps?: unknown, mode?: unknown }} [input]
  * @returns {string}
  */
-export function buildPostInvocationMarkdown(input = {}) {
-  const src = input && typeof input === 'object' ? input : {};
-  const mode = normalizeTokenMode(src.mode);
-  if (mode === 'off') return '';
-
-  const usage = extractInvocationUsage(src.transcriptText, src.initialNumSteps);
+function renderPostInvocationMarkdown(usage, mode) {
   if (!usage.hasNewStep) return '';
 
   const stepLine = formatUsageMarkdown({
@@ -392,4 +511,29 @@ export function buildPostInvocationMarkdown(input = {}) {
   }
 
   return body ? (usage.hasTextOutput ? `---\n${body}` : body) : '';
+}
+
+export function buildPostInvocationMarkdown(input = {}) {
+  const src = input && typeof input === 'object' ? input : {};
+  const mode = normalizeTokenMode(src.mode);
+  if (mode === 'off') return '';
+
+  const usage = extractInvocationUsage(src.transcriptText, src.initialNumSteps);
+  return renderPostInvocationMarkdown(usage, mode);
+}
+
+/**
+ * Same as `buildPostInvocationMarkdown`, but consumes compact entries produced
+ * by `summarizeTranscriptLine` instead of raw transcript text.
+ *
+ * @param {{ entries?: unknown, initialNumSteps?: unknown, mode?: unknown }} [input]
+ * @returns {string}
+ */
+export function buildPostInvocationMarkdownFromEntries(input = {}) {
+  const src = input && typeof input === 'object' ? input : {};
+  const mode = normalizeTokenMode(src.mode);
+  if (mode === 'off') return '';
+
+  const usage = extractInvocationUsageFromEntries(src.entries, src.initialNumSteps);
+  return renderPostInvocationMarkdown(usage, mode);
 }

@@ -335,22 +335,34 @@ function toContentBuffer(raw) {
 /**
  * 精确计算 [startLine, endLine]（1-based，闭区间）在文件中的字节数：
  * 从 startLine 行首到 endLine 行尾（含该行结束符，若存在）；只给 start 则到文件尾。
+ * 单遍线性扫描，仅追踪 startOffset/endOffset；有限 endLine 命中行尾后立即提前终止。
  */
-function measureLineRangeBytes(buffer, startLine, endLine) {
-  const lineStarts = [0];
-  for (let index = 0; index < buffer.length; index += 1) {
-    if (buffer[index] === 0x0a) lineStarts.push(index + 1);
+export function measureLineRangeBytes(buffer, startLine, endLine) {
+  if (endLine !== Infinity && endLine < startLine) return 0;
+
+  let currentLine = 1;
+  let startOffset = startLine === 1 ? 0 : -1;
+
+  if (endLine !== Infinity) {
+    for (let index = 0; index < buffer.length; index += 1) {
+      if (buffer[index] !== 0x0a) continue;
+      if (currentLine === endLine) {
+        return startOffset < 0 ? 0 : index + 1 - startOffset;
+      }
+      currentLine += 1;
+      if (currentLine === startLine) startOffset = index + 1;
+    }
+    if (startLine > currentLine || startOffset < 0) return 0;
+    return buffer.length - startOffset;
   }
-  if (startLine > lineStarts.length) return 0;
-  const endClamped = endLine === Infinity
-    ? lineStarts.length
-    : Math.min(endLine, lineStarts.length);
-  if (endClamped < startLine) return 0;
-  const startOffset = lineStarts[startLine - 1];
-  const endOffset = endClamped < lineStarts.length
-    ? lineStarts[endClamped]
-    : buffer.length;
-  return Math.max(0, endOffset - startOffset);
+
+  for (let index = 0; index < buffer.length; index += 1) {
+    if (buffer[index] !== 0x0a) continue;
+    currentLine += 1;
+    if (currentLine === startLine) startOffset = index + 1;
+  }
+  if (startOffset < 0) return 0;
+  return buffer.length - startOffset;
 }
 
 function measureRequestedRangeBytes(buffer, params) {

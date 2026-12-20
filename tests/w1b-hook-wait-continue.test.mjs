@@ -1164,7 +1164,7 @@ test('hooks.json registers dsh-bridge-wait-continue PostToolUse with timeout 180
   const entry = group.PostToolUse[0];
   assert.equal(
     entry.matcher,
-    'call_mcp_tool|mcp_+(?:(?:dsh-bridge|dsh-agy-bridge)_dsh|dsh)[_:/]+(?:dsh_wait|dsh_create_session)$',
+    '^(?:call_mcp_tool|(?:mcp_+(?:(?:dsh-bridge|dsh-agy-bridge)_dsh|dsh)[_:/]+)?(?:dsh_wait|dsh_create_session|codex_wait))$',
   );
   assert.ok(Array.isArray(entry.hooks) && entry.hooks.length === 1);
   assert.equal(entry.hooks[0].type, 'command');
