@@ -1036,6 +1036,9 @@ export class JobRuntime {
 
     const reason = trimString(options.reason) || 'cancelled';
     record.cancelReason = reason;
+    // P0 [401]: abort first so the driver's AbortSignal listener stops
+    // spawning/retrying and tears down its own process tree, then fall back to
+    // terminating every PID registered through ctx.registerPid().
     try {
       record.controller.abort(reason);
     } catch (error) {
@@ -1137,8 +1140,19 @@ export class JobRuntime {
 
   #killRegisteredPid(record, pid) {
     try {
-      this.killPid(pid);
-      return { ok: true, pid };
+      const outcome = this.killPid(pid);
+      if (outcome && typeof outcome === 'object' && outcome.ok === false) {
+        this.#log('warn', 'kill_pid_unconfirmed', {
+          jobId: record.jobId,
+          pid,
+          method: outcome.method || null,
+        });
+        return { ok: false, pid, code: 'KILL_FAILED' };
+      }
+      const method = outcome && typeof outcome === 'object' && typeof outcome.method === 'string'
+        ? outcome.method
+        : null;
+      return { ok: true, pid, ...(method ? { method } : {}) };
     } catch (error) {
       this.#log('warn', 'kill_pid_failed', { jobId: record.jobId, pid, message: error && error.message });
       return { ok: false, pid, code: 'KILL_FAILED' };

@@ -25,7 +25,7 @@
  *
  * Zero external dependencies; Node.js >= 22 built-in ESM only.
  */
-import { spawn as nodeSpawn } from 'node:child_process';
+import { spawn as nodeSpawn, spawnSync as nodeSpawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { StringDecoder } from 'node:string_decoder';
 import { createHash } from 'node:crypto';
@@ -191,6 +191,174 @@ function normalizeRateLimitsSafe(raw) {
     /* fall through to the raw snapshot */
   }
   return /** @type {object} */ (raw);
+}
+
+/* ------------------------------------------------------------------ *
+ * Usage accounting helpers (P1 [402])
+ * ------------------------------------------------------------------ */
+
+function zeroUsage() {
+  return {
+    inputTokens: 0,
+    cachedInputTokens: 0,
+    uncachedInputTokens: 0,
+    reasoningOutputTokens: 0,
+    outputTokens: 0,
+  };
+}
+
+function isZeroUsage(usage) {
+  return (
+    !usage ||
+    ((Number(usage.inputTokens) || 0) === 0 &&
+      (Number(usage.cachedInputTokens) || 0) === 0 &&
+      (Number(usage.outputTokens) || 0) === 0 &&
+      (Number(usage.reasoningOutputTokens) || 0) === 0)
+  );
+}
+
+function addUsage(left, right) {
+  const a = normalizeUsageSafe(left || {});
+  const b = normalizeUsageSafe(right || {});
+  const inputTokens = a.inputTokens + b.inputTokens;
+  const cachedInputTokens = Math.min(inputTokens, a.cachedInputTokens + b.cachedInputTokens);
+  return {
+    inputTokens,
+    cachedInputTokens,
+    uncachedInputTokens: Math.max(0, inputTokens - cachedInputTokens),
+    reasoningOutputTokens: a.reasoningOutputTokens + b.reasoningOutputTokens,
+    outputTokens: a.outputTokens + b.outputTokens,
+  };
+}
+
+/** Non-negative component-wise diff: next - previous. */
+function diffUsage(next, previous) {
+  const a = normalizeUsageSafe(next || {});
+  const b = normalizeUsageSafe(previous || {});
+  const inputTokens = Math.max(0, a.inputTokens - b.inputTokens);
+  const cachedInputTokens = Math.min(
+    inputTokens,
+    Math.max(0, a.cachedInputTokens - b.cachedInputTokens),
+  );
+  return {
+    inputTokens,
+    cachedInputTokens,
+    uncachedInputTokens: Math.max(0, inputTokens - cachedInputTokens),
+    reasoningOutputTokens: Math.max(0, a.reasoningOutputTokens - b.reasoningOutputTokens),
+    outputTokens: Math.max(0, a.outputTokens - b.outputTokens),
+  };
+}
+
+function maxUsage(left, right) {
+  const a = normalizeUsageSafe(left || {});
+  const b = normalizeUsageSafe(right || {});
+  const inputTokens = Math.max(a.inputTokens, b.inputTokens);
+  const cachedInputTokens = Math.min(
+    inputTokens,
+    Math.max(a.cachedInputTokens, b.cachedInputTokens),
+  );
+  return {
+    inputTokens,
+    cachedInputTokens,
+    uncachedInputTokens: Math.max(0, inputTokens - cachedInputTokens),
+    reasoningOutputTokens: Math.max(a.reasoningOutputTokens, b.reasoningOutputTokens),
+    outputTokens: Math.max(a.outputTokens, b.outputTokens),
+  };
+}
+
+function sumUsageList(list) {
+  let total = zeroUsage();
+  for (const item of Array.isArray(list) ? list : []) {
+    const usage = item && typeof item === 'object' && item.usage && typeof item.usage === 'object'
+      ? item.usage
+      : item;
+    total = addUsage(total, usage);
+  }
+  return total;
+}
+
+function mergeAttemptDeltas(attemptUsages) {
+  const merged = [];
+  for (const entry of Array.isArray(attemptUsages) ? attemptUsages : []) {
+    const deltas = Array.isArray(entry && entry.requestDeltas) ? entry.requestDeltas : [];
+    for (const delta of deltas) {
+      if (!delta || typeof delta !== 'object') continue;
+      const requestSeq = merged.length + 1;
+      if ((!entry.attempt || entry.attempt === 1) && Number(delta.requestSeq) === requestSeq) {
+        merged.push(delta);
+        continue;
+      }
+      merged.push({ ...delta, requestSeq });
+    }
+  }
+  return merged;
+}
+
+function normalizeCancelSignal(value) {
+  if (
+    value &&
+    typeof value === 'object' &&
+    typeof value.aborted === 'boolean' &&
+    typeof value.addEventListener === 'function'
+  ) {
+    return value;
+  }
+  return null;
+}
+
+function cancelReasonText(signal, fallback = 'cancelled') {
+  if (signal && 'reason' in signal) {
+    const reason = signal.reason;
+    if (typeof reason === 'string' && reason.trim() !== '') return reason;
+    if (reason && typeof reason.message === 'string' && reason.message.trim() !== '') return reason.message;
+  }
+  return fallback;
+}
+
+/* ------------------------------------------------------------------ *
+ * Process-tree termination helpers (P0 [401])
+ * ------------------------------------------------------------------ */
+
+function defaultKillProcessTree(pid, options = {}) {
+  const value = Number(pid);
+  if (!Number.isInteger(value) || value <= 0) {
+    return { ok: false, pid: value, method: 'invalid', error: 'invalid pid' };
+  }
+  const force = options.force === true || options.signal === 'SIGKILL';
+  if (process.platform === 'win32') {
+    try {
+      const result = nodeSpawnSync('taskkill', ['/PID', String(value), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      if (result.error) return { ok: false, pid: value, method: 'taskkill', error: result.error };
+      return { ok: result.status === 0, pid: value, method: 'taskkill', status: result.status };
+    } catch (error) {
+      return { ok: false, pid: value, method: 'taskkill', error };
+    }
+  }
+  const sig = force ? 'SIGKILL' : options.signal || 'SIGTERM';
+  try {
+    try {
+      process.kill(-value, sig);
+    } catch {
+      process.kill(value, sig);
+    }
+    return { ok: true, pid: value, method: sig };
+  } catch (error) {
+    return { ok: false, pid: value, method: sig, error };
+  }
+}
+
+function defaultIsProcessAlive(pid) {
+  const value = Number(pid);
+  if (!Number.isInteger(value) || value <= 0) return false;
+  try {
+    process.kill(value, 0);
+    return true;
+  } catch (error) {
+    return Boolean(error && error.code === 'EPERM');
+  }
 }
 
 const REASONING_EFFORT_VALUES = new Set(['minimal', 'low', 'medium', 'high', 'xhigh']);
@@ -746,6 +914,10 @@ export class HandoffCasPool {
  *   - `probeFn` / `binPath` / `binaryResolver`: binary availability injection
  *     for unit tests and single-subscription degradation.
  *   - `spawnFn(binPath, args, spawnOptions)`: child-process injection.
+ *   - `killTree(pid, { force, signal, reason })`: process-tree killer injection
+ *     (default locks the tree via `taskkill /T /F` on Windows / process group
+ *     signals on POSIX).
+ *   - `isProcessAlive(pid)`: liveness probe injection for exit confirmation.
  *   - `ledger`: UnifiedLedger-compatible `{ record, recordQuota }`.
  *   - `deltaLedger`: optional request-delta sink exposing `recordRequestDelta`.
  *   - `defaultModel` / `defaultReasoningEffort`: fallback model parameters.
@@ -786,6 +958,10 @@ export class CodexDriver {
     probeFn,
     binaryResolver,
     spawnFn,
+    killTree,
+    isProcessAlive,
+    terminationGraceMs = 1500,
+    terminationConfirmTimeoutMs = 3000,
     ledger,
     deltaLedger = null,
     defaultModel = '',
@@ -810,6 +986,16 @@ export class CodexDriver {
     this.probeFn = typeof probeFn === 'function' ? probeFn : null;
     this.binaryResolver = typeof binaryResolver === 'function' ? binaryResolver : null;
     this.spawnFn = typeof spawnFn === 'function' ? spawnFn : null;
+    this.killTree = typeof killTree === 'function' ? killTree : defaultKillProcessTree;
+    this.isProcessAlive = typeof isProcessAlive === 'function' ? isProcessAlive : defaultIsProcessAlive;
+    this.terminationGraceMs =
+      Number.isFinite(Number(terminationGraceMs)) && Number(terminationGraceMs) >= 0
+        ? Math.floor(Number(terminationGraceMs))
+        : 1500;
+    this.terminationConfirmTimeoutMs =
+      Number.isFinite(Number(terminationConfirmTimeoutMs)) && Number(terminationConfirmTimeoutMs) > 0
+        ? Math.floor(Number(terminationConfirmTimeoutMs))
+        : 3000;
     this.ledger = ledger && typeof ledger === 'object' ? ledger : null;
     this.deltaLedger = deltaLedger && typeof deltaLedger === 'object' ? deltaLedger : null;
     this.defaultModel = typeof defaultModel === 'string' ? defaultModel.trim() : '';
@@ -1354,6 +1540,8 @@ export class CodexDriver {
       touchedFiles: toStringArray(options.touchedFiles),
       sessionKey: String(options.sessionKey || '').trim(),
       onProgress: typeof options.onProgress === 'function' ? options.onProgress : null,
+      signal: normalizeCancelSignal(options.signal || options.cancelSignal || options.cancel),
+      registerPid: typeof options.registerPid === 'function' ? options.registerPid : null,
       _gate: gate,
     };
     const sessionKey = turnOpts.sessionKey || computeCodexSessionKey(turnOpts);
@@ -1394,12 +1582,39 @@ export class CodexDriver {
     let attempts = 0;
     let executable = probe.binPath;
     let enoentRetries = 0;
+    const attemptUsages = [];
+    const cancelSignal = turnOpts.signal;
+
+    const recordAttemptUsage = (attemptIndex, outcome) => {
+      const attemptState = outcome && outcome.state ? outcome.state : null;
+      const usage = normalizeUsageSafe(attemptState && attemptState.usage ? attemptState.usage : {});
+      const requestDeltas =
+        attemptState && Array.isArray(attemptState.requestDeltas)
+          ? attemptState.requestDeltas.filter((item) => item && typeof item === 'object')
+          : [];
+      const tokenCountEventCount =
+        attemptState && Number.isInteger(attemptState.tokenCountEventCount)
+          ? attemptState.tokenCountEventCount
+          : 0;
+      attemptUsages.push({
+        attempt: attemptIndex + 1,
+        usage,
+        requestDeltas,
+        tokenCountEventCount,
+        exitCode: outcome && Number.isFinite(Number(outcome.exitCode)) ? Number(outcome.exitCode) : null,
+        timedOut: Boolean(outcome && outcome.timedOut),
+        cancelled: Boolean(outcome && outcome.cancelled),
+      });
+    };
 
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
+      if (cancelSignal && cancelSignal.aborted) break;
       attempts = attempt + 1;
       const remainingMs = turnOpts.timeoutSec * 1000 - (Date.now() - startedAt);
       if (attempt && remainingMs < 1000) break;
       last = await this._spawnOnce(executable, args, { ...turnOpts, timeoutSec: remainingMs / 1000 }, attempt);
+      recordAttemptUsage(attempt, last);
+      if (last.cancelled) break;
       if (this._isSpawnEnoent(last)) {
         // Never retry an ENOENT caused by a missing cwd: the binary cannot fix it.
         const cwdExists = isExistingDirectory(turnOpts.cwd || process.cwd());
@@ -1424,15 +1639,63 @@ export class CodexDriver {
       classified = last.spawnError
         ? ''
         : classifyCodexUpstreamError([last.stderr, last.rawStdout, last.state.text].filter(Boolean).join('\n'));
-      const succeeded = !last.spawnError && !last.timedOut && last.exitCode === 0;
+      const succeeded = !last.spawnError && !last.timedOut && !last.cancelled && last.exitCode === 0;
       if (succeeded || last.timedOut) break;
       const retry = shouldRetryCodexTurn({ errorCode: classified, hasOutput: produced, attempt });
       if (!retry) break;
     }
 
+    if (!last) {
+      const abortedTermination = {
+        pid: null,
+        registered: false,
+        registeredOk: null,
+        requested: true,
+        killRequested: false,
+        killAttempts: 0,
+        treeKilled: false,
+        exited: true,
+        confirmed: true,
+        escalated: false,
+        method: null,
+        error: null,
+      };
+      last = {
+        spawnError: null,
+        timedOut: false,
+        cancelled: true,
+        cancelReason: cancelReasonText(cancelSignal, 'aborted'),
+        exitCode: null,
+        signal: null,
+        stderr: '',
+        rawStdout: '',
+        state: {
+          text: '',
+          messages: [],
+          threadId: '',
+          turnId: '',
+          model: '',
+          usage: null,
+          tokenCountEventCount: 0,
+          rateLimits: null,
+          eventCount: 0,
+          requestDeltas: [],
+          toolCallsCount: 0,
+          cancelled: true,
+          cancelConfirmed: true,
+          termination: abortedTermination,
+          _lastCumulativeUsage: null,
+        },
+        termination: abortedTermination,
+        elapsedMs: Date.now() - startedAt,
+      };
+    }
+
     const elapsedMs = Date.now() - startedAt;
     const state = last.state;
-    const succeeded = !last.spawnError && !last.timedOut && last.exitCode === 0;
+    const succeeded = !last.spawnError && !last.timedOut && !last.cancelled && last.exitCode === 0;
+    const cancelled =
+      last.cancelled === true || (!succeeded && Boolean(cancelSignal && cancelSignal.aborted));
     // P2-1: the last assistant message is the final answer; earlier messages are
     // interim progress and never get concatenated into the reply text.
     const { finalText, progressMessages, progressText } = splitProgressFromFinal(state);
@@ -1444,7 +1707,8 @@ export class CodexDriver {
 
     let code = 'OK';
     if (!succeeded) {
-      if (last.spawnError) code = 'EXEC_FAILED';
+      if (cancelled) code = 'CANCELLED';
+      else if (last.spawnError) code = 'EXEC_FAILED';
       else if (last.timedOut) code = 'TIMEOUT';
       else if (classified === RATE_LIMITED) code = RATE_LIMITED;
       else if (outputText.length > 0) code = 'STREAM_INTERRUPTED';
@@ -1455,8 +1719,13 @@ export class CodexDriver {
     }
 
     const threadId = String(state.threadId || prevThreadId || turnOpts.threadId || '');
-    const usage = normalizeUsageSafe(state.usage || {});
+    const usage = sumUsageList(attemptUsages);
     const rateLimits = normalizeRateLimitsSafe(state.rateLimits);
+    const tokenCountEventCount = attemptUsages.reduce(
+      (total, entry) => total + (Number(entry.tokenCountEventCount) || 0),
+      0,
+    );
+    const requestDeltas = mergeAttemptDeltas(attemptUsages);
     const turnCount = succeeded && threadId ? prevTurnCount + 1 : prevTurnCount;
     const result = {
       ok: succeeded && code === 'OK',
@@ -1473,11 +1742,10 @@ export class CodexDriver {
       model: String(state.model || turnOpts.model || ''),
       ...(reasoningEffort ? { reasoningEffort } : {}),
       requestedModel: turnOpts.requestedModel,
-      ...(Array.isArray(state.requestDeltas) && state.requestDeltas.length > 0
-        ? { requestDeltas: state.requestDeltas }
-        : {}),
-      tokenCountEventCount: state.tokenCountEventCount > 0 ? state.tokenCountEventCount : null,
+      ...(requestDeltas.length > 0 ? { requestDeltas } : {}),
+      tokenCountEventCount: tokenCountEventCount > 0 ? tokenCountEventCount : null,
       usage,
+      ...(attemptUsages.length > 0 ? { attemptsUsage: attemptUsages } : {}),
       rateLimits,
       elapsedMs,
       phase,
@@ -1487,6 +1755,14 @@ export class CodexDriver {
       cwd,
       sandboxMode,
       approvalPolicy,
+      ...(cancelled
+        ? {
+            cancelled: true,
+            cancelReason: last.cancelReason || cancelReasonText(cancelSignal, 'cancelled'),
+            termination: last.termination || state.termination || null,
+            cancelConfirmed: Boolean(state.cancelConfirmed || (last.termination && last.termination.confirmed)),
+          }
+        : {}),
       ...(succeeded
         ? {}
         : { error: this._failureDetail(last) }),
@@ -1841,6 +2117,7 @@ export class CodexDriver {
       env: sanitizePeerSpawnEnv(this._baseEnv()),
       windowsHide: true,
       shell: false,
+      detached: process.platform !== 'win32',
       stdio: ['pipe', 'pipe', 'pipe'],
     };
 
@@ -1857,6 +2134,24 @@ export class CodexDriver {
       requestDeltas: [],
       toolCallsCount: 0,
       _lastCumulativeUsage: null,
+      _lastDeltaSignature: null,
+      cancelled: false,
+      cancelReason: '',
+      cancelConfirmed: false,
+      termination: {
+        pid: null,
+        registered: false,
+        registeredOk: null,
+        requested: false,
+        killRequested: false,
+        killAttempts: 0,
+        treeKilled: false,
+        exited: false,
+        confirmed: false,
+        escalated: false,
+        method: null,
+        error: null,
+      },
     };
     const stdoutDecoder = new StringDecoder('utf8');
     const stderrDecoder = new StringDecoder('utf8');
@@ -1870,6 +2165,8 @@ export class CodexDriver {
         resolve({
           spawnError: error instanceof Error ? error : new Error(String(error)),
           timedOut: false,
+          cancelled: false,
+          termination: state.termination,
           exitCode: null,
           signal: null,
           stderr: '',
@@ -1887,9 +2184,22 @@ export class CodexDriver {
             ? String(/** @type {any} */ (child).stdout ?? /** @type {any} */ (child).text ?? '')
             : '';
         this._ingestText(state, raw);
+        const cancelSignal = normalizeCancelSignal(opts.signal || opts.cancelSignal || opts.cancel);
+        const wasAborted = Boolean(cancelSignal && cancelSignal.aborted);
+        if (wasAborted) {
+          state.cancelled = true;
+          state.cancelReason = cancelReasonText(cancelSignal, 'cancelled');
+          state.cancelConfirmed = true;
+          state.termination.requested = true;
+          state.termination.exited = true;
+          state.termination.confirmed = true;
+        }
         resolve({
           spawnError: child ? null : new Error('spawnFn returned no child process'),
           timedOut: false,
+          cancelled: wasAborted,
+          cancelReason: state.cancelReason || null,
+          termination: state.termination,
           exitCode: child && Number.isFinite(Number(/** @type {any} */ (child).exitCode)) ? Number(/** @type {any} */ (child).exitCode) : 0,
           signal: null,
           stderr: '',
@@ -1910,6 +2220,57 @@ export class CodexDriver {
       let stdoutTruncated = false;
       let timer = null;
       let heartbeat = null;
+      let graceTimer = null;
+      let confirmTimer = null;
+      let cancelSignal = null;
+      let onAbort = null;
+      const termination = state.termination;
+      const pidValue = Number(child.pid);
+      const childPid = Number.isInteger(pidValue) && pidValue > 0 ? pidValue : null;
+      termination.pid = childPid;
+
+      const isAlive = (pid) => {
+        try {
+          return this.isProcessAlive(pid) === true;
+        } catch {
+          return true;
+        }
+      };
+
+      const runKillTree = (force) => {
+        const pid = termination.pid;
+        if (!pid) return;
+        termination.killAttempts += 1;
+        const killOptions = {
+          force: force === true,
+          signal: force === true ? 'SIGKILL' : 'SIGTERM',
+          reason: state.cancelReason,
+          pid,
+        };
+        const recordOutcome = (outcome) => {
+          if (!outcome || typeof outcome !== 'object') {
+            termination.treeKilled = true;
+            return;
+          }
+          if (outcome.ok !== false) termination.treeKilled = true;
+          if (outcome.method) termination.method = String(outcome.method);
+          if (outcome.ok === false && outcome.error && !termination.error) {
+            termination.error = String(outcome.error.message || outcome.error);
+          }
+        };
+        try {
+          const outcome = this.killTree(pid, killOptions);
+          if (outcome && typeof outcome.then === 'function') {
+            outcome.then(recordOutcome, (error) => {
+              if (!termination.error) termination.error = String((error && error.message) || error);
+            });
+          } else {
+            recordOutcome(outcome);
+          }
+        } catch (error) {
+          if (!termination.error) termination.error = String((error && error.message) || error);
+        }
+      };
 
       const finish = (exitCode, signal, error) => {
         if (settled) return;
@@ -1923,9 +2284,38 @@ export class CodexDriver {
         if (error) spawnError = error;
         if (timer) clearTimeout(timer);
         if (heartbeat) clearInterval(heartbeat);
+        if (graceTimer) clearTimeout(graceTimer);
+        if (confirmTimer) clearTimeout(confirmTimer);
+        if (cancelSignal && onAbort) {
+          try {
+            cancelSignal.removeEventListener('abort', onAbort);
+          } catch {
+            /* ignore listener removal errors */
+          }
+        }
+        if (termination.requested) {
+          if (!termination.pid) {
+            termination.exited = true;
+            termination.confirmed = true;
+            state.cancelConfirmed = true;
+          } else {
+            let alive = isAlive(termination.pid);
+            if (alive && termination.killRequested) {
+              termination.escalated = true;
+              runKillTree(true);
+              alive = isAlive(termination.pid);
+            }
+            termination.exited = !alive;
+            termination.confirmed = !alive;
+            state.cancelConfirmed = !alive;
+          }
+        }
         resolve({
           spawnError,
           timedOut,
+          cancelled: state.cancelled === true,
+          cancelReason: state.cancelReason || null,
+          termination,
           exitCode: Number.isFinite(Number(exitCode)) ? Number(exitCode) : null,
           signal: signal || null,
           stderr,
@@ -1934,6 +2324,36 @@ export class CodexDriver {
           elapsedMs: Date.now() - startedAt,
           stdoutTruncated,
         });
+      };
+
+      const requestCancel = (reason) => {
+        if (settled) return;
+        const text = typeof reason === 'string' && reason.trim() !== '' ? reason : 'cancelled';
+        state.cancelled = true;
+        if (!state.cancelReason) state.cancelReason = text;
+        termination.requested = true;
+        if (timer) clearTimeout(timer);
+        if (termination.killRequested) return;
+        termination.killRequested = true;
+        if (!termination.pid) return;
+        runKillTree(false);
+        if (settled) return;
+        graceTimer = setTimeout(() => {
+          if (settled) return;
+          if (!termination.confirmed) {
+            termination.escalated = true;
+            runKillTree(true);
+          }
+        }, Math.max(0, this.terminationGraceMs));
+        graceTimer.unref?.();
+        confirmTimer = setTimeout(() => {
+          if (settled) return;
+          const alive = termination.pid ? isAlive(termination.pid) : false;
+          termination.exited = !alive;
+          termination.confirmed = !alive;
+          state.cancelConfirmed = !alive;
+          finish(null, 'SIGKILL', null);
+        }, Math.max(1, this.terminationConfirmTimeoutMs));
       };
 
       const onStdout = (chunk) => {
@@ -1977,6 +2397,23 @@ export class CodexDriver {
       child.on('error', (error) => finish(null, null, error instanceof Error ? error : new Error(String(error))));
       child.on('close', (exitCode, signal) => finish(exitCode, signal, null));
 
+      cancelSignal = normalizeCancelSignal(opts.signal || opts.cancelSignal || opts.cancel);
+      const registerPid = typeof opts.registerPid === 'function' ? opts.registerPid : null;
+      if (childPid && registerPid) {
+        try {
+          const registered = registerPid(childPid);
+          termination.registered = true;
+          termination.registeredOk = !(registered && registered.ok === false);
+          if (registered && registered.ok === false && registered.code === 'JOB_ABORTED') {
+            requestCancel(cancelReasonText(cancelSignal, 'aborted'));
+          }
+        } catch (error) {
+          termination.registered = true;
+          termination.registeredOk = false;
+          if (!termination.error) termination.error = String((error && error.message) || error);
+        }
+      }
+
       try {
         if (child.stdin && typeof child.stdin.write === 'function') {
           if (opts.prompt) child.stdin.write(opts.prompt);
@@ -2004,6 +2441,19 @@ export class CodexDriver {
         force.unref?.();
       }, timeoutMs);
       timer.unref?.();
+
+      if (cancelSignal) {
+        onAbort = () => requestCancel(cancelReasonText(cancelSignal, 'cancelled'));
+        if (cancelSignal.aborted) {
+          requestCancel(cancelReasonText(cancelSignal, 'cancelled'));
+        } else {
+          try {
+            cancelSignal.addEventListener('abort', onAbort, { once: true });
+          } catch {
+            onAbort = null;
+          }
+        }
+      }
 
       const progressSink = typeof opts.onProgress === 'function' ? opts.onProgress : this.onProgress;
       if (this.heartbeatIntervalMs > 0 && progressSink) {
@@ -2077,39 +2527,34 @@ export class CodexDriver {
    */
   _appendRequestDelta(state, { lastRaw = null, totalRaw = null } = {}) {
     if (!Array.isArray(state.requestDeltas)) state.requestDeltas = [];
+    const previousUsage = normalizeUsageSafe(state.usage || {});
     const cumulative = totalRaw && typeof totalRaw === 'object' ? normalizeUsageSafe(totalRaw) : null;
     let delta = null;
-    if (lastRaw && typeof lastRaw === 'object') {
-      delta = normalizeUsageSafe(lastRaw);
-    } else if (cumulative) {
-      const previous =
-        state._lastCumulativeUsage && typeof state._lastCumulativeUsage === 'object'
-          ? normalizeUsageSafe(state._lastCumulativeUsage)
-          : {
-              inputTokens: 0,
-              cachedInputTokens: 0,
-              uncachedInputTokens: 0,
-              reasoningOutputTokens: 0,
-              outputTokens: 0,
-            };
-      const inputTokens = Math.max(0, cumulative.inputTokens - previous.inputTokens);
-      const cachedInputTokens = Math.min(
-        inputTokens,
-        Math.max(0, cumulative.cachedInputTokens - previous.cachedInputTokens),
-      );
-      delta = {
-        inputTokens,
-        cachedInputTokens,
-        uncachedInputTokens: Math.max(0, inputTokens - cachedInputTokens),
-        reasoningOutputTokens: Math.max(
-          0,
-          cumulative.reasoningOutputTokens - previous.reasoningOutputTokens,
-        ),
-        outputTokens: Math.max(0, cumulative.outputTokens - previous.outputTokens),
-      };
+    if (cumulative) {
+      delta = diffUsage(cumulative, previousUsage);
+      if (isZeroUsage(delta)) {
+        // Duplicate or stale cumulative snapshot: never count the same tokens twice.
+        const previousCumulative =
+          state._lastCumulativeUsage && typeof state._lastCumulativeUsage === 'object'
+            ? normalizeUsageSafe(state._lastCumulativeUsage)
+            : previousUsage;
+        state._lastCumulativeUsage = maxUsage(previousCumulative, cumulative);
+        return null;
+      }
+      state._lastCumulativeUsage = maxUsage(previousUsage, cumulative);
+      state._lastDeltaSignature = null;
+      state.usage = addUsage(previousUsage, delta);
+    } else if (lastRaw && typeof lastRaw === 'object') {
+      const normalizedLast = normalizeUsageSafe(lastRaw);
+      if (isZeroUsage(normalizedLast)) return null;
+      const signature = JSON.stringify(normalizedLast);
+      if (state._lastDeltaSignature === signature) return null;
+      state._lastDeltaSignature = signature;
+      delta = normalizedLast;
+      state.usage = addUsage(previousUsage, delta);
+    } else {
+      return null;
     }
-    if (cumulative) state._lastCumulativeUsage = cumulative;
-    if (!delta) return;
     state.requestDeltas.push({
       requestSeq: state.requestDeltas.length + 1,
       timestamp: new Date().toISOString(),
@@ -2119,6 +2564,7 @@ export class CodexDriver {
       reasoningOutputTokens: delta.reasoningOutputTokens,
       outputTokens: delta.outputTokens,
     });
+    return delta;
   }
 
   /**
@@ -2173,7 +2619,6 @@ export class CodexDriver {
         const fallbackRaw = payload.usage && typeof payload.usage === 'object' ? payload.usage : null;
         const rawUsage = totalRaw || lastRaw || fallbackRaw;
         if (rawUsage) {
-          state.usage = normalizeUsageSafe(rawUsage);
           state.tokenCountEventCount += 1;
           this._appendRequestDelta(state, {
             lastRaw: lastRaw || (!totalRaw ? fallbackRaw : null),
@@ -2188,23 +2633,20 @@ export class CodexDriver {
     }
 
     const usage = record.usage || record.info?.total_token_usage || (record.type === 'token_count' ? record.usage : null);
-    if (usage && typeof usage === 'object') {
-      state.usage = normalizeUsageSafe(usage);
+    if (!capturedUsageEvent && usage && typeof usage === 'object') {
+      const info = record.info && typeof record.info === 'object' ? record.info : null;
+      const totalRaw = info && info.total_token_usage && typeof info.total_token_usage === 'object'
+        ? info.total_token_usage
+        : null;
+      const lastRaw = info && info.last_token_usage && typeof info.last_token_usage === 'object'
+        ? info.last_token_usage
+        : null;
+      const recordUsage = record.usage && typeof record.usage === 'object' ? record.usage : null;
       state.tokenCountEventCount += 1;
-      if (!capturedUsageEvent) {
-        const info = record.info && typeof record.info === 'object' ? record.info : null;
-        const totalRaw = info && info.total_token_usage && typeof info.total_token_usage === 'object'
-          ? info.total_token_usage
-          : null;
-        const lastRaw = info && info.last_token_usage && typeof info.last_token_usage === 'object'
-          ? info.last_token_usage
-          : null;
-        const recordUsage = record.usage && typeof record.usage === 'object' ? record.usage : null;
-        this._appendRequestDelta(state, {
-          lastRaw: lastRaw || (!totalRaw ? recordUsage : null),
-          totalRaw,
-        });
-      }
+      this._appendRequestDelta(state, {
+        lastRaw: lastRaw || (!totalRaw ? recordUsage : null),
+        totalRaw,
+      });
     }
 
     const rateLimits = record.rate_limits || record.rateLimits || record.quota;
@@ -2216,6 +2658,10 @@ export class CodexDriver {
    * @returns {string}
    */
   _failureDetail(last) {
+    if (last && last.cancelled) {
+      const reason = last.cancelReason || (last.state && last.state.cancelReason) || '';
+      return reason ? `codex turn cancelled: ${reason}` : 'codex turn cancelled';
+    }
     const stderr = String(last && last.stderr ? last.stderr : '').trim();
     if (stderr !== '') return stderr.slice(-1_000);
     if (last && last.spawnError) return String(last.spawnError.message || last.spawnError);
@@ -2240,11 +2686,23 @@ export class CodexDriver {
     if (!ledger && !deltaLedgerHasSink && !ledgerHasDeltaSink) return;
 
     const usage = result.usage || normalizeUsageSafe({});
+    const attemptEntries =
+      Array.isArray(result.attemptsUsage) && result.attemptsUsage.length > 1
+        ? result.attemptsUsage.filter((entry) => entry && typeof entry === 'object')
+        : null;
     if (ledger) {
-      const event = {
+      const timestamp = new Date().toISOString();
+      const tokenFields = (value) => ({
+        inputTokens: value.inputTokens,
+        cachedInputTokens: value.cachedInputTokens,
+        uncachedInputTokens: value.uncachedInputTokens,
+        reasoningOutputTokens: value.reasoningOutputTokens,
+        outputTokens: value.outputTokens,
+      });
+      const baseEvent = {
         eventType: 'usage',
         provider: 'codex',
-        timestamp: new Date().toISOString(),
+        timestamp,
         threadId: result.threadId || null,
         turnId: result.turnId || null,
         taskId: opts.taskId || null,
@@ -2253,31 +2711,45 @@ export class CodexDriver {
         phase: result.phase || null,
         model: result.model || null,
         requestedModel: result.requestedModel || null,
-        tokenCountEventCount: Number.isInteger(result.tokenCountEventCount) ? result.tokenCountEventCount : null,
-        inputTokens: usage.inputTokens,
-        cachedInputTokens: usage.cachedInputTokens,
-        uncachedInputTokens: usage.uncachedInputTokens,
-        reasoningOutputTokens: usage.reasoningOutputTokens,
-        outputTokens: usage.outputTokens,
         elapsedMs: Math.max(0, Math.trunc(Number(result.elapsedMs) || 0)),
         rateLimits: result.rateLimits || null,
       };
+      const events = attemptEntries
+        ? attemptEntries.map((entry) => ({
+            ...baseEvent,
+            attempt: entry.attempt,
+            tokenCountEventCount: Number.isInteger(entry.tokenCountEventCount)
+              ? entry.tokenCountEventCount
+              : null,
+            ...tokenFields(normalizeUsageSafe(entry.usage || {})),
+          }))
+        : [
+            {
+              ...baseEvent,
+              tokenCountEventCount: Number.isInteger(result.tokenCountEventCount)
+                ? result.tokenCountEventCount
+                : null,
+              ...tokenFields(usage),
+            },
+          ];
 
-      try {
-        if (typeof ledger.record === 'function') {
-          const pending = ledger.record(event);
-          if (pending && typeof pending.then === 'function') pending.catch(() => {});
+      for (const event of events) {
+        try {
+          if (typeof ledger.record === 'function') {
+            const pending = ledger.record(event);
+            if (pending && typeof pending.then === 'function') pending.catch(() => {});
+          }
+        } catch {
+          /* ledger failures must never break a turn */
         }
-      } catch {
-        /* ledger failures must never break a turn */
       }
 
-      if (event.rateLimits && typeof ledger.recordQuota === 'function') {
+      if (baseEvent.rateLimits && typeof ledger.recordQuota === 'function') {
         try {
           const pending = ledger.recordQuota({
-            ...event.rateLimits,
+            ...baseEvent.rateLimits,
             provider: 'codex',
-            timestamp: event.timestamp,
+            timestamp: baseEvent.timestamp,
           });
           if (pending && typeof pending.then === 'function') pending.catch(() => {});
         } catch {

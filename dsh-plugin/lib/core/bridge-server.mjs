@@ -2024,6 +2024,7 @@ export async function startUnifiedBridgeServer(options = {}) {
           ...forwarded,
           signal: jobCtx.signal,
           jobId: jobCtx.jobId,
+          registerPid: jobCtx.registerPid,
           onProgress: (ev) => {
             if (!ev || typeof ev !== 'object') return;
             const count = Number(ev.eventCount);

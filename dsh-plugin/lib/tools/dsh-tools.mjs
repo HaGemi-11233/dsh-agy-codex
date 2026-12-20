@@ -833,7 +833,12 @@ export async function registerUnifiedDshTools(ctx, deps = {}) {
               prompt,
               metadata: { source: 'dsh-tools', tool: entry.name, sandboxMode, taskId },
               ...(Object.keys(budgets).length > 0 ? { budgets } : {}),
-              run: (jobCtx) => invokeTurn({ signal: jobCtx.signal, jobId: jobCtx.jobId }),
+              run: (jobCtx) =>
+                invokeTurn({
+                  signal: jobCtx.signal,
+                  jobId: jobCtx.jobId,
+                  registerPid: jobCtx.registerPid,
+                }),
             });
             if (!submitted || submitted.ok !== true) {
               const code = asText(submitted && submitted.code) || 'SUBMIT_FAILED';
