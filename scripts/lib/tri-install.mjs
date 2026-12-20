@@ -35,6 +35,7 @@ export const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url));
 export const PLUGIN_SOURCE = join(REPO_ROOT, 'dsh-plugin');
 export const AGY_PLUGIN_SOURCE = join(REPO_ROOT, 'clients', 'agy-plugin');
 export const CODEX_PLUGIN_SOURCE = join(REPO_ROOT, 'clients', 'codex-plugin');
+export const CODEX_ECONOMY_PLUGIN_SOURCE = join(REPO_ROOT, 'clients', 'codex-economy-plugin');
 
 /** The single unified dependency this repo ships. */
 export const DEP_NAME = '@local/dsh-agy-codex';
@@ -333,7 +334,7 @@ export function removeDirLink(linkPath, { dryRun = false } = {}) {
  * Versions
  * ------------------------------------------------------------------ */
 
-/** Read the four manifests that must all agree on `0.6.0`. */
+/** Read the five manifests that must all agree on `0.6.0`. */
 export function readBridgeVersions() {
   const read = (file) => {
     const result = readJsonSafe(file);
@@ -343,11 +344,14 @@ export function readBridgeVersions() {
   const plugin = read(join(PLUGIN_SOURCE, 'package.json'));
   const agy = read(join(AGY_PLUGIN_SOURCE, 'plugin.json'));
   const codex = read(join(CODEX_PLUGIN_SOURCE, '.codex-plugin', 'plugin.json'));
+  const codexEconomy = read(join(CODEX_ECONOMY_PLUGIN_SOURCE, '.codex-plugin', 'plugin.json'));
   const values = {
     root: root && typeof root.version === 'string' ? root.version : '',
     plugin: plugin && typeof plugin.version === 'string' ? plugin.version : '',
     agyClient: agy && typeof agy.version === 'string' ? agy.version : '',
     codexClient: codex && typeof codex.version === 'string' ? codex.version : '',
+    codexEconomyClient:
+      codexEconomy && typeof codexEconomy.version === 'string' ? codexEconomy.version : '',
   };
   return {
     ...values,
@@ -366,11 +370,12 @@ export function verifyCodexManifest() {
 
   const marketplaceFile = join(REPO_ROOT, '.agents', 'plugins', 'marketplace.json');
   const marketplace = readJsonSafe(marketplaceFile);
+  let marketplacePlugins = [];
   if (!marketplace.ok) {
     push('marketplace', false, `无法解析 ${marketplaceFile}`);
   } else {
-    const plugins = Array.isArray(marketplace.value.plugins) ? marketplace.value.plugins : [];
-    const hit = plugins.find((entry) => entry && entry.name === 'dsh-agy-codex');
+    marketplacePlugins = Array.isArray(marketplace.value.plugins) ? marketplace.value.plugins : [];
+    const hit = marketplacePlugins.find((entry) => entry && entry.name === 'dsh-agy-codex');
     const sourcePath = hit && hit.source && typeof hit.source.path === 'string' ? toPosix(hit.source.path) : '';
     push(
       'marketplace',
@@ -399,6 +404,50 @@ export function verifyCodexManifest() {
   const tools = server && isPlainObject(server.tools) ? server.tools : {};
   const missing = execTools.filter((name) => !tools[name] || tools[name].approval_mode !== 'prompt');
   push('mcp-exec-prompts', missing.length === 0, missing.length === 0 ? '四项 exec 工具均显式 prompt' : `缺少 prompt：${missing.join(', ')}`);
+
+  const economyHit = marketplacePlugins.find((entry) => entry && entry.name === 'dsh-economy');
+  const economySourcePath =
+    economyHit && economyHit.source && typeof economyHit.source.path === 'string'
+      ? toPosix(economyHit.source.path)
+      : '';
+  push(
+    'economy-marketplace',
+    economySourcePath === './clients/codex-economy-plugin',
+    `${marketplaceFile} → ${economySourcePath || '（未找到 ./clients/codex-economy-plugin）'}`,
+  );
+
+  const economyPluginFile = join(CODEX_ECONOMY_PLUGIN_SOURCE, '.codex-plugin', 'plugin.json');
+  const economyPlugin = readJsonSafe(economyPluginFile);
+  const economyPluginValue =
+    economyPlugin.ok && isPlainObject(economyPlugin.value) ? economyPlugin.value : null;
+  const economyVersion =
+    economyPluginValue && typeof economyPluginValue.version === 'string'
+      ? economyPluginValue.version
+      : '';
+  const economyHasMcpServers = Boolean(
+    economyPluginValue &&
+      Object.prototype.hasOwnProperty.call(economyPluginValue, 'mcpServers'),
+  );
+  push(
+    'economy-plugin-json',
+    economyVersion === BRIDGE_VERSION && !economyHasMcpServers,
+    `${economyPluginFile} version=${economyVersion || '（无法解析）'} mcpServers=${economyHasMcpServers ? 'present' : 'absent'}`,
+  );
+
+  const economyMcpFile = join(CODEX_ECONOMY_PLUGIN_SOURCE, '.mcp.json');
+  push(
+    'economy-no-mcp-file',
+    !exists(economyMcpFile),
+    `${economyMcpFile} ${exists(economyMcpFile) ? 'must not exist' : 'absent'}`,
+  );
+
+  const economySkillFile = join(CODEX_ECONOMY_PLUGIN_SOURCE, 'skills', 'dsh-economy', 'SKILL.md');
+  const economyAuditFile = join(CODEX_ECONOMY_PLUGIN_SOURCE, 'bin', 'audit-rollout.mjs');
+  push(
+    'economy-files',
+    exists(economySkillFile) && exists(economyAuditFile),
+    `${economySkillFile}; ${economyAuditFile}`,
+  );
 
   return { ok: checks.every((entry) => entry.ok), checks };
 }
@@ -696,6 +745,7 @@ export const AGY_CLIENT_KEY_FILES = Object.freeze([
   'bin/tri-agy-mcp.mjs',
   'bin/lib/bridge-client.mjs',
   'bin/lib/sparse-response.mjs',
+  'bin/lib/economy-core.mjs',
   'mcp_config.json',
 ]);
 
@@ -705,6 +755,7 @@ export const CODEX_CLIENT_KEY_FILES = Object.freeze([
   'bin/tri-codex-mcp.mjs',
   'bin/lib/wait-timeout.mjs',
   'bin/lib/sparse-response.mjs',
+  'bin/lib/economy-core.mjs',
   'bin/lib/economy-guard.mjs',
   '.mcp.json',
 ]);
@@ -879,7 +930,7 @@ export function runCutover(options = {}) {
     return {
       ...result,
       code: 'VERSION_MISMATCH',
-      error: `四处版本未对齐 0.6.0：${JSON.stringify(result.versions)}`,
+      error: `版本未对齐 0.6.0：${JSON.stringify(result.versions)}`,
     };
   }
 

@@ -565,10 +565,15 @@ test('manifests keep the approval ladder and point at the client package', () =>
   assert.equal(plugin.skills, './skills/');
 
   const marketplace = readJson(path.join(ROOT, '.agents', 'plugins', 'marketplace.json'));
-  assert.equal(marketplace.plugins.length, 1);
-  assert.equal(marketplace.plugins[0].name, 'dsh-agy-codex');
-  assert.equal(marketplace.plugins[0].source.source, 'local');
-  assert.equal(marketplace.plugins[0].source.path, './clients/codex-plugin');
+  assert.equal(marketplace.plugins.length, 2);
+  const codexEntry = marketplace.plugins.find((entry) => entry && entry.name === 'dsh-agy-codex');
+  assert.ok(codexEntry, 'marketplace must keep dsh-agy-codex');
+  assert.equal(codexEntry.source.source, 'local');
+  assert.equal(codexEntry.source.path, './clients/codex-plugin');
+  const economyEntry = marketplace.plugins.find((entry) => entry && entry.name === 'dsh-economy');
+  assert.ok(economyEntry, 'marketplace must also list dsh-economy');
+  assert.equal(economyEntry.source.source, 'local');
+  assert.equal(economyEntry.source.path, './clients/codex-economy-plugin');
 });
 
 /* ------------------------------------------------------------------ *

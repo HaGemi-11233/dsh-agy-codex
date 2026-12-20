@@ -47,6 +47,7 @@ const CONTRACTS_DIR = path.join(REPO_ROOT, 'contracts');
 const CLIENTS_DIR = path.join(REPO_ROOT, 'clients');
 const AGY_CLIENT_DIR = path.join(CLIENTS_DIR, 'agy-plugin');
 const CODEX_CLIENT_DIR = path.join(CLIENTS_DIR, 'codex-plugin');
+const CODEX_ECONOMY_CLIENT_DIR = path.join(CLIENTS_DIR, 'codex-economy-plugin');
 const DOCTOR_VERSION = '0.6.0';
 const BRIDGE_VERSION = '0.6.0';
 const SECRET_RE = /^[0-9a-f]{64}$/;
@@ -629,9 +630,55 @@ async function checkCodexClientManifest() {
     assert.equal(tools[name].approval_mode, 'prompt', `${name} must keep approval_mode=prompt`);
   }
 
+  const economyEntry = entries.find((item) => item && item.name === 'dsh-economy');
+  assert.ok(economyEntry, 'marketplace.json must list dsh-economy');
+  const economySourcePath =
+    economyEntry.source && typeof economyEntry.source.path === 'string'
+      ? economyEntry.source.path.replace(/\\/g, '/')
+      : '';
+  assert.equal(
+    economySourcePath,
+    './clients/codex-economy-plugin',
+    'marketplace dsh-economy source.path must be ./clients/codex-economy-plugin',
+  );
+
+  const economyPluginFile = path.join(CODEX_ECONOMY_CLIENT_DIR, '.codex-plugin', 'plugin.json');
+  const economyPlugin = readJsonFile(economyPluginFile);
+  assert.equal(
+    economyPlugin.version,
+    BRIDGE_VERSION,
+    `dsh-economy plugin.json version must be ${BRIDGE_VERSION}`,
+  );
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(economyPlugin, 'mcpServers'),
+    false,
+    'dsh-economy plugin.json must not declare mcpServers',
+  );
+
+  const economyMcpFile = path.join(CODEX_ECONOMY_CLIENT_DIR, '.mcp.json');
+  assert.equal(fs.existsSync(economyMcpFile), false, 'dsh-economy must not ship .mcp.json');
+
+  const economySkillFile = path.join(
+    CODEX_ECONOMY_CLIENT_DIR,
+    'skills',
+    'dsh-economy',
+    'SKILL.md',
+  );
+  const economyAuditFile = path.join(CODEX_ECONOMY_CLIENT_DIR, 'bin', 'audit-rollout.mjs');
+  assert.equal(
+    fs.statSync(economySkillFile).isFile(),
+    true,
+    'dsh-economy skills/dsh-economy/SKILL.md must exist',
+  );
+  assert.equal(
+    fs.statSync(economyAuditFile).isFile(),
+    true,
+    'dsh-economy bin/audit-rollout.mjs must exist',
+  );
+
   return {
-    detail: 'marketplace → ./clients/codex-plugin; plugin 0.6.0; default approve with four exec tools explicitly prompt',
-    evidence: `${marketplaceFile}; ${mcpFile}`,
+    detail: 'marketplace → ./clients/codex-plugin + ./clients/codex-economy-plugin; both 0.6.0; exec prompts intact; dsh-economy zero-MCP',
+    evidence: `${marketplaceFile}; ${mcpFile}; ${economyPluginFile}`,
   };
 }
 
