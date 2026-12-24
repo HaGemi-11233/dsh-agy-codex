@@ -29,13 +29,16 @@ const HELP = `用法:
 
 动作（默认 --switch）:
   --switch               写入模式：快照 → 摘除旧双桥 → 挂载 @local/dsh-agy-codex → 同步 AGY 客户端
+                         同时同步 dsh-agy-codex + dsh-economy 双 Codex 插件与用户级 ~/.codex/hooks.json
   --dry-run              只输出变更计划，零磁盘写入
   --rollback-legacy      从 <dshHome>/backups/tri-cutover-latest/ 逐字节回滚旧双桥状态
 
 选项:
   --profile=<name>       指定 DSH profile（默认自动探测；多个可用 profile 时拒绝盲改）
+  --home-dir=<dir>       覆盖用户根目录（默认其下 .dsh / .gemini / .codex）
   --dsh-home=<dir>       覆盖 DSH 根目录（等价于 DSH_BRIDGE_DSH_HOME）
   --agy-home=<dir>       覆盖 AGY 根目录（等价于 DSH_BRIDGE_AGY_HOME）
+  --codex-home=<dir>     覆盖 Codex 根目录（等价于 DSH_BRIDGE_CODEX_HOME）
   --agy-mode=copy|mount  AGY 客户端同步方式（默认 copy）
   --json                 只输出结构化 JSON（供门禁与自动化调用）
   --help, -h             显示本帮助
@@ -43,6 +46,8 @@ const HELP = `用法:
 环境变量:
   DSH_BRIDGE_DSH_HOME    覆盖 DSH 根目录（默认 ~/.dsh）
   DSH_BRIDGE_AGY_HOME    覆盖 AGY 根目录（默认 ~/.gemini）
+  DSH_BRIDGE_CODEX_HOME  覆盖 Codex 根目录（默认 ~/.codex）
+  CODEX_HOME             Codex 根目录的兼容覆盖（优先度低于 DSH_BRIDGE_CODEX_HOME）
 
 退出码:
   0  成功（含幂等空操作）
@@ -71,8 +76,10 @@ function parseArgs(argv) {
     json: false,
     help: false,
     profile: '',
+    homeDir: '',
     dshHome: '',
     agyHome: '',
+    codexHome: '',
     agyMode: 'copy',
   };
   const errors = [];
@@ -83,8 +90,10 @@ function parseArgs(argv) {
     else if (arg === '--json') opts.json = true;
     else if (arg === '--help' || arg === '-h') opts.help = true;
     else if (arg.startsWith('--profile=')) opts.profile = arg.slice('--profile='.length).trim();
+    else if (arg.startsWith('--home-dir=')) opts.homeDir = arg.slice('--home-dir='.length).trim();
     else if (arg.startsWith('--dsh-home=')) opts.dshHome = arg.slice('--dsh-home='.length).trim();
     else if (arg.startsWith('--agy-home=')) opts.agyHome = arg.slice('--agy-home='.length).trim();
+    else if (arg.startsWith('--codex-home=')) opts.codexHome = arg.slice('--codex-home='.length).trim();
     else if (arg.startsWith('--agy-mode=')) opts.agyMode = arg.slice('--agy-mode='.length).trim().toLowerCase();
     else errors.push(`未知参数：${arg}`);
   }
@@ -133,6 +142,41 @@ function printSwitchHuman(result) {
   const agy = result.agyClient || {};
   if (result.dryRun) line('  ', `· ${agy.mode} 模式，目标 ${toPosix(agy.dir || agyClientDir())}：将写入 ${(agy.copied || []).length} 个文件、移除 ${(agy.removed || []).length} 个残留`);
   else line('  ', `✓ ${agy.mode} 模式，${toPosix(agy.dir || agyClientDir())}：写入 ${(agy.copied || []).length}、移除 ${(agy.removed || []).length}、未变 ${(agy.unchanged || []).length}`);
+
+  const codexSync = result.codexSync;
+  if (codexSync) {
+    line('', '[codex] 双插件同步与用户级 hooks');
+    if (!codexSync.ok) {
+      line('  ', `✗ ${codexSync.error || codexSync.code || '同步失败'}`);
+    } else {
+      for (const plugin of codexSync.plugins || []) {
+        const copied = (plugin.copied || []).length;
+        const removed = (plugin.removed || []).length;
+        const unchanged = (plugin.unchanged || []).length;
+        line(
+          '  ',
+          result.dryRun
+            ? `· ${plugin.name} → ${toPosix(plugin.dest)}：将写入 ${copied} 个文件、移除 ${removed} 个残留`
+            : `✓ ${plugin.name} → ${toPosix(plugin.dest)}：写入 ${copied}、移除 ${removed}、未变 ${unchanged}`,
+        );
+      }
+      if (codexSync.guard) {
+        line(
+          '  ',
+          `${result.dryRun ? '·' : '✓'} 托管脚本 ${toPosix(codexSync.guard.path)}（${codexSync.guard.status || ''}）`,
+        );
+      }
+      if (codexSync.hooks && codexSync.hooks.ok) {
+        const hooks = codexSync.hooks;
+        const mark = result.dryRun ? '·' : hooks.changed ? '✓' : '=';
+        line(
+          '  ',
+          `${mark} 用户级 ${toPosix(hooks.path)}：${hooks.changed ? '已合并唯一 PreToolUse 托管条目' : '已是最新，未重复写入'}`,
+        );
+        if (hooks.backupPath) line('  ', `  · 写前备份：${toPosix(hooks.backupPath)}`);
+      }
+    }
+  }
 
   if (result.codex && result.codex.checks) {
     line('', '[codex] 清单校验');
@@ -187,8 +231,16 @@ export function main(argv = process.argv.slice(2)) {
     return 2;
   }
 
+  if (opts.homeDir) {
+    const base = resolve(opts.homeDir);
+    process.env.DSH_BRIDGE_HOME = base;
+    if (!opts.dshHome) process.env.DSH_BRIDGE_DSH_HOME = resolve(base, '.dsh');
+    if (!opts.agyHome) process.env.DSH_BRIDGE_AGY_HOME = resolve(base, '.gemini');
+    if (!opts.codexHome) process.env.DSH_BRIDGE_CODEX_HOME = resolve(base, '.codex');
+  }
   if (opts.dshHome) process.env.DSH_BRIDGE_DSH_HOME = opts.dshHome;
   if (opts.agyHome) process.env.DSH_BRIDGE_AGY_HOME = opts.agyHome;
+  if (opts.codexHome) process.env.DSH_BRIDGE_CODEX_HOME = opts.codexHome;
 
   const result =
     opts.action === 'rollback'

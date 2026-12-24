@@ -2,12 +2,18 @@
 /**
  * Unified bridge doctor.
  *
- * Runs every gate that can be verified without a human, using only throwaway
- * temp directories and `port: 0`. It never reads, writes or even checks the
- * live `~/.dsh` profile: a doctor run must be safe on a production machine.
- * The installed-client drift gate is the one read-only exception: it hashes the
- * thin clients the user actually installed (when they exist) and only fails on
- * real content drift, never on absence.
+ * Runs every gate that can be verified without a human, using throwaway temp
+ * directories and `port: 0` for isolation tests. Read-only production checks
+ * inspect the real user roots when present:
+ *   - live production bridge: when `~/.dsh/dsh-agy-client.json` or
+ *     `~/.dsh/dsh-codex-client.json` exists and its port answers, probe
+ *     `/bridge/status` (buildId/stale) and `/bridge/readonly/read-batch`;
+ *     offline or isolated-env runs skip cleanly rather than fail the gate;
+ *   - Codex hooks mount: verify `~/.codex/hooks.json` carries the managed
+ *     PreToolUse entry that points at `<dshHome>/hooks/codex-pre-tool-guard.mjs`.
+ * The installed-client drift gate hashes the thin clients the user actually
+ * installed (when they exist) and only fails on real content drift, never on
+ * absence.
  *
  * Usage:
  *   node scripts/doctor.mjs            # human summary
@@ -25,7 +31,7 @@ import assert from 'node:assert/strict';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { startUnifiedBridgeServer } from '../dsh-plugin/lib/core/bridge-server.mjs';
-import { checkPluginCodeFreshness } from '../dsh-plugin/lib/core/code-freshness.mjs';
+import { checkPluginCodeFreshness, computePluginBuildId } from '../dsh-plugin/lib/core/code-freshness.mjs';
 import {
   sanitizeHostExecEnv,
   sanitizePeerSpawnEnv,
@@ -36,9 +42,16 @@ import {
 import { probeCodexCli } from '../dsh-plugin/lib/drivers/codex/codex-bin.mjs';
 import { probeAgyCli } from '../dsh-plugin/lib/drivers/agy/usage-probe.mjs';
 import {
+  CODEX_PRE_TOOL_MATCHER,
+  CODEX_USER_HOOKS_MANAGED_ID,
   agyClientDir,
   checkInstalledClientDrift as compareInstalledClientDrift,
   codexClientCacheDir,
+  codexUserHooksPath,
+  dshHome,
+  managedPreToolGuardCommand,
+  managedPreToolGuardPath,
+  toPosix,
 } from './lib/tri-install.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -51,6 +64,27 @@ const CODEX_ECONOMY_CLIENT_DIR = path.join(CLIENTS_DIR, 'codex-economy-plugin');
 const DOCTOR_VERSION = '0.6.0';
 const BRIDGE_VERSION = '0.6.0';
 const SECRET_RE = /^[0-9a-f]{64}$/;
+const BRIDGE_DISCOVERY_FILES = Object.freeze(['dsh-agy-client.json', 'dsh-codex-client.json']);
+const ISOLATED_ENV_KEYS = Object.freeze([
+  'DSH_BRIDGE_HOME',
+  'DSH_BRIDGE_DSH_HOME',
+  'DSH_BRIDGE_AGY_HOME',
+  'DSH_BRIDGE_CODEX_HOME',
+  'CODEX_HOME',
+]);
+
+/** Name of the first environment variable that marks an isolated test/sandbox root. */
+function isolationEnvKey() {
+  for (const key of ISOLATED_ENV_KEYS) {
+    if (String(process.env[key] || '').trim() !== '') return key;
+  }
+  return '';
+}
+
+/** @param {string} hostname */
+function isLoopbackHostname(hostname) {
+  return /^(?:localhost|\[?::1\]?|127(?:\.\d{1,3}){3})$/i.test(String(hostname || '').trim());
+}
 
 /* ------------------------------------------------------------------ *
  * Tiny HTTP client (no fetch, no dependencies, no keep-alive leftovers)
@@ -58,13 +92,15 @@ const SECRET_RE = /^[0-9a-f]{64}$/;
 
 /**
  * @param {string} url
- * @param {{method?: string, headers?: Record<string,string>, body?: unknown}} [options]
+ * @param {{method?: string, headers?: Record<string,string>, body?: unknown, timeoutMs?: number}} [options]
  * @returns {Promise<{status: number, json: any, text: string}>}
  */
 function requestJson(url, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   const method = String(opts.method || 'GET').toUpperCase();
   const target = new URL(url);
+  const timeoutMs = Number(opts.timeoutMs);
+  const effectiveTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 15000;
   const payload = opts.body === undefined ? null : Buffer.from(`${JSON.stringify(opts.body)}`, 'utf8');
   const headers = {
     accept: 'application/json',
@@ -91,7 +127,7 @@ function requestJson(url, options = {}) {
       },
     );
     req.on('error', reject);
-    req.setTimeout(15000, () => req.destroy(new Error('request timed out')));
+    req.setTimeout(effectiveTimeout, () => req.destroy(new Error('request timed out')));
     if (payload) req.write(payload);
     req.end();
   });
@@ -265,6 +301,152 @@ async function checkCodeFreshness() {
   return {
     detail: `buildId ${freshness.buildId.slice(0, 12)}… over ${freshness.scannedFiles} files (stale=${freshness.stale})`,
     evidence: `newestFile=${freshness.newestFile || 'n/a'}; loadedAt=${freshness.loadedAtIso}`,
+  };
+}
+
+/**
+ * 5b. Live production bridge probe (eliminates the offline-only false green).
+ *
+ * Reads the user discovery files (`<dshHome>/dsh-agy-client.json` and
+ * `dsh-codex-client.json`). When a discovery file's loopback port answers, the
+ * running bridge is checked for the current source buildId, `stale !== true`,
+ * and a live `/bridge/readonly/read-batch` route. Missing discovery files or a
+ * dead port (offline machine) and isolated test envs skip cleanly so the
+ * offline gate stays green; a reachable but stale/old bridge is a hard failure.
+ */
+async function checkProductionBridgeLive() {
+  const isolatedBy = isolationEnvKey();
+  const discoveryDir = dshHome();
+  const sourceBuildId = computePluginBuildId(PLUGIN_ROOT);
+  if (isolatedBy !== '') {
+    return {
+      detail: `skipped: isolated environment (${isolatedBy} set); live production bridge probe not applicable`,
+      evidence: `discoveryDir=${toPosix(discoveryDir)}; sourceBuildId=${sourceBuildId.slice(0, 12)}…`,
+    };
+  }
+
+  const present = [];
+  for (const name of BRIDGE_DISCOVERY_FILES) {
+    const file = path.join(discoveryDir, name);
+    if (!fs.existsSync(file)) continue;
+    let record;
+    try {
+      record = readJsonFile(file);
+    } catch (error) {
+      throw new Error(`production bridge discovery file is not valid JSON: ${toPosix(file)} (${error.message})`);
+    }
+    assert.ok(
+      record && typeof record === 'object' && !Array.isArray(record),
+      `production bridge discovery file must be a JSON object: ${toPosix(file)}`,
+    );
+    present.push({ file, name, record });
+  }
+  if (present.length === 0) {
+    return {
+      detail: `skipped: no production bridge discovery files under ${toPosix(discoveryDir)}; offline or bridge not running`,
+      evidence: `looked for ${BRIDGE_DISCOVERY_FILES.join(', ')}; sourceBuildId=${sourceBuildId.slice(0, 12)}…`,
+    };
+  }
+
+  const verified = [];
+  const unreachable = [];
+  for (const { file, name, record } of present) {
+    const host = typeof record.host === 'string' ? record.host.trim() : '';
+    const port = Number(record.port);
+    let baseUrl = typeof record.url === 'string' ? record.url.trim() : '';
+    if (baseUrl === '') {
+      if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+        throw new Error(`production bridge discovery file has no valid port: ${toPosix(file)}`);
+      }
+      baseUrl = `http://${host || '127.0.0.1'}:${port}`;
+    }
+    let parsed;
+    try {
+      parsed = new URL(baseUrl);
+    } catch {
+      throw new Error(`production bridge discovery file has an invalid url: ${toPosix(file)}`);
+    }
+    if (parsed.protocol !== 'http:' || !isLoopbackHostname(parsed.hostname)) {
+      throw new Error(`production bridge discovery file must point at a loopback http endpoint: ${toPosix(file)}`);
+    }
+    const secret = typeof record.readSecret === 'string' ? record.readSecret.trim() : '';
+    assert.match(secret, SECRET_RE, `production bridge discovery file ${name} must carry a 64-hex readSecret`);
+
+    let statusResponse;
+    try {
+      statusResponse = await requestJson(`${parsed.origin}/bridge/status`, {
+        headers: authHeaders(secret),
+        timeoutMs: 4000,
+      });
+    } catch (error) {
+      // Nobody is listening on the advertised loopback port: the discovery
+      // file is stale, so offline runs stay green instead of false-failing.
+      unreachable.push(`${name} (${error && error.code ? error.code : 'unreachable'})`);
+      continue;
+    }
+
+    assert.equal(
+      statusResponse.status,
+      200,
+      `live production bridge /bridge/status must be 200, got ${statusResponse.status}: ${statusResponse.text.slice(0, 160)}`,
+    );
+    const status = statusResponse.json;
+    assert.ok(status && typeof status === 'object', 'live production bridge /bridge/status must return a JSON object');
+    assert.equal(status.ok, true, 'live production bridge /bridge/status must report ok:true');
+    assert.equal(
+      status.buildId,
+      sourceBuildId,
+      `live production bridge buildId ${status.buildId} != current source buildId ${sourceBuildId}; restart DSH to load the current plugin code`,
+    );
+    assert.notEqual(
+      status.stale,
+      true,
+      `live production bridge reports stale=true (code loaded before ${sourceBuildId}); restart DSH to load the current plugin code`,
+    );
+    const recordBuildId = typeof record.buildId === 'string' ? record.buildId : '';
+    if (recordBuildId !== '' && status.buildId !== recordBuildId) {
+      throw new Error(
+        `live production bridge buildId ${status.buildId} != discovery startup buildId ${recordBuildId}; restart DSH to load the current plugin code`,
+      );
+    }
+    if (record.clientId) {
+      assert.equal(
+        status.clientId,
+        record.clientId,
+        `live production bridge authenticated as clientId=${status.clientId}, expected ${record.clientId}`,
+      );
+    }
+    if (record.bootId) {
+      assert.equal(status.bootId, record.bootId, 'live production bridge bootId differs from the discovery file (stale discovery?)');
+    }
+
+    const readonly = await requestJson(`${parsed.origin}/bridge/readonly/read-batch`, {
+      method: 'POST',
+      headers: authHeaders(secret),
+      body: {},
+      timeoutMs: 5000,
+    });
+    assert.notEqual(
+      readonly.status,
+      404,
+      'live production bridge /bridge/readonly/read-batch returned 404 (old bridge without readonly routes); restart/upgrade the running bridge',
+    );
+    assert.ok(
+      readonly.status === 200 || readonly.status === 400 || readonly.status === 403,
+      `live production bridge /bridge/readonly/read-batch must answer 200/400/403, got ${readonly.status}`,
+    );
+    verified.push(`${name}: ${status.clientId || record.clientId || '?'}@${parsed.host} readonly=${readonly.status}`);
+  }
+
+  if (verified.length === 0) {
+    return {
+      detail: `skipped: discovery file(s) present but no running production bridge answered (${unreachable.join('; ')})`,
+      evidence: `discoveryDir=${toPosix(discoveryDir)}; sourceBuildId=${sourceBuildId.slice(0, 12)}…; ${unreachable.join('; ')}`,
+    };
+  }
+  return {
+    detail: `live production bridge verified: buildId=${sourceBuildId.slice(0, 12)}…, stale=false, /bridge/readonly/read-batch reachable`,
+    evidence: `${verified.join('; ')}${unreachable.length ? `; ignored unreachable: ${unreachable.join('; ')}` : ''}`,
   };
 }
 
@@ -623,7 +805,14 @@ async function checkCodexClientManifest() {
   assert.ok(server, '.mcp.json must declare mcpServers.tri_bridge');
   assert.equal(server.default_tools_approval_mode, 'approve', 'default_tools_approval_mode must be approve');
 
-  const execTools = ['dsh_exec', 'dsh_create_session', 'dsh_send_message', 'dsh_cancel_turn'];
+  const execTools = [
+    'dsh_exec',
+    'dsh_create_session',
+    'dsh_send_message',
+    'dsh_cancel_turn',
+    'dsh_dialogue_sync',
+    'dsh_dispatch_chunks',
+  ];
   const tools = server.tools && typeof server.tools === 'object' ? server.tools : {};
   for (const name of execTools) {
     assert.ok(tools[name], `.mcp.json must declare ${name}`);
@@ -677,19 +866,23 @@ async function checkCodexClientManifest() {
   );
 
   return {
-    detail: 'marketplace → ./clients/codex-plugin + ./clients/codex-economy-plugin; both 0.6.0; exec prompts intact; dsh-economy zero-MCP',
+    detail: 'marketplace → ./clients/codex-plugin + ./clients/codex-economy-plugin; both 0.6.0; 6 exec prompts intact; dsh-economy zero-MCP',
     evidence: `${marketplaceFile}; ${mcpFile}; ${economyPluginFile}`,
   };
 }
 
-/** 9c. dsh-economy Codex PreToolUse guard script + hooks.json wiring. */
+/**
+ * 9c. dsh-economy PreToolUse guard: guard source + package anti-double-mount +
+ * the single user-level `~/.codex/hooks.json` managed entry.
+ */
 async function checkCodexEconomyPreToolGuard() {
   const guardFile = path.join(CODEX_ECONOMY_CLIENT_DIR, 'bin', 'pre-tool-guard.mjs');
   const hooksFile = path.join(CODEX_ECONOMY_CLIENT_DIR, 'hooks.json');
   const pluginFile = path.join(CODEX_ECONOMY_CLIENT_DIR, '.codex-plugin', 'plugin.json');
+  const trustHint =
+    'if ~/.codex/hooks.json was just modified, confirm Trust (确认信任) in Codex /hooks';
 
   assert.equal(fs.statSync(guardFile).isFile(), true, 'dsh-economy bin/pre-tool-guard.mjs must exist');
-  assert.equal(fs.statSync(hooksFile).isFile(), true, 'dsh-economy hooks.json must exist');
 
   const syntax = spawnSync(process.execPath, ['--check', guardFile], {
     encoding: 'utf8',
@@ -702,44 +895,97 @@ async function checkCodexEconomyPreToolGuard() {
     `dsh-economy pre-tool-guard.mjs must pass node --check: ${String(syntax.stderr || syntax.error || '').trim()}`,
   );
 
-  const hooks = readJsonFile(hooksFile);
+  // W1-B: the package must not mount its own PreToolUse hook (that would run
+  // the guard twice together with the user-level ~/.codex/hooks.json entry).
+  const plugin = readJsonFile(pluginFile);
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(plugin, 'hooks'),
+    false,
+    'dsh-economy plugin.json must not declare package-level hooks (the user-level ~/.codex/hooks.json is the single mount)',
+  );
+  if (fs.existsSync(hooksFile)) {
+    const packageHooks = readJsonFile(hooksFile);
+    const packagePreTool = packageHooks && packageHooks.hooks && Array.isArray(packageHooks.hooks.PreToolUse)
+      ? packageHooks.hooks.PreToolUse
+      : [];
+    assert.equal(
+      packagePreTool.length,
+      0,
+      'dsh-economy package hooks.json must not register duplicate PreToolUse entries',
+    );
+    assert.equal(
+      JSON.stringify(packageHooks).includes('pre-tool-guard.mjs'),
+      false,
+      'dsh-economy package hooks.json must not reference pre-tool-guard.mjs (anti double-count)',
+    );
+  }
+
+  const userHooksFile = codexUserHooksPath();
+  const managedGuardFile = managedPreToolGuardPath();
+  const isolatedBy = isolationEnvKey();
+
+  if (!fs.existsSync(userHooksFile)) {
+    if (isolatedBy !== '') {
+      return {
+        detail: `skipped user-level hooks check: isolated environment (${isolatedBy} set) and ${toPosix(userHooksFile)} not installed; package anti-double-mount verified; ${trustHint}`,
+        evidence: `${guardFile}; ${pluginFile}; managedGuard=${toPosix(managedGuardFile)}; isolatedBy=${isolatedBy}`,
+      };
+    }
+    throw new Error(
+      `user-level Codex hooks file missing: ${toPosix(userHooksFile)} — run "node scripts/upgrade.mjs" (or reinstall) to mount the managed PreToolUse guard; ${trustHint}`,
+    );
+  }
+
+  assert.equal(
+    fs.existsSync(managedGuardFile) && fs.statSync(managedGuardFile).isFile(),
+    true,
+    `managed PreToolUse guard script missing: ${toPosix(managedGuardFile)} — re-sync with "node scripts/upgrade.mjs"`,
+  );
+
+  const userHooks = readJsonFile(userHooksFile);
   const preToolUse =
-    hooks && hooks.hooks && Array.isArray(hooks.hooks.PreToolUse) ? hooks.hooks.PreToolUse : null;
-  assert.ok(preToolUse, 'dsh-economy hooks.json must declare hooks.PreToolUse');
-  const group = preToolUse.find(
+    userHooks && userHooks.hooks && Array.isArray(userHooks.hooks.PreToolUse) ? userHooks.hooks.PreToolUse : null;
+  assert.ok(Array.isArray(preToolUse), 'user-level ~/.codex/hooks.json must declare hooks.PreToolUse');
+
+  const expectedCommand = managedPreToolGuardCommand();
+  const managedEntries = preToolUse.filter(
     (entry) =>
       entry &&
-      typeof entry.matcher === 'string' &&
-      entry.matcher.includes('Bash') &&
-      entry.matcher.includes('exec_command') &&
-      entry.matcher.includes('shell') &&
-      entry.matcher.includes('shell_command'),
+      (entry.id === CODEX_USER_HOOKS_MANAGED_ID ||
+        JSON.stringify(entry).includes('codex-pre-tool-guard.mjs')),
   );
-  assert.ok(
-    group,
-    'dsh-economy hooks.json PreToolUse matcher must cover Bash|exec_command|shell|shell_command',
+  assert.equal(
+    managedEntries.length,
+    1,
+    `user-level ~/.codex/hooks.json must contain exactly one managed PreToolUse entry (id=${CODEX_USER_HOOKS_MANAGED_ID}), found ${managedEntries.length}`,
   );
-  const hookEntries = Array.isArray(group.hooks) ? group.hooks : [];
-  const commandHook = hookEntries.find(
+  const managed = managedEntries[0];
+  assert.equal(
+    managed.id,
+    CODEX_USER_HOOKS_MANAGED_ID,
+    `managed PreToolUse entry must keep id=${CODEX_USER_HOOKS_MANAGED_ID}`,
+  );
+  assert.equal(
+    managed.matcher,
+    CODEX_PRE_TOOL_MATCHER,
+    `managed PreToolUse entry must keep matcher=${CODEX_PRE_TOOL_MATCHER}`,
+  );
+  const guardHooks = Array.isArray(managed.hooks) ? managed.hooks : [];
+  const commandHook = guardHooks.find(
     (entry) =>
       entry &&
       entry.type === 'command' &&
       typeof entry.command === 'string' &&
-      entry.command.includes('./bin/pre-tool-guard.mjs'),
+      entry.command.replace(/\\/g, '/') === expectedCommand,
   );
-  assert.ok(commandHook, 'dsh-economy PreToolUse hook must run node ./bin/pre-tool-guard.mjs');
-
-  const plugin = readJsonFile(pluginFile);
-  assert.equal(
-    plugin.hooks,
-    './hooks.json',
-    'dsh-economy plugin.json must declare hooks: ./hooks.json',
+  assert.ok(
+    commandHook,
+    `managed PreToolUse entry must run the existing guard script via ${expectedCommand}`,
   );
 
   return {
-    detail:
-      'pre-tool-guard.mjs passes node --check; hooks.json wires PreToolUse for Bash|exec_command|shell|shell_command; plugin.json points hooks at ./hooks.json',
-    evidence: `${guardFile}; ${hooksFile}; ${pluginFile}`,
+    detail: `pre-tool-guard.mjs passes node --check; package hooks are not double-mounted; user-level ${toPosix(userHooksFile)} carries the managed PreToolUse entry → ${toPosix(managedGuardFile)}; ${trustHint}`,
+    evidence: `${guardFile}; ${pluginFile}; ${toPosix(userHooksFile)}; ${toPosix(managedGuardFile)}`,
   };
 }
 
@@ -1040,11 +1286,12 @@ const CHECKS = [
   ['contracts-schemas', 'Contract schemas parse and reproSpec is two-mode', checkContractsSchemas],
   ['security-policy', 'Env stripping, credential blacklist, ticket replay', checkSecurityPolicy],
   ['code-freshness', 'Plugin code freshness scanner', checkCodeFreshness],
+  ['production-bridge-live', 'Running production bridge is live, current and readonly-capable', checkProductionBridgeLive],
   ['drivers-degradation', 'Single-subscription graceful degradation', checkDriversDegradation],
   ['loopback-3scope-zerohop', 'Loopback gateway: 3 scopes, 6 secrets, zero hop, tier A/B', checkLoopbackZeroHop],
   ['agy-client-manifest', 'AGY thin client manifest (0.6.0, MCP config, hooks, UI)', checkAgyClientManifest],
   ['codex-client-manifest', 'Codex thin client manifest (marketplace, 0.6.0, exec prompts)', checkCodexClientManifest],
-  ['codex-pre-tool-guard', 'dsh-economy Codex PreToolUse guard + hooks.json', checkCodexEconomyPreToolGuard],
+  ['codex-pre-tool-guard', 'dsh-economy PreToolUse guard + user-level Codex hooks mount', checkCodexEconomyPreToolGuard],
   ['installed-client-drift', 'Installed thin clients match the repo sources (drift check)', checkInstalledClientDrift],
   ['cordis-lifecycle-contract', 'Cordis ctx.effect double-arrow lifecycle contract', checkCordisLifecycleContract],
   ['stdio-e2e-handshake', 'stdio end-to-end handshake for both thin clients', checkStdioE2EHandshake],

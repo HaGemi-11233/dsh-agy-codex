@@ -42,6 +42,7 @@ import { ACTIVE_TASK_STATUSES, computeEffectiveWaitBudget, normalizeWaitOutcome 
 import { WaitReceiptStore, countAssistantTurns, resolveWaitId } from './wait-receipt.mjs';
 import { ALLOW_ROOTS_ENV, isPathWithinRoot, parseAllowRoots } from './dialogue-workspace-policy.mjs';
 import { readonlyReadBatch, readonlySearch } from './readonly-io.mjs';
+import { loadReadonlyWorkspaceRoots } from './readonly-roots.mjs';
 
 export const SERVICE_NAME = '@local/dsh-agy-codex';
 export const DEFAULT_BRIDGE_PORT = 47821;
@@ -533,6 +534,35 @@ export async function startUnifiedBridgeServer(options = {}) {
       /* a disposed store simply contributes no roots */
     }
     for (const root of parseAllowRoots(process.env[ALLOW_ROOTS_ENV])) push(root);
+    return roots;
+  }
+
+  /**
+   * Roots authorized for `/bridge/readonly/*` only: the exec-boundary roots
+   * plus persisted read-only grants. This list is NEVER fed back into
+   * `currentWorkspaceRoots()` or any exec/write route.
+   *
+   * @returns {string[]}
+   */
+  function currentReadonlyWorkspaceRoots() {
+    const roots = [];
+    const seen = new Set();
+    const push = (root) => {
+      const value = asText(root).trim();
+      if (value === '') return;
+      const key = process.platform === 'win32' ? value.toLowerCase() : value;
+      if (seen.has(key)) return;
+      seen.add(key);
+      roots.push(value);
+    };
+    for (const root of currentWorkspaceRoots()) push(root);
+    let persisted = [];
+    try {
+      persisted = loadReadonlyWorkspaceRoots();
+    } catch {
+      persisted = [];
+    }
+    for (const root of persisted) push(root);
     return roots;
   }
 
@@ -2753,11 +2783,11 @@ export async function startUnifiedBridgeServer(options = {}) {
 
   // Chunk A: read-scope hard-locked read-only file I/O (never exec, never writes).
   function handleReadonlyReadBatch(ctx) {
-    return readonlyReadBatch(ctx.body, { allowedRoots: currentWorkspaceRoots() });
+    return readonlyReadBatch(ctx.body, { allowedRoots: currentReadonlyWorkspaceRoots() });
   }
 
   function handleReadonlySearch(ctx) {
-    return readonlySearch(ctx.body, { allowedRoots: currentWorkspaceRoots() });
+    return readonlySearch(ctx.body, { allowedRoots: currentReadonlyWorkspaceRoots() });
   }
 
   /** @param {unknown} fn @param {unknown} fallback */

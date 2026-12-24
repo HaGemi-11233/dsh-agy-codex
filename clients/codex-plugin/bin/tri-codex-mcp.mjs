@@ -61,6 +61,12 @@ const DISCOVERY_FILENAME = 'dsh-codex-client.json';
 
 const READ_TIMEOUT_MS = 30_000;
 const EXEC_TIMEOUT_MS = 300_000;
+/**
+ * 三层递增超时预算：业务最长等待 600s < Bridge HTTP 625s < MCP tool_timeout_sec 660s。
+ * HTTP 层必须比业务等待晚放手，并留出 25s 传输余量，避免长等待被提前截断。
+ */
+const BRIDGE_HTTP_TIMEOUT_CAP_MS = 625_000;
+const BRIDGE_HTTP_TIMEOUT_MARGIN_MS = 25_000;
 const MAX_RESULT_CHARS = 24_000;
 
 /** 进程级省流护栏状态：跨工具调用记住已交付游标与上次 liveTextPreview。 */
@@ -1178,7 +1184,10 @@ async function callTool(name, args) {
   if (isPureJobLookup || isAsyncPeerCall) {
     timeoutMs = READ_TIMEOUT_MS;
   } else if (isPeerConsultTool && Number.isFinite(Number(callArgs.timeoutSec)) && Number(callArgs.timeoutSec) > 0) {
-    timeoutMs = Math.min(615_000, Math.ceil(Math.min(600, Number(callArgs.timeoutSec))) * 1000 + 15_000);
+    timeoutMs = Math.min(
+      BRIDGE_HTTP_TIMEOUT_CAP_MS,
+      Math.ceil(Math.min(600, Number(callArgs.timeoutSec))) * 1000 + BRIDGE_HTTP_TIMEOUT_MARGIN_MS,
+    );
   } else if (isWaitRoute(routePath)) {
     const resolved = waitOptions(callArgs);
     payload = resolved.payload;
@@ -1187,20 +1196,36 @@ async function callTool(name, args) {
     // 同步等待短任务收口：服务端最多等 150s，客户端预算给足余量并封顶 180s。
     timeoutMs = Math.min(180_000, Math.ceil(Math.min(150, Number(callArgs.waitTimeoutSec))) * 1000 + 25_000);
   } else if (name === 'dsh_exec') {
-    // 长命令 / 异步领取等待：服务端最多等 600s，客户端预算必须比服务端晚放手，封顶 615s。
+    // 长命令 / 异步领取等待：服务端最多等 600s，客户端预算必须比服务端晚放手，封顶 625s。
     if (Number.isFinite(Number(callArgs.timeoutSec)) && Number(callArgs.timeoutSec) > 0) {
-      timeoutMs = Math.min(615_000, Math.max(1, Math.min(600, Number(callArgs.timeoutSec))) * 1000 + 15_000);
+      timeoutMs = Math.min(
+        BRIDGE_HTTP_TIMEOUT_CAP_MS,
+        Math.max(1, Math.min(600, Number(callArgs.timeoutSec))) * 1000 + BRIDGE_HTTP_TIMEOUT_MARGIN_MS,
+      );
     }
     if (Number.isFinite(Number(callArgs.waitTimeoutMs)) && Number(callArgs.waitTimeoutMs) > 0) {
-      const waitBudget = Math.min(615_000, Math.min(600_000, Math.floor(Number(callArgs.waitTimeoutMs))) + 15_000);
+      const waitBudget = Math.min(
+        BRIDGE_HTTP_TIMEOUT_CAP_MS,
+        Math.min(600_000, Math.floor(Number(callArgs.waitTimeoutMs))) + BRIDGE_HTTP_TIMEOUT_MARGIN_MS,
+      );
       timeoutMs = Math.max(timeoutMs, waitBudget);
     }
   } else if (spec.jobWait === true) {
-    const requested = Number(callArgs.timeoutMs);
-    const waitMs =
-      Number.isFinite(requested) && requested >= 0 ? Math.min(600_000, Math.floor(requested)) : 120_000;
+    // `agy_wait`：毫秒优先；缺省时把秒换算为毫秒；两者皆无效时回落默认 120s，并钳位至 600s。
+    const requestedMs = Number(callArgs.timeoutMs);
+    const requestedSec = Number(callArgs.timeoutSec);
+    let waitMs = 120_000;
+    if (Number.isFinite(requestedMs) && requestedMs > 0) {
+      waitMs = Math.floor(requestedMs);
+    } else if (Number.isFinite(requestedSec) && requestedSec > 0) {
+      waitMs = Math.round(requestedSec * 1000);
+    }
+    waitMs = Math.max(1, Math.min(600_000, waitMs));
     payload = { ...callArgs, timeoutMs: waitMs };
-    timeoutMs = Math.min(615_000, Math.max(waitMs + 20_000, 20_000));
+    timeoutMs = Math.min(
+      BRIDGE_HTTP_TIMEOUT_CAP_MS,
+      Math.max(waitMs + BRIDGE_HTTP_TIMEOUT_MARGIN_MS, 20_000),
+    );
   }
 
   let response;

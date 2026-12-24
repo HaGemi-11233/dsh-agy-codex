@@ -568,6 +568,11 @@ test('manifests keep the approval ladder and point at the client package', () =>
   assert.equal(entry.default_tools_approval_mode, 'approve');
   assert.equal(entry.command, 'node');
   assert.deepEqual(entry.args, ['./bin/tri-codex-mcp.mjs']);
+  assert.equal(
+    entry.tool_timeout_sec,
+    660,
+    'tool_timeout_sec must sit above the 625s bridge HTTP budget and the 600s business wait',
+  );
   assert.ok(Array.isArray(entry.env_vars) && entry.env_vars.includes('DSH_CODEX_CLIENT_FILE'));
   assert.ok(entry.env_vars.includes('DSH_BRIDGE_DSH_HOME'));
 
@@ -635,6 +640,75 @@ test('codex wait budget matches the agy formula, caps at 315s and only targets w
   assert.equal(clampWaitSegmentMs(0), 180_000);
   assert.equal(clampWaitSegmentMs(-5), 180_000);
   assert.equal(clampWaitSegmentMs(10), 1000);
+});
+
+test('agy_wait honours timeoutMs/timeoutSec and the 600s < 625s HTTP < 660s MCP budget ladder', async () => {
+  const source = fs.readFileSync(CLIENT_BIN, 'utf8');
+  const capMatch = /const BRIDGE_HTTP_TIMEOUT_CAP_MS = (\d[\d_]*);/.exec(source);
+  assert.ok(capMatch, 'the bridge HTTP timeout cap must be a named constant');
+  const bridgeHttpCapMs = Number(capMatch[1].replace(/_/g, ''));
+  assert.equal(bridgeHttpCapMs, 625_000, 'bridge HTTP budget must be 625s');
+  assert.equal(source.includes('615_000'), false, 'the old 615s bridge HTTP cap must be gone');
+
+  const marginMatch = /const BRIDGE_HTTP_TIMEOUT_MARGIN_MS = (\d[\d_]*);/.exec(source);
+  assert.ok(marginMatch, 'the bridge HTTP margin must be a named constant');
+  const marginMs = Number(marginMatch[1].replace(/_/g, ''));
+  assert.equal(marginMs, 25_000, '600s business wait + 25s transport margin reaches the 625s HTTP cap');
+  assert.equal(600_000 + marginMs, bridgeHttpCapMs);
+
+  const entry = readJson(path.join(CLIENT_DIR, '.mcp.json')).mcpServers.tri_bridge;
+  assert.equal(entry.tool_timeout_sec, 660);
+  assert.ok(entry.tool_timeout_sec * 1000 > bridgeHttpCapMs, 'MCP tool timeout must outlast the bridge HTTP budget');
+  assert.ok(
+    (source.match(/BRIDGE_HTTP_TIMEOUT_CAP_MS/g) || []).length >= 4,
+    'agy_consult, dsh_exec and agy_wait must all share the 625s HTTP cap',
+  );
+  assert.match(
+    source,
+    /waitMs \+ BRIDGE_HTTP_TIMEOUT_MARGIN_MS/,
+    'agy_wait must add the transport margin on top of its requested wait budget',
+  );
+
+  const h = await harness();
+  const client = startClient({ DSH_CODEX_CLIENT_FILE: h.codexDiscoveryFile });
+
+  try {
+    await client.request('initialize', { protocolVersion: '2025-06-18', capabilities: {} });
+    const submitted = parseBridgeResult(
+      await callTool(client, 'agy_consult', { prompt: 'agy_wait timeout normalization', cwd: h.workspace }),
+    );
+    assert.equal(submitted.status, 200);
+    const jobId = submitted.body.jobId;
+    assert.match(String(jobId || ''), /^agj_/);
+
+    const cases = [
+      [{ timeoutSec: 180 }, 180_000],
+      [{ timeoutMs: 45_000, timeoutSec: 180 }, 45_000],
+      [{ timeoutSec: 0 }, 120_000],
+      [{}, 120_000],
+      [{ timeoutMs: 0, timeoutSec: 180 }, 180_000],
+      [{ timeoutMs: 600_000 }, 600_000],
+      [{ timeoutMs: 900_000 }, 600_000],
+      [{ timeoutSec: 900 }, 600_000],
+    ];
+    for (const [args, expectedMs] of cases) {
+      const waited = parseBridgeResult(
+        await callTool(client, 'agy_wait', { jobId, verbose: true, ...args }),
+      );
+      assert.equal(waited.status, 200, `agy_wait ${JSON.stringify(args)} must succeed`);
+      assert.equal(
+        waited.body.requestedWaitMs,
+        expectedMs,
+        `agy_wait ${JSON.stringify(args)} must request ${expectedMs}ms from the bridge`,
+      );
+      assert.ok(
+        waited.body.effectiveWaitMs <= expectedMs,
+        `agy_wait ${JSON.stringify(args)} effective budget must not exceed the requested budget`,
+      );
+    }
+  } finally {
+    await client.close();
+  }
 });
 
 test('client sources are self-contained and free of hardcoded local paths', () => {
@@ -1506,11 +1580,12 @@ test('agy_consult / agy_review default to async: true, route pure jobId lookups 
     assert.match(String(submitted.body.requestId || ''), /^ags_/);
 
     const waited = parseBridgeResult(
-      await callTool(client, 'agy_wait', { jobId: submitted.body.jobId, timeoutSec: 15 }),
+      await callTool(client, 'agy_wait', { jobId: submitted.body.jobId, timeoutSec: 15, verbose: true }),
     );
     assert.equal(waited.status, 200);
     assert.equal(waited.body.settled, true);
     assert.equal(waited.body.status, 'completed');
+    assert.equal(waited.body.requestedWaitMs, 15_000, 'timeoutSec must reach the bridge as milliseconds');
 
     const callsBeforeLookup = h.calls.length;
     const statusViaConsult = parseBridgeResult(

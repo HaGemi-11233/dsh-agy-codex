@@ -42,6 +42,9 @@ export const GUARD_REASON =
 const STATE_TTL_MS = 24 * 60 * 60 * 1000;
 const STATE_MAX_ENTRIES = 256;
 const DISABLED_VALUES = new Set(['off', '0', 'false', 'no', 'disabled']);
+const SHELL_TOOL_NAMES = new Set(['bash', 'exec_command', 'shell', 'shell_command', 'exec']);
+const COMMAND_TEXT_KEYS = ['command', 'cmd', 'script'];
+const CODE_TEXT_KEYS = ['code', 'input'];
 
 const CONTENT_READ_NAMES = ['Get-Content', 'gc', 'cat', 'type'];
 const SLICE_READ_NAMES = ['head', 'tail', 'less', 'more'];
@@ -155,22 +158,146 @@ function stringifyCommandValue(value) {
   return '';
 }
 
-function extractCommand(payload) {
+function extractToolName(payload) {
+  const value = firstString(payload.tool_name, payload.toolName, payload.tool);
+  return value.trim().toLowerCase();
+}
+
+function decodeStaticStringLiteral(literal) {
+  if (typeof literal !== 'string' || literal.length < 2) return '';
+  const body = literal.slice(1, -1);
+  const keepBackslashes = /[A-Za-z]:\\/.test(body);
+  let out = '';
+  for (let index = 0; index < body.length; index += 1) {
+    const ch = body[index];
+    if (ch !== '\\') {
+      out += ch;
+      continue;
+    }
+    const next = body[index + 1];
+    if (next === undefined) break;
+    index += 1;
+    if (next === '\\') out += '\\';
+    else if (next === '"' || next === "'" || next === '`' || next === '$') out += next;
+    else if (next === 'n' || next === 'r') {
+      if (keepBackslashes) out += `\\${next}`;
+      else out += next === 'n' ? '\n' : '\r';
+    } else if (next === 'x') {
+      const hex = body.slice(index + 1, index + 3);
+      if (/^[0-9a-fA-F]{2}$/.test(hex)) {
+        out += String.fromCharCode(parseInt(hex, 16));
+        index += 2;
+      } else {
+        out += '\\x';
+      }
+    } else if (next === 'u') {
+      const hex = body.slice(index + 1, index + 5);
+      if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+        out += String.fromCharCode(parseInt(hex, 16));
+        index += 4;
+      } else {
+        out += '\\u';
+      }
+    } else if ((next === '\n' || next === '\r') && !keepBackslashes) {
+      if (next === '\r' && body[index + 1] === '\n') index += 1;
+    } else {
+      out += `\\${next}`;
+    }
+  }
+  return out;
+}
+
+function findClosingBrace(code, openIndex) {
+  let depth = 0;
+  let quote = '';
+  for (let index = openIndex; index < code.length; index += 1) {
+    const ch = code[index];
+    if (quote) {
+      if (ch === '\\') {
+        index += 1;
+        continue;
+      }
+      if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '{') depth += 1;
+    else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) return index;
+    }
+  }
+  return -1;
+}
+
+const EMBEDDED_CALL_RE =
+  /(?:(?:tools|host|code_mode_host)\s*\.\s*)?(?:exec_command|shell_command|shell|bash)\s*\(\s*\{/gi;
+const EMBEDDED_PROP_RE =
+  /(?:^|[,{\s])["']?(?:cmd|command|script)["']?\s*:\s*("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`)/;
+
+function extractEmbeddedCommands(code) {
+  const results = [];
+  EMBEDDED_CALL_RE.lastIndex = 0;
+  let match = EMBEDDED_CALL_RE.exec(code);
+  while (match !== null) {
+    const openIndex = match.index + match[0].length - 1;
+    const closeIndex = findClosingBrace(code, openIndex);
+    if (closeIndex === -1) {
+      match = EMBEDDED_CALL_RE.exec(code);
+      continue;
+    }
+    const objectBody = code.slice(openIndex + 1, closeIndex);
+    const propertyMatch = objectBody.match(EMBEDDED_PROP_RE);
+    if (propertyMatch) {
+      const command = decodeStaticStringLiteral(propertyMatch[1]).trim();
+      if (command !== '') results.push(command);
+    }
+    EMBEDDED_CALL_RE.lastIndex = closeIndex + 1;
+    match = EMBEDDED_CALL_RE.exec(code);
+  }
+  EMBEDDED_CALL_RE.lastIndex = 0;
+  return results;
+}
+
+function extractCommandSource(payload, toolName) {
   const input = payload.tool_input ?? payload.toolInput ?? payload.input;
-  if (typeof input === 'string') return input;
+  if (typeof input === 'string') {
+    return { text: input, isCode: toolName === 'exec' };
+  }
   if (isPlainObject(input)) {
-    for (const key of ['command', 'cmd', 'script', 'code']) {
+    for (const key of COMMAND_TEXT_KEYS) {
       const command = stringifyCommandValue(input[key]);
-      if (command.trim() !== '') return command;
+      if (command.trim() !== '') return { text: command, isCode: false };
+    }
+    for (const key of CODE_TEXT_KEYS) {
+      const command = stringifyCommandValue(input[key]);
+      if (command.trim() !== '') return { text: command, isCode: true };
     }
     const args = stringifyCommandValue(input.args);
-    if (args.trim() !== '') return args;
+    if (args.trim() !== '') return { text: args, isCode: false };
   }
-  for (const key of ['command', 'cmd', 'script', 'code']) {
+  for (const key of COMMAND_TEXT_KEYS) {
     const command = stringifyCommandValue(payload[key]);
-    if (command.trim() !== '') return command;
+    if (command.trim() !== '') return { text: command, isCode: false };
   }
-  return '';
+  for (const key of CODE_TEXT_KEYS) {
+    const command = stringifyCommandValue(payload[key]);
+    if (command.trim() !== '') return { text: command, isCode: true };
+  }
+  return { text: '', isCode: false };
+}
+
+function extractCommand(payload, toolName) {
+  const source = extractCommandSource(payload, toolName);
+  if (source.text.trim() === '') return '';
+  if (source.isCode || toolName === 'exec') {
+    const embedded = extractEmbeddedCommands(source.text);
+    if (embedded.length > 0) return embedded.join('\n');
+  }
+  return source.text;
 }
 
 function extractSegmentAfter(command, startIndex) {
@@ -261,10 +388,110 @@ function extractPathLikeTokens(command) {
   return tokens;
 }
 
-function hasBoundedSlice(command) {
-  if (/(?:^|\s)-(?:TotalCount|Tail|Head|First|Last)\b/i.test(command)) return true;
-  if (/\bSelect(?:-Object)?\b[^|;\n\r]*-(?:Skip|First|Last|Index)\b/i.test(command)) return true;
-  return countMatches(SLICE_READ_RE, command).length > 0;
+function splitCommandSegments(command) {
+  const entries = [];
+  let current = '';
+  let quote = '';
+  let index = 0;
+  const flush = (separator) => {
+    const text = current.trim();
+    if (text !== '') entries.push({ text, sepAfter: separator });
+    current = '';
+  };
+  while (index < command.length) {
+    const ch = command[index];
+    if (quote === "'") {
+      current += ch;
+      if (ch === "'") quote = '';
+      index += 1;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '\\' && index + 1 < command.length) {
+        current += ch + command[index + 1];
+        index += 2;
+        continue;
+      }
+      current += ch;
+      if (ch === '"') quote = '';
+      index += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      current += ch;
+      index += 1;
+      continue;
+    }
+    if (ch === ';') {
+      flush(';');
+      index += 1;
+      continue;
+    }
+    if (ch === '\r' || ch === '\n') {
+      if (ch === '\r' && command[index + 1] === '\n') index += 1;
+      flush('\n');
+      index += 1;
+      continue;
+    }
+    if (ch === '|') {
+      if (command[index + 1] === '|') {
+        flush('||');
+        index += 2;
+        continue;
+      }
+      if (command[index + 1] === '&') {
+        flush('|');
+        index += 2;
+        continue;
+      }
+      flush('|');
+      index += 1;
+      continue;
+    }
+    if (ch === '&' && command[index + 1] === '&') {
+      flush('&&');
+      index += 2;
+      continue;
+    }
+    current += ch;
+    index += 1;
+  }
+  if (current.trim() !== '') entries.push({ text: current.trim(), sepAfter: '' });
+  return entries;
+}
+
+function segmentHasSliceParameter(text) {
+  if (/(?:^|\s)-(?:TotalCount|Tail|Head|First|Last)\b/i.test(text)) return true;
+  if (/\bSelect(?:-Object)?\b[^|;\n\r]*-(?:Skip|First|Last|Index)\b/i.test(text)) return true;
+  return false;
+}
+
+function isSliceStage(text) {
+  const trimmed = text.trim();
+  if (/^(?:head|tail|less|more)\b/i.test(trimmed)) return true;
+  if (/^Select(?:-Object)?\b/i.test(trimmed) && /(?:^|\s)-(?:First|Last|Skip|Index)\b/i.test(trimmed)) {
+    return true;
+  }
+  return false;
+}
+
+function hasPipelineSliceBound(segments, segmentIndex) {
+  for (let index = segmentIndex; index < segments.length - 1; index += 1) {
+    if (segments[index].sepAfter !== '|') break;
+    const next = segments[index + 1];
+    if (!next) break;
+    if (isSliceStage(next.text)) return true;
+  }
+  return false;
+}
+
+function segmentHasBoundedSlice(segments, segmentIndex) {
+  const segment = segments[segmentIndex];
+  if (!segment) return false;
+  if (segmentHasSliceParameter(segment.text)) return true;
+  if (hasPipelineSliceBound(segments, segmentIndex)) return true;
+  return false;
 }
 
 function resolveTargetPath(target, cwd) {
@@ -279,22 +506,26 @@ function resolveTargetPath(target, cwd) {
 }
 
 function detectBigFileRead(command, cwd, maxReadBytes) {
-  const matches = countMatches(CONTENT_READ_RE, command);
-  for (const match of matches) {
-    const start = match.index + match[0].length;
-    const segment = extractSegmentAfter(command, start);
-    const hasRaw = /(?:^|\s)-Raw\b/i.test(segment);
-    if (!hasRaw && hasBoundedSlice(command)) continue;
-    for (const target of extractReadTargets(command, start)) {
-      const resolved = resolveTargetPath(target, cwd);
-      if (!resolved) continue;
-      try {
-        const stat = fs.statSync(resolved);
-        if (stat.isFile() && stat.size > maxReadBytes) {
-          return { path: resolved, size: stat.size };
+  const segments = splitCommandSegments(command);
+  for (let segmentIndex = 0; segmentIndex < segments.length; segmentIndex += 1) {
+    const segmentText = segments[segmentIndex].text;
+    const matches = countMatches(CONTENT_READ_RE, segmentText);
+    for (const match of matches) {
+      const start = match.index + match[0].length;
+      const rest = extractSegmentAfter(segmentText, start);
+      const hasRaw = /(?:^|\s)-Raw\b/i.test(rest);
+      if (!hasRaw && segmentHasBoundedSlice(segments, segmentIndex)) continue;
+      for (const target of extractReadTargets(segmentText, start)) {
+        const resolved = resolveTargetPath(target, cwd);
+        if (!resolved) continue;
+        try {
+          const stat = fs.statSync(resolved);
+          if (stat.isFile() && stat.size > maxReadBytes) {
+            return { path: resolved, size: stat.size };
+          }
+        } catch {
+          // Missing or unreadable target: no size evidence, stay fail-open.
         }
-      } catch {
-        // Missing or unreadable target: no size evidence, stay fail-open.
       }
     }
   }
@@ -346,13 +577,20 @@ function detectMultiFileRead(command) {
 }
 
 function detectRecursiveScan(command) {
-  if (countMatches(SCAN_RE, command).length === 0) return false;
-  if (!/(?:^|\s)-Recurse\b/i.test(command)) return false;
-  const hasBoundedDepth = /(?:^|\s)-Depth\s+[12]\b/i.test(command);
-  const hasFirstLimit =
-    /\bSelect(?:-Object)?\b[^|;\n\r]*-First\s+\d+/i.test(command) ||
-    /(?:^|\s)-First\s+\d+/i.test(command);
-  return !(hasBoundedDepth || hasFirstLimit);
+  const segments = splitCommandSegments(command);
+  for (let segmentIndex = 0; segmentIndex < segments.length; segmentIndex += 1) {
+    const text = segments[segmentIndex].text;
+    if (countMatches(SCAN_RE, text).length === 0) continue;
+    const hasPowerShellRecurse = /(?:^|\s)-Recurse\b/i.test(text);
+    const hasCmdRecurse = /\bdir\b/i.test(text) && /(?:^|\s)\/s\b/i.test(text);
+    if (!hasPowerShellRecurse && !hasCmdRecurse) continue;
+    const hasBoundedDepth = /(?:^|\s)-Depth\s+[12]\b/i.test(text);
+    const hasFirstLimit = /(?:^|\s)-First\s+\d+\b/i.test(text);
+    if (hasBoundedDepth || hasFirstLimit) continue;
+    if (hasPipelineSliceBound(segments, segmentIndex)) continue;
+    return true;
+  }
+  return false;
 }
 
 function readIntegerEnv(env, name, fallback, minimum) {
@@ -484,7 +722,10 @@ export function evaluatePreToolGuard(payload, opts = {}) {
   }
   if (!isPlainObject(data)) return allow('invalid-payload');
 
-  const command = extractCommand(data).trim();
+  const toolName = extractToolName(data);
+  if (toolName && !SHELL_TOOL_NAMES.has(toolName)) return allow('unsupported-tool');
+
+  const command = extractCommand(data, toolName).trim();
   if (!command) return allow('no-command');
 
   const cwd =

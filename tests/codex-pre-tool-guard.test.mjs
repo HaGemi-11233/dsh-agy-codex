@@ -9,7 +9,12 @@
  *   - small files, bounded slices, git status/diff, builds and single scripts pass;
  *   - DSH_ECONOMY_GUARD=off bypasses everything;
  *   - malformed JSON / unexpected payloads fail open with {};
- *   - hooks.json + plugin.json wire the PreToolUse guard.
+ *   - 0.180 shell aliases (Bash/exec_command/shell/shell_command/exec, case-insensitive)
+ *     and code_mode_host exec JS payloads are handled without eval/new Function;
+ *   - slice bounds are validated per statement segment so concatenation bypasses fail;
+ *   - rg / grep -r / dir /s count toward the turn budget; unbounded dir /s is denied;
+ *   - commands without max_output_tokens are not flagged unless they actually break a rule;
+ *   - W1-B contract: plugin.json has no hooks mount and hooks.json PreToolUse is empty.
  */
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -301,34 +306,179 @@ test('invalid JSON and unexpected input fail open with {}', () => {
   assert.equal(denied.output.hookSpecificOutput.permissionDecision, 'deny');
 });
 
-test('hooks.json and plugin.json wire the PreToolUse guard', () => {
+test('per-segment slice validation blocks concatenated unbounded read bypasses', () => {
+  const bypassCommands = [
+    `gc "${bigFile}"; gc "${smallFile}" -Head 1`,
+    `Get-Content "${bigFile}" && Get-Content "${smallFile}" -TotalCount 1`,
+    `Get-Content "${bigFile}" || Get-Content "${smallFile}" -TotalCount 1`,
+    `Get-Content "${bigFile}"\nGet-Content "${smallFile}" -TotalCount 1`,
+    `type "${bigFile}"; type "${smallFile}" -TotalCount 1`,
+  ];
+  for (const command of bypassCommands) {
+    const result = evaluate(command);
+    assert.equal(result.decision, 'deny', command);
+    assert.equal(result.code, 'big-file-read', command);
+  }
+  for (const command of [
+    `Get-Content "${bigFile}" | Select-Object -First 20`,
+    `cat "${bigFile}" | head -n 5`,
+    `type "${bigFile}" | tail -n 5`,
+  ]) {
+    const result = evaluate(command);
+    assert.equal(result.decision, 'allow', command);
+  }
+});
+
+test('0.180 exec / code_mode_host payloads extract inner shell commands statically', () => {
+  const payloads = [
+    {
+      tool_name: 'exec',
+      tool_input: { code: 'await tools.exec_command({ cmd: "Get-Content big.txt" })' },
+    },
+    {
+      tool_name: 'exec',
+      tool_input: { input: 'const r = await exec_command({ command: "Get-Content big.txt" })' },
+    },
+    {
+      tool_name: 'exec',
+      tool_input: {
+        code:
+          'await tools.exec_command({ cmd: "git status" }); await tools.exec_command({ cmd: "Get-Content big.txt" })',
+      },
+    },
+  ];
+  for (const payload of payloads) {
+    const result = evaluatePreToolGuard(
+      {
+        hook_event_name: 'PreToolUse',
+        session_id: 'sess-code-mode',
+        turn_id: 'turn-code-mode',
+        cwd: fixtureDir,
+        ...payload,
+      },
+      { env: {}, stateDir: makeTempDir() },
+    );
+    assert.equal(result.decision, 'deny', JSON.stringify(payload));
+    assert.equal(result.code, 'big-file-read', JSON.stringify(payload));
+  }
+});
+
+test('shell tool names are accepted case-insensitively and unknown tools fail open', () => {
+  for (const tool_name of [
+    'Bash',
+    'bash',
+    'exec_command',
+    'EXEC_COMMAND',
+    'shell',
+    'SHELL',
+    'shell_command',
+    'Shell_Command',
+    'exec',
+  ]) {
+    const result = evaluatePreToolGuard(
+      {
+        hook_event_name: 'PreToolUse',
+        session_id: 'sess-tool-name',
+        turn_id: 'turn-tool-name',
+        cwd: fixtureDir,
+        tool_name,
+        tool_input: { command: `Get-Content "${bigFile}"` },
+      },
+      { env: {}, stateDir: makeTempDir() },
+    );
+    assert.equal(result.decision, 'deny', tool_name);
+  }
+  const unknown = evaluatePreToolGuard(
+    {
+      tool_name: 'apply_patch',
+      tool_input: { command: `Get-Content "${bigFile}"` },
+      cwd: fixtureDir,
+    },
+    { env: {}, stateDir: makeTempDir() },
+  );
+  assert.equal(unknown.decision, 'allow');
+  assert.deepEqual(unknown.hookOutput, {});
+});
+
+test('safe commands without max_output_tokens are not flagged', () => {
+  const payloads = [
+    { tool_name: 'exec_command', tool_input: { cmd: 'git status' } },
+    { tool_name: 'shell', tool_input: { command: `Get-Content "${smallFile}" -TotalCount 1` } },
+    { tool_name: 'exec', tool_input: { code: 'await tools.exec_command({ cmd: "git status" })' } },
+  ];
+  for (const payload of payloads) {
+    const result = evaluatePreToolGuard(
+      {
+        hook_event_name: 'PreToolUse',
+        session_id: 'sess-no-max-tokens',
+        turn_id: 'turn-no-max-tokens',
+        cwd: fixtureDir,
+        ...payload,
+      },
+      { env: {}, stateDir: makeTempDir() },
+    );
+    assert.equal(result.decision, 'allow', JSON.stringify(payload));
+    assert.ok(
+      result.code === 'allowed' || result.code === 'read-scan-allowed',
+      `${JSON.stringify(payload)} -> ${result.code}`,
+    );
+  }
+});
+
+test('dir /s is denied when unbounded and counted when bounded', () => {
+  for (const command of ['dir /s', 'dir /s /b', 'dir -Recurse']) {
+    const result = evaluate(command);
+    assert.equal(result.decision, 'deny', command);
+    assert.equal(result.code, 'recursive-scan', command);
+  }
+  const bounded = evaluate('dir /s /b | Select-Object -First 20');
+  assert.equal(bounded.decision, 'allow');
+  assert.equal(bounded.readCount, 1);
+});
+
+test('rg / grep -r / dir /s count toward the per-turn read/scan budget', () => {
+  assert.equal(DEFAULT_MAX_READS_PER_TURN, 4);
+  const stateDir = makeTempDir();
+  const options = {
+    stateDir,
+    session_id: 'sess-scan-budget',
+    turn_id: 'turn-scan-budget',
+  };
+  const commands = [
+    'rg TODO src',
+    'grep -r TODO src',
+    'grep -rn TODO src',
+    'dir /s /b | Select-Object -First 20',
+  ];
+  for (let index = 0; index < commands.length; index += 1) {
+    const result = evaluate(commands[index], options);
+    assert.equal(result.decision, 'allow', commands[index]);
+    assert.equal(result.readCount, index + 1, commands[index]);
+  }
+  const fifth = evaluate('grep -R TODO src', options);
+  assert.equal(fifth.decision, 'deny');
+  assert.equal(fifth.code, 'turn-read-limit');
+});
+
+test('W1-B contract: the plugin package does not auto-mount PreToolUse hooks', () => {
   const pluginDir = path.join(ROOT, 'clients', 'codex-economy-plugin');
   const hooks = JSON.parse(fs.readFileSync(path.join(pluginDir, 'hooks.json'), 'utf8'));
-  const groups = hooks && hooks.hooks && Array.isArray(hooks.hooks.PreToolUse)
-    ? hooks.hooks.PreToolUse
-    : [];
-  const group = groups.find(
-    (entry) =>
-      entry &&
-      typeof entry.matcher === 'string' &&
-      ['Bash', 'exec_command', 'shell', 'shell_command'].every((name) =>
-        entry.matcher.includes(name),
-      ),
+  assert.ok(hooks && hooks.hooks && Array.isArray(hooks.hooks.PreToolUse));
+  assert.equal(
+    hooks.hooks.PreToolUse.length,
+    0,
+    'hooks.json PreToolUse must stay empty to avoid double accounting with user-level hooks',
   );
-  assert.ok(group, 'PreToolUse matcher must cover Bash|exec_command|shell|shell_command');
-  const commandHook = (group.hooks || []).find(
-    (entry) =>
-      entry &&
-      entry.type === 'command' &&
-      typeof entry.command === 'string' &&
-      entry.command.includes('./bin/pre-tool-guard.mjs'),
-  );
-  assert.ok(commandHook, 'hook command must point to ./bin/pre-tool-guard.mjs');
 
   const plugin = JSON.parse(
     fs.readFileSync(path.join(pluginDir, '.codex-plugin', 'plugin.json'), 'utf8'),
   );
-  assert.equal(plugin.hooks, './hooks.json');
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(plugin, 'hooks'),
+    false,
+    'plugin.json must not auto-mount hooks',
+  );
   assert.equal(Object.prototype.hasOwnProperty.call(plugin, 'mcpServers'), false);
   assert.equal(fs.existsSync(path.join(pluginDir, 'bin', 'audit-rollout.mjs')), true);
+  assert.equal(fs.existsSync(path.join(pluginDir, 'bin', 'pre-tool-guard.mjs')), true);
 });

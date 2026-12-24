@@ -69,6 +69,30 @@ export function agyClientDir() {
   return join(agyHome(), 'config', 'plugins', AGY_PLUGIN_DIR_NAME);
 }
 
+/**
+ * Resolve every user-level root from explicit options first, then env, then
+ * defaults. An explicit `homeDir` keeps `.dsh` / `.codex` inside it, and an
+ * isolated `DSH_BRIDGE_DSH_HOME` without a Codex override keeps the Codex root
+ * inside that isolated tree so unit tests never touch a real `~/.codex`.
+ */
+export function resolveHomeRoots(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const env = opts.env && typeof opts.env === 'object' ? opts.env : process.env;
+  const explicitHome = String(opts.homeDir || env.DSH_BRIDGE_HOME || '').trim();
+  const base = explicitHome ? resolve(explicitHome) : homedir();
+  const dshOverride = String(opts.dshHome || env.DSH_BRIDGE_DSH_HOME || '').trim();
+  const dsh = dshOverride ? resolve(dshOverride) : join(base, '.dsh');
+  const codexOverride = String(
+    opts.codexHome || env.DSH_BRIDGE_CODEX_HOME || env.CODEX_HOME || '',
+  ).trim();
+  let codex;
+  if (codexOverride) codex = resolve(codexOverride);
+  else if (explicitHome) codex = join(base, '.codex');
+  else if (dshOverride) codex = join(dsh, '.codex');
+  else codex = join(homedir(), '.codex');
+  return { homeDir: base, dshHome: dsh, codexHome: codex };
+}
+
 /** Where the one-and-only cutover snapshot lives. */
 export function snapshotDir(home = dshHome()) {
   return join(home, 'backups', SNAPSHOT_DIR_NAME);
@@ -183,7 +207,7 @@ export function copyTree(sourceDir, destDir) {
   return count;
 }
 
-function pruneEmptyDirs(dir) {
+export function pruneEmptyDirs(dir) {
   let entries = [];
   try {
     entries = readdirSync(dir, { withFileTypes: true });
@@ -738,6 +762,10 @@ export function syncAgyClient({ mode = 'copy', dryRun = false } = {}) {
 /** Repository market/plugin/version the Codex CLI caches this plugin under. */
 export const CODEX_CLIENT_MARKET = 'dsh-agy-codex-local';
 export const CODEX_CLIENT_NAME = 'dsh-agy-codex';
+export const CODEX_ECONOMY_CLIENT_NAME = 'dsh-economy';
+export const CODEX_USER_HOOKS_MANAGED_ID = 'dsh-economy-pre-tool-guard';
+export const CODEX_PRE_TOOL_MATCHER = '^(exec|Bash|exec_command|shell|shell_command)$';
+export const MANAGED_PRE_TOOL_GUARD_FILENAME = 'codex-pre-tool-guard.mjs';
 
 /** Key AGY client files whose bytes must match `clients/agy-plugin`. */
 export const AGY_CLIENT_KEY_FILES = Object.freeze([
@@ -761,16 +789,60 @@ export const CODEX_CLIENT_KEY_FILES = Object.freeze([
 ]);
 
 /**
- * Where the Codex CLI caches the installed plugin.
+ * Where the Codex CLI caches one installed plugin.
  *
- * `DSH_BRIDGE_CODEX_CLIENT_DIR` overrides the whole path (useful for tests and
- * CI); otherwise `CODEX_HOME` (default `~/.codex`) decides the root.
+ * `DSH_BRIDGE_CODEX_CLIENT_DIR` / `DSH_BRIDGE_CODEX_ECONOMY_CLIENT_DIR` override
+ * the whole path when set; otherwise explicit `codexHome` / `homeDir` options,
+ * then `DSH_BRIDGE_CODEX_HOME` / `CODEX_HOME` (default `~/.codex`) decide the
+ * root. The two plugins share the local marketplace namespace.
  */
-export function codexClientCacheDir() {
-  const override = String(process.env.DSH_BRIDGE_CODEX_CLIENT_DIR || '').trim();
-  if (override !== '') return resolve(override);
-  const home = String(process.env.CODEX_HOME || '').trim() || join(homedir(), '.codex');
-  return join(resolve(home), 'plugins', 'cache', CODEX_CLIENT_MARKET, CODEX_CLIENT_NAME, BRIDGE_VERSION);
+export function codexPluginCacheDir(pluginName, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const env = opts.env && typeof opts.env === 'object' ? opts.env : process.env;
+  const version = String(opts.version || BRIDGE_VERSION);
+  if (pluginName === CODEX_CLIENT_NAME) {
+    const override = String(env.DSH_BRIDGE_CODEX_CLIENT_DIR || '').trim();
+    if (override !== '') return resolve(override);
+  }
+  if (pluginName === CODEX_ECONOMY_CLIENT_NAME) {
+    const override = String(env.DSH_BRIDGE_CODEX_ECONOMY_CLIENT_DIR || '').trim();
+    if (override !== '') return resolve(override);
+  }
+  const roots = resolveHomeRoots(opts);
+  const market = String(opts.market || CODEX_CLIENT_MARKET);
+  return join(roots.codexHome, 'plugins', 'cache', market, pluginName, version);
+}
+
+/** Where the Codex CLI caches the installed `dsh-agy-codex` plugin. */
+export function codexClientCacheDir(options = {}) {
+  return codexPluginCacheDir(CODEX_CLIENT_NAME, options);
+}
+
+/** Where the Codex CLI caches the installed `dsh-economy` plugin. */
+export function codexEconomyCacheDir(options = {}) {
+  return codexPluginCacheDir(CODEX_ECONOMY_CLIENT_NAME, options);
+}
+
+/** Fixed, version-independent managed location of the PreToolUse guard. */
+export function managedPreToolGuardPath(options = {}) {
+  const roots = resolveHomeRoots(options);
+  return join(roots.dshHome, 'hooks', MANAGED_PRE_TOOL_GUARD_FILENAME);
+}
+
+/** User-level Codex hooks file (the single managed entry point). */
+export function codexUserHooksPath(options = {}) {
+  const roots = resolveHomeRoots(options);
+  return join(roots.codexHome, 'hooks.json');
+}
+
+/** Automatic pre-write backup of the user-level Codex hooks file. */
+export function codexUserHooksBackupPath(options = {}) {
+  return `${codexUserHooksPath(options)}.bak`;
+}
+
+/** Command string stored in the managed PreToolUse entry. */
+export function managedPreToolGuardCommand(options = {}) {
+  return `node "${toPosix(managedPreToolGuardPath(options))}"`;
 }
 
 /** @param {string} file @returns {string|null} */
@@ -870,6 +942,406 @@ export function checkInstalledClientDrift(options = {}) {
 }
 
 /* ------------------------------------------------------------------ *
+ * Codex dual-plugin sync, managed guard and user-level hooks.json
+ * ------------------------------------------------------------------ */
+
+/** Build the single managed PreToolUse group for the user hooks file. */
+export function buildManagedPreToolGuardGroup(command) {
+  return {
+    id: CODEX_USER_HOOKS_MANAGED_ID,
+    matcher: CODEX_PRE_TOOL_MATCHER,
+    hooks: [{ type: 'command', command, timeout: 10 }],
+  };
+}
+
+/** Identify managed entries by fixed id or managed script path feature. */
+export function isManagedPreToolEntry(entry) {
+  if (!isPlainObject(entry)) return false;
+  if (entry.id === CODEX_USER_HOOKS_MANAGED_ID) return true;
+  const hooks = Array.isArray(entry.hooks) ? entry.hooks : [];
+  return hooks.some(
+    (hook) =>
+      isPlainObject(hook) &&
+      typeof hook.command === 'string' &&
+      hook.command.includes(MANAGED_PRE_TOOL_GUARD_FILENAME),
+  );
+}
+
+/**
+ * Pure idempotent merge: preserve every third-party hook entry and replace or
+ * append exactly one managed PreToolUse group.
+ */
+export function mergeCodexUserHooks(existingInput, command) {
+  const absent = existingInput === undefined || existingInput === null;
+  const existing = absent ? {} : existingInput;
+  if (!isPlainObject(existing)) throw new Error('hooks.json 顶层必须是 JSON 对象');
+  const next = JSON.parse(JSON.stringify(existing));
+  if (next.hooks === undefined) next.hooks = {};
+  if (!isPlainObject(next.hooks)) throw new Error('hooks.json 的 hooks 字段必须是对象');
+  if (next.hooks.PreToolUse === undefined) next.hooks.PreToolUse = [];
+  if (!Array.isArray(next.hooks.PreToolUse)) {
+    throw new Error('hooks.json 的 hooks.PreToolUse 必须是数组');
+  }
+  const desired = buildManagedPreToolGuardGroup(command);
+  const merged = [];
+  let placed = false;
+  let removedDuplicates = 0;
+  for (const entry of next.hooks.PreToolUse) {
+    if (!isManagedPreToolEntry(entry)) {
+      merged.push(entry);
+      continue;
+    }
+    if (!placed) {
+      merged.push(desired);
+      placed = true;
+    } else {
+      removedDuplicates += 1;
+    }
+  }
+  if (!placed) merged.push(desired);
+  next.hooks.PreToolUse = merged;
+  return {
+    ok: true,
+    value: next,
+    changed: absent ? true : JSON.stringify(next) !== JSON.stringify(existing),
+    managedEntryCount: 1,
+    removedDuplicates,
+  };
+}
+
+/** Copy the guard script to its fixed absolute managed location. */
+export function syncManagedPreToolGuard(options = {}) {
+  const dryRun = options.dryRun === true;
+  const source = resolve(
+    options.sourceFile || join(CODEX_ECONOMY_PLUGIN_SOURCE, 'bin', 'pre-tool-guard.mjs'),
+  );
+  const target = managedPreToolGuardPath(options);
+  if (!existsSync(source)) {
+    return {
+      ok: false,
+      changed: false,
+      status: 'missing-source',
+      source,
+      path: target,
+      error: `托管脚本源不存在：${source}`,
+    };
+  }
+  if (sameContent(source, target)) {
+    return { ok: true, changed: false, status: 'unchanged', source, path: target };
+  }
+  if (dryRun) return { ok: true, changed: true, status: 'would-write', source, path: target };
+  let staged = '';
+  try {
+    mkdirSync(dirname(target), { recursive: true });
+    staged = `${target}.${process.pid}.${Date.now()}.tmp`;
+    copyFileSync(source, staged);
+    renameSync(staged, target);
+    if (!sameContent(source, target)) throw new Error('托管脚本写入后校验失败');
+    return { ok: true, changed: true, status: 'written', source, path: target };
+  } catch (error) {
+    return {
+      ok: false,
+      changed: false,
+      status: 'write-failed',
+      source,
+      path: target,
+      error: error.message,
+    };
+  } finally {
+    if (staged) {
+      try {
+        if (existsSync(staged)) unlinkSync(staged);
+      } catch {
+        /* best effort cleanup of the staged temp file */
+      }
+    }
+  }
+}
+
+/**
+ * Idempotently merge the managed PreToolUse entry into `<codexHome>/hooks.json`.
+ * Existing third-party entries are preserved byte-for-byte in the parsed JSON;
+ * the previous file is backed up to `hooks.json.bak` before any write, and any
+ * parse/write failure leaves or restores the original file.
+ */
+export function syncCodexUserHooks(options = {}) {
+  const dryRun = options.dryRun === true;
+  const hooksPath = codexUserHooksPath(options);
+  const backupPath = codexUserHooksBackupPath(options);
+  const stat = lstatOrNull(hooksPath);
+  if (stat && !stat.isFile()) {
+    return {
+      ok: false,
+      code: 'HOOKS_NOT_FILE',
+      error: `hooks.json 不是普通文件：${hooksPath}`,
+      path: hooksPath,
+      backupPath: null,
+      changed: false,
+      dryRun,
+    };
+  }
+  const existed = Boolean(stat);
+  let existingValue;
+  let parseError = null;
+  if (existed) {
+    try {
+      existingValue = JSON.parse(readFileSync(hooksPath, 'utf8'));
+    } catch (error) {
+      parseError = error;
+    }
+  }
+  const backupExisting = () => {
+    if (!existed || dryRun) return { backupPath: null, backupError: null };
+    try {
+      copyFileSync(hooksPath, backupPath);
+      return { backupPath, backupError: null };
+    } catch (error) {
+      return { backupPath: null, backupError: error.message };
+    }
+  };
+  if (parseError) {
+    const backup = backupExisting();
+    return {
+      ok: false,
+      code: 'INVALID_HOOKS_JSON',
+      error: `无法解析已有 hooks.json（已保留原文件）：${parseError.message}`,
+      path: hooksPath,
+      backupPath: backup.backupPath,
+      backupError: backup.backupError,
+      rolledBack: true,
+      preservedOriginal: true,
+      changed: false,
+      dryRun,
+    };
+  }
+  const command = managedPreToolGuardCommand(options);
+  let merged;
+  try {
+    merged = mergeCodexUserHooks(existed ? existingValue : undefined, command);
+  } catch (error) {
+    const backup = backupExisting();
+    return {
+      ok: false,
+      code: 'INVALID_HOOKS_STRUCTURE',
+      error: `已有 hooks.json 结构不符合预期（已保留原文件）：${error.message}`,
+      path: hooksPath,
+      backupPath: backup.backupPath,
+      backupError: backup.backupError,
+      rolledBack: true,
+      preservedOriginal: true,
+      changed: false,
+      dryRun,
+    };
+  }
+  const guard = syncManagedPreToolGuard({ ...options, dryRun });
+  if (!guard.ok) {
+    return {
+      ok: false,
+      code: 'GUARD_SYNC_FAILED',
+      error: guard.error || '托管脚本同步失败',
+      path: hooksPath,
+      guardPath: guard.path,
+      guard,
+      changed: false,
+      dryRun,
+    };
+  }
+  if (dryRun) {
+    return {
+      ok: true,
+      dryRun: true,
+      changed: merged.changed || guard.changed,
+      path: hooksPath,
+      backupPath: null,
+      guardPath: guard.path,
+      command,
+      guard,
+      totalPreToolUse: merged.value.hooks.PreToolUse.length,
+      managedEntryCount: 1,
+      removedDuplicates: merged.removedDuplicates,
+    };
+  }
+  if (!merged.changed) {
+    return {
+      ok: true,
+      changed: false,
+      dryRun: false,
+      path: hooksPath,
+      backupPath: null,
+      guardPath: guard.path,
+      command,
+      guard,
+      totalPreToolUse: merged.value.hooks.PreToolUse.length,
+      managedEntryCount: 1,
+      removedDuplicates: merged.removedDuplicates,
+    };
+  }
+  let backupPathUsed = null;
+  if (existed) {
+    try {
+      copyFileSync(hooksPath, backupPath);
+      backupPathUsed = backupPath;
+    } catch (error) {
+      return {
+        ok: false,
+        code: 'BACKUP_FAILED',
+        error: `创建 hooks.json 备份失败：${error.message}`,
+        path: hooksPath,
+        backupPath: null,
+        guardPath: guard.path,
+        guard,
+        changed: false,
+        dryRun: false,
+      };
+    }
+  }
+  const text = `${JSON.stringify(merged.value, null, 2)}\n`;
+  const staged = `${hooksPath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    mkdirSync(dirname(hooksPath), { recursive: true });
+    writeFileSync(staged, text, 'utf8');
+    JSON.parse(readFileSync(staged, 'utf8'));
+    renameSync(staged, hooksPath);
+    const verified = JSON.parse(readFileSync(hooksPath, 'utf8'));
+    if (
+      !isPlainObject(verified) ||
+      !isPlainObject(verified.hooks) ||
+      !Array.isArray(verified.hooks.PreToolUse)
+    ) {
+      throw new Error('写入后 hooks.json 校验失败');
+    }
+  } catch (error) {
+    let restoreError = null;
+    let rolledBack = false;
+    try {
+      if (existsSync(staged)) unlinkSync(staged);
+      if (backupPathUsed) {
+        copyFileSync(backupPathUsed, hooksPath);
+        rolledBack = true;
+      } else if (!existed) {
+        if (existsSync(hooksPath)) unlinkSync(hooksPath);
+        rolledBack = true;
+      }
+    } catch (restoreFailure) {
+      restoreError = restoreFailure.message;
+    }
+    return {
+      ok: false,
+      code: 'HOOKS_WRITE_FAILED',
+      error: error.message,
+      path: hooksPath,
+      backupPath: backupPathUsed,
+      guardPath: guard.path,
+      guard,
+      rolledBack,
+      restoreError,
+      changed: false,
+      dryRun: false,
+    };
+  }
+  return {
+    ok: true,
+    changed: true,
+    dryRun: false,
+    path: hooksPath,
+    backupPath: backupPathUsed,
+    guardPath: guard.path,
+    command,
+    guard,
+    totalPreToolUse: merged.value.hooks.PreToolUse.length,
+    managedEntryCount: 1,
+    removedDuplicates: merged.removedDuplicates,
+  };
+}
+
+/**
+ * Sync both Codex plugins into the Codex cache, then the fixed managed guard
+ * and the user-level hooks.json. Every write is confined to the resolved
+ * `dshHome` / `codexHome` roots.
+ */
+export function syncCodexPlugins(options = {}) {
+  const dryRun = options.dryRun === true;
+  const roots = resolveHomeRoots(options);
+  const scope = { ...options, dshHome: roots.dshHome, codexHome: roots.codexHome };
+  const specs = [
+    {
+      name: CODEX_CLIENT_NAME,
+      source: CODEX_PLUGIN_SOURCE,
+      dest: codexPluginCacheDir(CODEX_CLIENT_NAME, scope),
+    },
+    {
+      name: CODEX_ECONOMY_CLIENT_NAME,
+      source: CODEX_ECONOMY_PLUGIN_SOURCE,
+      dest: codexPluginCacheDir(CODEX_ECONOMY_CLIENT_NAME, scope),
+    },
+  ];
+  const plugins = [];
+  for (const spec of specs) {
+    const mirror = mirrorTree(spec.source, spec.dest, { dryRun });
+    const changed =
+      (Array.isArray(mirror.copied) && mirror.copied.length > 0) ||
+      (Array.isArray(mirror.removed) && mirror.removed.length > 0);
+    plugins.push({
+      name: spec.name,
+      source: spec.source,
+      dest: spec.dest,
+      copied: mirror.copied,
+      removed: mirror.removed,
+      unchanged: mirror.unchanged,
+      total: mirror.total,
+      error: mirror.error,
+      changed,
+    });
+    if (mirror.error) {
+      return {
+        ok: false,
+        code: 'CODEX_PLUGIN_SYNC_FAILED',
+        error: `${spec.name}: ${mirror.error}`,
+        dryRun,
+        roots: { dshHome: roots.dshHome, codexHome: roots.codexHome },
+        plugins,
+      };
+    }
+  }
+  const guard = syncManagedPreToolGuard(scope);
+  if (!guard.ok) {
+    return {
+      ok: false,
+      code: 'CODEX_GUARD_SYNC_FAILED',
+      error: guard.error || '托管脚本同步失败',
+      dryRun,
+      roots: { dshHome: roots.dshHome, codexHome: roots.codexHome },
+      plugins,
+      guard,
+    };
+  }
+  const hooks = syncCodexUserHooks(scope);
+  if (!hooks.ok) {
+    return {
+      ok: false,
+      code: hooks.code || 'CODEX_HOOKS_SYNC_FAILED',
+      error: hooks.error || 'hooks.json 同步失败',
+      dryRun,
+      roots: { dshHome: roots.dshHome, codexHome: roots.codexHome },
+      plugins,
+      guard,
+      hooks,
+    };
+  }
+  const changed =
+    plugins.some((plugin) => plugin.changed) || guard.changed || hooks.changed;
+  return {
+    ok: true,
+    dryRun,
+    changed,
+    roots: { dshHome: roots.dshHome, codexHome: roots.codexHome },
+    plugins,
+    guard,
+    hooks,
+  };
+}
+
+/* ------------------------------------------------------------------ *
  * Cutover
  * ------------------------------------------------------------------ */
 
@@ -922,6 +1394,13 @@ export function runCutover(options = {}) {
   const result = baseResult('switch', dryRun);
   if (!mode) return { ...result, code: 'INVALID_AGY_MODE', error: `--agy-mode 只支持 copy 或 mount（收到 "${options.agyMode}"）` };
   result.agyMode = mode;
+  const codexSyncOptions = (flag) => ({
+    dryRun: flag,
+    homeDir: options.homeDir,
+    dshHome: options.dshHome,
+    codexHome: options.codexHome,
+    env: options.env,
+  });
 
   if (nodeMajor() < NODE_MIN_MAJOR) {
     return { ...result, code: 'NODE_TOO_OLD', error: `Node.js 版本过低：${process.versions.node}（需要 >= ${NODE_MIN_MAJOR}）` };
@@ -971,12 +1450,24 @@ export function runCutover(options = {}) {
   result.codex = verifyCodexManifest();
 
   if (dryRun) {
+    const codexSync = options.syncCodex === false ? null : syncCodexPlugins(codexSyncOptions(true));
+    if (codexSync && !codexSync.ok) {
+      return {
+        ...result,
+        ok: false,
+        code: codexSync.code || 'CODEX_SYNC_PLAN_FAILED',
+        error: `Codex 双插件同步计划失败：${codexSync.error || ''}`,
+        codexSync,
+        writes: false,
+      };
+    }
     return {
       ...result,
       ok: true,
       snapshot: { dir: snapPath, created: false, preserved: snapshotExisted, wouldCreate: !snapshotExisted },
       link: inspectNewLink(profile.dir),
       agyClient: syncAgyClient({ mode, dryRun: true }),
+      codexSync,
       writes: false,
       plan: {
         profile: profileView(profile),
@@ -1007,6 +1498,10 @@ export function runCutover(options = {}) {
     }
     const agyClient = syncAgyClient({ mode });
     if (agyClient.error) throw new Error(agyClient.error);
+    const codexSync = options.syncCodex === false ? null : syncCodexPlugins(codexSyncOptions(false));
+    if (codexSync && !codexSync.ok) {
+      throw new Error(`Codex 双插件同步失败：${codexSync.error || codexSync.code}`);
+    }
 
     const writes =
       packageWrites ||
@@ -1014,7 +1509,8 @@ export function runCutover(options = {}) {
       legacyRemoval.moved.length > 0 ||
       ['created', 'replaced', 'replaced-directory'].includes(link.status) ||
       agyClient.copied.length > 0 ||
-      agyClient.removed.length > 0;
+      agyClient.removed.length > 0 ||
+      Boolean(codexSync && codexSync.changed);
 
     return {
       ...result,
@@ -1031,6 +1527,7 @@ export function runCutover(options = {}) {
       package: { path: profile.packageFile, written: packageWrites, sha256: sha256File(profile.packageFile) },
       link,
       agyClient,
+      codexSync,
       writes,
     };
   } catch (error) {

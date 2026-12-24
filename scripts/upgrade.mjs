@@ -2,20 +2,27 @@
 import { spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, unlinkSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import {
-  REPO_ROOT, PLUGIN_SOURCE, CODEX_PLUGIN_SOURCE, AGY_PLUGIN_SOURCE, BRIDGE_VERSION,
+  REPO_ROOT, PLUGIN_SOURCE, CODEX_PLUGIN_SOURCE, CODEX_ECONOMY_PLUGIN_SOURCE, AGY_PLUGIN_SOURCE, BRIDGE_VERSION,
+  CODEX_CLIENT_MARKET, CODEX_CLIENT_NAME, CODEX_ECONOMY_CLIENT_NAME,
   agyClientDir, dshHome, copyTree, collectFiles, sameContent, pathKey, detectState,
   listProfiles, readJsonSafe, runCutover, runRollback, depLinkPath, lstatOrNull, syncAgyClient,
+  resolveHomeRoots, codexClientCacheDir, codexEconomyCacheDir, mirrorTree, syncCodexUserHooks,
+  pruneEmptyDirs,
 } from './lib/tri-install.mjs';
 
-const market = 'dsh-agy-codex-local';
-const plugin = 'dsh-agy-codex';
-const codexHome = resolve(process.env.CODEX_HOME || join(homedir(), '.codex'));
-const cache = join(codexHome, 'plugins', 'cache', market, plugin, BRIDGE_VERSION);
+const market = CODEX_CLIENT_MARKET;
+const plugin = CODEX_CLIENT_NAME;
+const economyPlugin = CODEX_ECONOMY_CLIENT_NAME;
 const samePath = (a,b) => pathKey(realpathSync(a)) === pathKey(realpathSync(b));
-const matches = (src,dst) => collectFiles(src).every(file => sameContent(join(src,file),join(dst,file)));
+const matches = (src,dst) => {
+  const sourceFiles = collectFiles(src);
+  const destFiles = collectFiles(dst);
+  if (sourceFiles.length !== destFiles.length) return false;
+  const destSet = new Set(destFiles);
+  return sourceFiles.every(file => destSet.has(file) && sameContent(join(src,file),join(dst,file)));
+};
 
 function resolveCodexBin() {
   if (process.env.CODEX_BIN && existsSync(process.env.CODEX_BIN)) return process.env.CODEX_BIN;
@@ -46,18 +53,21 @@ function cli(...args) {
   return result.stdout;
 }
 
-function installCodex() {
+function installCodexPlugins(names) {
   const sources = JSON.parse(cli('marketplace','list','--json')).marketplaces;
   const local = sources.find(item => item.name === market);
   if (local && !samePath(local.root, REPO_ROOT)) throw new Error('Marketplace points to another checkout');
   if (!local) cli('marketplace','add',resolve(REPO_ROOT));
-  cli('add',plugin+'@'+market,'--json');
-  if (!matches(CODEX_PLUGIN_SOURCE,cache)) throw new Error('Codex cache verification failed');
+  for (const name of names) cli('add',name+'@'+market,'--json');
 }
 
 // A running Windows MCP server holds its working directory open. Replace individual
 // files for a same-version refresh, leaving the registered cache directory in place.
+// The source tree is the managed manifest: any file in dest that is not in the
+// manifest is stale residue and is removed (with an undo entry backed by `backup`).
 function refreshFiles(source, dest, backup, undo) {
+  const manifest = collectFiles(source);
+  const manifestSet = new Set(manifest);
   function replace(src, target) {
     mkdirSync(dirname(target),{recursive:true});
     const staged = target+'.'+randomUUID()+'.tmp';
@@ -68,7 +78,7 @@ function refreshFiles(source, dest, backup, undo) {
       if (existsSync(staged)) unlinkSync(staged);
     }
   }
-  for (const rel of collectFiles(source)) {
+  for (const rel of manifest) {
     let target = dest;
     for (const part of rel.split('/')) {
       target = join(target,part);
@@ -82,6 +92,19 @@ function refreshFiles(source, dest, backup, undo) {
     replace(src,target);
     undo.push(() => existed ? replace(old,target) : unlinkSync(target));
   }
+  for (const rel of collectFiles(dest)) {
+    if (manifestSet.has(rel)) continue;
+    let target = dest;
+    for (const part of rel.split('/')) {
+      target = join(target,part);
+      if (lstatOrNull(target)?.isSymbolicLink()) throw new Error('Unexpected client link: '+rel);
+    }
+    const old = join(backup,rel);
+    if (!existsSync(old) || !sameContent(old,target)) throw new Error('Client changed during backup: '+rel);
+    unlinkSync(target);
+    undo.push(() => replace(old,target));
+  }
+  pruneEmptyDirs(dest);
 }
 
 function upgrade() {
@@ -93,22 +116,32 @@ function upgrade() {
       detectState(p.dir,readJsonSafe(p.packageFile).value) !== 'clean');
     if (candidates.length === 1) profile = candidates[0].name;
   }
-  const plan = runCutover({profile,dryRun:true});
+  const roots = resolveHomeRoots();
+  const cache = codexClientCacheDir();
+  const economyCache = codexEconomyCacheDir();
+  const plan = runCutover({profile,dryRun:true,syncCodex:false});
   if (!plan.ok) throw new Error(plan.error);
   profile = plan.profile.name;
   const refresh = plan.stateBefore === 'switched' && !plan.changes.length && plan.link.status === 'unchanged';
   const agy = agyClientDir();
   const mounted = lstatOrNull(agy)?.isSymbolicLink() && samePath(agy,AGY_PLUGIN_SOURCE);
   const updateAgy = !mounted && (!matches(AGY_PLUGIN_SOURCE,agy) || plan.agyClient.removed.length > 0);
+  const codexTargets = [
+    { name: plugin, source: CODEX_PLUGIN_SOURCE, dest: cache, backupKey: 'codex' },
+    { name: economyPlugin, source: CODEX_ECONOMY_PLUGIN_SOURCE, dest: economyCache, backupKey: 'codex-economy' },
+  ];
   const updateCodex = !matches(CODEX_PLUGIN_SOURCE,cache);
-  const summary = {profile,action:refresh?'refresh':'switch',updateAgy,updateCodex};
+  const updateCodexEconomy = !matches(CODEX_ECONOMY_PLUGIN_SOURCE,economyCache);
+  const summary = {profile,action:refresh?'refresh':'switch',updateAgy,updateCodex,updateCodexEconomy};
   if (argv.includes('--dry-run')) return {...summary,dryRun:true};
   if (plan.stateBefore === 'mixed') throw new Error('Mixed legacy and unified dependencies: resolve the conflicting profile before switching');
   if (plan.agyClient.error || plan.link.status === 'conflict') throw new Error('Installation target conflict');
   if (refresh && updateAgy && lstatOrNull(agy)?.isSymbolicLink()) throw new Error('Unexpected AGY junction');
-  if (lstatOrNull(cache)?.isSymbolicLink()) throw new Error('Unexpected Codex cache junction');
+  for (const target of codexTargets) {
+    if (lstatOrNull(target.dest)?.isSymbolicLink()) throw new Error('Unexpected Codex cache junction');
+  }
   const backups = join(dshHome(),'backups');
-  if (updateCodex || updateAgy || !refresh) {
+  if (updateCodex || updateCodexEconomy || updateAgy || !refresh) {
     mkdirSync(backups,{recursive:true});
     summary.backup = mkdtempSync(join(backups,'tri-update-'));
   }
@@ -126,27 +159,37 @@ function upgrade() {
     });
   }
   try {
-    if (updateCodex && existsSync(cache)) {
-      const manifest = readJsonSafe(join(cache,'.codex-plugin','plugin.json')).value;
-      if (manifest?.name !== plugin || manifest.version !== BRIDGE_VERSION) throw new Error('Unexpected cached plugin');
-      const saved = join(summary.backup,'codex');
-      copyTree(cache,saved);
-      refreshFiles(CODEX_PLUGIN_SOURCE,cache,saved,undo);
-    } else if (updateCodex) {
-      preserve('codex',cache);
+    // Refresh existing Codex plugin caches in place with backup + stale cleanup.
+    for (const target of codexTargets) {
+      if (!existsSync(target.dest) || matches(target.source,target.dest)) continue;
+      const manifest = readJsonSafe(join(target.dest,'.codex-plugin','plugin.json')).value;
+      if (manifest?.name !== target.name || manifest.version !== BRIDGE_VERSION) {
+        throw new Error('Unexpected cached plugin: '+target.name);
+      }
+      const saved = join(summary.backup,target.backupKey);
+      copyTree(target.dest,saved);
+      refreshFiles(target.source,target.dest,saved,undo);
+    }
+    // Install any missing Codex plugin cache; fall back to a direct mirror when
+    // the Codex CLI is unavailable or cannot register in this environment.
+    const absent = codexTargets.filter(target => !existsSync(target.dest));
+    if (absent.length) {
+      for (const target of absent) preserve(target.backupKey,target.dest);
       try {
-        installCodex();
+        installCodexPlugins(absent.map(target => target.name));
       } catch (codexErr) {
-        if (codexErr && codexErr.code === 'ENOENT') {
-          summary.updateCodex = false;
-          summary.codexSkipped = 'codex-cli-not-found';
-        } else {
-          throw codexErr;
-        }
+        if (codexErr && codexErr.code === 'ENOENT') summary.codexCli = 'codex-cli-not-found';
+        else summary.codexCli = 'failed';
+        summary.codexCliError = codexErr && codexErr.message ? codexErr.message : String(codexErr);
+      }
+      for (const target of absent) {
+        if (matches(target.source,target.dest)) continue;
+        const mirror = mirrorTree(target.source,target.dest);
+        if (mirror.error) throw new Error(mirror.error);
       }
     }
     if (!refresh) {
-      const switched = runCutover({profile});
+      const switched = runCutover({profile,syncCodex:false});
       if (!switched.ok) throw new Error(switched.error);
       if (switched.snapshot.created) undo.push(() => {
         const result = runRollback({profile});
@@ -162,9 +205,20 @@ function upgrade() {
       if (result.error) throw new Error(result.error);
     }
     if (!samePath(depLinkPath(plan.profile.dir),PLUGIN_SOURCE) ||
-        !matches(AGY_PLUGIN_SOURCE,agy) || (!summary.codexSkipped && !matches(CODEX_PLUGIN_SOURCE,cache))) {
+        !matches(AGY_PLUGIN_SOURCE,agy) ||
+        !matches(CODEX_PLUGIN_SOURCE,cache) ||
+        !matches(CODEX_ECONOMY_PLUGIN_SOURCE,economyCache)) {
       throw new Error('Installed plugin verification failed');
     }
+    const hooks = syncCodexUserHooks({dshHome:roots.dshHome,codexHome:roots.codexHome});
+    if (!hooks.ok) throw new Error('Codex hooks sync failed: '+(hooks.error || hooks.code));
+    summary.hooks = {
+      path: hooks.path,
+      changed: hooks.changed,
+      backupPath: hooks.backupPath || null,
+      guardPath: hooks.guardPath,
+      guardChanged: Boolean(hooks.guard && hooks.guard.changed),
+    };
     return {...summary,verified:true};
   } catch (error) {
     const errors = [error.message];

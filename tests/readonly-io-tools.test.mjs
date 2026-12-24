@@ -17,9 +17,11 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 
 import { startUnifiedBridgeServer } from '../dsh-plugin/lib/core/bridge-server.mjs';
+import { analyzeRegexSafety, readonlySearch } from '../dsh-plugin/lib/core/readonly-io.mjs';
 
 const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'dsh-plugin');
 
@@ -394,4 +396,149 @@ test('search: 4096-byte hard cap trims hits and marks truncated', async () => {
   assert.equal(query.totalMatches, 400);
   assert.equal(query.truncated, true);
   assert.ok(query.hits.length > 0 && query.hits.length < 100);
+});
+
+/** @param {object} h @param {object} body */
+function postSearch(h, body) {
+  return requestJson(`${h.server.url}/bridge/readonly/search`, {
+    method: 'POST',
+    headers: auth(h.discovery.readSecret),
+    body,
+  });
+}
+
+test('search: unsafe regex patterns are rejected fast with UNSAFE_REGEX', async () => {
+  const h = await harness();
+  const unsafePatterns = [
+    '(a+)+',
+    '([a-zA-Z]+)*',
+    '(a|aa)+',
+    '(.+)+',
+    '(a+)\\1+',
+    '(?:x+x+)+y',
+    'a'.repeat(2000),
+  ];
+
+  assert.equal(analyzeRegexSafety('NEEDLE_[AB]').safe, true);
+  assert.equal(analyzeRegexSafety('(?:alpha|beta)+').safe, true);
+
+  for (const pattern of unsafePatterns) {
+    const started = performance.now();
+    const verdict = analyzeRegexSafety(pattern);
+    const elapsed = performance.now() - started;
+    assert.equal(verdict.safe, false, `expected unsafe pattern: ${pattern.slice(0, 40)}`);
+    assert.ok(verdict.reason.length > 0, 'unsafe verdict must carry a reason');
+    assert.ok(elapsed < 50, `safety analysis took ${elapsed}ms for ${pattern.slice(0, 40)}`);
+
+    const directStart = performance.now();
+    const direct = await readonlySearch(
+      { queries: [{ pattern, regex: true }] },
+      { allowedRoots: [h.workspace] },
+    );
+    const directElapsed = performance.now() - directStart;
+    assert.equal(direct.status, 400);
+    assert.equal(direct.body.ok, false);
+    assert.equal(direct.body.code, 'UNSAFE_REGEX');
+    assert.ok(directElapsed < 50, `direct rejection took ${directElapsed}ms`);
+  }
+
+  for (const pattern of ['(a+)+', '([a-zA-Z]+)*', '(a|aa)+', '(.+)+']) {
+    const res = await postSearch(h, {
+      cwd: h.workspace,
+      queries: [{ pattern, regex: true }],
+    });
+    assert.equal(res.status, 400);
+    assert.equal(res.json.ok, false);
+    assert.equal(res.json.code, 'UNSAFE_REGEX');
+    assert.match(res.json.error, /literal|simplif/i);
+  }
+});
+
+test('search: scan byte, file and duration budgets truncate gracefully with reasons', async () => {
+  const h = await harness();
+  const dir = path.join(h.workspace, 'scan-budget');
+  fs.mkdirSync(dir, { recursive: true });
+  for (let index = 0; index < 12; index += 1) {
+    fs.writeFileSync(
+      path.join(dir, `file-${String(index).padStart(2, '0')}.txt`),
+      `BUDGET_TOKEN line ${index}\n${'q'.repeat(400)}\n`,
+    );
+  }
+
+  const byteRes = await postSearch(h, {
+    cwd: h.workspace,
+    queries: [{ pattern: 'BUDGET_TOKEN', path: 'scan-budget' }],
+    maxScanBytes: 512,
+  });
+  assert.equal(byteRes.status, 200);
+  assert.equal(byteRes.json.ok, true);
+  assert.equal(byteRes.json.truncated, true);
+  assert.equal(byteRes.json.truncatedReason, 'MAX_SCAN_BYTES');
+  assert.ok(byteRes.json.queries[0].totalMatches >= 1);
+  assert.equal(byteRes.json.queries[0].truncated, true);
+  assert.equal(byteRes.json.queries[0].truncatedReason, 'MAX_SCAN_BYTES');
+
+  const fileRes = await postSearch(h, {
+    cwd: h.workspace,
+    queries: [{ pattern: 'BUDGET_TOKEN', path: 'scan-budget' }],
+    maxFiles: 3,
+  });
+  assert.equal(fileRes.status, 200);
+  assert.equal(fileRes.json.ok, true);
+  assert.equal(fileRes.json.truncated, true);
+  assert.equal(fileRes.json.truncatedReason, 'MAX_FILES');
+  assert.ok(fileRes.json.queries[0].totalMatches <= 3);
+  assert.equal(fileRes.json.queries[0].truncated, true);
+
+  const timeRes = await postSearch(h, {
+    cwd: h.workspace,
+    queries: [{ pattern: 'BUDGET_TOKEN', path: 'scan-budget' }],
+    maxDurationMs: 0,
+  });
+  assert.equal(timeRes.status, 200);
+  assert.equal(timeRes.json.ok, true);
+  assert.equal(timeRes.json.truncated, true);
+  assert.equal(timeRes.json.truncatedReason, 'MAX_DURATION_MS');
+  assert.equal(timeRes.json.queries[0].truncated, true);
+});
+
+test('search: event loop stays responsive while scanning a large directory', async () => {
+  const h = await harness();
+  const dir = path.join(h.workspace, 'event-loop');
+  fs.mkdirSync(dir, { recursive: true });
+  const content = `EVENT_LOOP_TOKEN only here\n${`filler ${'w'.repeat(220)}\n`.repeat(1199)}`;
+  for (let index = 0; index < 16; index += 1) {
+    fs.writeFileSync(path.join(dir, `part-${String(index).padStart(2, '0')}.txt`), content);
+  }
+
+  let ticks = 0;
+  let maxGapMs = 0;
+  let last = performance.now();
+  let done = false;
+  const tick = () => {
+    if (done) return;
+    const now = performance.now();
+    const gap = now - last;
+    if (gap > maxGapMs) maxGapMs = gap;
+    last = now;
+    ticks += 1;
+    setImmediate(tick);
+  };
+  setImmediate(tick);
+
+  let res;
+  try {
+    res = await postSearch(h, {
+      cwd: h.workspace,
+      queries: [{ pattern: 'EVENT_LOOP_TOKEN', path: 'event-loop' }],
+    });
+  } finally {
+    done = true;
+  }
+
+  assert.equal(res.status, 200);
+  assert.equal(res.json.ok, true);
+  assert.equal(res.json.queries[0].totalMatches, 16);
+  assert.ok(ticks >= 4, `expected event loop ticks during search, got ${ticks}`);
+  assert.ok(maxGapMs < 200, `event loop was blocked for ${maxGapMs}ms`);
 });

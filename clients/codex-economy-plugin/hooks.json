@@ -1,16 +1,5 @@
 {
   "hooks": {
-    "PreToolUse": [
-      {
-        "matcher": "Bash|exec_command|shell|shell_command",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node ./bin/pre-tool-guard.mjs",
-            "timeout": 10
-          }
-        ]
-      }
-    ]
+    "PreToolUse": []
   }
 }
