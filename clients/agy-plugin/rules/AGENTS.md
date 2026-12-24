@@ -117,15 +117,23 @@
    - 严禁在沙箱内运行：`npm test`、默认 `node --test`、`npm run build:ui`（`esbuild`）、`npm ci`/`install`、`gate-and-sync.mjs`、`pack-release.mjs`、`doctor.mjs` 及任何含 `spawn`/`execFile` 的测试——均由主控走宿主 `dsh_exec` 收口。
 7. 上游 `RATE_LIMITED`（429）永不重试；`UPSTREAM_ERROR`（5xx）仅零输出时重试 1 次；半流中断绝不重试。
 8. **Read 分流纪律（不阉割原生 `read_file`）**：
+
+   | 场景 | 首选 | 规则 |
+   | :--- | :--- | :--- |
+   | 未知大文件（>800 行）或 ≥3 个未知文件 | `quick_outline` → 分段 `read_file` | 先大纲定位再并行分段，单次 ≤200 行 |
+   | 跨文件/符号/关键词定位 | `batch_search` | 批搜命中 `file:L1-L2` 后再读片段 |
+   | 已知文件或精确片段 | `read_file` + `StartLine`/`EndLine` | 有界范围读 ≤46KB；精准小读（<30KB）可直接整读 |
+   | 跨 6+ 文件盲区、全盘日志、批量统计 | DSH 摘要（派发 DSH 会话） | 只回 2–5KB 摘要 + 精确 `file:L1-L2` 指针 |
+   | 必要全读（>30KB 非多媒体无范围整读） | `read_file` 无范围 | 先被 Read Guard 拦截；3–60 秒恢复窗内改有界分段或说明必需全读后可放行 1 次（单会话 10 分钟 ≤3 次、同文件快照 5 分钟 ≤1 次） |
+   | 重复读/写后验收 | 去重拦截 / 宿主 `git diff --stat` | 同会话同文件同范围 100% 覆盖去重（5 分钟 TTL）；刚写完代码禁止 AGY 整文件重读 |
+
    - **精准小读留 AGY**：已知 1–3 个文件（<30KB）或架构决策必看源码，用免云端审查的原生 `read_file` **同轮并行读完**，禁止单文件串行切碎增加回合。
-   - **未知大文件先大纲**：未知大文件（>800 行）或 ≥3 个未知文件，先 1 次 `quick_outline` 再 1 轮并行分段 `read_file`。
-   - **广域/重 I/O 外派 DSH**：跨 6+ 文件盲区探索、全盘日志/构建输出/测试日志扫描、批量统计调研，**首轮直接派 DSH** 只回 2–5KB 结论 + 精确 `file:L1-L2` 指针。
    - **写后零整文件重读**：DSH 改完代码后一律由宿主 `dsh_exec` 末尾附 `git diff --stat` / 关键 diff 验收，严禁 AGY 用 `read_file` 整文件重读刚写完的代码。
    - **单会话对话优先切片**：用户给出 Session ID、要看某会话的「可见输入输出 / 纯对话 / 历史讨论」时，一律 `dsh_quote_session({ sessionId, provider: "auto", view: "dialogue", fromTurn?, toTurn? })`，**禁止直接读原生** `transcript_full.jsonl` / `rollout-*.jsonl`；`provider:"auto"` 撞多宿主会返回 `AMBIGUOUS_SESSION_ID`，按 `candidates` 显式指定宿主即可。
    - **工具原始日志才用 evidence**：仅在用户追问某轮的工具调用/命令/输出时切 `view: "evidence"` 并给 `turn`（可加 `maxChars` 限长）。
 9. **轮次压制与 W2 Read Guard（强制）**：
    - 独立只读操作必须同轮并发发出，压制单工具串行轮次；`update_focus` / `update_steps` 禁止单独占工具轮次，必须与实质工具同轮并行（1–2 步简单任务直接跳过）。
-   - 原生 `read_file` 无 `StartLine`/`EndLine` 且文件 >16KB（非多媒体）会被 `PreToolUse` 拦截（`deny`），改道 `quick_outline` / `batch_search` 定位后分段读；一键退回开关 `DSH_BRIDGE_HOOK_READ_GUARD=off`（阈值 `DSH_BRIDGE_READ_GUARD_MAX_BYTES`，默认 `16384`）；范围片段同时受 `DSH_BRIDGE_READ_GUARD_RANGED_MAX_BYTES`（默认同上限）约束，同会话重复读取未修改文件/片段会被去重拦截（`DSH_BRIDGE_READ_GUARD_DEDUP=off` 可关）。
+   - 原生 `read_file` 无 `StartLine`/`EndLine` 且文件 >30KB（非多媒体）会被 `PreToolUse` 拦截（`deny`），改道 `quick_outline` / `batch_search` 定位后分段读；一键退回开关 `DSH_BRIDGE_HOOK_READ_GUARD=off`（阈值 `DSH_BRIDGE_READ_GUARD_MAX_BYTES`，默认 `30720`；有界范围读上限 `DSH_BRIDGE_READ_GUARD_RANGED_MAX_BYTES`，默认 `47104` 即 46KB，单次 ≤200 行）；同会话同文件同范围 100% 覆盖去重 5 分钟 TTL（`DSH_BRIDGE_READ_GUARD_DEDUP=off` 可关）；必要整读/重读恢复窗 3–60 秒（单会话 10 分钟 ≤3 次、同文件快照 5 分钟 ≤1 次）。
 10. **反模式红线（全局强制，触发即收敛）**：
     - **禁心跳保缓存**：禁止为保 KV Cache 发送无意义心跳/空轮询请求；等待一律用单次阻塞 `dsh_wait` / `codex_wait`。
     - **禁取消 exec 审批**：禁止为降摩擦全局取消或绕过 Codex/宿主的 exec 审批边界；仅允许把同一验收链「构建 + 测试 + `git diff --stat`」合并为单次 `dsh_exec` 审批。

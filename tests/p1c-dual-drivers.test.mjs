@@ -346,6 +346,27 @@ test('AGY permission policy denies writes/commands instantly under headless mode
   assert.equal(inScopeRead.decision, 'allow');
 });
 
+test('AGY permission policy classifies dsh-bridge_fast tools (3 reads allow, 2 write/command headless deny)', () => {
+  const options = { sandboxMode: 'read-only', headlessDenyOnAsk: true, allowedWorkspaces: [nonGitRoot] };
+  const target = path.join(nonGitRoot, 'src', 'a.mjs');
+
+  for (const toolName of [
+    'dsh-bridge_fast_batch_search',
+    'dsh-bridge_fast_quick_outline',
+    'dsh-bridge_fast_read_slices',
+  ]) {
+    const decision = evaluateAgyPermissionRequest({ toolName, targetPaths: [target] }, options);
+    assert.equal(decision.decision, 'allow', `${toolName} must be read-only`);
+    assert.equal(decision.code, 'READ_ALLOWED', `${toolName} must classify as read`);
+  }
+
+  for (const toolName of ['dsh-bridge_fast_apply_edits', 'dsh-bridge_fast_run_checks']) {
+    const decision = evaluateAgyPermissionRequest({ toolName, targetPaths: [target] }, options);
+    assert.equal(decision.decision, 'deny', `${toolName} must be denied in headless mode`);
+    assert.equal(decision.code, 'HEADLESS_DENY_ON_ASK', `${toolName} must classify as write/command`);
+  }
+});
+
 test('credential paths are fail-closed even in full mode', () => {
   const sensitive = evaluateAgyPermissionRequest(
     { toolName: 'read_file', targetPaths: [path.join(sandboxRoot, '.dsh', 'credentials.yaml')] },

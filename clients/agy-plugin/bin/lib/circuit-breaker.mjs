@@ -260,15 +260,8 @@ export function evaluateForwardCircuitBreaker(state, toolCall, cfg) {
     signals.push('heavy_io_streak_advisory');
   }
 
-  const denyCount = Number(s.readGuardDenyCount);
-  if (
-    Number.isFinite(denyCount) &&
-    config.readDenyRecommendThreshold > 0 &&
-    denyCount >= config.readDenyRecommendThreshold
-  ) {
-    signals.push('read_guard_deny_threshold');
-    level = maxLevel(level, 'recommend_delegate');
-  }
+  // readGuardDenyCount 仅作兼容统计字段保留（见 observeCircuitBreaker），不再据此升级
+  // 熔断档位或阻断派发/委派；正向阻断只由重 I/O streak 与 heavyBytes 决定。
 
   const heavyBytes = Number(s.heavyBytes);
   if (Number.isFinite(heavyBytes) && heavyBytes > 0) {

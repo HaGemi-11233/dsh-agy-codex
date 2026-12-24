@@ -1,9 +1,9 @@
 /**
  * W2 read_file guard（零依赖 ESM）。
  *
- * 拦截 AGY 原生 read_file 对 >16KB 非多媒体文件的「无范围整读」，引导改用
- * quick_outline / batch_search 定位后带 StartLine/EndLine（单次 ≤200 行）分段读。
- * 所有判定 fail-open：路径为空、stat 失败或非普通文件一律放行。
+ * 拦截 AGY 原生 read_file 对 >30KB 非多媒体文件的「无范围整读」，引导改用
+ * quick_outline / batch_search 定位后带 StartLine/EndLine（单次 ≤200 行）分段读；
+ * 有界范围读放宽至宿主单次上限 46KB。所有判定 fail-open：路径为空、stat 失败或非普通文件一律放行。
  * 误拦率观测写入 JSONL（默认 tmpdir/dsh-bridge/read-guard-metrics.jsonl），
  * 只记录 pathHash（sha256 前 12 位）绝不落绝对路径。
  *
@@ -15,7 +15,10 @@ import {
   appendFileSync,
   mkdirSync,
   readFileSync as readFileSyncFs,
+  readdirSync,
+  renameSync,
   statSync as fsStatSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -47,9 +50,46 @@ const MEDIA_EXTENSIONS = new Set([
   '.mkv',
 ]);
 
-const DEFAULT_MAX_BYTES = 16384;
+const DEFAULT_MAX_BYTES = 30720;
+const DEFAULT_RANGED_MAX_BYTES = 47104;
+const HOST_SINGLE_READ_MAX_BYTES = 47104;
+const MAX_BOUNDED_RANGE_LINES = 800;
 const DEFAULT_WINDOW_MS = 120_000;
 const METRIC_FIELDS = ['ts', 'cid', 'action', 'ext', 'bytes', 'pathHash', 'rangedSpan'];
+const READ_GUARD_RANGE_TTL_MS = 300_000;
+const READ_GUARD_RETRY_MIN_MS = 3_000;
+const READ_GUARD_RETRY_MAX_MS = 60_000;
+const READ_GUARD_ESCAPE_SESSION_MAX = 3;
+const READ_GUARD_ESCAPE_SESSION_WINDOW_MS = 600_000;
+const READ_GUARD_ESCAPE_SNAPSHOT_MAX = 1;
+const READ_GUARD_ESCAPE_SNAPSHOT_WINDOW_MS = 300_000;
+const READ_GUARD_MAX_SESSION_FILES = 50;
+const READ_GUARD_STATE_SCHEMA_VERSION = 2;
+
+/** 运行时阈值/TTL/恢复窗常量（导出便于测试与下游观测）。 */
+export const READ_GUARD_LIMITS = Object.freeze({
+  wholeReadMaxBytes: DEFAULT_MAX_BYTES,
+  rangedReadMaxBytes: DEFAULT_RANGED_MAX_BYTES,
+  hostSingleReadMaxBytes: HOST_SINGLE_READ_MAX_BYTES,
+  boundedRangeMaxLines: MAX_BOUNDED_RANGE_LINES,
+  rangeTtlMs: READ_GUARD_RANGE_TTL_MS,
+  retryMinMs: READ_GUARD_RETRY_MIN_MS,
+  retryMaxMs: READ_GUARD_RETRY_MAX_MS,
+  escapeSessionMax: READ_GUARD_ESCAPE_SESSION_MAX,
+  escapeSessionWindowMs: READ_GUARD_ESCAPE_SESSION_WINDOW_MS,
+  escapeSnapshotMax: READ_GUARD_ESCAPE_SNAPSHOT_MAX,
+  escapeSnapshotWindowMs: READ_GUARD_ESCAPE_SNAPSHOT_WINDOW_MS,
+  maxSessionStateFiles: READ_GUARD_MAX_SESSION_FILES,
+});
+
+export const READ_GUARD_DEFAULT_MAX_BYTES = DEFAULT_MAX_BYTES;
+export const READ_GUARD_DEFAULT_RANGED_MAX_BYTES = DEFAULT_RANGED_MAX_BYTES;
+export const READ_GUARD_HOST_SINGLE_MAX_BYTES = HOST_SINGLE_READ_MAX_BYTES;
+export const READ_GUARD_RANGE_TTL_MS_VALUE = READ_GUARD_RANGE_TTL_MS;
+export const READ_GUARD_RETRY_WINDOW_MS = Object.freeze({
+  minMs: READ_GUARD_RETRY_MIN_MS,
+  maxMs: READ_GUARD_RETRY_MAX_MS,
+});
 
 function normalizeFlag(value) {
   return value == null ? '' : String(value).trim().toLowerCase();
@@ -61,7 +101,7 @@ export function isReadGuardEnabled(env = process.env) {
   return !DISABLED_VALUES.has(raw);
 }
 
-/** 阈值默认 16384 字节；非有限数回退默认；<= 0 返回 0（视为关闭）。 */
+/** 无范围整读阈值默认 30720 字节（<30KB 放行）；非有限数回退默认；<= 0 返回 0（视为关闭）。 */
 export function getReadGuardMaxBytes(env = process.env) {
   const raw = env && env.DSH_BRIDGE_READ_GUARD_MAX_BYTES;
   if (raw == null || String(raw).trim() === '') return DEFAULT_MAX_BYTES;
@@ -71,14 +111,14 @@ export function getReadGuardMaxBytes(env = process.env) {
 }
 
 /**
- * 范围读取字节上限：默认与 getReadGuardMaxBytes(env) 一致（16384）；
+ * 有界范围读取字节上限：默认 47104 字节（宿主单次上限 46KB）；
  * 非有限数回退默认；<= 0 表示关闭范围字节上限。
  */
 export function getReadGuardRangedMaxBytes(env = process.env) {
   const raw = env && env.DSH_BRIDGE_READ_GUARD_RANGED_MAX_BYTES;
-  if (raw == null || String(raw).trim() === '') return getReadGuardMaxBytes(env);
+  if (raw == null || String(raw).trim() === '') return DEFAULT_RANGED_MAX_BYTES;
   const parsed = Number(raw);
-  if (!Number.isFinite(parsed)) return getReadGuardMaxBytes(env);
+  if (!Number.isFinite(parsed)) return DEFAULT_RANGED_MAX_BYTES;
   return parsed <= 0 ? 0 : parsed;
 }
 
@@ -126,18 +166,46 @@ function formatKb(bytes) {
   return Number.isInteger(kb) ? String(kb) : kb.toFixed(1);
 }
 
-function resolveReadGuardSessionKey(env) {
-  const primary = env && env.DSH_BRIDGE_SESSION_ID;
-  const secondary = env && env.ANTIGRAVITY_CONVERSATION_ID;
-  const primaryText = primary == null ? '' : String(primary).trim();
-  const secondaryText = secondary == null ? '' : String(secondary).trim();
-  return primaryText || secondaryText || 'default';
+function normalizeSessionKeyCandidate(value) {
+  if (value == null) return '';
+  const text = String(value).trim();
+  if (!text) return '';
+  // 彻底废除跨会话共享的 'default' 桶：占位值一律视为缺失。
+  if (text.toLowerCase() === 'default') return '';
+  return text;
+}
+
+/**
+ * 解析可靠会话 ID：显式 input.conversationId 优先，其次兼容既有环境变量回退。
+ * 返回 null 表示缺失可靠会话 ID（调用方必须跳过 dedup，fail-open allow）。
+ */
+export function resolveReadGuardSessionKey(env = process.env, explicitConversationId) {
+  const explicit = normalizeSessionKeyCandidate(explicitConversationId);
+  if (explicit) return explicit;
+  const source = env && typeof env === 'object' ? env : {};
+  for (const raw of [
+    source.DSH_BRIDGE_SESSION_ID,
+    source.ANTIGRAVITY_CONVERSATION_ID,
+    source.DSH_BRIDGE_CONVERSATION_ID,
+  ]) {
+    const candidate = normalizeSessionKeyCandidate(raw);
+    if (candidate) return candidate;
+  }
+  return null;
+}
+
+function resolveReadGuardStateDir(env = process.env, deps = {}) {
+  const d = deps && typeof deps === 'object' ? deps : {};
+  if (d.stateDir != null && String(d.stateDir).trim() !== '') return String(d.stateDir).trim();
+  const rawEnv = env && env.DSH_BRIDGE_READ_GUARD_STATE_DIR;
+  if (rawEnv != null && String(rawEnv).trim() !== '') return String(rawEnv).trim();
+  return join(homedir(), '.dsh', 'read-guard-state');
 }
 
 /** 会话状态文件：~/.dsh/read-guard-state/<shortHash(sessionKey)>.json（绝不落原始 sessionKey）。 */
-export function resolveReadGuardStatePath(sessionKey) {
+export function resolveReadGuardStatePath(sessionKey, env = process.env, deps = {}) {
   const short = hashFilePath(sessionKey);
-  return join(homedir(), '.dsh', 'read-guard-state', `${short}.json`);
+  return join(resolveReadGuardStateDir(env, deps), `${short}.json`);
 }
 
 function toStateObject(raw) {
@@ -153,46 +221,12 @@ function toStateObject(raw) {
   return {};
 }
 
-function loadSessionState(store, sessionKey) {
-  try {
-    if (!store) {
-      const raw = readFileSyncFs(resolveReadGuardStatePath(sessionKey), 'utf8');
-      return toStateObject(raw);
-    }
-    if (typeof store.get === 'function') return toStateObject(store.get(sessionKey));
-    if (typeof store.read === 'function') return toStateObject(store.read(sessionKey));
-    if (typeof store.load === 'function') return toStateObject(store.load(sessionKey));
-    return toStateObject(store[sessionKey]);
-  } catch {
-    return {};
-  }
-}
-
-function saveSessionState(store, sessionKey, state) {
-  try {
-    if (!store) {
-      const statePath = resolveReadGuardStatePath(sessionKey);
-      mkdirSync(dirname(statePath), { recursive: true });
-      writeFileSync(statePath, JSON.stringify(state), 'utf8');
-      return true;
-    }
-    if (typeof store.set === 'function') {
-      store.set(sessionKey, state);
-      return true;
-    }
-    if (typeof store.write === 'function') {
-      store.write(sessionKey, state);
-      return true;
-    }
-    if (typeof store.save === 'function') {
-      store.save(sessionKey, state);
-      return true;
-    }
-    store[sessionKey] = state;
-    return true;
-  } catch {
-    return false;
-  }
+function resolveNowMs(deps) {
+  const d = deps && typeof deps === 'object' ? deps : {};
+  let raw = Date.now();
+  if (typeof d.now === 'function') raw = Number(d.now());
+  else if (typeof d.now === 'number') raw = d.now;
+  return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : Date.now();
 }
 
 function normalizeRangeEnd(value) {
@@ -244,26 +278,236 @@ function isRangeFullyCovered(range, mergedRanges) {
   );
 }
 
-function rangeOverlapRatio(range, mergedRanges) {
-  const [requestStart, requestEnd] = range;
-  if (requestEnd === Infinity) return isRangeFullyCovered(range, mergedRanges) ? 1 : 0;
-  const requestedLength = requestEnd - requestStart + 1;
-  if (!(requestedLength > 0)) return 1;
-  let covered = 0;
-  for (const [start, end] of mergedRanges) {
-    if (start > requestEnd || (end !== Infinity && end < requestStart)) continue;
-    const overlapStart = Math.max(start, requestStart);
-    const overlapEnd = end === Infinity ? requestEnd : Math.min(end, requestEnd);
-    if (overlapEnd >= overlapStart) covered += overlapEnd - overlapStart + 1;
+function normalizeRangeEntry(item, fallbackTs) {
+  if (Array.isArray(item)) {
+    if (item.length < 2) return null;
+    return normalizeRangeEntryObject({ start: item[0], end: item[1], ts: fallbackTs });
   }
-  return covered / requestedLength;
+  if (item && typeof item === 'object') return normalizeRangeEntryObject(item, fallbackTs);
+  return null;
 }
 
-function isDuplicateLineRange(range, existingRanges) {
-  const merged = mergeLineRanges(existingRanges);
-  if (merged.length === 0) return false;
-  if (isRangeFullyCovered(range, merged)) return true;
-  return rangeOverlapRatio(range, merged) >= 0.8;
+function normalizeRangeEntryObject(item, fallbackTs) {
+  if (!item || typeof item !== 'object') return null;
+  const start = Number(item.start ?? item.startLine);
+  const end = normalizeRangeEnd(item.end ?? item.endLine);
+  const rawTs = Number(item.ts ?? item.timestamp ?? item.updatedAt);
+  const ts = Number.isFinite(rawTs) ? rawTs : fallbackTs;
+  if (!Number.isFinite(start) || start < 1 || end === null || !Number.isFinite(ts)) return null;
+  if (end !== Infinity && end < start) return null;
+  return { start, end, ts };
+}
+
+function normalizeRangeEntries(rawRanges, fallbackTs, now) {
+  if (!Array.isArray(rawRanges)) return [];
+  const entries = [];
+  for (const item of rawRanges) {
+    const entry = normalizeRangeEntry(item, fallbackTs);
+    if (!entry) continue;
+    if (now - entry.ts >= READ_GUARD_RANGE_TTL_MS) continue;
+    entries.push(entry);
+  }
+  return entries;
+}
+
+function activeRangeEntries(fileEntry, now) {
+  if (!fileEntry || !Array.isArray(fileEntry.ranges)) return [];
+  return fileEntry.ranges
+    .map((item) => normalizeRangeEntry(item, now))
+    .filter((entry) => entry && now - entry.ts < READ_GUARD_RANGE_TTL_MS);
+}
+
+function rangeCoveredByEntries(requestRange, entries) {
+  if (!Array.isArray(entries) || entries.length === 0) return false;
+  const merged = mergeLineRanges(entries.map((entry) => [entry.start, entry.end]));
+  return isRangeFullyCovered(requestRange, merged);
+}
+
+function capRangeEntries(entries, now) {
+  const active = entries.filter((entry) => entry && now - entry.ts < READ_GUARD_RANGE_TTL_MS);
+  if (active.length <= 128) return active;
+  return active.sort((left, right) => left.ts - right.ts).slice(-128);
+}
+
+function sanitizePendingFullRead(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [key, value] of Object.entries(raw)) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+    const mtimeMs = Number(value.mtimeMs);
+    const size = Number(value.size);
+    const deniedAt = Number(value.deniedAt);
+    if (!Number.isFinite(mtimeMs) || !Number.isFinite(size) || !Number.isFinite(deniedAt)) continue;
+    out[key] = { mtimeMs, size, deniedAt };
+  }
+  return out;
+}
+
+function sanitizePendingDuplicate(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const pathHash = typeof item.pathHash === 'string' ? item.pathHash : '';
+    const mtimeMs = Number(item.mtimeMs);
+    const size = Number(item.size);
+    const start = Number(item.start);
+    const end = normalizeRangeEnd(item.end);
+    const deniedAt = Number(item.deniedAt);
+    if (!pathHash || !Number.isFinite(mtimeMs) || !Number.isFinite(size)) continue;
+    if (!Number.isFinite(start) || start < 1 || end === null || !Number.isFinite(deniedAt)) continue;
+    if (end !== Infinity && end < start) continue;
+    out.push({ pathHash, mtimeMs, size, start, end, deniedAt });
+  }
+  return out.slice(-50);
+}
+
+function sanitizeEscapeEvents(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const pathHash = typeof item.pathHash === 'string' ? item.pathHash : '';
+    const mtimeMs = Number(item.mtimeMs);
+    const size = Number(item.size);
+    const ts = Number(item.ts);
+    if (!pathHash || !Number.isFinite(mtimeMs) || !Number.isFinite(size) || !Number.isFinite(ts)) continue;
+    out.push({ ts, pathHash, mtimeMs, size });
+  }
+  return out.slice(-100);
+}
+
+/** 兼容旧版扁平状态文件，并统一迁移为带 TTL 范围条目与恢复元数据的 schema v2。 */
+function normalizeSessionState(raw, now) {
+  const source = toStateObject(raw);
+  const normalized = {
+    __meta: { schemaVersion: READ_GUARD_STATE_SCHEMA_VERSION, updatedAt: now },
+    __pendingFullRead: sanitizePendingFullRead(source.__pendingFullRead),
+    __pendingDuplicate: sanitizePendingDuplicate(source.__pendingDuplicate),
+    __fullReadEscapes: sanitizeEscapeEvents(source.__fullReadEscapes),
+  };
+  for (const [key, value] of Object.entries(source)) {
+    if (key.startsWith('__')) continue;
+    if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+    const mtimeMs = Number(value.mtimeMs);
+    const size = Number(value.size);
+    if (!Number.isFinite(mtimeMs) || !Number.isFinite(size)) continue;
+    const updatedAtRaw = Number(value.updatedAt);
+    const updatedAt = Number.isFinite(updatedAtRaw) ? updatedAtRaw : now;
+    normalized[key] = {
+      mtimeMs,
+      size,
+      ranges: normalizeRangeEntries(value.ranges, updatedAt, now),
+      updatedAt,
+    };
+  }
+  return normalized;
+}
+
+function loadSessionState(store, sessionKey, env, deps, now) {
+  try {
+    let raw;
+    if (!store) {
+      raw = readFileSyncFs(resolveReadGuardStatePath(sessionKey, env, deps), 'utf8');
+    } else if (typeof store.get === 'function') {
+      raw = store.get(sessionKey);
+    } else if (typeof store.read === 'function') {
+      raw = store.read(sessionKey);
+    } else if (typeof store.load === 'function') {
+      raw = store.load(sessionKey);
+    } else {
+      raw = store[sessionKey];
+    }
+    return normalizeSessionState(raw, now);
+  } catch {
+    return normalizeSessionState({}, now);
+  }
+}
+
+function writeSessionStateAtomic(statePath, state) {
+  mkdirSync(dirname(statePath), { recursive: true });
+  const tmpPath = `${statePath}.${process.pid}.${Date.now()}.${Math.random()
+    .toString(16)
+    .slice(2)}.tmp`;
+  try {
+    writeFileSync(tmpPath, JSON.stringify(state), { encoding: 'utf8', mode: 0o600 });
+    renameSync(tmpPath, statePath);
+    return true;
+  } catch {
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      /* tmp may not exist */
+    }
+    return false;
+  }
+}
+
+function pruneSessionStateDir(stateDir, currentPath, maxFiles) {
+  try {
+    const names = readdirSync(stateDir).filter((name) => name.endsWith('.json'));
+    if (names.length <= maxFiles) return;
+    const entries = names.map((name) => {
+      const file = join(stateDir, name);
+      let mtimeMs = 0;
+      try {
+        mtimeMs = Number(fsStatSync(file).mtimeMs) || 0;
+      } catch {
+        mtimeMs = 0;
+      }
+      return { file, mtimeMs };
+    });
+    entries.sort((left, right) => right.mtimeMs - left.mtimeMs);
+    const keep = new Set([currentPath]);
+    for (const entry of entries) {
+      if (keep.size >= maxFiles) break;
+      keep.add(entry.file);
+    }
+    for (const entry of entries) {
+      if (!keep.has(entry.file)) {
+        try {
+          unlinkSync(entry.file);
+        } catch {
+          /* best-effort LRU pruning */
+        }
+      }
+    }
+  } catch {
+    /* directory read failures never block guard */
+  }
+}
+
+function saveSessionState(store, sessionKey, state, ctx = {}) {
+  try {
+    const env = ctx.env || process.env;
+    const deps = ctx.deps || {};
+    const now = Number.isFinite(ctx.now) ? ctx.now : resolveNowMs(deps);
+    if (state && typeof state === 'object' && !Array.isArray(state)) {
+      state.__meta = { schemaVersion: READ_GUARD_STATE_SCHEMA_VERSION, updatedAt: now };
+    }
+    if (!store) {
+      const statePath = resolveReadGuardStatePath(sessionKey, env, deps);
+      const saved = writeSessionStateAtomic(statePath, state);
+      if (saved) pruneSessionStateDir(dirname(statePath), statePath, READ_GUARD_MAX_SESSION_FILES);
+      return saved;
+    }
+    if (typeof store.set === 'function') {
+      store.set(sessionKey, state);
+      return true;
+    }
+    if (typeof store.write === 'function') {
+      store.write(sessionKey, state);
+      return true;
+    }
+    if (typeof store.save === 'function') {
+      store.save(sessionKey, state);
+      return true;
+    }
+    store[sessionKey] = state;
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function buildDuplicateReadReason(filePath, requestRange) {
@@ -272,57 +516,177 @@ function buildDuplicateReadReason(filePath, requestRange) {
   const label = end === Infinity ? `第 ${start} 行至文件尾` : `第 ${start}-${end} 行`;
   return (
     `[dsh-bridge read-guard] 本会话已读取过未修改文件 ${fileName} 的该片段（${label}），请勿重复读取；` +
-    '如需读取其它片段请调整 StartLine/EndLine，如需关闭去重设置 DSH_BRIDGE_READ_GUARD_DEDUP=off。'
+    '如需读取其它片段请调整 StartLine/EndLine，如需关闭去重设置 DSH_BRIDGE_READ_GUARD_DEDUP=off；' +
+    '若确需重读（例如上下文压缩后），可在 3–60 秒内重试同范围自动恢复 1 次。'
   );
 }
 
+function prunePendingDuplicates(state, now) {
+  const list = Array.isArray(state.__pendingDuplicate) ? state.__pendingDuplicate : [];
+  state.__pendingDuplicate = list
+    .filter((entry) => entry && Number.isFinite(entry.deniedAt) && now - entry.deniedAt <= 600_000)
+    .slice(-50);
+}
+
+function findPendingDuplicate(state, pathHash, mtimeMs, size, requestRange) {
+  const list = Array.isArray(state.__pendingDuplicate) ? state.__pendingDuplicate : [];
+  return list.find(
+    (entry) =>
+      entry &&
+      entry.pathHash === pathHash &&
+      entry.mtimeMs === mtimeMs &&
+      entry.size === size &&
+      entry.start === requestRange[0] &&
+      entry.end === requestRange[1],
+  );
+}
+
+function removePendingDuplicate(state, target) {
+  const list = Array.isArray(state.__pendingDuplicate) ? state.__pendingDuplicate : [];
+  state.__pendingDuplicate = list.filter((entry) => entry !== target);
+}
+
 /**
- * 读取同会话同文件的去重快照。返回 true 表示命中重复读取（调用方应 deny）。
- * 任何读写/解析失败都静默降级为放行，绝不阻塞工具调用。
+ * 同会话同文件同一快照去重：
+ * - 仅 100% 完全覆盖才判定重复（取消重叠率阈值）；
+ * - 每条范围带 5min TTL，过期自动失效；
+ * - 重复拒绝不续期；3–60s 内重试同范围自动放行 1 次并刷新时间戳；
+ * - 缺失可靠 sessionKey 时直接 fail-open 跳过去重（绝不使用共享 'default' 桶）。
  */
-function checkAndUpdateReadGuardDedup({ filePath, env, deps, stat, requestRange }) {
-  if (!isReadGuardDedupEnabled(env)) return false;
-  if (!filePath || !requestRange) return false;
-  if (!stat) return false;
+function checkAndUpdateReadGuardDedup({ filePath, env, deps, stat, requestRange, sessionKey, now }) {
+  if (!isReadGuardDedupEnabled(env)) return { duplicate: false };
+  if (!filePath || !requestRange) return { duplicate: false };
+  if (!stat) return { duplicate: false };
   const mtimeMs = Number(stat.mtimeMs);
   const size = Number(stat.size);
-  if (!Number.isFinite(mtimeMs) || !Number.isFinite(size)) return false;
+  if (!Number.isFinite(mtimeMs) || !Number.isFinite(size)) return { duplicate: false };
+  if (!sessionKey) return { duplicate: false };
 
-  const sessionKey = resolveReadGuardSessionKey(env);
-  const store = deps && deps.stateStore && (typeof deps.stateStore === 'object' || typeof deps.stateStore === 'function')
-    ? deps.stateStore
-    : null;
-  const state = loadSessionState(store, sessionKey);
+  const store =
+    deps && deps.stateStore && (typeof deps.stateStore === 'object' || typeof deps.stateStore === 'function')
+      ? deps.stateStore
+      : null;
+  const state = loadSessionState(store, sessionKey, env, deps, now);
   const pathHash = hashFilePath(filePath);
   const existing =
     state[pathHash] && typeof state[pathHash] === 'object' && !Array.isArray(state[pathHash])
       ? state[pathHash]
       : null;
+  prunePendingDuplicates(state, now);
 
   const sameSnapshot =
     existing &&
     Number(existing.mtimeMs) === mtimeMs &&
     Number(existing.size) === size;
-  if (sameSnapshot) {
-    const ranges = normalizeLineRanges(existing.ranges);
-    if (isDuplicateLineRange(requestRange, ranges)) return true;
+  if (!sameSnapshot) {
     state[pathHash] = {
       mtimeMs,
       size,
-      ranges: mergeLineRanges([...ranges, requestRange]),
+      ranges: [{ start: requestRange[0], end: requestRange[1], ts: now }],
+      updatedAt: now,
     };
-    saveSessionState(store, sessionKey, state);
-    return false;
+    state.__pendingDuplicate = state.__pendingDuplicate.filter((entry) => entry.pathHash !== pathHash);
+    saveSessionState(store, sessionKey, state, { env, deps, now });
+    return { duplicate: false };
   }
 
-  // 文件不存在旧记录，或 mtime/size 已变化（编辑后重读）：清空旧记录并记录本次读取。
-  state[pathHash] = {
-    mtimeMs,
-    size,
-    ranges: mergeLineRanges([requestRange]),
+  const active = activeRangeEntries(existing, now);
+  if (rangeCoveredByEntries(requestRange, active)) {
+    const pending = findPendingDuplicate(state, pathHash, mtimeMs, size, requestRange);
+    if (pending) {
+      const delta = now - Number(pending.deniedAt);
+      if (delta >= READ_GUARD_RETRY_MIN_MS && delta <= READ_GUARD_RETRY_MAX_MS) {
+        removePendingDuplicate(state, pending);
+        const nextRanges = capRangeEntries(
+          [...active, { start: requestRange[0], end: requestRange[1], ts: now }],
+          now,
+        );
+        state[pathHash] = { mtimeMs, size, ranges: nextRanges, updatedAt: now };
+        saveSessionState(store, sessionKey, state, { env, deps, now });
+        return { duplicate: false, recovered: true };
+      }
+      if (delta > READ_GUARD_RETRY_MAX_MS) {
+        pending.deniedAt = now;
+        state[pathHash] = { mtimeMs, size, ranges: active, updatedAt: existing.updatedAt ?? now };
+        saveSessionState(store, sessionKey, state, { env, deps, now });
+        return { duplicate: true, reason: buildDuplicateReadReason(filePath, requestRange) };
+      }
+      return { duplicate: true, reason: buildDuplicateReadReason(filePath, requestRange) };
+    }
+    state[pathHash] = { mtimeMs, size, ranges: active, updatedAt: existing.updatedAt ?? now };
+    state.__pendingDuplicate.push({
+      pathHash,
+      mtimeMs,
+      size,
+      start: requestRange[0],
+      end: requestRange[1],
+      deniedAt: now,
+    });
+    saveSessionState(store, sessionKey, state, { env, deps, now });
+    return { duplicate: true, reason: buildDuplicateReadReason(filePath, requestRange) };
+  }
+
+  // 部分重叠/新范围：允许并追加该范围（仅本范围拿新 TTL，旧范围不续期）。
+  const nextRanges = capRangeEntries(
+    [...active, { start: requestRange[0], end: requestRange[1], ts: now }],
+    now,
+  );
+  state[pathHash] = { mtimeMs, size, ranges: nextRanges, updatedAt: now };
+  state.__pendingDuplicate = state.__pendingDuplicate.filter(
+    (entry) => !(entry.pathHash === pathHash && entry.mtimeMs === mtimeMs && entry.size === size),
+  );
+  saveSessionState(store, sessionKey, state, { env, deps, now });
+  return { duplicate: false };
+}
+
+function findPendingFullReadDeny(state, pathHash, mtimeMs, size) {
+  const pending = state.__pendingFullRead && typeof state.__pendingFullRead === 'object'
+    ? state.__pendingFullRead[pathHash]
+    : null;
+  if (!pending) return null;
+  if (Number(pending.mtimeMs) !== mtimeMs || Number(pending.size) !== size) return null;
+  return pending;
+}
+
+function pruneEscapeEvents(state, now) {
+  const list = Array.isArray(state.__fullReadEscapes) ? state.__fullReadEscapes : [];
+  const window = Math.max(READ_GUARD_ESCAPE_SESSION_WINDOW_MS, READ_GUARD_ESCAPE_SNAPSHOT_WINDOW_MS);
+  state.__fullReadEscapes = list.filter(
+    (entry) => entry && Number.isFinite(entry.ts) && now - entry.ts < window,
+  );
+  return state.__fullReadEscapes;
+}
+
+function canUseFullReadEscape(state, pathHash, mtimeMs, size, now) {
+  const events = pruneEscapeEvents(state, now);
+  const sessionUses = events.filter((entry) => now - entry.ts < READ_GUARD_ESCAPE_SESSION_WINDOW_MS).length;
+  const snapshotUses = events.filter(
+    (entry) =>
+      entry.pathHash === pathHash &&
+      entry.mtimeMs === mtimeMs &&
+      entry.size === size &&
+      now - entry.ts < READ_GUARD_ESCAPE_SNAPSHOT_WINDOW_MS,
+  ).length;
+  return {
+    allowed:
+      sessionUses < READ_GUARD_ESCAPE_SESSION_MAX && snapshotUses < READ_GUARD_ESCAPE_SNAPSHOT_MAX,
+    sessionUses,
+    snapshotUses,
   };
-  saveSessionState(store, sessionKey, state);
-  return false;
+}
+
+function recordFullReadEscape(state, pathHash, mtimeMs, size, now) {
+  const events = pruneEscapeEvents(state, now);
+  events.push({ ts: now, pathHash, mtimeMs, size });
+  state.__fullReadEscapes = events;
+}
+
+function hasAnyActiveFragment(state, pathHash, now) {
+  const entry =
+    state[pathHash] && typeof state[pathHash] === 'object' && !Array.isArray(state[pathHash])
+      ? state[pathHash]
+      : null;
+  return activeRangeEntries(entry, now).length > 0;
 }
 
 function toContentBuffer(raw) {
@@ -399,6 +763,92 @@ function resolveRequestedLineRange(params) {
   return null;
 }
 
+function resolveBridgeConfigPaths(env = process.env, deps = {}) {
+  const d = deps && typeof deps === 'object' ? deps : {};
+  for (const candidate of [d.bridgeConfigPath, d.configPath, env && env.DSH_BRIDGE_CONFIG_PATH]) {
+    if (candidate != null && String(candidate).trim() !== '') return [String(candidate).trim()];
+  }
+  const paths = [];
+  for (const candidate of [env && env.DSH_AGY_CLIENT_FILE, env && env.DSH_BRIDGE_CLIENT_FILE]) {
+    if (candidate != null && String(candidate).trim() !== '') paths.push(String(candidate).trim());
+  }
+  const dshHome = env && env.DSH_BRIDGE_DSH_HOME;
+  if (dshHome != null && String(dshHome).trim() !== '') {
+    const homeDir = String(dshHome).trim();
+    paths.push(join(homeDir, 'dsh-agy-client.json'));
+    paths.push(join(homeDir, 'dsh-agy-bridge.json'));
+  }
+  paths.push(join(homedir(), '.dsh', 'dsh-agy-client.json'));
+  paths.push(join(homedir(), '.dsh', 'dsh-agy-bridge.json'));
+  return [...new Set(paths)];
+}
+
+/**
+ * 检测本地桥发现文件是否在线（存在且有效：JSON 对象含数值 port 与非空 secret）。
+ * 默认依次探测 ~/.dsh/dsh-agy-client.json 与 ~/.dsh/dsh-agy-bridge.json。
+ */
+export function isBridgeConfigOnline(env = process.env, deps = {}) {
+  const readImpl =
+    deps && typeof deps.readBridgeConfigSync === 'function' ? deps.readBridgeConfigSync : readFileSyncFs;
+  for (const configPath of resolveBridgeConfigPaths(env, deps)) {
+    try {
+      const raw = readImpl(configPath);
+      const text = Buffer.isBuffer(raw) ? raw.toString('utf8') : String(raw);
+      const parsed = JSON.parse(text);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+      const port = Number(parsed.port);
+      const secret = parsed.secret;
+      const hasSecret =
+        (typeof secret === 'string' && secret.trim() !== '') ||
+        (secret && typeof secret === 'object' && !Array.isArray(secret));
+      if (Number.isFinite(port) && port > 0 && Boolean(hasSecret)) return true;
+    } catch {
+      /* try next discovery file */
+    }
+  }
+  return false;
+}
+
+function buildWholeReadReason(filePath, bytes, maxBytes, options = {}) {
+  const fileName = basename(filePath);
+  const {
+    retryAvailable = false,
+    delegationAvailable = false,
+    hostExceeded = false,
+    limitReached = false,
+  } = options;
+  if (hostExceeded) {
+    let reason =
+      `[dsh-bridge read-guard] 拒绝无范围整读超大文件 ${fileName}（当前 ${formatKb(bytes)}KB / ${bytes} 字节，` +
+      `超过宿主单次上限 46KB / ${HOST_SINGLE_READ_MAX_BYTES} 字节，整读阈值 ${formatKb(maxBytes)}KB / ${maxBytes} 字节）。` +
+      '请先用 quick_outline / batch_search 定位目标片段，再用带 StartLine/EndLine 的 read_file 分段读取（单次 ≤200 行且 ≤46KB）；';
+    if (delegationAvailable) reason += '跨文件/超大文件可委派 DSH 返回 2–4KB 摘要；';
+    reason += '如需关闭本拦截，设置 DSH_BRIDGE_HOOK_READ_GUARD=off。';
+    return reason;
+  }
+  let reason =
+    `[dsh-bridge read-guard] 拒绝无范围整读大文件 ${fileName}（当前 ${formatKb(bytes)}KB / ${bytes} 字节，` +
+    `整读阈值 ${formatKb(maxBytes)}KB / ${maxBytes} 字节）。` +
+    '请先用 quick_outline / batch_search 定位目标片段，再用带 StartLine/EndLine 的 read_file 分段读取（单次 ≤200 行）；';
+  if (retryAvailable) {
+    reason +=
+      '如属必要整读，可在 3–60 秒后重试同范围自动放行 1 次' +
+      '（单会话 10 分钟最多 3 次，同文件快照 5 分钟最多 1 次）；';
+  }
+  if (limitReached) {
+    reason += '30–46KB 整读逃生阀已达上限（单会话 10 分钟最多 3 次，同文件快照 5 分钟最多 1 次）；';
+  }
+  if (delegationAvailable) reason += '跨文件/超大文件可委派 DSH 返回 2–4KB 摘要；';
+  reason += '如需关闭本拦截，设置 DSH_BRIDGE_HOOK_READ_GUARD=off。';
+  return reason;
+}
+
+function getStateStore(deps) {
+  return deps && deps.stateStore && (typeof deps.stateStore === 'object' || typeof deps.stateStore === 'function')
+    ? deps.stateStore
+    : null;
+}
+
 /**
  * @param {{name?: string, args?: Record<string, unknown>} | null | undefined} toolCall
  * @param {Record<string, string | undefined>} [env]
@@ -406,10 +856,15 @@ function resolveRequestedLineRange(params) {
  *   statSync?: (path: string) => {isFile?: () => boolean, size?: number, mtimeMs?: number},
  *   readFileSync?: (path: string) => string | Buffer | Uint8Array,
  *   stateStore?: Map<string, unknown> | Record<string, unknown> | { get?: Function, set?: Function },
+ *   conversationId?: string,
+ *   now?: number | (() => number),
+ *   stateDir?: string,
+ *   bridgeConfigPath?: string,
  * }} [deps]
+ * @param {string} [conversationId] stdin input.conversationId（最高优先级）
  * @returns {null | {decision: 'allow' | 'deny', action: string, ext: string, [key: string]: unknown}}
  */
-export function evaluateReadFileGuard(toolCall, env = process.env, deps = {}) {
+export function evaluateReadFileGuard(toolCall, env = process.env, deps = {}, conversationId = undefined) {
   const name = String(toolCall && toolCall.name != null ? toolCall.name : '').trim().toLowerCase();
   if (name !== 'read_file') return null;
 
@@ -422,13 +877,22 @@ export function evaluateReadFileGuard(toolCall, env = process.env, deps = {}) {
     return { decision: 'allow', action: 'allow_bypass', ext, maxBytes };
   }
 
+  const explicitConversationId =
+    conversationId !== undefined
+      ? conversationId
+      : (deps && deps.conversationId) ?? (toolCall && (toolCall.conversationId ?? toolCall.conversation_id));
+  const sessionKey = resolveReadGuardSessionKey(env, explicitConversationId);
+  const now = resolveNowMs(deps);
+
   const startLine = readIntegerArg(args, 'StartLine', 'startLine');
   const endLine = readIntegerArg(args, 'EndLine', 'endLine');
   const byteOffset = readIntegerArg(args, 'ByteOffset', 'byteOffset');
   const validStart = startLine !== null && startLine >= 1;
   const validEnd = endLine !== null && endLine >= 1;
   const validByteOffset = byteOffset !== null && byteOffset >= 0;
-  if (validStart || validEnd || validByteOffset) {
+
+  // 仅传 StartLine（无 EndLine）仍按整读计算，不进入有界范围分支。
+  if (validEnd || validByteOffset) {
     const result = { decision: 'allow', action: 'allow_ranged', ext };
     if (validStart && validEnd && endLine >= startLine) {
       result.rangedSpan = endLine - startLine + 1;
@@ -498,13 +962,15 @@ export function evaluateReadFileGuard(toolCall, env = process.env, deps = {}) {
           deps,
           stat,
           requestRange: requestedRange,
+          sessionKey,
+          now,
         });
-        if (duplicate) {
+        if (duplicate.duplicate) {
           return {
             decision: 'deny',
             action: 'deny_duplicate_read',
             ext,
-            reason: buildDuplicateReadReason(filePath, requestedRange),
+            reason: duplicate.reason || buildDuplicateReadReason(filePath, requestedRange),
           };
         }
       }
@@ -536,31 +1002,179 @@ export function evaluateReadFileGuard(toolCall, env = process.env, deps = {}) {
   if (!Number.isFinite(bytes)) {
     return { decision: 'allow', action: 'allow_stat_error', ext };
   }
+  const mtimeMs = Number(stat.mtimeMs);
+  const snapshotValid = Number.isFinite(mtimeMs);
+  const requestRange = validStart ? [startLine, Infinity] : [1, Infinity];
+
   if (bytes <= maxBytes) {
     const duplicate = checkAndUpdateReadGuardDedup({
       filePath,
       env,
       deps,
       stat,
-      requestRange: [1, Infinity],
+      requestRange,
+      sessionKey,
+      now,
     });
-    if (duplicate) {
+    if (duplicate.duplicate) {
       return {
         decision: 'deny',
         action: 'deny_duplicate_read',
         ext,
-        reason: buildDuplicateReadReason(filePath, [1, Infinity]),
+        reason: duplicate.reason || buildDuplicateReadReason(filePath, requestRange),
       };
     }
     return { decision: 'allow', action: 'allow_small', ext, bytes, maxBytes };
   }
 
-  const fileName = basename(filePath);
-  const reason =
-    `[dsh-bridge read-guard] 拒绝无范围整读大文件 ${fileName}（当前 ${formatKb(bytes)}KB，阈值 ${formatKb(maxBytes)}KB）。` +
-    '请先用 quick_outline 或 batch_search 定位目标片段，再用带 StartLine/EndLine 的 read_file 分段读取（单次 ≤200 行）；' +
-    '如需关闭本拦截，设置 DSH_BRIDGE_HOOK_READ_GUARD=off。';
-  return { decision: 'deny', action: 'deny', ext, bytes, maxBytes, reason };
+  // >46KB：超过宿主单次上限，始终引导大纲/检索 + 分段读，在线时可追加委派 DSH 摘要。
+  if (bytes > HOST_SINGLE_READ_MAX_BYTES) {
+    const delegationAvailable = isBridgeConfigOnline(env, deps);
+    return {
+      decision: 'deny',
+      action: 'deny',
+      ext,
+      bytes,
+      maxBytes,
+      reason: buildWholeReadReason(filePath, bytes, maxBytes, {
+        hostExceeded: true,
+        delegationAvailable,
+      }),
+    };
+  }
+
+  // 30KB–46KB：运行时必要整读 / 重读逃生阀。
+  if (!sessionKey || !snapshotValid) {
+    return {
+      decision: 'deny',
+      action: 'deny',
+      ext,
+      bytes,
+      maxBytes,
+      reason: buildWholeReadReason(filePath, bytes, maxBytes, { retryAvailable: false }),
+    };
+  }
+
+  const store = getStateStore(deps);
+  const state = loadSessionState(store, sessionKey, env, deps, now);
+  const pathHash = hashFilePath(filePath);
+  const size = Number(stat.size);
+  const existing =
+    state[pathHash] && typeof state[pathHash] === 'object' && !Array.isArray(state[pathHash])
+      ? state[pathHash]
+      : null;
+  const sameSnapshot = existing && Number(existing.mtimeMs) === mtimeMs && Number(existing.size) === size;
+  const active = sameSnapshot ? activeRangeEntries(existing, now) : [];
+
+  // 已 100% 覆盖的同范围整读走普通去重/恢复路径（不重复消耗整读逃生阀）。
+  if (rangeCoveredByEntries(requestRange, active)) {
+    const duplicate = checkAndUpdateReadGuardDedup({
+      filePath,
+      env,
+      deps,
+      stat,
+      requestRange,
+      sessionKey,
+      now,
+    });
+    if (duplicate.duplicate) {
+      return {
+        decision: 'deny',
+        action: 'deny_duplicate_read',
+        ext,
+        reason: duplicate.reason || buildDuplicateReadReason(filePath, requestRange),
+      };
+    }
+    return {
+      decision: 'allow',
+      action: 'allow_full_escape',
+      ext,
+      bytes,
+      maxBytes,
+      escape: 'duplicate_retry',
+    };
+  }
+
+  const rate = canUseFullReadEscape(state, pathHash, mtimeMs, size, now);
+  let escapeSource = null;
+  if (hasAnyActiveFragment(state, pathHash, now)) {
+    escapeSource = 'same_session_fragment';
+  } else {
+    const pending = findPendingFullReadDeny(state, pathHash, mtimeMs, size);
+    if (pending) {
+      const delta = now - Number(pending.deniedAt);
+      if (delta >= READ_GUARD_RETRY_MIN_MS && delta <= READ_GUARD_RETRY_MAX_MS) {
+        escapeSource = 'deny_retry';
+      } else if (delta > READ_GUARD_RETRY_MAX_MS) {
+        state.__pendingFullRead = state.__pendingFullRead || {};
+        state.__pendingFullRead[pathHash] = { mtimeMs, size, deniedAt: now };
+        saveSessionState(store, sessionKey, state, { env, deps, now });
+        return {
+          decision: 'deny',
+          action: 'deny',
+          ext,
+          bytes,
+          maxBytes,
+          reason: buildWholeReadReason(filePath, bytes, maxBytes, { retryAvailable: true }),
+        };
+      } else {
+        return {
+          decision: 'deny',
+          action: 'deny',
+          ext,
+          bytes,
+          maxBytes,
+          reason: buildWholeReadReason(filePath, bytes, maxBytes, { retryAvailable: true }),
+        };
+      }
+    }
+  }
+
+  if (escapeSource) {
+    if (!rate.allowed) {
+      return {
+        decision: 'deny',
+        action: 'deny',
+        ext,
+        bytes,
+        maxBytes,
+        reason: buildWholeReadReason(filePath, bytes, maxBytes, { limitReached: true }),
+      };
+    }
+    recordFullReadEscape(state, pathHash, mtimeMs, size, now);
+    if (state.__pendingFullRead && typeof state.__pendingFullRead === 'object') {
+      delete state.__pendingFullRead[pathHash];
+    }
+    const nextRanges = capRangeEntries(
+      [...active, { start: requestRange[0], end: requestRange[1], ts: now }],
+      now,
+    );
+    state[pathHash] = { mtimeMs, size, ranges: nextRanges, updatedAt: now };
+    saveSessionState(store, sessionKey, state, { env, deps, now });
+    return {
+      decision: 'allow',
+      action: 'allow_full_escape',
+      ext,
+      bytes,
+      maxBytes,
+      escape: escapeSource,
+    };
+  }
+
+  // 首次超阈值整读：记下待恢复窗口并拒绝。
+  state.__pendingFullRead = state.__pendingFullRead && typeof state.__pendingFullRead === 'object'
+    ? state.__pendingFullRead
+    : {};
+  state.__pendingFullRead[pathHash] = { mtimeMs, size, deniedAt: now };
+  saveSessionState(store, sessionKey, state, { env, deps, now });
+  return {
+    decision: 'deny',
+    action: 'deny',
+    ext,
+    bytes,
+    maxBytes,
+    reason: buildWholeReadReason(filePath, bytes, maxBytes, { retryAvailable: true }),
+  };
 }
 
 /** 只把路径哈希（sha256 前 12 位 hex）写进指标，绝不落绝对路径。 */
@@ -645,6 +1259,7 @@ export function summarizeReadGuardMetrics(records, options = {}) {
   let allowMediaCount = 0;
   let allowBypassCount = 0;
   let allowStatErrorCount = 0;
+  let allowFullEscapeCount = 0;
 
   for (const record of rows) {
     switch (record.action) {
@@ -671,6 +1286,9 @@ export function summarizeReadGuardMetrics(records, options = {}) {
         break;
       case 'allow_stat_error':
         allowStatErrorCount += 1;
+        break;
+      case 'allow_full_escape':
+        allowFullEscapeCount += 1;
         break;
       default:
         break;
@@ -740,6 +1358,7 @@ export function summarizeReadGuardMetrics(records, options = {}) {
     allowMediaCount,
     allowBypassCount,
     allowStatErrorCount,
+    allowFullEscapeCount,
     denyRate: totalCalls > 0 ? deniedCount / totalCalls : 0,
     recoveredByRangeCount,
     potentialFalsePositiveCount,
@@ -766,11 +1385,16 @@ function extractReadFilePath(toolCall) {
  */
 export function handleReadGuardCli(input = {}, env = process.env, deps = {}) {
   const safeInput = input && typeof input === 'object' ? input : {};
-  const guard = evaluateReadFileGuard(safeInput.toolCall, env, deps);
+  const conversationId =
+    safeInput.conversationId ??
+    safeInput.conversation_id ??
+    safeInput.sessionId ??
+    safeInput.session_id;
+  const guard = evaluateReadFileGuard(safeInput.toolCall, env, deps, conversationId);
   if (!guard) return { decision: 'allow' };
   recordReadGuardMetric(
     {
-      cid: safeInput.conversationId,
+      cid: conversationId,
       action: guard.action,
       ext: guard.ext,
       bytes: guard.bytes,

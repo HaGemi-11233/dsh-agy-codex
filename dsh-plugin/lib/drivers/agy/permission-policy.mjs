@@ -22,9 +22,9 @@ import { isSensitiveCredentialPath } from '../../core/security-policy.mjs';
 
 const SENSITIVE_SEGMENTS = new Set(['.dsh', '.codex', '.ssh', '.aws', '.gnupg', '.gemini']);
 
-const WRITE_TOOL_RE = /(?:^|[^a-z])(?:write|edit|create|delete|remove|move|rename|mkdir|patch|apply[_-]?patch)(?:[^a-z]|$)/i;
+const WRITE_TOOL_RE = /(?:^|[^a-z])(?:write|edit|edits|create|delete|remove|move|rename|mkdir|patch|apply[_-]?patch)(?:[^a-z]|$)/i;
 const COMMAND_TOOL_RE = /(?:^|[^a-z])(?:command|shell|terminal|exec|execute|run|process|spawn)(?:[^a-z]|$)/i;
-const READ_TOOL_RE = /(?:^|[^a-z])(?:read|list|glob|grep|search|view|fetch|open|inspect)(?:[^a-z]|$)/i;
+const READ_TOOL_RE = /(?:^|[^a-z])(?:read|list|glob|grep|search|view|fetch|open|inspect|outline|slices)(?:[^a-z]|$)/i;
 
 /** RawInput keys that commonly carry a filesystem target in ACP tool calls. */
 const TARGET_KEYS = Object.freeze([

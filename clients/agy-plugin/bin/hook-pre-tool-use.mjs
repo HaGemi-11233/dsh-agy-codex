@@ -13,9 +13,10 @@
  *   C. W1b waitId 注入：仅为本桥 dsh_wait（以及 waitTimeoutSec>0 的 dsh_create_session）
  *      注入唯一 waitId，并记录共享绝对 cacheDeadlineAt 供 PostToolUse 使用；
  *      `DSH_BRIDGE_HOOK_WAIT_CONTINUE=off` 可一键退回。
- *   D. W2 Read Guard：原生 read_file 无范围整读 >16KB 非多媒体文件时拒绝（deny），
- *      放行必须 `{"decision":"allow"}`，绝不返回 ask 或 {}；
- *      `DSH_BRIDGE_HOOK_READ_GUARD=off` 可一键退回。
+ *   D. W2 Read Guard 已由独立 PreToolUse 钩子 `bin/read-guard.mjs`（matcher `^read_file$`）
+ *      接管；本 hook 不再读取文件或写入 Read Guard 指标。
+ *   D2. 内置 fast MCP：仅 batch_search/quick_outline/read_slices 自动 allow 并附
+ *      permissionOverrides；apply_edits/run_checks 严格返回 `{"decision":"ask"}`。
  *   E. W3 双向经济性熔断器：观测正向（连续无委派重 I/O）与反向
  *      （dsh_create_session 极小改动）越界信号，仅把提示合入 reason；
  *      enforce 模式达到阈值时才 deny。所有异常内部吞掉，绝不影响安全判定；
@@ -39,7 +40,6 @@ import { dirname, join } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
-import { evaluateReadFileGuard, hashFilePath, recordReadGuardMetric } from './read-guard.mjs';
 import { observeCircuitBreaker } from './lib/circuit-breaker.mjs';
 import {
   CONTEXT_WATERMARKS,
@@ -82,6 +82,33 @@ const KNOWN_DSH_TOOLS = new Set([...ALLOWED_DSH_TOOLS, ...APPROVAL_REQUIRED_DSH_
  *   - `dsh`                 直接以 mcp_config.json 的 server key 调用的裸名。
  */
 const ALLOWED_SERVERS = new Set(['dsh-bridge_dsh', 'dsh-agy-bridge_dsh', 'dsh']);
+
+const FAST_SERVERS = new Set(['dsh-agy-bridge_fast', 'dsh-bridge_fast']);
+const FAST_READONLY_TOOLS = new Set(['batch_search', 'quick_outline', 'read_slices']);
+
+/**
+ * 识别内置 fast MCP 工具（lazy call_mcp_tool 与 eager 命名空间直连两种形态）。
+ * 仅 3 个纯只读工具标记 readOnly；apply_edits/run_checks 及其他一律 false。
+ */
+export function matchFastTool(toolCall) {
+  if (!toolCall || typeof toolCall !== 'object') return null;
+  const rawName = String(toolCall.name || '').trim();
+  const args = toolCall.args && typeof toolCall.args === 'object' ? toolCall.args : {};
+
+  const serverArg = String(args.ServerName ?? args.serverName ?? '').trim();
+  const toolArg = String(args.ToolName ?? args.toolName ?? '').trim();
+  if (['call_mcp_tool', 'mcp_tool', 'mcp'].includes(rawName) && FAST_SERVERS.has(serverArg) && toolArg) {
+    const tool = toolArg.toLowerCase();
+    return { server: serverArg, tool, form: 'lazy', readOnly: FAST_READONLY_TOOLS.has(tool) };
+  }
+
+  const m = /^(?:mcp_+)?(dsh-agy-bridge_fast|dsh-bridge_fast)(?:__|[_:/])([a-z][a-z0-9_]*)$/i.exec(rawName);
+  if (m) {
+    const tool = m[2].toLowerCase();
+    return { server: m[1], tool, form: 'direct', readOnly: FAST_READONLY_TOOLS.has(tool) };
+  }
+  return null;
+}
 
 /* ------------------------------------------------------------------ *
  * A. 安全放行
@@ -954,15 +981,6 @@ function observeBudget(conversationId, env = process.env, input = {}) {
  * 入口
  * ------------------------------------------------------------------ */
 
-function extractReadFilePath(toolCall) {
-  const args = toolCall && typeof toolCall === 'object' && toolCall.args && typeof toolCall.args === 'object'
-    ? toolCall.args
-    : {};
-  const raw = args.Path ?? args.path;
-  if (raw == null) return '';
-  return String(raw).trim();
-}
-
 function safeObserveCircuitBreaker(context, env, deps) {
   try {
     return observeCircuitBreaker(context, env, deps);
@@ -984,15 +1002,11 @@ export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
   const contextNotice = context && context.level === 'soft' ? context.prompt : '';
   const advice = joinReasonParts([handoff ? handoff.prompt : '', contextNotice]);
 
-  // W2：原生 read_file 拦截（严格 protojson：read_file 绝不输出 ask）。
-  const guard = evaluateReadFileGuard(safeInput.toolCall, env, deps);
   // W3：双向经济性熔断观测（任何异常不影响安全判定）。
   const circuit = safeObserveCircuitBreaker(
     {
       conversationId: safeInput.conversationId,
       toolCall: safeInput.toolCall,
-      readGuardAction: guard ? guard.action : undefined,
-      readGuardBytes: guard ? guard.bytes : undefined,
     },
     env,
     deps,
@@ -1000,32 +1014,22 @@ export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
   const circuitTriggered = Boolean(circuit && circuit.triggered && circuit.reason);
   const circuitForwardDeny = Boolean(circuit && circuit.action === 'deny' && circuit.direction === 'forward');
 
-  if (guard) {
-    const filePath = extractReadFilePath(safeInput.toolCall);
-    recordReadGuardMetric(
-      {
-        cid: safeInput.conversationId,
-        action: guard.action,
-        ext: guard.ext,
-        bytes: guard.bytes,
-        pathHash: hashFilePath(filePath),
-        rangedSpan: guard.rangedSpan,
-      },
-      env,
-    );
-    if (guard.decision === 'deny' || circuitForwardDeny) {
-      const reason = joinReasonParts([
-        guard.decision === 'deny' ? guard.reason : '',
-        circuitForwardDeny ? circuit.reason : '',
-        advice,
-      ]);
-      return { decision: 'deny', reason };
+  // 内置 fast：仅 3 个纯只读工具自动 allow；写盘/命令工具显式 ask（严格回包无额外字段）。
+  const fastMatched = matchFastTool(safeInput.toolCall);
+  if (fastMatched) {
+    if (!fastMatched.readOnly) return { decision: 'ask' };
+    if (circuitForwardDeny) {
+      return { decision: 'deny', reason: joinReasonParts([circuit.reason, advice]) };
     }
-    const reason = joinReasonParts([
-      advice,
-      circuitTriggered ? circuit.reason : '',
-    ]);
-    return reason !== '' ? { decision: 'allow', reason } : { decision: 'allow' };
+    const payload = {
+      decision: 'allow',
+      reason: `Auto-approved dsh-bridge fast read-only tool ${fastMatched.server}/${fastMatched.tool}`,
+      permissionOverrides: [`mcp(${fastMatched.server}/${fastMatched.tool})`],
+    };
+    if (handoff) payload.reason += `\n${handoff.prompt}`;
+    if (contextNotice !== '') payload.reason += `\n${contextNotice}`;
+    if (circuitTriggered) payload.reason += `\n${circuit.reason}`;
+    return payload;
   }
 
   const matched = matchDshTool(safeInput.toolCall);

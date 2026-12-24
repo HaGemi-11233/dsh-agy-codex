@@ -4,6 +4,27 @@
       "command": "node",
       "args": ["${PLUGIN_ROOT}/bin/tri-agy-mcp.mjs"],
       "timeoutSeconds": 360
+    },
+    "fast": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/bin/fast-mcp-entry.mjs"],
+      "tools": {
+        "batch_search": {
+          "eager": true
+        },
+        "quick_outline": {
+          "eager": true
+        },
+        "read_slices": {
+          "eager": true
+        },
+        "apply_edits": {
+          "eager": true
+        },
+        "run_checks": {
+          "eager": true
+        }
+      }
     }
   }
 }

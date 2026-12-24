@@ -721,7 +721,7 @@ test('the manifests keep the seamless dsh-bridge takeover naming', () => {
   assert.equal(plugin.version, '0.6.0');
 
   const mcpConfig = JSON.parse(fs.readFileSync(path.join(CLIENT_ROOT, 'mcp_config.json'), 'utf8'));
-  assert.deepEqual(Object.keys(mcpConfig.mcpServers), ['dsh']);
+  assert.deepEqual(Object.keys(mcpConfig.mcpServers), ['dsh', 'fast']);
   const server = mcpConfig.mcpServers.dsh;
   assert.equal(server.command, 'node');
   assert.ok(
@@ -729,9 +729,23 @@ test('the manifests keep the seamless dsh-bridge takeover naming', () => {
     `mcp_config must launch ${'${PLUGIN_ROOT}'}/bin/tri-agy-mcp.mjs via PLUGIN_ROOT`,
   );
 
+  const fastServer = mcpConfig.mcpServers.fast;
+  assert.equal(fastServer.command, 'node');
+  assert.ok(
+    fastServer.args.some((arg) => arg.includes('${PLUGIN_ROOT}') && arg.endsWith('bin/fast-mcp-entry.mjs')),
+    `mcp_config.fast must launch ${'${PLUGIN_ROOT}'}/bin/fast-mcp-entry.mjs via PLUGIN_ROOT`,
+  );
+  for (const name of ['batch_search', 'quick_outline', 'read_slices', 'apply_edits', 'run_checks']) {
+    assert.equal(fastServer.tools?.[name]?.eager, true, `mcp_config.fast.tools.${name} must be eager`);
+  }
+
   const hooks = JSON.parse(fs.readFileSync(path.join(CLIENT_ROOT, 'hooks.json'), 'utf8'));
   assert.ok(hooks['dsh-bridge-permissions']?.PreToolUse?.length, 'PreToolUse hook must be registered');
   assert.ok(hooks['dsh-bridge-steer']?.PreInvocation?.length, 'PreInvocation hook must be registered');
+  assert.ok(
+    hooks['dsh-bridge-fast-session-start']?.SessionStart?.length,
+    'fast SessionStart hook must be registered',
+  );
 });
 
 test('no local absolute paths are hardcoded in the client sources or this test', () => {

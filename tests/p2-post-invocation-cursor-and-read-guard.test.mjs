@@ -442,3 +442,34 @@ test('1MB+ 大文件仅读取前几行时字节计算精确且不越界', (t) =>
   assert.equal(outOfRange.decision, 'allow');
   assert.equal(outOfRange.action, 'allow_ranged');
 });
+
+test('read-guard 阈值对齐：200 行分段 >16KB 但 <=46KB 放行，仅 StartLine 按整读', (t) => {
+  const dir = makeTempDir(t, 'dsh-p2-range-');
+  const filePath = path.join(dir, 'segmented.txt');
+  // 1200 行 * 230 字节；200 行 = 46000 字节（>16KB 旧阈值，<=46KB 新上限）。
+  const content = `${'s'.repeat(229)}\n`.repeat(1200);
+  fs.writeFileSync(filePath, content, 'utf8');
+  const env = {
+    DSH_BRIDGE_HOOK_READ_GUARD_METRICS: 'off',
+    DSH_BRIDGE_HOOK_BUDGET: 'off',
+    DSH_BRIDGE_READ_GUARD_DEDUP: 'off',
+  };
+
+  const segmented = evaluateReadFileGuard(
+    { name: 'read_file', args: { Path: filePath, StartLine: 1, EndLine: 200 } },
+    env,
+  );
+  assert.equal(segmented.decision, 'allow');
+  assert.equal(segmented.action, 'allow_ranged');
+  assert.equal(segmented.rangedSpan, 200);
+
+  // 只传 StartLine:1 无 EndLine 视为整读：文件 276KB >46KB 被整读拦截。
+  const startOnly = evaluateReadFileGuard(
+    { name: 'read_file', args: { Path: filePath, StartLine: 1 } },
+    env,
+  );
+  assert.equal(startOnly.decision, 'deny');
+  assert.equal(startOnly.action, 'deny');
+  assert.ok(startOnly.reason.includes('quick_outline'));
+  assert.ok(startOnly.reason.includes('batch_search'));
+});
