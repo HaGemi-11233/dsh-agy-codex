@@ -1,0 +1,397 @@
+/**
+ * Chunk A: read-scope, hard-locked read-only file I/O routes.
+ *
+ * Coverage:
+ *   1. dsh_read_batch valid slices / head / outline over the read secret.
+ *   2. 4096-byte hard cap on both read-batch and search responses.
+ *   3. Path traversal / symlink escape / sensitive credential path rejection.
+ *   4. dsh_search multi-pattern aggregation, glob/path filters and dir skipping.
+ *   5. Read-scope auth: readSecret alone works; no execSecret or exec ticket.
+ *
+ * The bridge binds port 0 under os.tmpdir(); nothing touches the real ~/.dsh.
+ */
+
+import test, { after } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { startUnifiedBridgeServer } from '../dsh-plugin/lib/core/bridge-server.mjs';
+
+const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'dsh-plugin');
+
+/** @param {string} url @param {{method?: string, headers?: Record<string,string>, body?: unknown}} [options] */
+function requestJson(url, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const method = String(opts.method || 'GET').toUpperCase();
+  const target = new URL(url);
+  const payload = opts.body === undefined ? null : Buffer.from(JSON.stringify(opts.body), 'utf8');
+  const headers = {
+    accept: 'application/json',
+    ...(payload ? { 'content-type': 'application/json', 'content-length': String(payload.length) } : {}),
+    ...(opts.headers || {}),
+  };
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      { host: target.hostname, port: target.port, path: `${target.pathname}${target.search}`, method, headers },
+      (res) => {
+        const chunks = [];
+        res.on('data', (chunk) => chunks.push(chunk));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          let json = null;
+          try {
+            json = JSON.parse(text);
+          } catch {
+            json = null;
+          }
+          resolve({ status: res.statusCode || 0, json, text });
+        });
+      },
+    );
+    req.on('error', reject);
+    req.setTimeout(15000, () => req.destroy(new Error('request timed out')));
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+
+/** @param {string} secret */
+function auth(secret) {
+  return { authorization: `Bearer ${secret}` };
+}
+
+/** @param {string} file */
+function readJson(file) {
+  return JSON.parse(fs.readFileSync(file, 'utf8'));
+}
+
+/** @type {null | object} */
+let H = null;
+
+async function harness() {
+  if (H) return H;
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-agy-codex-readonly-'));
+  const workspace = path.join(sandbox, 'workspace');
+  fs.mkdirSync(path.join(workspace, 'src'), { recursive: true });
+  fs.mkdirSync(path.join(workspace, 'node_modules', 'pkg'), { recursive: true });
+
+  const sample = [
+    'export function alpha() {',
+    '  return 1;',
+    '}',
+    'export class Beta {',
+    '  run() {',
+    '    return 2;',
+    '  }',
+    '}',
+    '// NEEDLE_A',
+    '// NEEDLE_A',
+    '',
+  ].join('\n');
+  fs.writeFileSync(path.join(workspace, 'src', 'sample.mjs'), sample);
+
+  const other = ['const a = "needle_a";', 'export const b = 1;', ''].join('\n');
+  fs.writeFileSync(path.join(workspace, 'src', 'other.mjs'), other);
+
+  fs.writeFileSync(
+    path.join(workspace, 'src', 'many.mjs'),
+    Array.from({ length: 12 }, (_, index) => `export const hit_${index} = "NEEDLE_A";`).join('\n') + '\n',
+  );
+
+  fs.writeFileSync(
+    path.join(workspace, 'docs.md'),
+    ['# Title', '', '## Section', 'NEEDLE_B appears here.', ''].join('\n'),
+  );
+
+  fs.writeFileSync(
+    path.join(workspace, 'src', 'big.txt'),
+    Array.from({ length: 400 }, (_, index) => `line ${index + 1} ${'x'.repeat(80)}`).join('\n') + '\n',
+  );
+
+  fs.writeFileSync(
+    path.join(workspace, 'src', 'bulk.txt'),
+    Array.from({ length: 400 }, (_, index) => `BULK_TOKEN line ${index + 1} ${'z'.repeat(60)}`).join('\n') + '\n',
+  );
+
+  fs.writeFileSync(
+    path.join(workspace, 'node_modules', 'pkg', 'index.js'),
+    'const hidden = "NEEDLE_A";\n',
+  );
+  fs.writeFileSync(path.join(workspace, '.env'), 'SECRET=TOPSECRET\nNEEDLE_A=1\n');
+  fs.writeFileSync(path.join(workspace, 'private.key'), 'KEYDATA\n');
+  fs.writeFileSync(path.join(workspace, 'id_rsa'), 'RSA\n');
+  fs.writeFileSync(path.join(workspace, 'dsh-agy-client.json'), '{"readSecret":"x"}\n');
+  fs.writeFileSync(path.join(sandbox, 'outside.txt'), 'OUTSIDE_SECRET\n');
+
+  let symlinkCreated = false;
+  try {
+    fs.symlinkSync(path.join(sandbox, 'outside.txt'), path.join(workspace, 'link-out.txt'));
+    symlinkCreated = true;
+  } catch {
+    symlinkCreated = false;
+  }
+
+  const server = await startUnifiedBridgeServer({
+    pluginRoot: PLUGIN_ROOT,
+    host: '127.0.0.1',
+    port: 0,
+    discoveryDir: path.join(sandbox, 'discovery'),
+    jobsRoot: path.join(sandbox, 'jobs'),
+    allowedWorkspaces: [workspace],
+  });
+  const discovery = readJson(path.join(sandbox, 'discovery', 'dsh-codex-client.json'));
+  H = { sandbox, workspace, server, discovery, symlinkCreated };
+  return H;
+}
+
+after(async () => {
+  if (!H) return;
+  await H.server.close();
+  fs.rmSync(H.sandbox, { recursive: true, force: true });
+  H = null;
+});
+
+test('read-scope auth: readSecret alone reaches both readonly routes without execSecret or a ticket', async () => {
+  const h = await harness();
+  assert.notEqual(h.discovery.readSecret, h.discovery.execSecret);
+  assert.match(h.discovery.readSecret, /^[0-9a-f]{64}$/);
+
+  const noAuth = await requestJson(`${h.server.url}/bridge/readonly/read-batch`, {
+    method: 'POST',
+    body: { items: [{ path: 'src/sample.mjs', headLines: 1 }] },
+  });
+  assert.equal(noAuth.status, 401);
+  assert.equal(noAuth.json.code, 'UNAUTHORIZED');
+
+  const batch = await requestJson(`${h.server.url}/bridge/readonly/read-batch`, {
+    method: 'POST',
+    headers: auth(h.discovery.readSecret),
+    body: { items: [{ path: 'src/sample.mjs', headLines: 1 }] },
+  });
+  assert.equal(batch.status, 200);
+  assert.equal(batch.json.ok, true);
+  assert.equal(batch.json.items[0].content, 'export function alpha() {');
+
+  const search = await requestJson(`${h.server.url}/bridge/readonly/search`, {
+    method: 'POST',
+    headers: auth(h.discovery.readSecret),
+    body: { queries: [{ pattern: 'alpha' }] },
+  });
+  assert.equal(search.status, 200);
+  assert.equal(search.json.ok, true);
+});
+
+test('read-batch: line slice, headLines and outlineOnly', async () => {
+  const h = await harness();
+  const res = await requestJson(`${h.server.url}/bridge/readonly/read-batch`, {
+    method: 'POST',
+    headers: auth(h.discovery.readSecret),
+    body: {
+      cwd: h.workspace,
+      items: [
+        { path: 'src/sample.mjs', startLine: 2, endLine: 3 },
+        { path: 'src/sample.mjs', headLines: 2 },
+        { path: 'src/sample.mjs', outlineOnly: true },
+        { path: 'docs.md', outlineOnly: true },
+      ],
+    },
+  });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.ok, true);
+  const [slice, head, outline, mdOutline] = res.json.items;
+
+  assert.equal(slice.path, 'src/sample.mjs');
+  assert.equal(slice.totalLines, 10);
+  assert.equal(slice.startLine, 2);
+  assert.equal(slice.endLine, 3);
+  assert.equal(slice.content, '  return 1;\n}');
+  assert.equal(slice.truncated, true);
+  assert.equal(slice.nextStartLine, 4);
+
+  assert.equal(head.startLine, 1);
+  assert.equal(head.endLine, 2);
+  assert.equal(head.content, 'export function alpha() {\n  return 1;');
+  assert.equal(head.truncated, true);
+  assert.equal(head.nextStartLine, 3);
+
+  assert.equal(outline.startLine, 1);
+  assert.equal(outline.endLine, 10);
+  assert.equal(outline.truncated, false);
+  assert.deepEqual(
+    outline.outline.map((entry) => entry.line),
+    [1, 4],
+  );
+  assert.match(outline.outline[0].text, /export function alpha/);
+
+  assert.deepEqual(
+    mdOutline.outline.map((entry) => entry.line),
+    [1, 3],
+  );
+});
+
+test('4096-byte hard cap: read-batch trims content and reports nextStartLine', async () => {
+  const h = await harness();
+  const res = await requestJson(`${h.server.url}/bridge/readonly/read-batch`, {
+    method: 'POST',
+    headers: auth(h.discovery.readSecret),
+    body: { items: [{ path: 'src/big.txt', startLine: 1, endLine: 400 }] },
+  });
+  assert.equal(res.status, 200);
+  assert.ok(Buffer.byteLength(res.text, 'utf8') <= 4096, `response exceeded 4096 bytes: ${res.text.length}`);
+  assert.equal(res.json.ok, true);
+  assert.equal(res.json.truncated, true);
+  const item = res.json.items[0];
+  assert.equal(item.truncated, true);
+  assert.ok(item.endLine < 400);
+  assert.equal(item.nextStartLine, item.endLine + 1);
+  assert.ok(item.content.length > 0);
+
+  const small = await requestJson(`${h.server.url}/bridge/readonly/read-batch`, {
+    method: 'POST',
+    headers: auth(h.discovery.readSecret),
+    body: { items: [{ path: 'src/big.txt' }], maxTotalBytes: 512 },
+  });
+  assert.equal(small.status, 200);
+  assert.ok(Buffer.byteLength(small.text, 'utf8') <= 512, `response exceeded 512 bytes: ${small.text.length}`);
+  assert.equal(small.json.ok, true);
+  assert.equal(small.json.truncated, true);
+
+  const huge = await requestJson(`${h.server.url}/bridge/readonly/read-batch`, {
+    method: 'POST',
+    headers: auth(h.discovery.readSecret),
+    body: { items: [{ path: 'src/big.txt' }], maxTotalBytes: 999999 },
+  });
+  assert.equal(huge.status, 200);
+  assert.ok(Buffer.byteLength(huge.text, 'utf8') <= 4096, 'maxTotalBytes must be capped at 4096');
+});
+
+test('path traversal, symlink escape and sensitive credential paths are refused', async () => {
+  const h = await harness();
+  const post = (route, body) =>
+    requestJson(`${h.server.url}${route}`, {
+      method: 'POST',
+      headers: auth(h.discovery.readSecret),
+      body,
+    });
+
+  const cases = [
+    [{ path: '../outside.txt' }, 'PATH_OUTSIDE_WORKSPACE'],
+    [{ path: path.join(h.sandbox, 'outside.txt') }, 'PATH_OUTSIDE_WORKSPACE'],
+    [{ path: '.env' }, 'SENSITIVE_PATH_DENIED'],
+    [{ path: 'private.key' }, 'SENSITIVE_PATH_DENIED'],
+    [{ path: 'id_rsa' }, 'SENSITIVE_PATH_DENIED'],
+    [{ path: 'dsh-agy-client.json' }, 'SENSITIVE_PATH_DENIED'],
+  ];
+  for (const [item, code] of cases) {
+    const res = await post('/bridge/readonly/read-batch', { cwd: h.workspace, items: [item] });
+    assert.equal(res.status, 403, `expected 403 for ${item.path}, got ${res.status}`);
+    assert.equal(res.json.ok, false);
+    assert.equal(res.json.code, code, `unexpected code for ${item.path}`);
+  }
+
+  if (h.symlinkCreated) {
+    const link = await post('/bridge/readonly/read-batch', {
+      cwd: h.workspace,
+      items: [{ path: 'link-out.txt' }],
+    });
+    assert.equal(link.status, 403);
+    assert.equal(link.json.code, 'PATH_OUTSIDE_WORKSPACE');
+  }
+
+  const badCwd = await post('/bridge/readonly/read-batch', {
+    cwd: h.sandbox,
+    items: [{ path: 'outside.txt' }],
+  });
+  assert.equal(badCwd.status, 403);
+  assert.equal(badCwd.json.code, 'PATH_OUTSIDE_WORKSPACE');
+
+  const searchSensitive = await post('/bridge/readonly/search', {
+    cwd: h.workspace,
+    queries: [{ pattern: 'SECRET', path: '.env' }],
+  });
+  assert.equal(searchSensitive.status, 403);
+  assert.equal(searchSensitive.json.code, 'SENSITIVE_PATH_DENIED');
+
+  const searchTraversal = await post('/bridge/readonly/search', {
+    cwd: h.workspace,
+    queries: [{ pattern: 'OUTSIDE', path: '../outside.txt' }],
+  });
+  assert.equal(searchTraversal.status, 403);
+  assert.equal(searchTraversal.json.code, 'PATH_OUTSIDE_WORKSPACE');
+});
+
+test('search: multi-pattern aggregation, glob/path filters and skipped dirs/secrets', async () => {
+  const h = await harness();
+  const res = await requestJson(`${h.server.url}/bridge/readonly/search`, {
+    method: 'POST',
+    headers: auth(h.discovery.readSecret),
+    body: {
+      cwd: h.workspace,
+      queries: [
+        { pattern: 'NEEDLE_A', glob: '*.mjs' },
+        { pattern: 'NEEDLE_[AB]', regex: true },
+        { pattern: 'NEEDLE_A', path: 'src', maxHits: 1 },
+      ],
+    },
+  });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.ok, true);
+  const [globQuery, regexQuery, cappedQuery] = res.json.queries;
+
+  // NEEDLE_A in *.mjs: sample.mjs x2 + other.mjs x1 + many.mjs x12 = 15.
+  assert.equal(globQuery.pattern, 'NEEDLE_A');
+  assert.equal(globQuery.regex, false);
+  assert.equal(globQuery.totalMatches, 15);
+  assert.equal(globQuery.filesWithHits, 3);
+  assert.equal(globQuery.hits.length, 15);
+  for (const hit of globQuery.hits) {
+    assert.match(hit.path, /\.mjs$/);
+    assert.ok(!hit.path.startsWith('node_modules/'));
+  }
+
+  // NEEDLE_[AB] across workspace: glob query files + docs.md; node_modules/.env skipped.
+  assert.equal(regexQuery.regex, true);
+  assert.equal(regexQuery.totalMatches, 16);
+  assert.equal(regexQuery.filesWithHits, 4);
+  for (const hit of regexQuery.hits) {
+    assert.ok(!hit.path.startsWith('node_modules/'));
+    assert.notEqual(hit.path, '.env');
+  }
+
+  // maxHits caps returned hits but totalMatches stays truthful.
+  assert.equal(cappedQuery.totalMatches, 15);
+  assert.equal(cappedQuery.hits.length, 1);
+  assert.equal(cappedQuery.truncated, true);
+
+  assert.equal(res.json.totalMatches, 15 + 16 + 15);
+  assert.equal(res.json.truncated, false);
+
+  const invalidRegex = await requestJson(`${h.server.url}/bridge/readonly/search`, {
+    method: 'POST',
+    headers: auth(h.discovery.readSecret),
+    body: { queries: [{ pattern: '(', regex: true }] },
+  });
+  assert.equal(invalidRegex.status, 400);
+  assert.equal(invalidRegex.json.code, 'INVALID_REGEX');
+});
+
+test('search: 4096-byte hard cap trims hits and marks truncated', async () => {
+  const h = await harness();
+  const res = await requestJson(`${h.server.url}/bridge/readonly/search`, {
+    method: 'POST',
+    headers: auth(h.discovery.readSecret),
+    body: { queries: [{ pattern: 'BULK_TOKEN', maxHits: 100 }] },
+  });
+  assert.equal(res.status, 200);
+  assert.ok(Buffer.byteLength(res.text, 'utf8') <= 4096, `search response exceeded 4096 bytes: ${res.text.length}`);
+  assert.equal(res.json.ok, true);
+  assert.equal(res.json.truncated, true);
+  const query = res.json.queries[0];
+  assert.equal(query.totalMatches, 400);
+  assert.equal(query.truncated, true);
+  assert.ok(query.hits.length > 0 && query.hits.length < 100);
+});

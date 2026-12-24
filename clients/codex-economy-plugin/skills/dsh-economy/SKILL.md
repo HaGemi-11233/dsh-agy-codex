@@ -1,11 +1,11 @@
 ---
 name: dsh-economy
-description: Codex 侧极轻经济性插件规范（零 MCP 前缀税）：30min 读取续期 TTL、65k–80k 软预警 / 120k–150k 硬止损、$K^* = 24U/J$ 换仓判定、合单脚本禁 wait 轮询与长会话禁内联截图，以及按需运行本地 rollout 体检脚本 audit-rollout.mjs 的用法说明。
+description: Codex 侧极轻经济性插件规范（零 MCP 前缀税）：30min 读取续期 TTL、65k–80k 软预警 / 120k–150k 硬止损、$K^* = 24U/J$ 换仓判定、合单脚本禁 wait 轮询与长会话禁内联截图、PreToolUse 本地读扫硬门禁（pre-tool-guard.mjs / DSH_ECONOMY_GUARD=off），以及按需运行本地 rollout 体检脚本 audit-rollout.mjs 的用法说明。
 ---
 
 # dsh-economy：Codex 经济性规范
 
-本插件是极轻子插件：**不声明 `mcpServers`、不放置 `.mcp.json`**，因此不会产生任何 MCP 工具前缀税，也不额外注入工具；只固化经济性规范并提供零依赖本地体检脚本。
+本插件是极轻子插件：**不声明 `mcpServers`、不放置 `.mcp.json`**，因此不会产生任何 MCP 工具前缀税，也不额外注入工具；只固化经济性规范、提供零依赖本地体检脚本，并通过 `hooks.json` 注册零依赖的 PreToolUse 硬门禁。
 
 ## 1. 分端 TTL 与续期
 
@@ -32,7 +32,19 @@ description: Codex 侧极轻经济性插件规范（零 MCP 前缀税）：30min
 - 多 pattern 检索合并为一条命令，优先带路径/类型过滤；同一文件未变更禁止重复整读；大文件只读必要片段。
 - 重复读取前先比对哈希/mtime/尺寸；小改动优先精确补丁，改完附 `git diff --stat` 验收。
 
-## 5. 本地 rollout 体检（按需）
+## 5. Codex PreToolUse 硬门禁（pre-tool-guard.mjs）
+
+`hooks.json` 声明 Codex `PreToolUse` hook（matcher 覆盖 `Bash|exec_command|shell|shell_command`），由零依赖脚本 `bin/pre-tool-guard.mjs` 在本地读/扫命令执行前拦截，命中即返回 Codex 标准 deny JSON（`hookSpecificOutput.permissionDecision = "deny"`）。
+
+- **无界整读大文件**：`Get-Content`（含 `gc`/`cat`/`type`）带 `-Raw` 或缺少 `-TotalCount`/`-Tail`/`-First`/`-Last`/`Select-Object -Skip`/`head`/`tail` 等有界切片参数，且目标文件存在并 `size > 16384 B`（可用 `DSH_ECONOMY_MAX_READ_BYTES` 覆盖）。
+- **单条命令多文件整读**：循环（如 `foreach ($f in ...)` + `Get-Content`）或分号/逗号拼接读取 `≥ 3` 个文件。
+- **全仓无界递归扫描**：`Get-ChildItem -Recurse` 缺少 `-Depth 1`/`-Depth 2` 且缺少 `Select-Object -First` 上限。
+- **同 Turn 读扫预算**：同一 `session_id + turn_id` 累计本地读/扫命令第 5 次 DENY（默认前 4 次放行；可用 `DSH_ECONOMY_MAX_READS_PER_TURN` 覆盖）。
+- **放行**：小文件（≤16KB）读取、有界小切片、单步 `git status`/`git diff`、常规代码编辑、显式构建/单脚本命令（不封禁 `python`/`powershell`）。
+- **免弹窗替代路**：只读检索与多文件切片改调 `tri_bridge.dsh_search` / `tri_bridge.dsh_read_batch`；复杂批量统计或测试合并为单脚本走 `tri_bridge.dsh_exec`。
+- **旁路开关**：`DSH_ECONOMY_GUARD=off`（或 `0`/`false`/`no`/`disabled`）一键关闭门禁；异常/非法输入 fail-open 输出 `{}`。
+
+## 6. 本地 rollout 体检（按需）
 
 零依赖 ESM 脚本 `bin/audit-rollout.mjs` 扫描 Codex `rollout-*.jsonl`，统计总会话数、轮次、上下文峰值 token、缓存命中率、工具调用 / `wait` 频次，以及触发 65k 软预警 / 120k 硬止损的会话清单。**按需运行，不要每轮都跑。**
 

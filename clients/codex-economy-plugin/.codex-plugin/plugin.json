@@ -2,7 +2,8 @@
   "name": "dsh-economy",
   "version": "0.6.0",
   "skills": "./skills/",
-  "description": "Ultra-light Codex economy companion plugin: zero MCP server (no tool prefix tax); ships the dsh-economy skill and a zero-dependency local rollout audit CLI.",
+  "hooks": "./hooks.json",
+  "description": "Ultra-light Codex economy companion plugin: zero MCP server (no tool prefix tax); ships the dsh-economy skill, a zero-dependency local rollout audit CLI, and a Codex PreToolUse economy guard.",
   "author": {
     "name": "DSH AGY Codex"
   },

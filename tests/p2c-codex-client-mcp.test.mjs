@@ -2,7 +2,7 @@
  * P2-C: thin Codex MCP client for the unified DSH x AGY x Codex bridge.
  *
  * Exercises the real stdio process against a real in-memory bridge server:
- *   1. initialize + tools/list advertise the full 20-tool catalogue, over both
+ *   1. initialize + tools/list advertise the full 22-tool catalogue, over both
  *      NDJSON and Content-Length framing.
  *   2. tri_status authenticates with the read secret and reports clientId=codex.
  *   3. Zero-hop agy_consult round-trips; hopDepth=1 is refused server-side with
@@ -20,6 +20,7 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -27,6 +28,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { startUnifiedBridgeServer } from '../dsh-plugin/lib/core/bridge-server.mjs';
+import { CodexDriver } from '../dsh-plugin/lib/drivers/codex/codex-driver.mjs';
 import { isWaitRoute, resolveWaitTimeoutMs, waitOptions, clampWaitSegmentMs, WAIT_SEGMENT_MAX_MS } from '../clients/codex-plugin/bin/lib/wait-timeout.mjs';
 import { resolveWaitTimeoutMs as agyResolveWaitTimeoutMs } from '../clients/agy-plugin/bin/lib/bridge-client.mjs';
 
@@ -64,6 +66,8 @@ const EXPECTED_TOOLS = [
   'dsh_exec',
   'dsh_notify',
   'dsh_quote_session',
+  'dsh_read_batch',
+  'dsh_search',
   'dsh_send_message',
   'dsh_wait',
   'tri_status',
@@ -358,10 +362,10 @@ function parseErrorResult(result) {
 }
 
 /* ------------------------------------------------------------------ *
- * 1. Handshake: 20 tools, both framings
+ * 1. Handshake: 22 tools, both framings
  * ------------------------------------------------------------------ */
 
-test('initialize and tools/list advertise all 20 tools over both framings', async () => {
+test('initialize and tools/list advertise all 22 tools over both framings', async () => {
   const h = await harness();
   const client = startClient({ DSH_CODEX_CLIENT_FILE: h.codexDiscoveryFile });
 
@@ -378,13 +382,27 @@ test('initialize and tools/list advertise all 20 tools over both framings', asyn
 
     const listed = await client.request('tools/list', {});
     const names = listed.message.result.tools.map((tool) => tool.name).sort();
-    assert.equal(names.length, 20, `expected 20 tools, got ${names.length}: ${names.join(', ')}`);
+    assert.equal(names.length, 22, `expected 22 tools, got ${names.length}: ${names.join(', ')}`);
     assert.deepEqual(names, [...EXPECTED_TOOLS].sort());
 
     for (const tool of listed.message.result.tools) {
       assert.equal(typeof tool.description, 'string');
       assert.equal(tool.inputSchema.type, 'object');
     }
+
+    // Chunk A: the tool catalogue stays on a strict token diet. The serialized
+    // description contract (tool names + tool descriptions + field descriptions)
+    // must stay within 6000 bytes; the old catalogue was ~14 KB.
+    const descriptionContract = listed.message.result.tools.map((tool) => [
+      tool.name,
+      tool.description,
+      ...Object.values(tool.inputSchema.properties || {}).map((prop) => String(prop.description || '')),
+    ]);
+    const descriptionBytes = Buffer.byteLength(JSON.stringify(descriptionContract), 'utf8');
+    assert.ok(
+      descriptionBytes <= 6000,
+      `TOOLS serialized description contract must be <= 6000 bytes, got ${descriptionBytes}`,
+    );
 
     // Every tool must be answered in the framing its request arrived in.
     const ping = await client.request('ping', {}, 'header');
@@ -457,7 +475,7 @@ test('agy_consult round-trips zero-hop and hopDepth=1 is refused server-side', a
   try {
     await client.request('initialize', { protocolVersion: '2025-06-18', capabilities: {} });
 
-    const ok = parseBridgeResult(await callTool(client, 'agy_consult', { prompt: 'p2c zero-hop consult' }));
+    const ok = parseBridgeResult(await callTool(client, 'agy_consult', { prompt: 'p2c zero-hop consult', async: false }));
     assert.equal(ok.status, 200);
     assert.equal(ok.body.ok, true);
     assert.equal(ok.body.provider, 'agy');
@@ -478,7 +496,7 @@ test('agy_consult round-trips zero-hop and hopDepth=1 is refused server-side', a
     assert.equal(denied.body.code, 'RECURSIVE_CONSULT_DENIED');
     assert.equal(h.calls.length, before + 1, 'a denied hop must never reach the driver');
 
-    const reviewed = parseBridgeResult(await callTool(client, 'agy_review', { diffText: 'diff --git a/x b/x' }));
+    const reviewed = parseBridgeResult(await callTool(client, 'agy_review', { diffText: 'diff --git a/x b/x', async: false }));
     assert.equal(reviewed.status, 200);
     assert.equal(reviewed.body.action, 'review');
   } finally {
@@ -1468,5 +1486,117 @@ test('dsh_exec async job through the real bridge returns execJobId and claims ex
     assert.match(logText, /async-exec-ok/);
   } finally {
     await client.close();
+  }
+});
+
+test('agy_consult / agy_review default to async: true, route pure jobId lookups to status, and honour env opt-out', async () => {
+  const h = await harness();
+  const client = startClient({ DSH_CODEX_CLIENT_FILE: h.codexDiscoveryFile });
+
+  try {
+    await client.request('initialize', { protocolVersion: '2025-06-18', capabilities: {} });
+
+    const submitted = parseBridgeResult(
+      await callTool(client, 'agy_consult', { prompt: 'default async consult', cwd: h.workspace }),
+    );
+    assert.equal(submitted.status, 200);
+    assert.equal(submitted.body.ok, true);
+    assert.equal(submitted.body.async, true);
+    assert.match(String(submitted.body.jobId || ''), /^agj_/);
+    assert.match(String(submitted.body.requestId || ''), /^ags_/);
+
+    const waited = parseBridgeResult(
+      await callTool(client, 'agy_wait', { jobId: submitted.body.jobId, timeoutSec: 15 }),
+    );
+    assert.equal(waited.status, 200);
+    assert.equal(waited.body.settled, true);
+    assert.equal(waited.body.status, 'completed');
+
+    const callsBeforeLookup = h.calls.length;
+    const statusViaConsult = parseBridgeResult(
+      await callTool(client, 'agy_consult', { jobId: submitted.body.jobId }),
+    );
+    assert.equal(statusViaConsult.status, 200);
+    assert.equal(statusViaConsult.body.ok, true);
+    assert.equal(statusViaConsult.body.jobId, submitted.body.jobId);
+    assert.equal(statusViaConsult.body.settled, true);
+
+    const statusViaAsyncConsult = parseBridgeResult(
+      await callTool(client, 'agy_consult', { async: true, jobId: submitted.body.jobId }),
+    );
+    assert.equal(statusViaAsyncConsult.status, 200);
+    assert.equal(statusViaAsyncConsult.body.ok, true);
+    assert.equal(statusViaAsyncConsult.body.jobId, submitted.body.jobId);
+    assert.equal(h.calls.length, callsBeforeLookup, 'pure jobId lookups must never trigger a new driver turn');
+  } finally {
+    await client.close();
+  }
+
+  const syncClient = startClient({
+    DSH_CODEX_CLIENT_FILE: h.codexDiscoveryFile,
+    DSH_BRIDGE_CODEX_AGY_ASYNC_DEFAULT: 'off',
+  });
+  try {
+    await syncClient.request('initialize', { protocolVersion: '2025-06-18', capabilities: {} });
+    const syncRes = parseBridgeResult(
+      await callTool(syncClient, 'agy_consult', { prompt: 'env opt-out sync consult' }),
+    );
+    assert.equal(syncRes.status, 200);
+    assert.equal(syncRes.body.ok, true);
+    assert.equal(syncRes.body.text, 'agy consulted');
+  } finally {
+    await syncClient.close();
+  }
+});
+
+test('CodexDriver.consult forwards heartbeat progress events to caller onProgress', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-driver-progress-'));
+  const wsDir = path.join(tmpDir, 'ws');
+  fs.mkdirSync(wsDir, { recursive: true });
+
+  const forwardedEvents = [];
+  const driver = new CodexDriver({
+    allowedWorkspaces: [wsDir],
+    probeFn: () => ({ available: true, provider: 'codex', binPath: '/fake/codex', version: 'test' }),
+    heartbeatIntervalMs: 15,
+    spawnFn: () => {
+      const child = new EventEmitter();
+      child.pid = 54321;
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.stdin = { on() {}, write() { return true; }, end() {} };
+      child.kill = () => {};
+      setImmediate(() => {
+        child.stdout.emit('data', `${JSON.stringify({ type: 'thread.started', thread_id: 'thr_hb' })}\n`);
+      });
+      setTimeout(() => {
+        child.stdout.emit(
+          'data',
+          `${JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'done' } })}\n`,
+        );
+        child.stdout.emit(
+          'data',
+          `${JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 10, cached_input_tokens: 0, output_tokens: 5 } })}\n`,
+        );
+        child.emit('close', 0, null);
+      }, 50);
+      return child;
+    },
+  });
+
+  try {
+    const res = await driver.consult({
+      prompt: 'verify progress forwarding',
+      cwd: wsDir,
+      onProgress: (ev) => forwardedEvents.push(ev),
+    });
+    assert.equal(res.ok, true);
+    assert.ok(forwardedEvents.length >= 1, 'caller onProgress must receive heartbeat events');
+    assert.ok(
+      forwardedEvents.some((ev) => ev && Number(ev.eventCount) >= 1),
+      'forwarded heartbeat must carry eventCount >= 1 for JobRuntime touchActivity',
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

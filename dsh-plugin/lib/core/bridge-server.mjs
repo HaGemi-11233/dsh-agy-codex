@@ -41,6 +41,7 @@ import { DEFAULT_JOB_BUDGETS, JobRuntime, TERMINAL_JOB_STATUSES } from './job-ru
 import { ACTIVE_TASK_STATUSES, computeEffectiveWaitBudget, normalizeWaitOutcome } from './wait-contract.mjs';
 import { WaitReceiptStore, countAssistantTurns, resolveWaitId } from './wait-receipt.mjs';
 import { ALLOW_ROOTS_ENV, isPathWithinRoot, parseAllowRoots } from './dialogue-workspace-policy.mjs';
+import { readonlyReadBatch, readonlySearch } from './readonly-io.mjs';
 
 export const SERVICE_NAME = '@local/dsh-agy-codex';
 export const DEFAULT_BRIDGE_PORT = 47821;
@@ -2750,6 +2751,15 @@ export async function startUnifiedBridgeServer(options = {}) {
     return { status: result && result.ok === false ? 400 : 200, body: result };
   }
 
+  // Chunk A: read-scope hard-locked read-only file I/O (never exec, never writes).
+  function handleReadonlyReadBatch(ctx) {
+    return readonlyReadBatch(ctx.body, { allowedRoots: currentWorkspaceRoots() });
+  }
+
+  function handleReadonlySearch(ctx) {
+    return readonlySearch(ctx.body, { allowedRoots: currentWorkspaceRoots() });
+  }
+
   /** @param {unknown} fn @param {unknown} fallback */
   function safeCall(fn, fallback) {
     try {
@@ -2796,6 +2806,10 @@ export async function startUnifiedBridgeServer(options = {}) {
   define('POST', '/bridge/dialogue-library/search', 'read', handleDialogueSearch);
   define('GET', '/bridge/dialogue-library/status', 'read', handleDialogueStatus);
   define('POST', '/bridge/dialogue-library/sync', 'exec', handleDialogueSync);
+
+  // Chunk A: read-scope read-only file I/O (hard-locked, deterministic, no writes).
+  define('POST', '/bridge/readonly/read-batch', 'read', handleReadonlyReadBatch);
+  define('POST', '/bridge/readonly/search', 'read', handleReadonlySearch);
 
   define('POST', '/bridge/plan-chunks', 'consult', handlePlanChunks);
   define('POST', '/bridge/chunks/dispatch', 'exec', handleDispatchChunks);

@@ -11,7 +11,7 @@ description: Codex 侧使用三方统一桥（DSH x Antigravity x Codex）的规
 
 | 域 | 工具 | 密钥 | 是否需要审批 |
 | --- | --- | --- | --- |
-| read | `tri_status`、`dsh_context`、`dsh_quote_session`、`dsh_dialogue_library`、`dsh_wait`、`dsh_notify`、`dsh_ask`、`dsh_approve` | `readSecret` | 否 |
+| read | `tri_status`、`dsh_context`、`dsh_quote_session`、`dsh_dialogue_library`、`dsh_wait`、`dsh_notify`、`dsh_ask`、`dsh_approve`、`dsh_read_batch`、`dsh_search` | `readSecret` | 否 |
 | consult | `agy_consult`、`agy_review`、`bridge_plan_chunks` | `consultSecret` | 否 |
 | exec | `dsh_exec`、`dsh_create_session`、`dsh_send_message`、`dsh_cancel_turn`、`dsh_dialogue_sync`、`dsh_dispatch_chunks` | `execSecret` | **每次调用都弹审批** |
 
@@ -125,6 +125,45 @@ dsh_cancel_turn({ sessionId, reason? })         → 只取消本桥拥有的在�
 - 遇到 `401 UNAUTHORIZED` 先重启 DSH 侧桥再重连客户端（旧发现文件里的密钥已失效），不要在旧文件上重试。
 
 ## 8. Read 分流与大回包控制
+
+### 8.1 只读卸载工具：`dsh_read_batch` / `dsh_search`
+
+两个工具都属于 read 域（`readSecret`，免审批），服务端硬锁只读、确定性 I/O，不做任何写入或执行；响应 JSON 硬封顶 `min(maxTotalBytes || 4096, 4096)` 字节。
+
+**`dsh_read_batch`**：一次读取多个工作区文件的切片 / 头部 / 符号大纲。
+
+```
+dsh_read_batch({
+  cwd: "相对工作区根或已注册工作区的子目录",
+  items: [
+    { path: "src/app.mjs", startLine: 1, endLine: 120 },
+    { path: "docs/spec.md", headLines: 40 },
+    { path: "src/core/engine.mjs", outlineOnly: true }
+  ],
+  maxTotalBytes: 4096
+})
+```
+
+- 路径必须落在已注册/允许的工作区内；`..` 穿越、symlink/junction 越界一律 `403 PATH_OUTSIDE_WORKSPACE`，凭据形状路径（`.env*`、`*.key`、`*.pem`、`id_rsa`、`dsh-agy-client.json`、`dsh-codex-client.json` 等）一律 `403 SENSITIVE_PATH_DENIED`。
+- 返回每项 `{ path, totalLines, startLine, endLine, truncated, nextStartLine?, content | outline }`；`outlineOnly` 返回 `outline: [{ line, text }]`（Markdown 标题、JS/TS/Python 等符号行）。
+- 预算不足时从末尾裁剪并置 `truncated: true`；按 `nextStartLine` 续读，不要重复整读。
+
+**`dsh_search`**：一次合并多个检索词（literal 或 regex），避免多轮 `rg`。
+
+```
+dsh_search({
+  cwd: "工作区根",
+  queries: [
+    { pattern: "readonlyReadBatch", glob: "*.mjs", maxHits: 20 },
+    { pattern: "TODO|FIXME", regex: true, path: "dsh-plugin", maxHits: 20 }
+  ],
+  maxTotalBytes: 4096
+})
+```
+
+- 纯 Node ESM 递归扫描，自动跳过 `.git`、`node_modules`、`.venv`、`__pycache__`、`dist`、`.tmp` 等大目录；跳过符号链接、二进制文件与凭据路径。
+- 每条 query 返回 `{ pattern, regex, totalMatches, filesWithHits, truncated, hits: [{ path, line, text }] }`，顶层附 `totalMatches` / `truncated`；`hits` 是紧凑 `file:line` 摘录。
+- `pattern` 默认大小写不敏感字面量；`regex: true` 时按正则编译（非法正则返回 `400 INVALID_REGEX`）。`glob` 支持 `*` / `**` / `?`，无 `/` 时匹配文件名。
 
 - 精准查看 1–3 个已知文件时直接就地阅读；未知大文件先看结构再读关键片段。
 - 面向跨 6+ 文件盲搜、大范围日志/构建输出扫描或全盘统计调研时，**优先派 DSH 返回紧凑摘要与精确 `file:L1-L2` 指针**，避免把原始大回包灌入长会话前缀。

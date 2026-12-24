@@ -15,7 +15,8 @@
  *
  * Scope routing (read < consult < exec):
  *   - readSecret    -> dsh_context, dsh_quote_session, dsh_wait, dsh_notify,
- *                      dsh_ask, dsh_approve, dsh_dialogue_library, tri_status
+ *                      dsh_ask, dsh_approve, dsh_dialogue_library, tri_status,
+ *                      dsh_read_batch, dsh_search
  *   - consultSecret -> agy_consult, agy_review, bridge_plan_chunks (zero hop)
  *   - execSecret    -> dsh_exec, dsh_create_session, dsh_send_message,
  *                      dsh_cancel_turn, dsh_dialogue_sync, dsh_dispatch_chunks
@@ -26,6 +27,7 @@
  * the Codex side before any of them runs.
  */
 
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -82,31 +84,21 @@ const TOOLS = [
     route: '/bridge/context',
     timeoutMs: READ_TIMEOUT_MS,
     title: 'DSH workspace context',
-    description:
-      'Read the registered DSH workspace context: roots, sessions, bridge health and optionally a transcript excerpt. Read-only, no approval prompt.',
+    description: 'Read workspace roots, sessions, health, optional transcript; read-only.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        workspaceRoot: { type: 'string', description: 'Workspace root to describe. Defaults to the registered root.' },
-        includeTranscript: { type: 'boolean', description: 'Include the newest transcript excerpt.' },
-        sessionId: { type: 'string', description: 'Read this specific host session transcript instead of the newest one.' },
-        sinceSeq: { type: 'number', description: 'Only include transcript messages with a sequence number greater than this.' },
-        limit: { type: 'number', description: 'Maximum transcript messages to return (default 20).' },
-        maxMessageChars: {
-          type: 'number',
-          description: 'Explicit positive cap on one assistant body (adds truncated/originalChars). Omit for full text.',
-        },
-        messageSeq: {
-          type: 'number',
-          description: 'Sequence number of the oversized message to continue (from a truncated page metadata).',
-        },
-        messageOffset: {
-          type: 'number',
-          description: 'Character offset inside that message to continue reading (value of nextOffset).',
-        },
-        offset: { type: 'number', description: 'Alias of messageOffset.' },
-        full: { type: 'boolean', description: 'Bypass the incremental cursor dedupe and return the full payload.' },
+        workspaceRoot: { type: 'string', description: 'Workspace root.' },
+        includeTranscript: { type: 'boolean', description: 'Include transcript.' },
+        sessionId: { type: 'string', description: 'Session id.' },
+        sinceSeq: { type: 'number', description: 'After seq.' },
+        limit: { type: 'number', description: 'Max messages.' },
+        maxMessageChars: { type: 'number', description: 'Cap body.' },
+        messageSeq: { type: 'number', description: 'Message seq.' },
+        messageOffset: { type: 'number', description: 'Offset.' },
+        offset: { type: 'number', description: 'Alias.' },
+        full: { type: 'boolean', description: 'Bypass cursor.' },
       },
     },
   },
@@ -117,45 +109,40 @@ const TOOLS = [
     route: '/bridge/quote',
     timeoutMs: READ_TIMEOUT_MS,
     title: 'Read a session by Session ID (DSH / AGY / Codex)',
-    description:
-      'Read one session by Session ID across DSH / AGY / Codex: pure human-AI dialogue (view="dialogue", optional turn slice) or per-turn tool evidence (view="evidence"). ' +
-      'Use provider="auto" unless you know the host; ambiguous ids are refused instead of guessed. ' +
-      'Legacy v0.2 calls (sessionId + startSeq/endSeq/maxBytes only) keep returning the DSH transcript lines.',
+    description: 'Read one DSH/AGY/Codex session by id: dialogue or evidence view.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       required: ['sessionId'],
       properties: {
-        sessionId: { type: 'string', description: 'Session id to read (any of the three hosts).' },
+        sessionId: { type: 'string', description: 'Session id (any host).' },
         provider: {
           type: 'string',
           enum: ['auto', 'dsh', 'agy', 'codex'],
-          description: 'Owning host; "auto" probes every host and refuses ambiguous ids.',
+          description: 'auto|dsh|agy|codex.',
         },
         view: {
           type: 'string',
           enum: ['dialogue', 'evidence', 'legacy'],
-          description: 'dialogue = visible input/output; evidence = raw tool log around one turn; legacy = v0.2 DSH quote.',
+          description: 'dialogue|evidence|legacy.',
         },
-        fromTurn: { type: 'integer', description: 'First dialogue turn to return (1-based).' },
-        toTurn: { type: 'integer', description: 'Last dialogue turn to return (inclusive).' },
-        turn: { type: 'integer', description: 'Single turn: a dialogue slice here, the evidence window in view="evidence".' },
-        maxChars: { type: 'integer', description: 'Character budget for the returned text.' },
-        workspaceRoot: { type: 'string', description: 'Workspace that owns the session (cross-workspace reads are refused).' },
+        fromTurn: { type: 'integer', description: 'First dialogue turn (1-based).' },
+        toTurn: { type: 'integer', description: 'Last dialogue turn.' },
+        turn: { type: 'integer', description: 'Single turn.' },
+        maxChars: { type: 'integer', description: 'Text char budget.' },
+        workspaceRoot: { type: 'string', description: 'Owning workspace.' },
         grantToken: {
           type: 'string',
-          description:
-            'Single-use grant token from a prior WORKSPACE_SCOPE_DENIED 403 response; ONLY pass after explicit user confirmation in the host UI.',
+          description: 'One-shot cross-workspace grant token (user-confirmed only).',
         },
         grantMode: {
           type: 'string',
           enum: ['once', 'workspace'],
-          description:
-            'once = read this session once without widening whitelist; workspace = hot-register sessionWorkspaceRoot without restarting DSH.',
+          description: 'once|workspace.',
         },
-        startSeq: { type: 'number', description: 'Legacy: first sequence number to include (1-based).' },
-        endSeq: { type: 'number', description: 'Legacy: last sequence number to include.' },
-        maxBytes: { type: 'number', description: 'Legacy byte budget for the quoted text (server caps at 16384).' },
+        startSeq: { type: 'number', description: 'Legacy first seq.' },
+        endSeq: { type: 'number', description: 'Legacy last seq.' },
+        maxBytes: { type: 'number', description: 'Legacy byte budget (<=16384).' },
       },
     },
   },
@@ -167,49 +154,38 @@ const TOOLS = [
     timeoutMs: READ_TIMEOUT_MS,
     title: 'Wait for DSH turn end or inbox activity',
     description:
-      'Preferred blocking wait for a DSH session turn to end (`turn_end`) or for inbox activity (answers, approvals, notifications). ' +
-      'Use this instead of polling `dsh_context` / `tri_status`. Single target via `sessionId` / `askId` / `approvalId`; ' +
-      'batch via a non-empty `targets` array, typically with `returnWhen: "all_or_urgent"`, which auto-routes to /bridge/wait-batch.',
+      'Wait for turn_end/inbox; do not poll dsh_context/tri_status; batch all_or_urgent uses /bridge/wait-batch.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        sessionId: { type: 'string', description: 'Wait on this session.' },
-        askId: { type: 'string', description: 'Wait for a reply to this question id.' },
-        approvalId: { type: 'string', description: 'Wait for this approval id to be decided.' },
-        completionMarker: { type: 'string', description: 'Require this exact last line in the final assistant reply.' },
-        sinceSeq: { type: 'number', description: 'Return only items after this sequence number.' },
-        messageSeq: {
-          type: 'number',
-          description: 'Sequence number of the oversized message to continue (from a truncated page metadata).',
-        },
-        messageOffset: {
-          type: 'number',
-          description: 'Character offset inside that message to continue reading (value of nextOffset).',
-        },
-        offset: { type: 'number', description: 'Alias of messageOffset.' },
-        runId: {type:'string'},
-        chunkId: {type:'string'},
-        traceId: {type:'string'},
-        timeoutSec: {
-          type: 'number',
-          description: 'Wait in seconds (default 180, capped at 270 to fit the MCP deadline). Takes precedence over timeoutMs.',
-        },
-        timeoutMs: { type: 'number', description: 'Wait in ms (default 180000, capped at 270000 to fit MCP deadline).' },
-        stallTimeoutMs: { type: 'number', description: 'Treat the wait as stalled after this many milliseconds.' },
-        stallTimeoutSec: { type: 'number', description: 'Treat the wait as stalled after this many seconds.' },
+        sessionId: { type: 'string', description: 'Session id.' },
+        askId: { type: 'string', description: 'Question id.' },
+        approvalId: { type: 'string', description: 'Approval id.' },
+        completionMarker: { type: 'string', description: 'Final line.' },
+        sinceSeq: { type: 'number', description: 'After seq.' },
+        messageSeq: { type: 'number', description: 'Message seq.' },
+        messageOffset: { type: 'number', description: 'Offset.' },
+        offset: { type: 'number', description: 'Alias.' },
+        runId: { type: 'string' },
+        chunkId: { type: 'string' },
+        traceId: { type: 'string' },
+        timeoutSec: { type: 'number', description: 'Seconds (cap 270).' },
+        timeoutMs: { type: 'number', description: 'Milliseconds.' },
+        stallTimeoutMs: { type: 'number', description: 'Stall (ms).' },
+        stallTimeoutSec: { type: 'number', description: 'Stall (s).' },
         returnWhen: {
           type: 'string',
           enum: ['all', 'any', 'all_or_urgent'],
-          description: 'Batch completion rule: all (default) | any | all_or_urgent (return once all targets finish or an urgent target needs attention).',
+          description: 'all|any|all_or_urgent.',
         },
         messagesMode: {
           type: 'string',
           enum: ['final_only', 'all'],
-          description: 'Which transcript messages to return: final_only | all.',
+          description: 'final_only|all.',
         },
-        waitId: { type: 'string', description: 'Optional waiter id echoed back by the bridge.' },
-        mode: { type: 'string', enum: ['all', 'any'], description: 'Legacy per-target completion rule.' },
+        waitId: { type: 'string', description: 'Waiter id.' },
+        mode: { type: 'string', enum: ['all', 'any'], description: 'Legacy all|any.' },
         waitMode: {
           type: 'string',
           enum: ['legacy', 'turn_end'],
@@ -217,14 +193,14 @@ const TOOLS = [
         },
         compactUnsettled: {
           type: 'boolean',
-          description: 'Drop empty answer placeholders while a turn is unsettled (default true).',
+          description: 'Drop empty placeholders.',
         },
         targets: {
           type: 'array',
           items: { type: 'object' },
-          description: 'Batch targets ({ sessionId, askId, approvalId, sinceSeq }). Non-empty switches to /bridge/wait-batch.',
+          description: 'Batch targets.',
         },
-        maxConcurrency: { type: 'number', description: 'Batch concurrency cap.' },
+        maxConcurrency: { type: 'number', description: 'Concurrency cap.' },
       },
     },
   },
@@ -235,16 +211,16 @@ const TOOLS = [
     route: '/bridge/notify',
     timeoutMs: READ_TIMEOUT_MS,
     title: 'Notify the DSH user',
-    description: 'Post a short notification into the DSH inbox. Read-scope: it never changes workspace files.',
+    description: 'Post a notification to the DSH inbox; read-only.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       required: ['text'],
       properties: {
         text: { type: 'string', description: 'Notification body.' },
-        title: { type: 'string', description: 'Optional short title.' },
-        level: { type: 'string', enum: ['info', 'warn', 'error'], description: 'Severity (default info).' },
-        taskId: { type: 'string', description: 'Bridge task id this notification belongs to.' },
+        title: { type: 'string', description: 'Short title.' },
+        level: { type: 'string', enum: ['info', 'warn', 'error'], description: 'info|warn|error.' },
+        taskId: { type: 'string', description: 'Bridge task id.' },
       },
     },
   },
@@ -255,17 +231,16 @@ const TOOLS = [
     route: '/bridge/ask',
     timeoutMs: READ_TIMEOUT_MS,
     title: 'Ask the DSH user a question',
-    description:
-      'Post a question to the DSH inbox and receive a question id; poll it with dsh_wait. Passing askId + reply answers an existing question instead.',
+    description: 'Ask the DSH user, or answer an existing askId with reply.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        question: { type: 'string', description: 'Question text (creates a new question).' },
-        options: { type: 'array', items: { type: 'string' }, description: 'Optional answer choices.' },
-        askId: { type: 'string', description: 'Existing question id to answer.' },
-        reply: { type: 'string', description: 'Answer text for an existing question id.' },
-        taskId: { type: 'string', description: 'Bridge task id this question belongs to.' },
+        question: { type: 'string', description: 'Question text.' },
+        options: { type: 'array', items: { type: 'string' }, description: 'Answer choices.' },
+        askId: { type: 'string', description: 'Existing question id.' },
+        reply: { type: 'string', description: 'Answer text.' },
+        taskId: { type: 'string', description: 'Bridge task id.' },
       },
     },
   },
@@ -276,15 +251,15 @@ const TOOLS = [
     route: '/bridge/approve',
     timeoutMs: READ_TIMEOUT_MS,
     title: 'Answer a DSH approval request',
-    description: 'Record an allow/deny decision for a pending bridge approval request id.',
+    description: 'Record allow/deny for approvalId.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       required: ['approvalId', 'decision'],
       properties: {
-        approvalId: { type: 'string', description: 'Approval request id (apr_*).' },
-        decision: { type: 'string', enum: ['allow', 'deny'], description: 'Decision to record.' },
-        reason: { type: 'string', description: 'Optional reason shown to the DSH user.' },
+        approvalId: { type: 'string', description: 'Approval id (apr_*).' },
+        decision: { type: 'string', enum: ['allow', 'deny'], description: 'allow|deny.' },
+        reason: { type: 'string', description: 'Reason shown to user.' },
       },
     },
   },
@@ -295,12 +270,75 @@ const TOOLS = [
     route: '/bridge/status',
     timeoutMs: READ_TIMEOUT_MS,
     title: 'Unified bridge status',
-    description:
-      'Handshake with the unified bridge: service id, boot/build ids, code freshness, driver availability and the authenticated clientId. Read-only.',
+    description: 'Bridge status and clientId.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       properties: {},
+    },
+  },
+  {
+    name: 'dsh_read_batch',
+    scope: 'read',
+    method: 'POST',
+    route: '/bridge/readonly/read-batch',
+    timeoutMs: READ_TIMEOUT_MS,
+    title: 'Read workspace file slices',
+    description: 'Read-only file slices/head/outline; rejects traversal/secrets; cap 4096 B.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['items'],
+      properties: {
+        cwd: { type: 'string', description: 'Base dir inside workspace.' },
+        items: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              path: { type: 'string' },
+              startLine: { type: 'number' },
+              endLine: { type: 'number' },
+              headLines: { type: 'number' },
+              outlineOnly: { type: 'boolean' },
+            },
+          },
+          description: 'Files: { path, startLine?, endLine?, headLines?, outlineOnly? }.',
+        },
+        maxTotalBytes: { type: 'number', description: 'Output cap (<=4096 B).' },
+      },
+    },
+  },
+  {
+    name: 'dsh_search',
+    scope: 'read',
+    method: 'POST',
+    route: '/bridge/readonly/search',
+    timeoutMs: READ_TIMEOUT_MS,
+    title: 'Search workspace text',
+    description: 'Read-only multi-query text/regex search; compact hits; cap 4096 B.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['queries'],
+      properties: {
+        cwd: { type: 'string', description: 'Base dir inside workspace.' },
+        queries: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              pattern: { type: 'string' },
+              regex: { type: 'boolean' },
+              path: { type: 'string' },
+              glob: { type: 'string' },
+              maxHits: { type: 'number' },
+            },
+          },
+          description: 'Queries: { pattern, regex?, path?, glob?, maxHits? }.',
+        },
+        maxTotalBytes: { type: 'number', description: 'Output cap (<=4096 B).' },
+      },
     },
   },
   {
@@ -310,36 +348,22 @@ const TOOLS = [
     route: '/bridge/peer/agy/consult',
     timeoutMs: EXEC_TIMEOUT_MS,
     title: 'Zero-hop consult with Antigravity',
-    description:
-      'Ask the local Antigravity (AGY) peer directly through the bridge. The server forces a read-only sandbox and never forwards a hop counter; `hopDepth` must stay 0, and any other value is refused with 403 RECURSIVE_CONSULT_DENIED. No approval prompt.',
+    description: 'Zero-hop read-only AGY consult; async jobId default, collect via agy_wait; hopDepth must be 0.',
     inputSchema: {
       type: 'object',
       additionalProperties: true,
       properties: {
-        cwd: { type: 'string', description: 'Registered workspace for this peer turn.' },
-        prompt: { type: 'string', description: 'Task or question handed to AGY.' },
-        title: { type: 'string', description: 'Optional AGY conversation title.' },
-        files: { type: 'array', items: { type: 'string' }, description: 'Files to attach for AGY.' },
-        async: { type: 'boolean', description: 'Launch this consult as a background job and return a jobId immediately.' },
-        requestId: {
-          type: 'string',
-          description: 'Idempotency key: same id + same input reuses one async job; a different payload yields 409 IDEMPOTENCY_CONFLICT.',
-        },
-        jobId: { type: 'string', description: 'Return one async consult job view instead of starting a new consult.' },
-        hopDepth: { type: 'number', description: 'Hop counter, passed through verbatim. Only 0 is accepted.' },
-        timeoutSec: {
-          type: 'number',
-          description: 'Turn budget in seconds forwarded to the AGY driver (defaults to the async job execution budget).',
-        },
-        executionTimeoutSec: {
-          type: 'number',
-          description: 'Async job wall-clock budget in seconds (default 900); the job is terminated when it elapses.',
-        },
-        stallTimeoutSec: {
-          type: 'number',
-          description:
-            'Async stall budget in seconds (default 240 for agy, same as codex). Activity resets it; 0 disables stall detection.',
-        },
+        cwd: { type: 'string', description: 'Registered workspace.' },
+        prompt: { type: 'string', description: 'Task for AGY.' },
+        title: { type: 'string', description: 'AGY conversation title.' },
+        files: { type: 'array', items: { type: 'string' }, description: 'Files to attach.' },
+        async: { type: 'boolean', description: 'Default true; false for sync.' },
+        requestId: { type: 'string', description: 'Idempotency key.' },
+        jobId: { type: 'string', description: 'Poll existing job.' },
+        hopDepth: { type: 'number', description: 'Must be 0.' },
+        timeoutSec: { type: 'number', description: 'Sync turn budget (s).' },
+        executionTimeoutSec: { type: 'number', description: 'Async wall budget (s, 900).' },
+        stallTimeoutSec: { type: 'number', description: 'Async stall budget (s, 240).' },
       },
     },
   },
@@ -350,34 +374,23 @@ const TOOLS = [
     route: '/bridge/peer/agy/review',
     timeoutMs: EXEC_TIMEOUT_MS,
     title: 'Zero-hop adversarial review with Antigravity',
-    description:
-      'Run an adversarial review on the AGY peer through the bridge. Same zero-hop rule as agy_consult: a non-zero hopDepth is refused with 403 RECURSIVE_CONSULT_DENIED.',
+    description: 'Zero-hop adversarial AGY review; async jobId default, collect via agy_wait; hopDepth 0.',
     inputSchema: {
       type: 'object',
       additionalProperties: true,
       properties: {
-        cwd: { type: 'string', description: 'Registered workspace for this peer turn.' },
-        diffText: { type: 'string', description: 'Unified diff under review.' },
-        requirementText: { type: 'string', description: 'Requirement the diff must satisfy.' },
-        prompt: { type: 'string', description: 'Extra reviewer instruction.' },
+        cwd: { type: 'string', description: 'Registered workspace.' },
+        diffText: { type: 'string', description: 'Unified diff.' },
+        requirementText: { type: 'string', description: 'Requirement.' },
+        prompt: { type: 'string', description: 'Extra instruction.' },
         files: { type: 'array', items: { type: 'string' }, description: 'Files under review.' },
-        async: { type: 'boolean', description: 'Launch this review as a background job and return a jobId immediately.' },
-        requestId: { type: 'string', description: 'Idempotency key for the async review job.' },
-        jobId: { type: 'string', description: 'Return one async review job view instead of starting a new review.' },
-        hopDepth: { type: 'number', description: 'Hop counter, passed through verbatim. Only 0 is accepted.' },
-        timeoutSec: {
-          type: 'number',
-          description: 'Turn budget in seconds forwarded to the AGY driver (defaults to the async job execution budget).',
-        },
-        executionTimeoutSec: {
-          type: 'number',
-          description: 'Async job wall-clock budget in seconds (default 900); the job is terminated when it elapses.',
-        },
-        stallTimeoutSec: {
-          type: 'number',
-          description:
-            'Async stall budget in seconds (default 240 for agy, same as codex). Activity resets it; 0 disables stall detection.',
-        },
+        async: { type: 'boolean', description: 'Default true; false for sync.' },
+        requestId: { type: 'string', description: 'Idempotency key.' },
+        jobId: { type: 'string', description: 'Poll existing job.' },
+        hopDepth: { type: 'number', description: 'Must be 0.' },
+        timeoutSec: { type: 'number', description: 'Turn budget (s).' },
+        executionTimeoutSec: { type: 'number', description: 'Async wall budget (s, 900).' },
+        stallTimeoutSec: { type: 'number', description: 'Async stall budget (s, 240).' },
       },
     },
   },
@@ -388,14 +401,13 @@ const TOOLS = [
     route: '/bridge/peer/agy/status',
     timeoutMs: READ_TIMEOUT_MS,
     title: 'Report one async AGY job',
-    description:
-      'Report one async AGY consult/review job: the true task status plus waitStatus. A pure handle lookup — it never spends a provider turn and never prompts for approval.',
+    description: 'Report async AGY job status without spending a turn.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       required: ['jobId'],
       properties: {
-        jobId: { type: 'string', description: 'Job id returned by agy_consult / agy_review with async: true.' },
+        jobId: { type: 'string', description: 'Async job id.' },
       },
     },
   },
@@ -407,16 +419,15 @@ const TOOLS = [
     timeoutMs: EXEC_TIMEOUT_MS,
     jobWait: true,
     title: 'Block on one async AGY job',
-    description:
-      'Block up to timeoutMs on one async AGY job. A timeout returns waitStatus="timeout" with the job still running and never cancels it; the budget comes back as requestedWaitMs / effectiveWaitMs / clamped / clampReason.',
+    description: 'Block on an async AGY job; timeout never cancels.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       required: ['jobId'],
       properties: {
-        jobId: { type: 'string', description: 'Job id returned by agy_consult / agy_review with async: true.' },
-        timeoutMs: { type: 'number', description: 'Blocking budget in milliseconds (default 120000, floored at 1000).' },
-        timeoutSec: { type: 'number', description: 'Same budget expressed in seconds.' },
+        jobId: { type: 'string', description: 'Async job id.' },
+        timeoutMs: { type: 'number', description: 'Wait budget (ms).' },
+        timeoutSec: { type: 'number', description: 'Wait budget (s).' },
       },
     },
   },
@@ -427,15 +438,14 @@ const TOOLS = [
     route: '/bridge/peer/agy/cancel',
     timeoutMs: READ_TIMEOUT_MS,
     title: 'Cancel one async AGY job',
-    description:
-      'Cancel one async AGY job: abort it, kill only the PIDs it registered and release its session/thread lock. Consult-scope, no approval prompt.',
+    description: 'Cancel an async AGY job and its registered PIDs.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       required: ['jobId'],
       properties: {
-        jobId: { type: 'string', description: 'Job id returned by agy_consult / agy_review with async: true.' },
-        reason: { type: 'string', description: 'Optional cancel reason recorded in meta.json.' },
+        jobId: { type: 'string', description: 'Async job id.' },
+        reason: { type: 'string', description: 'Cancel reason.' },
       },
     },
   },
@@ -446,26 +456,25 @@ const TOOLS = [
     route: '/bridge/plan-chunks',
     timeoutMs: READ_TIMEOUT_MS,
     title: 'Validate a multi-file chunk contract',
-    description:
-      'Validate a parallel chunk contract (owned files, read-only refs, dependencies, cycles) and return the dependency-ordered waves. Consult-scope, no writes.',
+    description: 'Validate a chunk contract and return parallel waves.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       properties: {
         chunks: {
           type: 'array',
-          description: 'Chunk list: { chunkId, ownedFiles[], readOnlyRefs[], verifyCmd, dependsOn[] }.',
+          description: 'Chunks: { chunkId, ownedFiles[], readOnlyRefs[], verifyCmd, dependsOn[] }.',
           items: { type: 'object' },
         },
         contract: {
           type: 'object',
-          description: 'Alternative wrapper: { chunks, maxConcurrency }.',
+          description: 'Wrapper: { chunks, maxConcurrency }.',
           properties: {
             chunks: { type: 'array', items: { type: 'object' } },
             maxConcurrency: { type: 'number' },
           },
         },
-        maxConcurrency: { type: 'number', description: 'Maximum chunks per wave (default 3).' },
+        maxConcurrency: { type: 'number', description: 'Chunks per wave (3).' },
       },
     },
   },
@@ -477,34 +486,23 @@ const TOOLS = [
     timeoutMs: EXEC_TIMEOUT_MS,
     title: 'Run a workspace-scoped command in DSH',
     description:
-      'Execute one file or command inside the registered workspace with the host environment sanitized. Requires the exec secret and an explicit user approval prompt on the Codex side. ' +
-      'Merge `build + test + git diff --stat` into one exec script so a single approval covers all of them. ' +
-      'For long builds pass `async: true` to get `execJobId`/`jobId` immediately, then claim with `jobId` (+ `waitTimeoutMs`); the default result returns only exitCode, a short failure summary and logPath to keep tokens low.',
+      'Run workspace command (exec secret + approval); merge build + test + git diff --stat for a single approval; async returns jobId; result keeps logPath.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        file: { type: 'string', description: 'Workspace-relative script to run (.mjs/.js/.cjs/.ps1/.py or a binary).' },
-        args: { type: 'array', items: { type: 'string' }, description: 'Arguments passed as argv, never a shell string.' },
-        cwd: { type: 'string', description: 'Working directory inside the workspace (defaults to the workspace root).' },
-        command: { type: 'string', description: 'Shell/binary command to run instead of `file`.' },
-        interpreter: { type: 'string', description: 'auto | node | powershell | python (default auto).' },
-        timeoutSec: { type: 'number', description: 'Hard timeout in seconds (default 60).' },
-        maxOutputChars: { type: 'number', description: 'stdout/stderr capture cap (default 20000).' },
-        async: {
-          type: 'boolean',
-          description: 'Run as a background job and return {execJobId, jobId, status, logPath} immediately; claim later with jobId + waitTimeoutMs.',
-        },
-        jobId: {
-          type: 'string',
-          description: 'Async exec job id from a previous async:true call: return current status, and once terminal, exitCode + failure summary + logPath reference.',
-        },
-        waitTimeoutMs: {
-          type: 'number',
-          description: 'With jobId: block up to this many milliseconds for completion before returning the current status (default 0 = status only).',
-        },
-        taskId: { type: 'string', description: 'Bridge task id this execution belongs to.' },
-        execTicket: { type: 'string', description: 'One-shot exec ticket for tier-B bridges (requireServerTicket).' },
+        file: { type: 'string', description: 'Workspace script (.mjs/.ps1/.py/binary).' },
+        args: { type: 'array', items: { type: 'string' }, description: 'Argv array, no shell.' },
+        cwd: { type: 'string', description: 'Workspace dir.' },
+        command: { type: 'string', description: 'Command instead of file.' },
+        interpreter: { type: 'string', description: 'auto|node|powershell|python.' },
+        timeoutSec: { type: 'number', description: 'Hard timeout (s, 60).' },
+        maxOutputChars: { type: 'number', description: 'Capture cap (20000).' },
+        async: { type: 'boolean', description: 'Run background; returns jobId + logPath.' },
+        jobId: { type: 'string', description: 'Claim async job; with waitTimeoutMs blocks.' },
+        waitTimeoutMs: { type: 'number', description: 'Claim wait (ms).' },
+        taskId: { type: 'string', description: 'Bridge task id.' },
+        execTicket: { type: 'string', description: 'Tier-B one-shot ticket.' },
       },
     },
   },
@@ -515,27 +513,21 @@ const TOOLS = [
     route: '/bridge/session/create',
     timeoutMs: EXEC_TIMEOUT_MS,
     title: 'Create a DSH session',
-    description:
-      'Create a new DSH session bound to a workspace so bulk re-encoding or scripted delegation can run there. ' +
-      'Provide `cwd` or `workspaceRoot` (optional pair); with `waitTimeoutSec` (0-150s) the call synchronously waits for a short task to settle. ' +
-      'Requires the exec secret and user approval.',
+    description: 'Create workspace-bound DSH session; cwd/workspaceRoot optional; waitTimeoutSec waits.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        cwd: { type: 'string', description: 'Working directory for the new session; optional alternative to workspaceRoot.' },
-        workspaceRoot: { type: 'string', description: 'Workspace the new session must be scoped to; optional alternative to cwd.' },
-        sessionId: { type: 'string', description: 'Optional existing session id to bind/reuse.' },
-        threadOrConvId: { type: 'string', description: 'Optional host thread/conversation id for session creation.' },
-        requestId: { type: 'string', description: 'Idempotency key: retries with the same requestId reuse the created session/turn.' },
-        waitTimeoutSec: {
-          type: 'number',
-          description: 'Synchronously wait up to this many seconds (0-150) for a short task to finish before returning.',
-        },
-        waitId: { type: 'string', description: 'Optional waiter id echoed back by the bridge.' },
-        title: { type: 'string', description: 'Optional session title.' },
-        preset: { type: 'string', description: 'Optional agent preset id.' },
-        prompt: { type: 'string', description: 'Optional first prompt for the new session.' },
+        cwd: { type: 'string', description: 'Working dir; pairs with workspaceRoot.' },
+        workspaceRoot: { type: 'string', description: 'Workspace root; pairs with cwd.' },
+        sessionId: { type: 'string', description: 'Existing session to bind.' },
+        threadOrConvId: { type: 'string', description: 'Host thread id.' },
+        requestId: { type: 'string', description: 'Idempotency key.' },
+        waitTimeoutSec: { type: 'number', description: 'Sync wait (0-150s).' },
+        waitId: { type: 'string', description: 'Waiter id.' },
+        title: { type: 'string', description: 'Session title.' },
+        preset: { type: 'string', description: 'Agent preset.' },
+        prompt: { type: 'string', description: 'First prompt.' },
       },
     },
   },
@@ -546,53 +538,35 @@ const TOOLS = [
     route: '/bridge/chunks/dispatch',
     timeoutMs: EXEC_TIMEOUT_MS,
     title: 'Validate and dispatch chunks (Wave 0)',
-    description:
-      'Validate a multi-file chunk contract and dispatch every ready chunk in Wave 0 concurrently in one call. ' +
-      'One approval covers the whole batch; a contract violation is refused with zero side effects. ' +
-      'The response `targets` feed straight into dsh_wait. Requires the exec secret and user approval.',
+    description: 'Validate and dispatch Wave 0 chunks under one approval; targets feed dsh_wait.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       required: ['chunks'],
       properties: {
-        cwd: { type: 'string', description: 'Working directory for dispatched chunks (defaults to the workspace root).' },
-        workspaceRoot: {
-          type: 'string',
-          description: 'Workspace the dispatched chunks must be scoped to; optional alternative to cwd.',
-        },
-        threadOrConvId: { type: 'string', description: 'Optional host thread/conversation id for the dispatched sessions.' },
-        titlePrefix: { type: 'string', description: 'Optional prefix applied to every dispatched chunk title.' },
-        maxConcurrency: { type: 'number', description: 'Maximum chunks dispatched concurrently in Wave 0 (default 3).' },
+        cwd: { type: 'string', description: 'Working dir.' },
+        workspaceRoot: { type: 'string', description: 'Workspace root.' },
+        threadOrConvId: { type: 'string', description: 'Host thread id.' },
+        titlePrefix: { type: 'string', description: 'Title prefix.' },
+        maxConcurrency: { type: 'number', description: 'Wave 0 concurrency (3).' },
         chunks: {
           type: 'array',
-          description: 'Chunk list; each item: { chunkId, ownedFiles[], readOnlyRefs?, verifyCmd?, dependsOn?, prompt, title?, sessionId?, cwd?, workspaceRoot? }.',
+          description: 'Chunks; each { chunkId, ownedFiles[], prompt, ... }.',
           items: {
             type: 'object',
             additionalProperties: false,
             required: ['chunkId', 'ownedFiles', 'prompt'],
             properties: {
-              chunkId: { type: 'string', description: 'Unique chunk id within the contract.' },
-              ownedFiles: {
-                type: 'array',
-                items: { type: 'string' },
-                description: 'Files exclusively owned by this chunk (no overlap across chunks).',
-              },
-              readOnlyRefs: {
-                type: 'array',
-                items: { type: 'string' },
-                description: 'Files this chunk may read but never writes.',
-              },
-              verifyCmd: { type: 'string', description: 'Verification command the chunk must run before reporting done.' },
-              dependsOn: {
-                type: 'array',
-                items: { type: 'string' },
-                description: 'Chunk ids that must finish before this chunk may start.',
-              },
-              prompt: { type: 'string', description: 'Task prompt delivered to the chunk session.' },
-              title: { type: 'string', description: 'Optional session title for this chunk.' },
-              sessionId: { type: 'string', description: 'Optional existing session id to bind/reuse for this chunk.' },
-              cwd: { type: 'string', description: 'Optional per-chunk working directory.' },
-              workspaceRoot: { type: 'string', description: 'Optional per-chunk workspace root.' },
+              chunkId: { type: 'string' },
+              ownedFiles: { type: 'array', items: { type: 'string' } },
+              readOnlyRefs: { type: 'array', items: { type: 'string' } },
+              verifyCmd: { type: 'string' },
+              dependsOn: { type: 'array', items: { type: 'string' } },
+              prompt: { type: 'string' },
+              title: { type: 'string' },
+              sessionId: { type: 'string' },
+              cwd: { type: 'string' },
+              workspaceRoot: { type: 'string' },
             },
           },
         },
@@ -606,18 +580,17 @@ const TOOLS = [
     route: '/bridge/session/send',
     timeoutMs: EXEC_TIMEOUT_MS,
     title: 'Send a message to a DSH session',
-    description:
-      'Deliver a task message to an existing DSH session and get a turn handle back. Requires the exec secret and user approval.',
+    description: 'Send text to a DSH session (exec secret + approval).',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       required: ['sessionId'],
       properties: {
-        sessionId: { type: 'string', description: 'Target DSH session id.' },
-        text: { type: 'string', description: 'Message body to deliver.' },
+        sessionId: { type: 'string', description: 'Target session id.' },
+        text: { type: 'string', description: 'Message body.' },
         message: { type: 'string', description: 'Alias of text.' },
         prompt: { type: 'string', description: 'Deprecated alias of text.' },
-        mode: { type: 'string', enum: ['auto', 'steer', 'queue'], description: 'Default auto uses host steer for a running session, queue for idle.' },
+        mode: { type: 'string', enum: ['auto', 'steer', 'queue'], description: 'auto|steer|queue.' },
       },
     },
   },
@@ -628,16 +601,15 @@ const TOOLS = [
     route: '/bridge/session/cancel',
     timeoutMs: EXEC_TIMEOUT_MS,
     title: 'Cancel a DSH turn',
-    description:
-      'Cancel an in-flight DSH turn owned by this bridge. Requires the exec secret and user approval; never cancels unrelated sessions.',
+    description: 'Cancel an in-flight bridge-owned turn (exec secret + approval).',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       required: ['sessionId'],
       properties: {
-        sessionId: { type: 'string', description: 'DSH session id owning the turn.' },
-        turnId: { type: 'string', description: 'Optional specific turn id.' },
-        reason: { type: 'string', description: 'Optional cancellation reason.' },
+        sessionId: { type: 'string', description: 'Session id.' },
+        turnId: { type: 'string', description: 'Turn id.' },
+        reason: { type: 'string', description: 'Cancel reason.' },
       },
     },
   },
@@ -648,32 +620,30 @@ const TOOLS = [
     route: (args, options) => dialogueLibraryRoute(args, options),
     timeoutMs: READ_TIMEOUT_MS,
     title: 'Dialogue library (list / search / status)',
-    description:
-      'Archive-first dialogue library: list indexed sessions, search archived dialogue, or read index/sync status. ' +
-      'Entries carry provider / sessionId / turnCount, so a hit feeds dsh_quote_session with zero field renaming. Read-only, no approval prompt.',
+    description: 'Dialogue library list/search/status; entries feed dsh_quote_session.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        action: { type: 'string', enum: ['list', 'search', 'status'], description: 'list (def) | search | status.' },
-        query: { type: 'string', description: 'Search text (required for action="search").' },
-        providers: { type: 'array', items: { type: 'string' }, description: 'Restrict to these provider ids.' },
+        action: { type: 'string', enum: ['list', 'search', 'status'], description: 'list|search|status.' },
+        query: { type: 'string', description: 'Search text.' },
+        providers: { type: 'array', items: { type: 'string' }, description: 'Provider ids.' },
         scope: {
           type: 'string',
           enum: ['current', 'allowed', 'all'],
-          description: 'Workspace policy scope: current (def) | allowed | all.',
+          description: 'current|allowed|all.',
         },
-        status: { type: 'string', description: 'Filter entries by library status.' },
-        searchableOnly: { type: 'boolean', description: 'Keep only entries that can be searched.' },
-        role: { type: 'string', enum: ['user', 'assistant'], description: 'Restrict hits to one dialogue role.' },
-        sessionIds: { type: 'array', items: { type: 'string' }, description: 'Restrict to these session ids.' },
-        sinceMs: { type: 'number', description: 'Lower time bound (epoch ms).' },
-        untilMs: { type: 'number', description: 'Upper time bound (epoch ms).' },
-        limit: { type: 'number', description: 'Page size (def 20, max 100).' },
-        cursor: { type: 'string', description: 'Opaque pagination cursor returned by the previous page.' },
-        jobId: { type: 'string', description: 'action="status": report one sync job id.' },
-        currentWorkspace: { type: 'string', description: 'Workspace root used by scope="current".' },
-        verbose: { type: 'boolean', default: false, description: 'Return the full unsimplified payload (def false: sparse).' },
+        status: { type: 'string', description: 'Library status filter.' },
+        searchableOnly: { type: 'boolean', description: 'Searchable only.' },
+        role: { type: 'string', enum: ['user', 'assistant'], description: 'user|assistant.' },
+        sessionIds: { type: 'array', items: { type: 'string' }, description: 'Session ids.' },
+        sinceMs: { type: 'number', description: 'Lower epoch ms.' },
+        untilMs: { type: 'number', description: 'Upper epoch ms.' },
+        limit: { type: 'number', description: 'Page size (20, max 100).' },
+        cursor: { type: 'string', description: 'Pagination cursor.' },
+        jobId: { type: 'string', description: 'Sync job id.' },
+        currentWorkspace: { type: 'string', description: 'Scope=current root.' },
+        verbose: { type: 'boolean', default: false, description: 'Full payload.' },
       },
     },
   },
@@ -684,18 +654,16 @@ const TOOLS = [
     route: '/bridge/dialogue-library/sync',
     timeoutMs: EXEC_TIMEOUT_MS,
     title: 'Sync the dialogue library',
-    description:
-      'Start one dialogue-library archive sync and get 202 + jobId back for polling. Requires the exec secret and user approval. ' +
-      'There is deliberately no force knob: a model cannot escalate a sync into a rebuild.',
+    description: 'Start dialogue-library sync (exec secret + approval); returns 202 + jobId.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        providers: { type: 'array', items: { type: 'string' }, description: 'Providers to sync (def: every enabled one).' },
-        sinceMs: { type: 'number', description: 'Only sync turns at/after this epoch ms.' },
-        limit: { type: 'number', description: 'Max sessions per provider.' },
-        concurrency: { type: 'number', description: 'Provider workers (def 2).' },
-        verbose: { type: 'boolean', default: false, description: 'Return the full unsimplified payload (def false: sparse).' },
+        providers: { type: 'array', items: { type: 'string' }, description: 'Provider ids.' },
+        sinceMs: { type: 'number', description: 'Lower epoch ms.' },
+        limit: { type: 'number', description: 'Max sessions/provider.' },
+        concurrency: { type: 'number', description: 'Workers (2).' },
+        verbose: { type: 'boolean', default: false, description: 'Full payload.' },
       },
     },
   },
@@ -710,7 +678,7 @@ for (const tool of TOOLS) {
   if (properties && !properties.verbose) {
     properties.verbose = {
       type: 'boolean',
-      description: 'Return the full unsimplified bridge payload (def false: sparse).',
+      description: 'Full payload.',
     };
   }
 }
@@ -1104,6 +1072,14 @@ async function requestWaitWithAutoContinue(
  * @param {string} name
  * @param {Record<string, unknown>} args
  */
+function isAgyAsyncDefaultEnabled(env = process.env) {
+  const raw =
+    env && env.DSH_BRIDGE_CODEX_AGY_ASYNC_DEFAULT !== undefined
+      ? String(env.DSH_BRIDGE_CODEX_AGY_ASYNC_DEFAULT).trim().toLowerCase()
+      : '';
+  return !(raw === '0' || raw === 'false' || raw === 'off' || raw === 'no' || raw === 'disabled');
+}
+
 async function callTool(name, args) {
   const spec = TOOL_BY_NAME.get(name);
   if (!spec) {
@@ -1143,8 +1119,8 @@ async function callTool(name, args) {
     (Number.isFinite(Number(pagingOffsetRaw)) && Number(pagingOffsetRaw) > 0);
   if (name === 'dsh_context' && pagingActive) delete callArgs.maxMessageChars;
 
-  const routePath = typeof spec.route === 'function' ? spec.route(callArgs, { verbose }) : spec.route;
-  const method = typeof spec.method === 'function' ? spec.method(callArgs) : spec.method;
+  let routePath = typeof spec.route === 'function' ? spec.route(callArgs, { verbose }) : spec.route;
+  let method = typeof spec.method === 'function' ? spec.method(callArgs) : spec.method;
 
   // `action` 只是路由判别符，桥端三个端点都不认识它；契约外字段一律不下发。
   if (name === 'dsh_dialogue_library') {
@@ -1156,11 +1132,54 @@ async function callTool(name, args) {
   // 纵深防御：即使有人在 schema 之外硬塞 `force`，也不允许它抵达 sync 端点。
   if (name === 'dsh_dialogue_sync') delete callArgs.force;
 
+  const isPeerConsultTool = name === 'agy_consult' || name === 'agy_review';
+  const hasJobHandle = typeof callArgs.jobId === 'string' && callArgs.jobId.trim() !== '';
+  const hasNewTurnInput = [
+    callArgs.prompt,
+    callArgs.question,
+    callArgs.diffText,
+    callArgs.requirementText,
+  ].some((val) => typeof val === 'string' && val.trim() !== '');
+  let isPureJobLookup = false;
+  let isAsyncPeerCall = false;
+  if (isPeerConsultTool && hasJobHandle && !hasNewTurnInput) {
+    // 纯 jobId 句柄查询（含 `{ async: true, jobId }` 误调）：转入只读 status 端点，
+    // 绝不落入 `/bridge/peer/agy/consult` 触发 PROMPT_REQUIRED 或派生无效子 Job。
+    isPureJobLookup = true;
+    routePath = '/bridge/peer/agy/status';
+    method = 'POST';
+    callArgs = { jobId: callArgs.jobId.trim() };
+  } else if (isPeerConsultTool && !hasJobHandle) {
+    if (callArgs.async === false) {
+      isAsyncPeerCall = false;
+    } else if (callArgs.async === true || isAgyAsyncDefaultEnabled(process.env)) {
+      callArgs.async = true;
+      isAsyncPeerCall = true;
+      const existingRequestId = typeof callArgs.requestId === 'string' ? callArgs.requestId.trim() : '';
+      callArgs.requestId =
+        existingRequestId !== ''
+          ? existingRequestId
+          : `${name === 'agy_consult' ? 'ags' : 'ars'}_${randomUUID()}`;
+    } else {
+      isAsyncPeerCall = false;
+    }
+    const explicitTimeout = Number.isFinite(Number(callArgs.timeoutSec)) && Number(callArgs.timeoutSec) > 0;
+    if (explicitTimeout) {
+      callArgs.timeoutSec = Math.ceil(Math.min(600, Number(callArgs.timeoutSec)));
+    } else if (isAsyncPeerCall) {
+      delete callArgs.timeoutSec;
+    }
+  }
+
   // `/bridge/wait*` 在服务端阻塞到 `turn/end`，固定 READ_TIMEOUT_MS 会误报 BRIDGE_TIMEOUT。
   // `/bridge/peer/<p>/wait` 同理：HTTP 预算必须比服务端的等待预算更长。
   let payload = callArgs;
   let timeoutMs = spec.timeoutMs;
-  if (isWaitRoute(routePath)) {
+  if (isPureJobLookup || isAsyncPeerCall) {
+    timeoutMs = READ_TIMEOUT_MS;
+  } else if (isPeerConsultTool && Number.isFinite(Number(callArgs.timeoutSec)) && Number(callArgs.timeoutSec) > 0) {
+    timeoutMs = Math.min(615_000, Math.ceil(Math.min(600, Number(callArgs.timeoutSec))) * 1000 + 15_000);
+  } else if (isWaitRoute(routePath)) {
     const resolved = waitOptions(callArgs);
     payload = resolved.payload;
     timeoutMs = resolved.httpMs;
@@ -1348,7 +1367,7 @@ function handleInitialize(params) {
     capabilities: { tools: { listChanged: false }, logging: {} },
     serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
     instructions:
-      'Unified DSH x Antigravity x Codex bridge client. Read tools (dsh_context, dsh_quote_session, dsh_wait, dsh_notify, dsh_ask, dsh_approve, tri_status) use the read secret and never prompt. ' +
+      'Unified DSH x Antigravity x Codex bridge client. Read tools (dsh_context, dsh_quote_session, dsh_wait, dsh_notify, dsh_ask, dsh_approve, tri_status, dsh_read_batch, dsh_search) use the read secret and never prompt. ' +
       'agy_consult, agy_review and bridge_plan_chunks use the consult secret and are zero-hop: hopDepth must be 0. ' +
       'dsh_exec, dsh_create_session, dsh_send_message, dsh_cancel_turn, dsh_dialogue_sync and dsh_dispatch_chunks use the exec secret and prompt for approval on every call.',
   };

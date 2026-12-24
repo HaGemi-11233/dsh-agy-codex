@@ -1422,13 +1422,23 @@ export class CodexDriver {
       }
     }
 
+    const callerOnProgress = typeof turnOptions.onProgress === 'function' ? turnOptions.onProgress : null;
     const job = this._createConsultJob({ kind, threadId: threadKey });
     this._trackConsultPromise(
       job,
       threadKey,
       this.runTurn({
         ...turnOptions,
-        onProgress: (event) => this._noteConsultProgress(job, event),
+        onProgress: (event) => {
+          this._noteConsultProgress(job, event);
+          if (callerOnProgress) {
+            try {
+              callerOnProgress(event);
+            } catch {
+              /* progress listeners must never break the turn */
+            }
+          }
+        },
       }),
     );
 

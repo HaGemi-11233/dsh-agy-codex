@@ -16,7 +16,7 @@
  * Zero external dependencies; Node >= 22.
  */
 
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -682,6 +682,67 @@ async function checkCodexClientManifest() {
   };
 }
 
+/** 9c. dsh-economy Codex PreToolUse guard script + hooks.json wiring. */
+async function checkCodexEconomyPreToolGuard() {
+  const guardFile = path.join(CODEX_ECONOMY_CLIENT_DIR, 'bin', 'pre-tool-guard.mjs');
+  const hooksFile = path.join(CODEX_ECONOMY_CLIENT_DIR, 'hooks.json');
+  const pluginFile = path.join(CODEX_ECONOMY_CLIENT_DIR, '.codex-plugin', 'plugin.json');
+
+  assert.equal(fs.statSync(guardFile).isFile(), true, 'dsh-economy bin/pre-tool-guard.mjs must exist');
+  assert.equal(fs.statSync(hooksFile).isFile(), true, 'dsh-economy hooks.json must exist');
+
+  const syntax = spawnSync(process.execPath, ['--check', guardFile], {
+    encoding: 'utf8',
+    timeout: 10000,
+    windowsHide: true,
+  });
+  assert.equal(
+    syntax.status,
+    0,
+    `dsh-economy pre-tool-guard.mjs must pass node --check: ${String(syntax.stderr || syntax.error || '').trim()}`,
+  );
+
+  const hooks = readJsonFile(hooksFile);
+  const preToolUse =
+    hooks && hooks.hooks && Array.isArray(hooks.hooks.PreToolUse) ? hooks.hooks.PreToolUse : null;
+  assert.ok(preToolUse, 'dsh-economy hooks.json must declare hooks.PreToolUse');
+  const group = preToolUse.find(
+    (entry) =>
+      entry &&
+      typeof entry.matcher === 'string' &&
+      entry.matcher.includes('Bash') &&
+      entry.matcher.includes('exec_command') &&
+      entry.matcher.includes('shell') &&
+      entry.matcher.includes('shell_command'),
+  );
+  assert.ok(
+    group,
+    'dsh-economy hooks.json PreToolUse matcher must cover Bash|exec_command|shell|shell_command',
+  );
+  const hookEntries = Array.isArray(group.hooks) ? group.hooks : [];
+  const commandHook = hookEntries.find(
+    (entry) =>
+      entry &&
+      entry.type === 'command' &&
+      typeof entry.command === 'string' &&
+      entry.command.includes('./bin/pre-tool-guard.mjs'),
+  );
+  assert.ok(commandHook, 'dsh-economy PreToolUse hook must run node ./bin/pre-tool-guard.mjs');
+
+  const plugin = readJsonFile(pluginFile);
+  assert.equal(
+    plugin.hooks,
+    './hooks.json',
+    'dsh-economy plugin.json must declare hooks: ./hooks.json',
+  );
+
+  return {
+    detail:
+      'pre-tool-guard.mjs passes node --check; hooks.json wires PreToolUse for Bash|exec_command|shell|shell_command; plugin.json points hooks at ./hooks.json',
+    evidence: `${guardFile}; ${hooksFile}; ${pluginFile}`,
+  };
+}
+
 /**
  * 9b. Installed thin clients must match this repo (P0-2 drift gate).
  *
@@ -983,6 +1044,7 @@ const CHECKS = [
   ['loopback-3scope-zerohop', 'Loopback gateway: 3 scopes, 6 secrets, zero hop, tier A/B', checkLoopbackZeroHop],
   ['agy-client-manifest', 'AGY thin client manifest (0.6.0, MCP config, hooks, UI)', checkAgyClientManifest],
   ['codex-client-manifest', 'Codex thin client manifest (marketplace, 0.6.0, exec prompts)', checkCodexClientManifest],
+  ['codex-pre-tool-guard', 'dsh-economy Codex PreToolUse guard + hooks.json', checkCodexEconomyPreToolGuard],
   ['installed-client-drift', 'Installed thin clients match the repo sources (drift check)', checkInstalledClientDrift],
   ['cordis-lifecycle-contract', 'Cordis ctx.effect double-arrow lifecycle contract', checkCordisLifecycleContract],
   ['stdio-e2e-handshake', 'stdio end-to-end handshake for both thin clients', checkStdioE2EHandshake],
