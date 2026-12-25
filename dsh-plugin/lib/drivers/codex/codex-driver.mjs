@@ -36,6 +36,7 @@ import { normaliseUsage, normaliseRateLimits } from '../../core/unified-ledger.m
 import { resolveCodexBinary, probeCodexCli, clearCodexBinaryCache } from './codex-bin.mjs';
 import { CodexTransport, ExecTransport } from './exec-transport.mjs';
 import { AppServerTransport, APP_SERVER_ERROR_CODES } from './app-server-transport.mjs';
+import { APP_SERVER_ACCEPTANCE_STATES } from './app-server-transport.mjs';
 import {
   RATE_LIMITED,
   UPSTREAM_ERROR,
@@ -43,7 +44,7 @@ import {
   shouldRetryCodexTurn,
 } from './upstream-errors.mjs';
 
-export { CodexTransport, ExecTransport, AppServerTransport, APP_SERVER_ERROR_CODES };
+export { CodexTransport, ExecTransport, AppServerTransport, APP_SERVER_ERROR_CODES, APP_SERVER_ACCEPTANCE_STATES };
 
 const HANDOFF_SCHEMA = 'handoff/v2';
 const DEFAULT_HANDOFF_MAX_BYTES = 4096;
@@ -58,6 +59,15 @@ const MAX_CONSULT_PROGRESS_ENTRIES = 200;
 const HANDOFF_PROVIDERS = new Set(['agy', 'codex', 'dsh']);
 const SENSITIVE_SEGMENTS = new Set(['.dsh', '.codex', '.ssh', '.aws', '.gnupg']);
 const TRANSPORT_MODES = new Set(['exec', 'app-server', 'auto', 'app-server-strict']);
+const STEER_FORBIDDEN_KEYS = Object.freeze([
+  'sandbox',
+  'sandboxMode',
+  'sandboxPolicy',
+  'approvalPolicy',
+  'model',
+  'reasoningEffort',
+  'effort',
+]);
 
 // ---------------------------------------------------------------------------
 // Small pure helpers
@@ -132,7 +142,7 @@ function normalizeProvider(value) {
  */
 function normalizeTransportMode(value) {
   const text = String(value ?? '').trim().toLowerCase();
-  return TRANSPORT_MODES.has(text) ? /** @type {'exec'|'app-server'|'auto'|'app-server-strict'} */ (text) : 'exec';
+  return TRANSPORT_MODES.has(text) ? /** @type {'exec'|'app-server'|'auto'|'app-server-strict'} */ (text) : 'auto';
 }
 
 /**
@@ -323,6 +333,21 @@ function cancelReasonText(signal, fallback = 'cancelled') {
     if (reason && typeof reason.message === 'string' && reason.message.trim() !== '') return reason.message;
   }
   return fallback;
+}
+
+/**
+ * @param {unknown} value
+ * @returns {string} the first forbidden override key present on a steer call
+ */
+function findSteerOverrideKey(value) {
+  if (!value || typeof value !== 'object') return '';
+  const args = /** @type {Record<string, any>} */ (value);
+  for (const key of STEER_FORBIDDEN_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(args, key) && args[key] !== undefined && args[key] !== null) {
+      return key;
+    }
+  }
+  return '';
 }
 
 /* ------------------------------------------------------------------ *
@@ -1133,15 +1158,100 @@ export class CodexDriver {
    * @returns {Promise<object>}
    */
   async steerTurn(options = {}) {
-    if (!this.transport || typeof this.transport.steer !== 'function') {
+    const args = options && typeof options === 'object' ? /** @type {Record<string, any>} */ (options) : {};
+    const overrideKey = findSteerOverrideKey(args);
+    if (overrideKey !== '') {
       return {
         ok: false,
-        supported: false,
-        code: 'TRANSPORT_UNSUPPORTED',
-        message: 'transport does not support mid-turn steer',
+        supported: true,
+        code: 'STEER_OVERRIDE_FORBIDDEN',
+        message: `steerTurn cannot override ${overrideKey}; the active turn keeps its read-only/never policy`,
       };
     }
-    return await this.transport.steer(options);
+    const transport = this.transport;
+    if (transport && typeof transport.steerTurn === 'function') {
+      return await transport.steerTurn(args);
+    }
+    if (transport && typeof transport.steer === 'function') {
+      return await transport.steer(args);
+    }
+    return {
+      ok: false,
+      supported: false,
+      code: 'TRANSPORT_UNSUPPORTED',
+      message: 'transport does not support mid-turn steer',
+    };
+  }
+
+  /**
+   * Steer a running consult job by handle. The threadId/turnId come from the
+   * job record; callers may not override sandbox/approval/model or threadId.
+   *
+   * @param {string|object} jobHandle
+   * @param {string} text
+   * @param {object} [options]
+   * @returns {Promise<Record<string, any>>}
+   */
+  async steer(jobHandle, text, options = {}) {
+    const opts = options && typeof options === 'object' ? /** @type {Record<string, any>} */ (options) : {};
+    let job = null;
+    if (typeof jobHandle === 'string') {
+      job = this._consultJobs.get(jobHandle.trim()) || null;
+    } else if (jobHandle && typeof jobHandle === 'object') {
+      const handle = /** @type {Record<string, any>} */ (jobHandle);
+      const id = typeof handle.jobId === 'string' ? handle.jobId.trim() : '';
+      job = (id !== '' && this._consultJobs.get(id)) || handle;
+    }
+    if (!job || (job.status && job.status !== 'running')) {
+      return {
+        ok: false,
+        supported: true,
+        code: 'NO_ACTIVE_TURN',
+        message: 'no active consult job to steer',
+      };
+    }
+    const overrideKey = findSteerOverrideKey(opts);
+    if (overrideKey !== '') {
+      return {
+        ok: false,
+        supported: true,
+        code: 'STEER_OVERRIDE_FORBIDDEN',
+        message: `steer cannot override ${overrideKey}; the active turn keeps its read-only/never policy`,
+      };
+    }
+    const jobThreadId = typeof job.threadId === 'string' ? job.threadId.trim() : '';
+    const jobTurnId = typeof job.turnId === 'string' ? job.turnId.trim() : '';
+    if (opts.threadId !== undefined) {
+      const requestedThreadId = typeof opts.threadId === 'string' ? opts.threadId.trim() : '';
+      if (jobThreadId === '' || requestedThreadId !== jobThreadId) {
+        return {
+          ok: false,
+          supported: true,
+          code: 'STEER_OVERRIDE_FORBIDDEN',
+          message: 'steer cannot override threadId; target the job handle itself',
+        };
+      }
+    }
+    if (jobThreadId === '' || jobTurnId === '') {
+      return {
+        ok: false,
+        supported: true,
+        code: 'NO_ACTIVE_TURN',
+        message: 'no active turn id is known for this consult job yet',
+      };
+    }
+    const steerText = typeof text === 'string' ? text : '';
+    if (steerText.trim() === '') {
+      return {
+        ok: false,
+        supported: true,
+        code: 'TEXT_REQUIRED',
+        message: 'steer text is required',
+      };
+    }
+    const request = { threadId: jobThreadId, turnId: jobTurnId, text: steerText };
+    if (typeof opts.cwd === 'string' && opts.cwd.trim() !== '') request.cwd = opts.cwd.trim();
+    return await this.steerTurn(request);
   }
 
   /**
@@ -1315,6 +1425,7 @@ export class CodexDriver {
       jobId,
       kind: String(kind || 'consult'),
       threadId: String(threadId || ''),
+      turnId: '',
       status: 'running',
       startedAtMs: Date.now(),
       elapsedMs: 0,
@@ -1396,6 +1507,8 @@ export class CodexDriver {
     if (job.status !== 'completed') job.error = String(record.error || code || 'codex turn failed');
     const threadId = String(record.threadId || job.threadId || '');
     if (threadId !== '') job.threadId = threadId;
+    const turnId = String(record.turnId || job.turnId || '');
+    if (turnId !== '') job.turnId = turnId;
     for (const message of Array.isArray(record.progressMessages) ? record.progressMessages : []) {
       this._pushConsultProgress(job, message);
     }
@@ -1408,6 +1521,10 @@ export class CodexDriver {
   _noteConsultProgress(job, event) {
     if (!job || job.status !== 'running') return;
     job.events += 1;
+    const eventThreadId = String((event && event.threadId) || '').trim();
+    if (eventThreadId !== '') job.threadId = eventThreadId;
+    const eventTurnId = String((event && event.turnId) || '').trim();
+    if (eventTurnId !== '') job.turnId = eventTurnId;
     const elapsedMs = Math.max(0, Math.trunc(Number(event && event.elapsedMs) || 0));
     const stage = String((event && event.stage) || 'streaming');
     this._pushConsultProgress(job, `${stage} after ${elapsedMs}ms`);
@@ -1913,6 +2030,12 @@ export class CodexDriver {
             fallbackEligible: last.fallbackEligible === true,
           }
         : {}),
+      ...(last && typeof last.acceptanceState === 'string'
+        ? {
+            acceptanceState: last.acceptanceState,
+            submitted: last.submitted === true,
+          }
+        : {}),
       ...(last && last.transportFallback ? { transportFallback: last.transportFallback } : {}),
       ...(last && last.noResend
         ? {
@@ -2303,7 +2426,13 @@ export class CodexDriver {
    */
   _isAcceptedAppServerFailure(outcome) {
     if (!this._isAppServerOutcome(outcome)) return false;
-    if (!(outcome.accepted === true || outcome.fallbackEligible === false)) return false;
+    if (
+      outcome.acceptanceState !== APP_SERVER_ACCEPTANCE_STATES.ACCEPTED &&
+      outcome.acceptanceState !== APP_SERVER_ACCEPTANCE_STATES.SUBMITTED_UNKNOWN &&
+      !(outcome.accepted === true || outcome.fallbackEligible === false)
+    ) {
+      return false;
+    }
     if (outcome.cancelled === true) return false;
     return !this._isOutcomeSucceeded(outcome);
   }
@@ -2316,6 +2445,14 @@ export class CodexDriver {
     const state = outcome && outcome.state && typeof outcome.state === 'object' ? outcome.state : {};
     const threadId = String((outcome && outcome.threadId) || state.threadId || 'unknown');
     const turnId = String((outcome && outcome.turnId) || state.turnId || 'unknown');
+    const acceptanceState =
+      typeof (outcome && outcome.acceptanceState) === 'string' ? outcome.acceptanceState : 'accepted';
+    if (acceptanceState === APP_SERVER_ACCEPTANCE_STATES.SUBMITTED_UNKNOWN) {
+      return (
+        'app-server turn/start was submitted but its outcome is unknown; do not blindly resend or fall back to exec. ' +
+        `Reconcile the thread state (threadId=${threadId}, turnId=${turnId}) before resuming.`
+      );
+    }
     return (
       'app-server turn was already accepted; do not blindly resend or fall back to exec. ' +
       `Reconcile the thread state (threadId=${threadId}, turnId=${turnId}) before resuming.`
@@ -2367,6 +2504,17 @@ export class CodexDriver {
 
     if (!this._isAppServerOutcome(outcome)) return outcome;
 
+    if (outcome.acceptanceState === APP_SERVER_ACCEPTANCE_STATES.SUBMITTED_UNKNOWN) {
+      return {
+        ...outcome,
+        accepted: outcome.accepted === true,
+        fallbackEligible: false,
+        noResend: true,
+        blindResendForbidden: true,
+        recoveryHint: outcome.recoveryHint || this._acceptedFailureHint(outcome),
+      };
+    }
+
     if (outcome.accepted === true || outcome.fallbackEligible === false) {
       if (this._isAcceptedAppServerFailure(outcome)) {
         return {
@@ -2381,6 +2529,8 @@ export class CodexDriver {
 
     const fallback = this.fallbackTransport;
     const preAcceptFailure =
+      (outcome.acceptanceState === undefined ||
+        outcome.acceptanceState === APP_SERVER_ACCEPTANCE_STATES.PRE_SUBMIT_OR_REJECTED) &&
       outcome.accepted === false &&
       outcome.fallbackEligible === true &&
       outcome.cancelled !== true &&

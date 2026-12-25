@@ -125,6 +125,8 @@ export const PUBLIC_ENTRY_FIELDS = Object.freeze([
   'sessionId',
   'title',
   'workspaceRoot',
+  'workspaceRoots',
+  'metadataComplete',
   'turnCount',
   'firstTurnAt',
   'lastTurnAt',
@@ -142,6 +144,8 @@ export const HOST_SUMMARY_FIELDS = Object.freeze([
   'sessionId',
   'title',
   'workspaceRoot',
+  'workspaceRoots',
+  'metadataComplete',
   'turnCount',
   'lastTurnAt',
   'status',
@@ -402,7 +406,6 @@ function projectEntry(entry, fields) {
   const out = {};
   for (const field of fields) {
     if (FORBIDDEN_PUBLIC_FIELDS.includes(field)) continue;
-    if (!Object.prototype.hasOwnProperty.call(entry, field)) continue;
     const value = entry[field];
     out[field] = value === undefined ? null : value;
   }
@@ -579,10 +582,75 @@ export function shouldSkipIndexedSource(entry, item, context) {
   if (status !== 'ok' && status !== 'empty') return false;
   if (asText(entry.exporterVersion) !== String(EXPORTER_VERSION)) return false;
   if (!sourceIdentityMatches(entry, item)) return false;
+  if (!workspaceMetadataMatches(entry, item)) return false;
   if (status === 'ok' && !archivePresent(context.archiveRoot, item.provider, item.sessionId)) {
     return false;
   }
   return true;
+}
+
+/**
+ * Compare stored vs freshly discovered multi-root attribution. A legacy entry
+ * carrying only `workspaceRoot` still matches a single-root item, but a newly
+ * discovered second root or completeness flag forces a re-export so the index
+ * cannot silently keep stale Every-Root data.
+ *
+ * @param {Record<string, any>} entry
+ * @param {Record<string, any>} item
+ * @returns {boolean}
+ */
+function workspaceMetadataMatches(entry, item) {
+  const itemRoots = Array.isArray(item.workspaceRoots)
+    ? item.workspaceRoots
+    : item.workspaceRoot
+      ? [item.workspaceRoot]
+      : [];
+  if (itemRoots.length > 0) {
+    const entryRoots = Array.isArray(entry.workspaceRoots) && entry.workspaceRoots.length > 0
+      ? entry.workspaceRoots
+      : entry.workspaceRoot
+        ? [entry.workspaceRoot]
+        : [];
+    const itemSet = new Set(itemRoots.map((root) => normalizeWorkspacePath(root) || asText(root)));
+    const entrySet = new Set(entryRoots.map((root) => normalizeWorkspacePath(root) || asText(root)));
+    if (itemSet.size !== entrySet.size) return false;
+    for (const root of itemSet) {
+      if (!entrySet.has(root)) return false;
+    }
+  }
+  if (item.metadataComplete !== undefined && entry.metadataComplete !== item.metadataComplete) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Normalize and union workspace root lists from descriptor/manifest records.
+ *
+ * @param {Array<Record<string, any> | null | undefined>} records
+ * @returns {string[]}
+ */
+function mergeWorkspaceRoots(records) {
+  /** @type {string[]} */
+  const out = [];
+  const seen = new Set();
+  /** @param {unknown} value */
+  const push = (value) => {
+    const text = asText(value).trim();
+    if (text === '') return;
+    const key = normalizeWorkspacePath(text) || text.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(text);
+  };
+  for (const record of records) {
+    if (!record || typeof record !== 'object') continue;
+    if (Array.isArray(record.workspaceRoots)) {
+      for (const root of record.workspaceRoots) push(root);
+    }
+    push(record.workspaceRoot);
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -615,6 +683,9 @@ function toWorkItem(descriptor, product, enabled) {
     sourcePaths.push(value.trim());
   }
   const sourcePath = asText(descriptor.sourcePath).trim();
+  const workspaceRoots = mergeWorkspaceRoots([descriptor]);
+  const metadataComplete =
+    typeof descriptor.metadataComplete === 'boolean' ? descriptor.metadataComplete : undefined;
 
   return {
     provider,
@@ -626,7 +697,9 @@ function toWorkItem(descriptor, product, enabled) {
     sourceMtimeMs: asNumberOrNull(descriptor.sourceMtimeMs),
     sourceSize: asNumberOrNull(descriptor.sourceSize),
     title: asText(descriptor.title).trim(),
-    workspaceRoot: asText(descriptor.workspaceRoot).trim() || null,
+    workspaceRoot: asText(descriptor.workspaceRoot).trim() || workspaceRoots[0] || null,
+    workspaceRoots,
+    ...(metadataComplete === undefined ? {} : { metadataComplete }),
   };
 }
 
@@ -718,14 +791,25 @@ function buildEntryFromExport(item, result, now) {
   }
 
   const title = asText(manifest.title).trim() || item.title;
+  const workspaceRoots = mergeWorkspaceRoots([manifest, result, item]);
   const workspaceRoot =
-    asText(manifest.workspaceRoot).trim() || item.workspaceRoot || null;
+    asText(manifest.workspaceRoot).trim() || item.workspaceRoot || workspaceRoots[0] || null;
+  const metadataComplete =
+    typeof manifest.metadataComplete === 'boolean'
+      ? manifest.metadataComplete
+      : typeof raw.metadataComplete === 'boolean'
+        ? raw.metadataComplete
+        : typeof item.metadataComplete === 'boolean'
+          ? item.metadataComplete
+          : undefined;
 
   const entry = {
     provider: item.provider,
     sessionId: item.sessionId,
     title,
     workspaceRoot,
+    workspaceRoots,
+    ...(metadataComplete === undefined ? {} : { metadataComplete }),
     turnCount,
     firstTurnAt: asText(manifest.firstTurnAt).trim() || null,
     lastTurnAt: asText(manifest.lastTurnAt).trim() || null,
@@ -857,6 +941,10 @@ export function createDialogueLibrary(options = {}) {
       force: context.force === true,
       ...(item.title !== '' ? { title: item.title } : {}),
       ...(item.workspaceRoot !== null ? { workspaceRoot: item.workspaceRoot } : {}),
+      ...(Array.isArray(item.workspaceRoots) && item.workspaceRoots.length > 0
+        ? { workspaceRoots: item.workspaceRoots.slice() }
+        : {}),
+      ...(item.metadataComplete === undefined ? {} : { metadataComplete: item.metadataComplete }),
       ...(item.sourceFormat !== null ? { sourceFormat: item.sourceFormat } : {}),
       ...(item.sourcePaths.length > 0
         ? { sourcePaths: item.sourcePaths.slice() }
@@ -900,6 +988,11 @@ export function createDialogueLibrary(options = {}) {
 
     const capability = detectCapability();
     const indexBefore = await readIndex({ archiveRoot, product });
+    // A schema bump (v1 -> v2 added multi-root attribution) makes every stored
+    // entry stale: force one re-export/rescan so AGY sessions get their full
+    // workspaceRoots[]/metadataComplete backfilled.
+    const schemaMigration = indexBefore.schemaMismatch === true;
+    const effectiveForce = force || schemaMigration;
 
     const requestedRaw = normalizeLibraryProviders(syncOpts.providers, product);
     const requestedProviders =
@@ -963,6 +1056,8 @@ export function createDialogueLibrary(options = {}) {
     try {
       discovery = await registry.discoverAll({
         providers: requestedProviders.slice(),
+        // Discovery must peek full workspace metadata unless explicitly disabled.
+        peekWorkspace: syncOpts.peekWorkspace !== false,
         ...(asNumberOrNull(syncOpts.sinceMs) !== null ? { sinceMs: Number(syncOpts.sinceMs) } : {}),
       });
     } catch (error) {
@@ -1054,7 +1149,7 @@ export function createDialogueLibrary(options = {}) {
     for (const item of items) {
       const key = indexEntryKey(item.provider, item.sessionId);
       const existing = indexBefore.entries ? indexBefore.entries[key] : undefined;
-      if (shouldSkipIndexedSource(existing, item, { archiveRoot, force })) {
+      if (shouldSkipIndexedSource(existing, item, { archiveRoot, force: effectiveForce })) {
         stats.skipped += 1;
         if (byProvider[item.provider]) byProvider[item.provider].skipped += 1;
         continue;
@@ -1125,7 +1220,7 @@ export function createDialogueLibrary(options = {}) {
           aborted = true;
           return null;
         }
-        const request = buildExportRequest(item, { force, signal });
+        const request = buildExportRequest(item, { force: effectiveForce, signal });
         let result;
         try {
           result = await exportDialogue(request);

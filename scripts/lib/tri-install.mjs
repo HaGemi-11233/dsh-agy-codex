@@ -42,7 +42,18 @@ export const DEP_NAME = '@local/dsh-agy-codex';
 /** The two legacy bridge dependencies the cutover retires. */
 export const LEGACY_DEPS = Object.freeze(['@local/dsh-agy-bridge', '@local/dsh-codex-bridge']);
 
-export const BRIDGE_VERSION = '0.6.0';
+/** Single authoritative version: always read from the root package.json. */
+export function readRepoVersion() {
+  const result = readJsonSafe(join(REPO_ROOT, 'package.json'));
+  const version =
+    result.ok && isPlainObject(result.value) && typeof result.value.version === 'string'
+      ? result.value.version.trim()
+      : '';
+  if (!version) throw new Error('根 package.json 缺少 version');
+  return version;
+}
+
+export const BRIDGE_VERSION = readRepoVersion();
 export const NODE_MIN_MAJOR = 22;
 export const AGY_PLUGIN_DIR_NAME = 'dsh-bridge';
 export const SNAPSHOT_DIR_NAME = 'tri-cutover-latest';
@@ -358,7 +369,7 @@ export function removeDirLink(linkPath, { dryRun = false } = {}) {
  * Versions
  * ------------------------------------------------------------------ */
 
-/** Read the five manifests that must all agree on `0.6.0`. */
+/** Read the five manifests that must all agree on the root package version. */
 export function readBridgeVersions() {
   const read = (file) => {
     const result = readJsonSafe(file);
@@ -821,6 +832,42 @@ export function codexClientCacheDir(options = {}) {
 /** Where the Codex CLI caches the installed `dsh-economy` plugin. */
 export function codexEconomyCacheDir(options = {}) {
   return codexPluginCacheDir(CODEX_ECONOMY_CLIENT_NAME, options);
+}
+
+/**
+ * Verify both Codex plugins are activated in the versioned cache directory for
+ * `version` (defaults to the single root package version). Sync and upgrade
+ * never delete older versioned cache directories, so a rollback can reuse them.
+ */
+export function verifyCodexPluginCaches(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const version = String(opts.version || BRIDGE_VERSION);
+  const specs = [
+    {
+      name: CODEX_CLIENT_NAME,
+      dir: codexPluginCacheDir(CODEX_CLIENT_NAME, { ...opts, version }),
+    },
+    {
+      name: CODEX_ECONOMY_CLIENT_NAME,
+      dir: codexPluginCacheDir(CODEX_ECONOMY_CLIENT_NAME, { ...opts, version }),
+    },
+  ];
+  const checks = specs.map((spec) => {
+    const manifest = readJsonSafe(join(spec.dir, '.codex-plugin', 'plugin.json'));
+    const manifestValue = manifest.ok && isPlainObject(manifest.value) ? manifest.value : null;
+    const existsDir = Boolean(statOrNull(spec.dir)?.isDirectory());
+    const manifestOk = Boolean(
+      manifestValue && manifestValue.name === spec.name && manifestValue.version === version,
+    );
+    return {
+      name: spec.name,
+      dir: spec.dir,
+      exists: existsDir,
+      manifestOk,
+      ok: existsDir && manifestOk,
+    };
+  });
+  return { ok: checks.every((entry) => entry.ok), version, checks };
 }
 
 /** Fixed, version-independent managed location of the PreToolUse guard. */
@@ -1409,7 +1456,7 @@ export function runCutover(options = {}) {
     return {
       ...result,
       code: 'VERSION_MISMATCH',
-      error: `版本未对齐 0.6.0：${JSON.stringify(result.versions)}`,
+      error: `版本未对齐 ${BRIDGE_VERSION}：${JSON.stringify(result.versions)}`,
     };
   }
 

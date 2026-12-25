@@ -39,6 +39,7 @@ function makeDriver(options = {}) {
   const { env = {}, ...rest } = options;
   const driver = new CodexDriver({
     allowedWorkspaces: [workspaceRoot],
+    transportMode: 'exec',
     probeFn: () => ({ available: true, provider: 'codex', binPath: process.execPath, version: 'test' }),
     env: {
       DSH_CODEX_DEFAULT_MODEL: '',

@@ -560,6 +560,17 @@ export class CodexTransport {
   }
 
   /**
+   * Alias for `steer()`; underlying transports that cannot steer return
+   * `TRANSPORT_UNSUPPORTED`.
+   *
+   * @param {object} [options]
+   * @returns {Promise<{ ok: false, supported: false, code: string, message: string }>}
+   */
+  async steerTurn(options) {
+    return await this.steer(options);
+  }
+
+  /**
    * @param {object} [_options]
    * @returns {Promise<{ ok: false, supported: false, code: string, message: string }>}
    */

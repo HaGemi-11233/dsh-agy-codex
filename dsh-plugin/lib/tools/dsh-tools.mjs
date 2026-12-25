@@ -34,6 +34,7 @@ export const TOOL_NAMES = Object.freeze({
   codexJobStatus: 'codex_status',
   codexJobWait: 'codex_wait',
   codexJobCancel: 'codex_cancel',
+  codexSteer: 'codex_steer',
   agyConsult: 'agy_consult',
   agyReview: 'agy_review',
   agyRun: 'agy_run',
@@ -362,6 +363,129 @@ function jobToolSchema(extra = {}) {
       jobId: { type: 'string', description: 'Job id returned by an `async: true` call.' },
       ...extra,
     },
+  };
+}
+
+/** `codex_steer` is deliberately minimal: only jobId + text. */
+const STEER_TOOL_KEYS = Object.freeze(['jobId', 'text']);
+
+function steerToolSchema() {
+  return {
+    type: 'object',
+    additionalProperties: false,
+    required: ['jobId', 'text'],
+    properties: {
+      jobId: { type: 'string', description: 'Job id returned by an `async: true` call.' },
+      text: { type: 'string', description: 'Steer instruction for the active Codex turn.' },
+    },
+  };
+}
+
+function steerOverrideForbidden(key) {
+  return [
+    'sandbox',
+    'sandboxMode',
+    'sandbox_mode',
+    'sandboxPolicy',
+    'approval',
+    'approvals',
+    'approvalPolicy',
+    'approval_policy',
+    'model',
+    'reasoningEffort',
+    'reasoning_effort',
+    'effort',
+    'threadId',
+    'thread_id',
+    'turnId',
+    'turn_id',
+    'cwd',
+    'workspaceRoot',
+    'mode',
+  ].includes(key);
+}
+
+/**
+ * The steer route enforces active-job ownership, so the host tool rides the
+ * consult secret of the client that owns the job (falling back to codex/agy).
+ *
+ * @param {object|null} serverHandle
+ * @param {object|null} runtime
+ * @param {string} jobId
+ * @returns {string}
+ */
+function resolveSteerConsultSecret(serverHandle, runtime, jobId) {
+  const clients =
+    serverHandle && serverHandle.clients && typeof serverHandle.clients === 'object' ? serverHandle.clients : {};
+  let owner = '';
+  if (runtime && typeof runtime.getActiveJob === 'function') {
+    try {
+      const active = runtime.getActiveJob(jobId);
+      if (active && active.ok === true) owner = asText(active.clientId || active.owner).trim();
+    } catch {
+      /* fall through to the default consult secret */
+    }
+  }
+  const preferred = owner !== '' && clients[owner] && typeof clients[owner] === 'object' ? clients[owner] : null;
+  const fallback =
+    clients.codex && typeof clients.codex === 'object'
+      ? clients.codex
+      : clients.agy && typeof clients.agy === 'object'
+        ? clients.agy
+        : null;
+  const chosen = preferred || fallback;
+  return chosen ? asText(chosen.consultSecret).trim() : '';
+}
+
+/**
+ * POST /bridge/peer/codex/steer with the consult secret. Kept dependency-free
+ * (Node's global fetch) and strictly limited to `{ jobId, text }`.
+ *
+ * @param {object|null} serverHandle
+ * @param {string} secret
+ * @param {{jobId: string, text: string}} payload
+ * @returns {Promise<object>}
+ */
+async function postCodexSteer(serverHandle, secret, payload) {
+  const baseUrl = asText(serverHandle && serverHandle.url).trim();
+  if (baseUrl === '') {
+    return { ok: false, code: 'BRIDGE_NOT_STARTED', provider: 'codex', error: 'the unified bridge server is not running' };
+  }
+  let response;
+  try {
+    response = await fetch(`${baseUrl.replace(/\/+$/, '')}/bridge/peer/codex/steer`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${secret}` },
+      body: JSON.stringify({ jobId: payload.jobId, text: payload.text }),
+      signal: AbortSignal.timeout(15_000),
+    });
+  } catch (error) {
+    return {
+      ok: false,
+      code: 'STEER_HTTP_FAILED',
+      provider: 'codex',
+      error: error && error.message ? String(error.message) : String(error),
+    };
+  }
+  let raw = '';
+  try {
+    raw = await response.text();
+  } catch {
+    raw = '';
+  }
+  let parsed = null;
+  try {
+    parsed = raw === '' ? null : JSON.parse(raw);
+  } catch {
+    parsed = null;
+  }
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+  return {
+    ok: false,
+    code: 'STEER_HTTP_ERROR',
+    provider: 'codex',
+    status: response.status,
+    error: raw.slice(0, 500),
   };
 }
 
@@ -1030,6 +1154,58 @@ export async function registerUnifiedDshTools(ctx, deps = {}) {
             taskStatus,
             waitStatus: waitStatusForTask(taskStatus),
           };
+        },
+      });
+    }
+
+    // ---- Wave 2: codex_steer (consult-scope HTTP route) ------------------
+    if (!probes.codex.available && !exposeUnavailablePeerTools) {
+      skipped.push(TOOL_NAMES.codexSteer);
+    } else {
+      mount({
+        name: TOOL_NAMES.codexSteer,
+        description:
+          'Steer the active turn of one running async Codex consult/review job via POST /bridge/peer/codex/steer (consult secret; read-only/never). Accepts only jobId and text.',
+        parameters: steerToolSchema(),
+        inputSchema: steerToolSchema(),
+        async handler(input) {
+          const args = asObject(input);
+          const unexpected = Object.keys(args).filter((key) => !STEER_TOOL_KEYS.includes(key));
+          if (unexpected.length > 0) {
+            const forbidden = unexpected.find((key) => steerOverrideForbidden(key));
+            return {
+              ok: false,
+              code: forbidden ? 'STEER_OVERRIDE_FORBIDDEN' : 'UNEXPECTED_PARAMETER',
+              provider: 'codex',
+              parameter: forbidden || unexpected[0],
+              error: forbidden
+                ? `steer cannot override ${forbidden}; the active turn keeps its read-only/never policy`
+                : `codex_steer only accepts jobId and text (got: ${unexpected.join(', ')})`,
+            };
+          }
+          const jobId = asText(args.jobId).trim();
+          if (jobId === '') {
+            return { ok: false, code: 'JOB_ID_REQUIRED', provider: 'codex', error: 'jobId is required' };
+          }
+          const text = asText(args.text);
+          if (text.trim() === '') {
+            return { ok: false, code: 'TEXT_REQUIRED', provider: 'codex', jobId, error: 'text is required' };
+          }
+          if (!probes.codex.available) return unavailableResult(codexDriver, 'codex');
+          const runtime = resolveJobRuntime(options, serverHandle);
+          const secret = resolveSteerConsultSecret(serverHandle, runtime, jobId);
+          if (secret === '') {
+            return {
+              ok: false,
+              code: 'STEER_SECRET_UNAVAILABLE',
+              provider: 'codex',
+              jobId,
+              error: 'no consult secret is available for the bridge',
+            };
+          }
+          const result = await postCodexSteer(serverHandle, secret, { jobId, text });
+          const payload = result && typeof result === 'object' ? result : { ok: false, code: 'STEER_FAILED' };
+          return { ...payload, provider: 'codex', jobId };
         },
       });
     }

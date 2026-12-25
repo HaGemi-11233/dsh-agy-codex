@@ -43,6 +43,7 @@ import {
 } from './dialogue-source-reader.mjs';
 
 import { atomicWriteFile, resolveSessionLockPath, withSessionLock } from './dialogue-lock.mjs';
+import { normalizeWorkspacePath } from './dialogue-workspace-policy.mjs';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -584,7 +585,14 @@ function resolveSourceIdentity(options, context) {
           sourceMtimeMs,
           sourceSize,
           sourceFingerprint,
-          workspaceRoot: options.workspaceRoot == null ? null : String(options.workspaceRoot),
+          workspaceRoot:
+            options.workspaceRoot == null
+              ? mergeWorkspaceRoots([options])[0] ?? null
+              : String(options.workspaceRoot),
+          workspaceRoots: mergeWorkspaceRoots([options]),
+          ...(typeof options.metadataComplete === 'boolean'
+            ? { metadataComplete: options.metadataComplete }
+            : {}),
         }
       : null,
   };
@@ -1192,6 +1200,125 @@ function sliceBufferUtf8(buffer, startByte, endByte) {
 }
 
 /**
+ * Normalize and union workspace root lists from options/manifest records.
+ *
+ * @param {Array<Record<string, any> | null | undefined>} records
+ * @returns {string[]}
+ */
+function mergeWorkspaceRoots(records) {
+  /** @type {string[]} */
+  const out = [];
+  const seen = new Set();
+  /** @param {unknown} value */
+  const push = (value) => {
+    if (value == null) return;
+    const text = String(value).trim();
+    if (text === '') return;
+    const key = normalizeWorkspacePath(text) || text.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(text);
+  };
+  for (const record of records) {
+    if (!record || typeof record !== 'object') continue;
+    if (Array.isArray(record.workspaceRoots)) {
+      for (const root of record.workspaceRoots) push(root);
+    }
+    push(record.workspaceRoot);
+  }
+  return out;
+}
+
+/**
+ * Merge incoming and previously persisted workspace metadata. Multi-root lists
+ * are unioned (never narrowed to a single primary root), and an incoming
+ * `metadataComplete` boolean stays authoritative over the stored one.
+ *
+ * @param {Record<string, any>} options
+ * @param {Record<string, any> | null | undefined} existingManifest
+ * @returns {{ workspaceRoot: string | null, workspaceRoots: string[], metadataComplete: boolean | undefined }}
+ */
+function resolveManifestWorkspaceMetadata(options, existingManifest) {
+  const incomingPrimary = options.workspaceRoot == null ? '' : String(options.workspaceRoot).trim();
+  const existingPrimary =
+    existingManifest && existingManifest.workspaceRoot != null
+      ? String(existingManifest.workspaceRoot).trim()
+      : '';
+  const roots = [];
+  const seen = new Set();
+  /** @param {unknown} value */
+  const push = (value) => {
+    if (value == null) return;
+    const text = String(value).trim();
+    if (text === '') return;
+    const key = normalizeWorkspacePath(text) || text.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    roots.push(text);
+  };
+  const incoming = mergeWorkspaceRoots([options]);
+  const existing = mergeWorkspaceRoots([existingManifest ?? {}]);
+  for (const root of incoming) push(root);
+  for (const root of existing) push(root);
+  const workspaceRoot = incomingPrimary || existingPrimary || roots[0] || '';
+  if (workspaceRoot !== '') push(workspaceRoot);
+  const metadataComplete =
+    typeof options.metadataComplete === 'boolean'
+      ? options.metadataComplete
+      : existingManifest && typeof existingManifest.metadataComplete === 'boolean'
+        ? existingManifest.metadataComplete
+        : undefined;
+  return { workspaceRoot: workspaceRoot === '' ? null : workspaceRoot, workspaceRoots: roots, metadataComplete };
+}
+
+/**
+ * Whether a cached manifest already records the workspace metadata supplied by
+ * this export request. A legacy manifest without the new fields never matches
+ * a request that carries them, so a cache hit cannot keep stale single-root
+ * metadata alive.
+ *
+ * @param {Record<string, any>} manifest
+ * @param {Record<string, any>} options
+ * @returns {boolean}
+ */
+function workspaceMetadataMatchesManifest(manifest, options) {
+  if (!manifest || typeof manifest !== 'object') return false;
+  const optionPrimary = options.workspaceRoot == null ? '' : String(options.workspaceRoot).trim();
+  const manifestPrimary = manifest.workspaceRoot == null ? '' : String(manifest.workspaceRoot).trim();
+  if (optionPrimary !== '' && normalizeWorkspacePath(optionPrimary) !== normalizeWorkspacePath(manifestPrimary)) {
+    return false;
+  }
+  const optionRoots = mergeWorkspaceRoots([options]);
+  if (optionRoots.length > 0) {
+    const manifestRoots = new Set(
+      mergeWorkspaceRoots([manifest]).map((root) => normalizeWorkspacePath(root) || root.toLowerCase()),
+    );
+    for (const root of optionRoots) {
+      if (!manifestRoots.has(normalizeWorkspacePath(root) || root.toLowerCase())) return false;
+    }
+  }
+  if (typeof options.metadataComplete === 'boolean' && manifest.metadataComplete !== options.metadataComplete) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Read only `manifest.json` for metadata merging; tolerant of missing/corrupt.
+ *
+ * @param {{ manifestPath: string }} paths
+ * @returns {Record<string, any> | null}
+ */
+function readManifestFile(paths) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(paths.manifestPath, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Rehydrate prior turns from `dialogue.md` + `manifest.turnOffsets`.
  *
  * @param {{ dialoguePath: string, manifestPath: string }} paths
@@ -1316,6 +1443,7 @@ function buildManifest(options) {
   const sessionId = options.sessionId == null ? '' : String(options.sessionId);
   const paths = options.paths;
   const bounds = computeTurnTimeBounds(turns);
+  const workspace = resolveManifestWorkspaceMetadata(options, options.existingManifest ?? null);
   return {
     schemaVersion: SCHEMA_VERSION,
     exporterVersion: EXPORTER_VERSION,
@@ -1323,7 +1451,9 @@ function buildManifest(options) {
     providerLabel: providerLabel(provider),
     sessionId,
     title: rendered.title,
-    workspaceRoot: options.workspaceRoot == null ? null : String(options.workspaceRoot),
+    workspaceRoot: workspace.workspaceRoot,
+    workspaceRoots: workspace.workspaceRoots,
+    ...(workspace.metadataComplete === undefined ? {} : { metadataComplete: workspace.metadataComplete }),
     sourcePath: options.sourcePath == null ? null : String(options.sourcePath),
     dialoguePath: paths.dialoguePath,
     messageCount: turns.length,
@@ -1482,6 +1612,8 @@ function degradedExportResult(state, failure) {
  *   messages?: unknown[],
  *   title?: string,
  *   workspaceRoot?: string,
+ *   workspaceRoots?: string[],
+ *   metadataComplete?: boolean,
  *   archiveRoot?: string,
  *   force?: boolean,
  *   adapters?: Map<string, any>,
@@ -1552,6 +1684,10 @@ export async function exportDialogue(options = {}) {
       ? hashText(/** @type {string} */ (text))
       : null;
 
+  // Existing manifest is also the merge base for multi-root metadata, even on
+  // a forced refresh or cache miss.
+  const existingManifest = readManifestFile(paths);
+
   if (options.force !== true) {
     const cached = readExistingArchive(paths);
     const manifest = cached.manifest;
@@ -1579,7 +1715,7 @@ export async function exportDialogue(options = {}) {
       } else {
         match = inputHash !== null && manifest.sourceHash === inputHash;
       }
-      if (match) {
+      if (match && workspaceMetadataMatchesManifest(manifest, options)) {
         return {
           ok: true,
           reused: true,
@@ -1589,6 +1725,11 @@ export async function exportDialogue(options = {}) {
           dialoguePath: paths.dialoguePath,
           manifestPath: paths.manifestPath,
           manifest,
+          workspaceRoot: manifest.workspaceRoot ?? null,
+          workspaceRoots: Array.isArray(manifest.workspaceRoots) ? manifest.workspaceRoots.slice() : [],
+          ...(typeof manifest.metadataComplete === 'boolean'
+            ? { metadataComplete: manifest.metadataComplete }
+            : {}),
           messageCount: manifest.messageCount ?? manifest.turnCount,
           turnCount: manifest.turnCount,
           sourceAvailable,
@@ -1640,6 +1781,9 @@ export async function exportDialogue(options = {}) {
     provider,
     sessionId,
     workspaceRoot: options.workspaceRoot,
+    workspaceRoots: options.workspaceRoots,
+    metadataComplete: options.metadataComplete,
+    existingManifest,
     sourcePath,
     sourceMtimeMs,
     sourceSize: sourceSize ?? (hasRawText ? Buffer.byteLength(/** @type {string} */ (text), 'utf8') : hasMessages ? Buffer.byteLength(JSON.stringify(options.messages), 'utf8') : null),
@@ -1675,6 +1819,11 @@ export async function exportDialogue(options = {}) {
     dialoguePath: paths.dialoguePath,
     manifestPath: paths.manifestPath,
     manifest,
+    workspaceRoot: manifest.workspaceRoot ?? null,
+    workspaceRoots: Array.isArray(manifest.workspaceRoots) ? manifest.workspaceRoots.slice() : [],
+    ...(typeof manifest.metadataComplete === 'boolean'
+      ? { metadataComplete: manifest.metadataComplete }
+      : {}),
     turnCount: rendered.turnOffsets.length,
     messageCount: turns.length,
     byteLength: rendered.byteLength,
@@ -1733,18 +1882,23 @@ async function appendTurnLocked(paths, state) {
   turns.push(nextTurn);
 
   const title = sanitizeTitle(options.title) || sanitizeTitle(existing.manifest?.title) || '';
-  const workspaceRoot =
-    options.workspaceRoot != null
-      ? String(options.workspaceRoot)
-      : existing.manifest?.workspaceRoot != null
-        ? String(existing.manifest.workspaceRoot)
-        : null;
+  const workspace = resolveManifestWorkspaceMetadata(
+    {
+      workspaceRoot: options.workspaceRoot,
+      workspaceRoots: options.workspaceRoots,
+      metadataComplete: options.metadataComplete,
+    },
+    existing.manifest ?? null,
+  );
 
   const rendered = renderDialogueMarkdown({ title, provider, sessionId, turns });
   const manifest = buildManifest({
     provider,
     sessionId,
-    workspaceRoot,
+    workspaceRoot: workspace.workspaceRoot,
+    workspaceRoots: workspace.workspaceRoots,
+    metadataComplete: workspace.metadataComplete,
+    existingManifest: existing.manifest ?? null,
     sourcePath: null,
     sourceMtimeMs: null,
     sourceSize: null,

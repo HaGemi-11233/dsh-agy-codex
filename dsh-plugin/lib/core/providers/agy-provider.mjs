@@ -58,8 +58,10 @@ const SESSION_ID_PATTERN = /^[A-Za-z0-9._-]+$/;
 const TRANSCRIPT_PATTERN = /^transcript.*\.jsonl$/i;
 /** `<id>/transcript.jsonl` .. `<id>/.system_generated/logs/transcript.jsonl`. */
 const TRANSCRIPT_SCAN_MAX_DEPTH = 3;
-/** Only the head of a source is inspected to sniff its `cwd`. */
-const HEAD_LINES = 32;
+/** Bounded workspace-metadata budget: at most 512 KiB of transcript bytes. */
+const METADATA_MAX_BYTES = 512 * 1024;
+/** Bounded workspace-metadata budget: at most 128 transcript records. */
+const METADATA_MAX_RECORDS = 128;
 const DISCOVERY_TRUNCATED = Symbol.for('dsh.dialogue.discoveryTruncated');
 
 // ---------------------------------------------------------------------------
@@ -134,29 +136,434 @@ function isWithinRoot(filePath, rootPath) {
 }
 
 /**
- * Sniff the owning workspace out of a source head: a `<cwd>` tag or a JSON
- * `cwd` key, retried once on an escaped copy (`\\"cwd\\"`), which is how AGY
- * metadata wraps a Windows path inside another JSON string.
+ * Normalize one textual path value scraped from a system metadata block.
  *
- * @param {string} text @returns {string}
+ * @param {unknown} value
+ * @returns {string}
  */
-function sniffWorkspaceRoot(text) {
-  const head = asText(text);
-  if (head === '') return '';
-  const direct = sniffPlain(head);
-  if (direct !== '') return direct;
-  const unescaped = head.replace(/\\"/g, '"').replace(/\\\\/g, '\\');
-  if (unescaped !== head) return sniffPlain(unescaped);
-  return '';
+function cleanMetadataPath(value) {
+  let text = asText(value).trim();
+  if (text === '') return '';
+  if (
+    (text.startsWith('`') && text.endsWith('`'))
+    || (text.startsWith('"') && text.endsWith('"'))
+    || (text.startsWith("'") && text.endsWith("'"))
+  ) {
+    text = text.slice(1, -1).trim();
+  }
+  return text;
 }
 
-/** @param {string} text @returns {string} */
+/**
+ * Remove fenced code blocks and quoted blockquote lines so `<user_information>`
+ * text quoted inside a trusted system record cannot forge workspace roots.
+ *
+ * @param {string} text
+ * @returns {string}
+ */
+function stripQuotedMetadata(text) {
+  const lines = asText(text).split(/\r?\n/);
+  /** @type {string[]} */
+  const kept = [];
+  let fence = '';
+  for (const line of lines) {
+    const trimmed = line.trim();
+    const marker = trimmed.startsWith('```') ? '```' : (trimmed.startsWith('~~~') ? '~~~' : '');
+    if (fence !== '') {
+      if (marker === fence) fence = '';
+      continue;
+    }
+    if (marker !== '') {
+      fence = marker;
+      continue;
+    }
+    if (trimmed.startsWith('>')) continue;
+    kept.push(line);
+  }
+  return kept.join('\n');
+}
+
+/**
+ * Parse one `<user_information>` payload for Command Working Directory and
+ * Active Workspaces entries.
+ *
+ * @param {string} block
+ * @returns {{ commandRoots: string[], activeRoots: string[] }}
+ */
+function parseUserInformationBlock(block) {
+  /** @type {string[]} */
+  const commandRoots = [];
+  /** @type {string[]} */
+  const activeRoots = [];
+  const lines = asText(block).split(/\r?\n/);
+  let inActive = false;
+
+  /** @param {string} raw */
+  const pushActive = (raw) => {
+    const cleaned = cleanMetadataPath(raw);
+    if (cleaned !== '') activeRoots.push(cleaned);
+  };
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    const command = line.match(/^command\s+working\s+directory\s*:\s*(.*)$/i);
+    if (command) {
+      const cleaned = cleanMetadataPath(command[1]);
+      if (cleaned !== '') commandRoots.push(cleaned);
+      inActive = false;
+      continue;
+    }
+    const active = line.match(/^active\s+workspaces\s*:\s*(.*)$/i);
+    if (active) {
+      inActive = true;
+      const rest = active[1].trim();
+      if (rest !== '') {
+        if (rest.startsWith('[')) {
+          try {
+            const parsed = JSON.parse(rest);
+            if (Array.isArray(parsed)) {
+              for (const item of parsed) pushActive(item);
+            }
+          } catch {
+            /* fall through to bullet handling */
+          }
+        } else {
+          const bullet = rest.match(/^[-*]\s*(.+)$/);
+          pushActive(bullet ? bullet[1] : rest);
+        }
+      }
+      continue;
+    }
+    if (inActive) {
+      if (line === '') continue;
+      const bullet = line.match(/^[-*]\s*(.+)$/);
+      if (bullet) {
+        pushActive(bullet[1]);
+        continue;
+      }
+      inActive = false;
+    }
+  }
+  return { commandRoots, activeRoots };
+}
+
+/**
+ * Extract every trusted-looking `<user_information>` block from a text payload.
+ * Blocks must start a line so inline quoted text cannot masquerade as a block.
+ *
+ * @param {string} text
+ * @returns {Array<{ commandRoots: string[], activeRoots: string[] }>}
+ */
+function parseUserInformation(text) {
+  const cleaned = stripQuotedMetadata(text);
+  /** @type {Array<{ commandRoots: string[], activeRoots: string[] }>} */
+  const blocks = [];
+  const pattern = /^[ \t]*<user_information\b[^>]*>([\s\S]*?)<\/user_information\s*>/gim;
+  let match = pattern.exec(cleaned);
+  while (match !== null) {
+    blocks.push(parseUserInformationBlock(match[1]));
+    match = pattern.exec(cleaned);
+  }
+  return blocks;
+}
+
+/**
+ * Legacy `<cwd>` tag or JSON `"cwd"` key inside a trusted record/string, with
+ * one unescape retry for AGY metadata that wraps JSON inside a JSON string.
+ *
+ * @param {string} text
+ * @returns {string[]}
+ */
+function sniffLegacyRoots(text) {
+  const value = asText(text);
+  if (value === '') return [];
+  /** @param {string} input @returns {string[]} */
+  const read = (input) => {
+    /** @type {string[]} */
+    const roots = [];
+    const tagPattern = /<cwd>([^<]{2,4096}?)<\/cwd>/gi;
+    let tag = tagPattern.exec(input);
+    while (tag !== null) {
+      const cleaned = cleanMetadataPath(tag[1]);
+      if (cleaned !== '') roots.push(cleaned);
+      tag = tagPattern.exec(input);
+    }
+    /** Decode a JSON string payload, including nested double-escaped paths. */
+    const decodeQuoted = (raw) => {
+      let text = raw;
+      for (let depth = 0; depth < 3; depth += 1) {
+        if (!/\\\\|\\"/.test(text)) break;
+        try {
+          const decoded = JSON.parse(`"${text}"`);
+          if (typeof decoded !== 'string' || decoded === text) break;
+          text = decoded;
+        } catch {
+          break;
+        }
+      }
+      return text.trim();
+    };
+    const quotedPattern = /"cwd"\s*:\s*"((?:[^"\\]|\\.)*)"/g;
+    let quoted = quotedPattern.exec(input);
+    while (quoted !== null) {
+      const unescaped = decodeQuoted(quoted[1]);
+      const cleaned = cleanMetadataPath(unescaped);
+      if (cleaned !== '') roots.push(cleaned);
+      quoted = quotedPattern.exec(input);
+    }
+    return roots;
+  };
+
+  const direct = read(value);
+  if (direct.length > 0) return direct;
+  const unescaped = value.replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+  if (unescaped !== value) return read(unescaped);
+  return [];
+}
+
+/**
+ * Sniff the primary workspace path out of one trusted text payload.
+ *
+ * @param {string} text
+ * @returns {string}
+ */
 function sniffPlain(text) {
-  const tag = text.match(/<cwd>\s*([^<]{2,4096}?)\s*<\/cwd>/i);
-  if (tag) return tag[1].trim();
-  const quoted = text.match(/"cwd"\s*:\s*"((?:[^"\\]|\\.)*)"/);
-  if (quoted) return quoted[1].replace(/\\\\/g, '\\').replace(/\\"/g, '"').trim();
-  return '';
+  const value = asText(text);
+  if (value === '') return '';
+  for (const block of parseUserInformation(value)) {
+    if (block.commandRoots.length > 0) return cleanMetadataPath(block.commandRoots[0]);
+    if (block.activeRoots.length > 0) return cleanMetadataPath(block.activeRoots[0]);
+  }
+  const legacy = sniffLegacyRoots(value);
+  return legacy.length > 0 ? legacy[0] : '';
+}
+
+/**
+ * Classify one JSONL record as trusted system metadata, an untrusted
+ * conversation/tool record, or a position-based leading header record.
+ *
+ * @param {Record<string, any>} record
+ * @returns {'system' | 'header' | 'untrusted'}
+ */
+function classifyRecord(record) {
+  const role = asText(record.role).trim().toLowerCase();
+  const author = asText(record.author).trim().toLowerCase();
+  const source = asText(record.source).trim().toUpperCase();
+  const type = asText(record.type).trim().toUpperCase();
+
+  if (
+    ['user', 'human', 'assistant', 'model', 'tool', 'function', 'environment'].includes(role)
+    || ['user', 'human', 'assistant', 'model', 'tool'].includes(author)
+    || ['USER_EXPLICIT', 'USER', 'USER_INPUT', 'MODEL', 'ASSISTANT', 'TOOL', 'TOOL_RESULT', 'TOOL_OUTPUT', 'FUNCTION', 'PLANNER_RESPONSE'].includes(source)
+    || ['USER_INPUT', 'USER_MESSAGE', 'USER_REQUEST', 'PLANNER_RESPONSE', 'MODEL_RESPONSE', 'ASSISTANT_MESSAGE', 'TOOL_CALL', 'TOOL_RESULT', 'TOOL_OUTPUT', 'TOOL_RESPONSE', 'FUNCTION_CALL', 'FUNCTION_RESPONSE'].includes(type)
+  ) {
+    return 'untrusted';
+  }
+
+  if (
+    ['system', 'developer', 'host', 'system_message', 'systemmessage'].includes(role)
+    || source.includes('SYSTEM')
+    || source.includes('HOST')
+    || source.includes('INJECT')
+    || type.includes('SYSTEM')
+    || type.includes('HOST')
+    || type.includes('INJECT')
+    || record.system === true
+    || record.isSystem === true
+    || typeof record.system === 'string'
+    || typeof record.systemMessage === 'string'
+    || typeof record.system_message === 'string'
+  ) {
+    return 'system';
+  }
+
+  return role === '' && author === '' && source === '' && type === '' ? 'header' : 'untrusted';
+}
+
+/**
+ * @param {unknown} value
+ * @param {string[]} out
+ * @param {number} depth
+ */
+function collectTextValues(value, out, depth = 0) {
+  if (depth > 5) return;
+  if (typeof value === 'string') {
+    out.push(value);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectTextValues(item, out, depth + 1);
+    return;
+  }
+  if (value && typeof value === 'object') {
+    const record = /** @type {Record<string, any>} */ (value);
+    for (const key of ['text', 'content', 'message', 'value', 'input_text', 'output_text']) {
+      if (Object.prototype.hasOwnProperty.call(record, key)) {
+        collectTextValues(record[key], out, depth + 1);
+      }
+    }
+  }
+}
+
+/**
+ * @param {Record<string, any>} record
+ * @returns {string}
+ */
+function collectRecordText(record) {
+  const out = [];
+  const keys = [
+    'content',
+    'text',
+    'message',
+    'prompt',
+    'context',
+    'metadata',
+    'system',
+    'systemMessage',
+    'system_message',
+    'user_information',
+    'userInformation',
+  ];
+  for (const key of keys) {
+    if (Object.prototype.hasOwnProperty.call(record, key)) {
+      collectTextValues(record[key], out);
+    }
+  }
+  return out.join('\n');
+}
+
+/**
+ * Structured legacy roots carried as fields on a trusted record.
+ *
+ * @param {Record<string, any>} record
+ * @returns {string[]}
+ */
+function collectStructuredRoots(record) {
+  /** @type {string[]} */
+  const roots = [];
+  /** @param {unknown} value */
+  const push = (value) => {
+    const cleaned = cleanMetadataPath(value);
+    if (cleaned !== '') roots.push(cleaned);
+  };
+  const keys = ['cwd', 'workspaceRoot', 'workspace_root', 'workingDirectory', 'working_directory', 'workspace'];
+  for (const key of keys) {
+    if (typeof record[key] === 'string') push(record[key]);
+  }
+  for (const containerKey of ['metadata', 'environment', 'context']) {
+    const container = record[containerKey];
+    if (!container || typeof container !== 'object' || Array.isArray(container)) continue;
+    const nested = /** @type {Record<string, any>} */ (container);
+    for (const key of keys) {
+      if (typeof nested[key] === 'string') push(nested[key]);
+    }
+  }
+  return roots;
+}
+
+/**
+ * @typedef {{ workspaceRoot: string, workspaceRoots: string[], metadataComplete: boolean }} WorkspaceMetadata
+ */
+
+/** @returns {WorkspaceMetadata} */
+function emptyWorkspaceMetadata() {
+  return { workspaceRoot: '', workspaceRoots: [], metadataComplete: false };
+}
+
+/**
+ * @param {string[]} candidates
+ * @returns {string[]}
+ */
+function normalizeRoots(candidates) {
+  /** @type {string[]} */
+  const out = [];
+  const seen = new Set();
+  for (const candidate of candidates) {
+    const normalized = normalizeWorkspacePath(candidate);
+    if (normalized === '' || seen.has(normalized)) continue;
+    seen.add(normalized);
+    out.push(normalized);
+  }
+  return out;
+}
+
+/**
+ * Scan bounded transcript records for workspace metadata. Only system records
+ * (identified by role/source/type) and leading header records are trusted;
+ * user messages, quotes and tool output are ignored.
+ *
+ * @param {string[]} lines
+ * @param {boolean} readerTruncated
+ * @returns {WorkspaceMetadata}
+ */
+function scanWorkspaceMetadata(lines, readerTruncated) {
+  const list = Array.isArray(lines) ? lines : [];
+  const truncated = readerTruncated === true || list.length > METADATA_MAX_RECORDS;
+
+  /** @type {string[]} */
+  const commandRoots = [];
+  /** @type {string[]} */
+  const activeRoots = [];
+  /** @type {string[]} */
+  const legacyRoots = [];
+  let headerPhase = true;
+
+  const limit = Math.min(list.length, METADATA_MAX_RECORDS);
+  for (let index = 0; index < limit; index += 1) {
+    const line = asText(list[index]).trim();
+    if (line === '') continue;
+
+    /** @type {Record<string, any> | null} */
+    let record = null;
+    try {
+      const parsed = JSON.parse(line);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        record = /** @type {Record<string, any>} */ (parsed);
+      }
+    } catch {
+      record = null;
+    }
+
+    if (record === null) {
+      // Historical raw `<cwd>...</cwd>` header line (never `<user_information>`).
+      if (headerPhase && /^<cwd>[^<]{2,4096}<\/cwd>$/i.test(line)) {
+        legacyRoots.push(...sniffLegacyRoots(line));
+      }
+      continue;
+    }
+
+    const kind = classifyRecord(record);
+    if (kind === 'untrusted') {
+      headerPhase = false;
+      continue;
+    }
+    if (kind === 'header' && !headerPhase) continue;
+
+    const text = collectRecordText(record);
+    const blocks = parseUserInformation(text);
+    for (const block of blocks) {
+      commandRoots.push(...block.commandRoots);
+      activeRoots.push(...block.activeRoots);
+    }
+
+    const structured = collectStructuredRoots(record);
+    legacyRoots.push(...structured);
+    if (text !== '') legacyRoots.push(...sniffLegacyRoots(text));
+  }
+
+  const hasInfoRoots = commandRoots.length > 0 || activeRoots.length > 0;
+  const roots = hasInfoRoots
+    ? normalizeRoots([...commandRoots, ...activeRoots])
+    : normalizeRoots(legacyRoots);
+  const primary = hasInfoRoots
+    ? (commandRoots.length > 0 ? commandRoots[0] : activeRoots[0])
+    : (legacyRoots[0] ?? '');
+
+  return {
+    workspaceRoot: roots.length > 0 ? (normalizeWorkspacePath(primary) || roots[0]) : '',
+    workspaceRoots: roots,
+    metadataComplete: truncated === false && roots.length > 0,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -298,6 +705,8 @@ function comparePaths(left, right) {
  *   sessionId: string,
  *   files: TranscriptFile[],
  *   workspaceRoot?: string,
+ *   workspaceRoots?: string[],
+ *   metadataComplete?: boolean,
  * }} input
  * @returns {import('./dsh-provider.mjs').SourceDescriptor}
  */
@@ -314,6 +723,12 @@ function makeDescriptor(input) {
     if (file.mtimeMs > sourceMtimeMs) sourceMtimeMs = file.mtimeMs;
   }
 
+  const requestedRoots = [];
+  if (Array.isArray(input.workspaceRoots)) requestedRoots.push(...input.workspaceRoots);
+  if (typeof input.workspaceRoot === 'string') requestedRoots.push(input.workspaceRoot);
+  const workspaceRoots = normalizeRoots(requestedRoots);
+  const workspaceRoot = normalizeWorkspacePath(input.workspaceRoot) || workspaceRoots[0] || '';
+
   return {
     provider: PROVIDER,
     sessionId: input.sessionId,
@@ -325,16 +740,18 @@ function makeDescriptor(input) {
     sourceFingerprint: computeSourceFingerprint(
       sorted.map((file) => ({ path: file.path, size: file.size, mtimeMs: file.mtimeMs })),
     ),
-    workspaceRoot: normalizeWorkspacePath(input.workspaceRoot) || null,
+    workspaceRoot: workspaceRoot || null,
+    workspaceRoots,
+    metadataComplete: input.metadataComplete === true,
   };
 }
 
 /**
  * @param {string} sessionId
  * @param {TranscriptFile} primary
- * @returns {Promise<string>}
+ * @returns {Promise<WorkspaceMetadata>}
  */
-async function peekWorkspaceRoot(sessionId, primary) {
+async function peekWorkspaceMetadata(sessionId, primary) {
   try {
     const head = await readSourceHead(
       {
@@ -343,11 +760,12 @@ async function peekWorkspaceRoot(sessionId, primary) {
         sourcePath: primary.path,
         sourceFormat: detectSourceFormat(primary.path),
       },
-      { maxLines: HEAD_LINES },
+      { maxBytes: METADATA_MAX_BYTES, maxLines: METADATA_MAX_RECORDS + 1 },
     );
-    return sniffWorkspaceRoot(asText(head && head.text));
+    const lines = Array.isArray(head && head.lines) ? head.lines : [];
+    return scanWorkspaceMetadata(lines, Boolean(head && head.truncated));
   } catch {
-    return '';
+    return emptyWorkspaceMetadata();
   }
 }
 
@@ -375,7 +793,7 @@ export function createAgyProvider(providerOptions = {}) {
     const opts = { ...defaults, ...toOptions(options) };
     const brainRoot = resolveAgyBrainRoot(opts);
     const maxEntries = toPositiveInt(opts.maxEntries, AGY_DEFAULT_MAX_ENTRIES);
-    const peek = opts.peekWorkspace === true;
+    const peek = opts.peekWorkspace !== false;
     /** @type {any[]} */
     const descriptors = [];
 
@@ -408,8 +826,18 @@ export function createAgyProvider(providerOptions = {}) {
       if (collected.files.length === 0) continue;
 
       const ordered = collected.files.slice().sort(compareTranscripts);
-      const workspaceRoot = peek ? await peekWorkspaceRoot(sessionId, ordered[0]) : '';
-      descriptors.push(makeDescriptor({ sessionId, files: collected.files, workspaceRoot }));
+      const metadata = peek
+        ? await peekWorkspaceMetadata(sessionId, ordered[0])
+        : emptyWorkspaceMetadata();
+      descriptors.push(
+        makeDescriptor({
+          sessionId,
+          files: collected.files,
+          workspaceRoot: metadata.workspaceRoot,
+          workspaceRoots: metadata.workspaceRoots,
+          metadataComplete: metadata.metadataComplete,
+        }),
+      );
     }
 
     descriptors.sort((left, right) =>
@@ -445,8 +873,16 @@ export function createAgyProvider(providerOptions = {}) {
 
     const ordered = collected.files.slice().sort(compareTranscripts);
     const peek = opts.peekWorkspace !== false;
-    const workspaceRoot = peek ? await peekWorkspaceRoot(id, ordered[0]) : '';
-    return makeDescriptor({ sessionId: id, files: collected.files, workspaceRoot });
+    const metadata = peek
+      ? await peekWorkspaceMetadata(id, ordered[0])
+      : emptyWorkspaceMetadata();
+    return makeDescriptor({
+      sessionId: id,
+      files: collected.files,
+      workspaceRoot: metadata.workspaceRoot,
+      workspaceRoots: metadata.workspaceRoots,
+      metadataComplete: metadata.metadataComplete,
+    });
   }
 
   return Object.freeze({ id: PROVIDER, discover, resolveById });

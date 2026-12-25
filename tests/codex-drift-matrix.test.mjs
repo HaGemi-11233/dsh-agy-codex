@@ -302,7 +302,7 @@ test('scenario 1: installed client drift catches tampered cache + residue, upgra
     const cache = codexClientCacheDir();
     assert.equal(
       cache,
-      path.join(sandbox.codexHome, 'plugins', 'cache', 'dsh-agy-codex-local', 'dsh-agy-codex', '0.6.0'),
+      path.join(sandbox.codexHome, 'plugins', 'cache', 'dsh-agy-codex-local', 'dsh-agy-codex', '0.99.0'),
     );
     const keyFile = path.join(cache, 'bin', 'tri-codex-mcp.mjs');
     assert.equal(fs.existsSync(keyFile), true, 'baseline must install the key client file');

@@ -62,6 +62,8 @@ function makeState({ text = '', threadId = '', turnId = '' } = {}) {
     lastError: '',
     accepted: false,
     fallbackEligible: true,
+    acceptanceState: 'pre_submit_or_rejected',
+    submitted: false,
     termination: emptyTermination(),
     _lastCumulativeUsage: null,
   };
@@ -74,6 +76,11 @@ function makeOutcome({
   transportKind = 'app-server',
   accepted = true,
   fallbackEligible = false,
+  acceptanceState = accepted
+    ? 'accepted'
+    : fallbackEligible
+      ? 'pre_submit_or_rejected'
+      : 'submitted_unknown',
   spawnError = null,
   stderr = '',
   exitCode = 0,
@@ -83,6 +90,8 @@ function makeOutcome({
   const state = makeState({ text, threadId, turnId });
   state.accepted = accepted;
   state.fallbackEligible = fallbackEligible;
+  state.acceptanceState = acceptanceState;
+  state.submitted = acceptanceState !== 'pre_submit_or_rejected';
   return {
     spawnError,
     timedOut,
@@ -98,6 +107,8 @@ function makeOutcome({
     transportKind,
     accepted,
     fallbackEligible,
+    acceptanceState,
+    submitted: acceptanceState !== 'pre_submit_or_rejected',
     threadId,
     turnId,
   };
@@ -291,6 +302,61 @@ test('accepted app-server disconnect never falls back and is never resent', asyn
   await driver.close();
 });
 
+test('submitted_unknown app-server submission never falls back or resends', async () => {
+  const spawnError = Object.assign(new Error('turn/start response lost'), {
+    code: APP_SERVER_ERROR_CODES.REQUEST_TIMEOUT,
+  });
+  const primary = makeMockTransport(
+    'app-server',
+    makeOutcome({
+      text: '',
+      threadId: 'thr_unknown_1',
+      turnId: '',
+      transportKind: 'app-server',
+      accepted: false,
+      // Even if a caller lies about fallbackEligible, the tri-state marker
+      // must win and block fallback.
+      fallbackEligible: true,
+      acceptanceState: 'submitted_unknown',
+      spawnError,
+      exitCode: null,
+    }),
+  );
+  const fallback = makeMockTransport(
+    'exec',
+    makeOutcome({
+      text: 'must never be used',
+      threadId: 'thr_fallback_bad',
+      transportKind: 'exec',
+      accepted: true,
+      fallbackEligible: false,
+      exitCode: 0,
+    }),
+  );
+  const driver = makeDriver({ transport: primary, fallbackTransport: fallback, transportMode: 'auto' });
+
+  const result = await driver.runTurn({
+    cwd: workspaceRoot,
+    prompt: 'lost turn/start response',
+    sandboxMode: 'read-only',
+  });
+
+  assert.equal(result.ok, false);
+  assert.notEqual(result.code, 'OK');
+  assert.equal(result.accepted, false);
+  assert.equal(result.fallbackEligible, false);
+  assert.equal(result.acceptanceState, 'submitted_unknown');
+  assert.equal(result.submitted, true);
+  assert.equal(result.noResend, true);
+  assert.equal(result.blindResendForbidden, true);
+  assert.equal(result.attempts, 1, 'submitted_unknown must never be resent');
+  assert.equal(primary.calls.length, 1);
+  assert.equal(fallback.calls.length, 0, 'submitted_unknown must never fall back');
+  assert.match(result.error, /outcome is unknown/i);
+  assert.match(result.error, /do not blindly resend/i);
+  await driver.close();
+});
+
 test('steerTurn/interruptTurn delegate on app-server and report TRANSPORT_UNSUPPORTED on exec', async () => {
   const primary = makeMockTransport('app-server', []);
   const driver = makeDriver({ transport: primary, transportMode: 'app-server' });
@@ -303,6 +369,17 @@ test('steerTurn/interruptTurn delegate on app-server and report TRANSPORT_UNSUPP
     result: { steered: true },
   });
   assert.deepEqual(primary.steerCalls, [steerOptions]);
+
+  for (const forbidden of [
+    { sandbox: 'danger-full-access' },
+    { approvalPolicy: 'on-request' },
+    { model: 'gpt-other' },
+  ]) {
+    const blocked = await driver.steerTurn({ ...steerOptions, ...forbidden });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.code, 'STEER_OVERRIDE_FORBIDDEN');
+  }
+  assert.equal(primary.steerCalls.length, 1, 'rejected overrides must not reach the transport');
 
   assert.deepEqual(await driver.interruptTurn(interruptOptions), {
     ok: true,
@@ -328,12 +405,62 @@ test('steerTurn/interruptTurn delegate on app-server and report TRANSPORT_UNSUPP
   assert.equal(unsupportedSteer.code, 'TRANSPORT_UNSUPPORTED');
   assert.match(unsupportedSteer.message, /steer/i);
 
+  const execJob = execDriver._createConsultJob({ kind: 'consult', threadId: 'thr_exec_for_steer' });
+  execJob.turnId = 'turn_exec_for_steer';
+  const unsupportedJobSteer = await execDriver.steer(execJob.jobId, 'change course');
+  assert.equal(unsupportedJobSteer.ok, false);
+  assert.equal(unsupportedJobSteer.code, 'TRANSPORT_UNSUPPORTED');
+
   const unsupportedInterrupt = await execDriver.interruptTurn(interruptOptions);
   assert.equal(unsupportedInterrupt.ok, false);
   assert.equal(unsupportedInterrupt.supported, false);
   assert.equal(unsupportedInterrupt.code, 'TRANSPORT_UNSUPPORTED');
   assert.match(unsupportedInterrupt.message, /interrupt/i);
   await execDriver.close();
+});
+
+test('driver.steer(jobHandle, text) resolves the active job turn and rejects overrides', async () => {
+  const primary = makeMockTransport('app-server', []);
+  const driver = makeDriver({ transport: primary, transportMode: 'app-server' });
+  const job = driver._createConsultJob({ kind: 'consult', threadId: 'thr_job_1' });
+  job.turnId = 'turn_job_1';
+
+  const steered = await driver.steer(job.jobId, 'focus on the failing tests');
+  assert.equal(steered.ok, true);
+  assert.equal(steered.supported, true);
+  assert.deepEqual(primary.steerCalls.at(-1), {
+    threadId: 'thr_job_1',
+    turnId: 'turn_job_1',
+    text: 'focus on the failing tests',
+  });
+
+  const callsBefore = primary.steerCalls.length;
+  for (const forbidden of [
+    { sandbox: 'danger-full-access' },
+    { approvalPolicy: 'on-request' },
+    { model: 'gpt-other' },
+    { threadId: 'thr_other' },
+  ]) {
+    const blocked = await driver.steer(job.jobId, 'try override', forbidden);
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.code, 'STEER_OVERRIDE_FORBIDDEN');
+  }
+  assert.equal(primary.steerCalls.length, callsBefore, 'rejected overrides must not reach the transport');
+
+  const missingJob = await driver.steer('cxj_missing', 'hello');
+  assert.equal(missingJob.ok, false);
+  assert.equal(missingJob.code, 'NO_ACTIVE_TURN');
+
+  const noText = await driver.steer(job.jobId, '   ');
+  assert.equal(noText.ok, false);
+  assert.equal(noText.code, 'TEXT_REQUIRED');
+  assert.equal(primary.steerCalls.length, callsBefore);
+
+  job.status = 'completed';
+  const settledJob = await driver.steer(job.jobId, 'too late');
+  assert.equal(settledJob.ok, false);
+  assert.equal(settledJob.code, 'NO_ACTIVE_TURN');
+  await driver.close();
 });
 
 test('driver.close() safely closes the primary and fallback transports', async () => {

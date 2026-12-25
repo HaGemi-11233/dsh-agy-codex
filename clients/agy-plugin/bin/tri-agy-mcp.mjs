@@ -33,6 +33,19 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const APP_URI = 'ui://dsh-bridge/cli-sessions.html';
 const APP_HTML_PATH = resolve(__dirname, '..', 'ui', 'cli-sessions.html');
 
+/** Read the thin client version from its shipped plugin.json manifest. */
+function readClientVersion() {
+  try {
+    const manifest = JSON.parse(readFileSync(new URL('../plugin.json', import.meta.url), 'utf8'));
+    const version = typeof manifest?.version === 'string' ? manifest.version.trim() : '';
+    if (version) return version;
+  } catch {
+    /* fall through to the neutral default */
+  }
+  return '0.0.0';
+}
+const CLIENT_VERSION = readClientVersion();
+
 /** 单条工具回包的正文上限，避免把整段大 payload 塞回 AGY 上下文。 */
 const MAX_TEXT_CHARS = 12_000;
 
@@ -384,6 +397,20 @@ const TOOLS = [
     },
   },
   {
+    name: 'codex_steer',
+    description:
+      'Steer the active turn of one running async Codex consult/review job (hard-locked read-only/never). Accepts only jobId and text; override fields are rejected.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        jobId: { type: 'string', description: 'Job id returned by codex_consult / codex_review with async: true.' },
+        text: { type: 'string', description: 'Steer instruction for the active turn.' },
+      },
+      required: ['jobId', 'text'],
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'bridge_plan_chunks',
     description:
       'Validate a multi-file parallel chunk contract and order the waves. Rejects file-ownership collisions, missing deps and cycles.',
@@ -562,6 +589,7 @@ const ROUTES = Object.freeze({
   codex_status: { scope: 'consult', method: 'POST', path: '/bridge/peer/codex/status' },
   codex_wait: { scope: 'consult', method: 'POST', path: '/bridge/peer/codex/wait' },
   codex_cancel: { scope: 'consult', method: 'POST', path: '/bridge/peer/codex/cancel' },
+  codex_steer: { scope: 'consult', method: 'POST', path: '/bridge/peer/codex/steer' },
   bridge_plan_chunks: { scope: 'consult', method: 'POST', path: '/bridge/plan-chunks' },
   dsh_exec: { scope: 'exec', method: 'POST', path: '/bridge/exec' },
   dsh_create_session: { scope: 'exec', method: 'POST', path: '/bridge/session/create' },
@@ -1068,6 +1096,18 @@ async function dispatchTool(toolName, args) {
     return dispatchCodexWait(toolName, route, payload, verbose);
   }
 
+  // codex_steer is deliberately minimal: only jobId + text may cross the wire.
+  if (toolName === 'codex_steer') {
+    const unexpected = Object.keys(payload).filter((key) => key !== 'jobId' && key !== 'text');
+    if (unexpected.length > 0) {
+      return failResult({
+        tool: toolName,
+        code: 'UNEXPECTED_PARAMETER',
+        error: `codex_steer only accepts jobId and text (got: ${unexpected.join(', ')})`,
+      });
+    }
+  }
+
   // GET 路由不能带 body；其余一律 JSON body。
   //
   // `async: true` 时执行预算归服务端 JobRuntime 管：`submitPeerJob` 只有在调用方
@@ -1166,7 +1206,7 @@ function readAppHtml() {
 
 startMcpStdioServer({
   name: 'dsh-bridge-tri-agy-mcp',
-  version: '0.6.0',
+  version: CLIENT_VERSION,
   tools: TOOLS,
   async listResources() {
     const discovery = readClientDiscovery();

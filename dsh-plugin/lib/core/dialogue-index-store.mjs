@@ -8,9 +8,9 @@
  *   <archiveRoot>/indexes/<product>/library-index.json.bak
  *   <archiveRoot>/indexes/<product>/library-index.json.lock
  *
- * Document shape (frozen, schemaVersion 1):
+ * Document shape (schemaVersion 2):
  *   {
- *     schemaVersion: 1,
+ *     schemaVersion: 2,
  *     product: 'tri' | 'dual',
  *     revision: number,
  *     updatedAt: string,           // ISO-8601
@@ -29,13 +29,21 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 
 import { atomicWriteFile, canonicalLockPath, withFileLock } from './dialogue-lock.mjs';
+import { normalizeWorkspacePath } from './dialogue-workspace-policy.mjs';
 
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
 
-/** Frozen on-disk schema version. */
-export const INDEX_SCHEMA_VERSION = 1;
+/**
+ * On-disk schema version.
+ *
+ * v2 adds `workspaceRoots[]` and `metadataComplete`, so Every-Root
+ * authorization can see the complete multi-root metadata. A v1 document is
+ * reported as `schemaMismatch: true` by `readIndex()` and the library forces
+ * one rescan of every stored session to backfill the new fields.
+ */
+export const INDEX_SCHEMA_VERSION = 2;
 
 /** Products that own an independent index. */
 export const INDEX_PRODUCTS = Object.freeze(['tri', 'dual']);
@@ -85,6 +93,8 @@ export const INDEX_ENTRY_FIELDS = Object.freeze([
   'sessionId',
   'title',
   'workspaceRoot',
+  'workspaceRoots',
+  'metadataComplete',
   'turnCount',
   'firstTurnAt',
   'lastTurnAt',
@@ -131,6 +141,65 @@ function asNullableString(value) {
   if (value == null) return null;
   const text = String(value).trim();
   return text === '' ? null : text;
+}
+
+/**
+ * Normalize an entry's multi-root list: trimmed, de-duplicated by canonical
+ * workspace path, authoritative order kept.
+ *
+ * @param {unknown} value
+ * @returns {string[]}
+ */
+function normalizeRootList(value) {
+  /** @type {string[]} */
+  const out = [];
+  const seen = new Set();
+  for (const item of Array.isArray(value) ? value : []) {
+    const text = asNullableString(item);
+    if (text === null) continue;
+    const key = normalizeWorkspacePath(text) || text.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(text);
+  }
+  return out;
+}
+
+/**
+ * Merge the legacy single root into the authoritative root list (and derive a
+ * primary root when only the list is present).
+ *
+ * @param {unknown} workspaceRoot
+ * @param {unknown} workspaceRoots
+ * @returns {{ workspaceRoot: string | null, workspaceRoots: string[] }}
+ */
+function normalizeEntryWorkspaceRoots(workspaceRoot, workspaceRoots) {
+  const primary = asNullableString(workspaceRoot);
+  const roots = normalizeRootList(workspaceRoots);
+  if (primary !== null) {
+    const key = normalizeWorkspacePath(primary) || primary.toLowerCase();
+    const present = roots.some((root) => (normalizeWorkspacePath(root) || root.toLowerCase()) === key);
+    if (!present) roots.unshift(primary);
+  }
+  return { workspaceRoot: primary ?? roots[0] ?? null, workspaceRoots: roots };
+}
+
+/**
+ * Whether two stored entries describe the same multi-root attribution.
+ *
+ * @param {Record<string, any>} left
+ * @param {Record<string, any>} right
+ * @returns {boolean}
+ */
+function sameWorkspaceMetadata(left, right) {
+  const leftRoots = Array.isArray(left.workspaceRoots) ? left.workspaceRoots : [];
+  const rightRoots = Array.isArray(right.workspaceRoots) ? right.workspaceRoots : [];
+  if (leftRoots.length !== rightRoots.length) return false;
+  for (let index = 0; index < leftRoots.length; index += 1) {
+    if (normalizeWorkspacePath(leftRoots[index]) !== normalizeWorkspacePath(rightRoots[index])) return false;
+  }
+  if ((left.metadataComplete ?? undefined) !== (right.metadataComplete ?? undefined)) return false;
+  return true;
 }
 
 /**
@@ -271,13 +340,18 @@ export function normalizeIndexEntry(raw) {
   const turnCountRaw = asNumber(raw.turnCount, 0);
   const turnCount = Number.isFinite(turnCountRaw) ? Math.max(0, Math.trunc(turnCountRaw)) : 0;
   const indexedAt = asIsoString(raw.indexedAt) ?? new Date().toISOString();
+  const workspace = normalizeEntryWorkspaceRoots(raw.workspaceRoot, raw.workspaceRoots);
+  const metadataComplete =
+    raw.metadataComplete === true ? true : raw.metadataComplete === false ? false : undefined;
 
   /** @type {Record<string, any>} */
   const entry = {
     provider,
     sessionId,
     title: asString(raw.title),
-    workspaceRoot: asNullableString(raw.workspaceRoot),
+    workspaceRoot: workspace.workspaceRoot,
+    workspaceRoots: workspace.workspaceRoots,
+    ...(metadataComplete === undefined ? {} : { metadataComplete }),
     turnCount,
     firstTurnAt: asIsoString(raw.firstTurnAt),
     lastTurnAt: asIsoString(raw.lastTurnAt),
@@ -354,6 +428,7 @@ export function shouldReplaceEntry(existing, candidate) {
   if (existing.sourceFingerprint !== candidate.sourceFingerprint) return true;
   if (existing.status !== candidate.status) return true;
   if (existing.exporterVersion !== candidate.exporterVersion) return true;
+  if (!sameWorkspaceMetadata(existing, candidate)) return true;
   return false;
 }
 
@@ -662,7 +737,8 @@ export async function commitIndexDelta(options) {
             existing.sourceFingerprint === entry.sourceFingerprint &&
             existing.status === entry.status &&
             existing.turnCount === entry.turnCount &&
-            existing.title === entry.title
+            existing.title === entry.title &&
+            sameWorkspaceMetadata(existing, entry)
           ) {
             unchanged += 1;
             continue;

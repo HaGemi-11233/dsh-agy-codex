@@ -14,6 +14,7 @@ import path from 'node:path';
 import { EventEmitter } from 'node:events';
 
 import {
+  AppServerTransport,
   CodexDriver,
   CodexTransport,
   ExecTransport,
@@ -326,16 +327,32 @@ class RecordingTransport extends CodexTransport {
   }
 }
 
-test('CodexDriver constructs ExecTransport by default and reports transport kind', () => {
-  const driver = new CodexDriver();
-  assert.equal(driver.getTransportKind(), 'exec');
-  assert.ok(driver.transport instanceof ExecTransport);
-  assert.ok(driver.transport instanceof CodexTransport);
-  assert.deepEqual(driver.transport.getStats(), { kind: 'exec' });
+test('CodexDriver defaults to auto transport and env=exec opts back to ExecTransport', async () => {
+  const previous = process.env.DSH_BRIDGE_CODEX_TRANSPORT;
+  try {
+    delete process.env.DSH_BRIDGE_CODEX_TRANSPORT;
+    const driver = new CodexDriver();
+    assert.equal(driver.transportMode, 'auto');
+    assert.ok(driver.transport instanceof AppServerTransport);
+    assert.equal(driver.getTransportKind(), 'app-server');
+    await driver.close();
 
-  const invalid = new CodexDriver({ transport: { executeTurn: 'not-a-function' } });
-  assert.ok(invalid.transport instanceof ExecTransport);
-  assert.equal(invalid.getTransportKind(), 'exec');
+    const invalid = new CodexDriver({ transport: { executeTurn: 'not-a-function' } });
+    assert.ok(invalid.transport instanceof AppServerTransport);
+    assert.equal(invalid.getTransportKind(), 'app-server');
+    await invalid.close();
+
+    process.env.DSH_BRIDGE_CODEX_TRANSPORT = 'exec';
+    const execDriver = new CodexDriver();
+    assert.equal(execDriver.transportMode, 'exec');
+    assert.ok(execDriver.transport instanceof ExecTransport);
+    assert.ok(execDriver.transport instanceof CodexTransport);
+    assert.deepEqual(execDriver.transport.getStats(), { kind: 'exec' });
+    await execDriver.close();
+  } finally {
+    if (previous === undefined) delete process.env.DSH_BRIDGE_CODEX_TRANSPORT;
+    else process.env.DSH_BRIDGE_CODEX_TRANSPORT = previous;
+  }
 });
 
 test('CodexDriver.runTurn delegates to an injected CodexTransport after the workspace gate', async () => {

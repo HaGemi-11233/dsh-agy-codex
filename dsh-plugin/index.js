@@ -31,6 +31,11 @@ import { probeDrivers, registerUnifiedDshTools } from './lib/tools/dsh-tools.mjs
 import { CodexDriver, HandoffCasPool } from './lib/drivers/codex/codex-driver.mjs';
 import { AgyDriver, closeAllAgySessions } from './lib/drivers/agy/agy-driver.mjs';
 import { closeAllAcpSessions } from './lib/drivers/agy/acp-driver.mjs';
+import {
+  registerProgressRules,
+  resolveProgressRulesConfig,
+  shouldMountProgressRules,
+} from './lib/progress-rules/index.mjs';
 
 export const name = SERVICE_NAME;
 export const inject = [];
@@ -119,7 +124,7 @@ function sessionIdOf(context) {
  *   allowedWorkspaces: string[], ledgerPath?: string,
  *   deltaLedgerPath: string, codexCompensateUserConfig: boolean, codexHome: string,
  *   peerTools: boolean, exposeUnavailablePeerTools: boolean,
- *   injectPromptContext: boolean,
+ *   injectPromptContext: boolean, progressRules: unknown,
  * }}
  */
 function normalizeConfig(rawConfig, ctx = null) {
@@ -174,6 +179,7 @@ function normalizeConfig(rawConfig, ctx = null) {
     peerTools: cfg.peerTools !== false,
     exposeUnavailablePeerTools: cfg.exposeUnavailablePeerTools === true,
     injectPromptContext: cfg.injectPromptContext !== false,
+    progressRules: cfg.progressRules,
   };
 }
 
@@ -307,39 +313,56 @@ function mountTools(ctx, deps, hooks) {
 }
 
 /**
- * Inject the inbox digest through the live system-prompt surface.
+ * Inject the inbox digest and/or built-in progress-rules through the live
+ * system-prompt surface. Both share one injection so a host sees at most one
+ * `systemPrompt` request.
  *
  * @param {object|null} ctx
  * @param {object} store
- * @returns {boolean} true when the injection was registered
+ * @param {{ includeContext?: boolean, mountProgressRules?: (target: object) => void }} [options]
+ * @returns {boolean} true when the inbox digest injection was registered
  */
-function injectPromptContext(ctx, store) {
+function injectPromptContext(ctx, store, options = {}) {
   if (!ctx || typeof ctx.inject !== 'function') return false;
+  const includeContext = options.includeContext !== false;
   try {
     ctx.inject(['systemPrompt'], (scoped) => {
       const target = scoped && typeof scoped === 'object' ? scoped : ctx;
-      const effect = typeof target.effect === 'function' ? target.effect.bind(target) : null;
-      if (!effect) return;
-      effect(
-        () =>
-          target.systemPrompt.context({
-            name: 'dsh-agy-codex:inbox',
-            order: PROMPT_CONTEXT_ORDER,
-            interpolate: false,
-            text(context) {
-              try {
-                return store.renderPromptContext(sessionIdOf(context));
-              } catch {
-                return '';
-              }
-            },
-          }),
-        'dsh-agy-codex:inbox',
-      );
+      if (includeContext) {
+        const effect = typeof target.effect === 'function' ? target.effect.bind(target) : null;
+        if (effect) {
+          effect(
+            () =>
+              target.systemPrompt.context({
+                name: 'dsh-agy-codex:inbox',
+                order: PROMPT_CONTEXT_ORDER,
+                interpolate: false,
+                text(context) {
+                  try {
+                    return store.renderPromptContext(sessionIdOf(context));
+                  } catch {
+                    return '';
+                  }
+                },
+              }),
+            'dsh-agy-codex:inbox',
+          );
+        }
+      }
+      if (typeof options.mountProgressRules === 'function') {
+        options.mountProgressRules(target);
+      }
     });
-    return true;
+    return includeContext;
   } catch (error) {
     warn(ctx, `dsh-agy-codex: systemPrompt injection failed: ${asText(error && error.message)}`);
+    if (typeof options.mountProgressRules === 'function') {
+      try {
+        options.mountProgressRules(ctx);
+      } catch {
+        /* progress-rules mounting is best-effort */
+      }
+    }
     return false;
   }
 }
@@ -430,8 +453,60 @@ async function bootPlugin(ctx, config) {
     },
   );
 
-  const promptInjected = config.injectPromptContext ? injectPromptContext(ctx, store) : false;
-  const systemPromptHook = promptInjected ? 'inject:systemPrompt' : mountSystemPrompt(ctx, store);
+  // 内置 progress-rules：默认开启（config.progressRules !== false），支持 true / false / 配置对象。
+  // 挂载前先做自动避让，避免与独立安装的 @local/dsh-progress-rules 双重注入。
+  const progressRulesConfig = resolveProgressRulesConfig(config.progressRules);
+  let progressRulesDisposer = null;
+  const mountProgressRules = (target) => {
+    if (progressRulesConfig === null) return;
+    try {
+      // Register progress-rules through a host view without `effect`: its
+      // section/event cleanup is returned and swept by the single lifecycle
+      // disposer, never a second teardown effect.
+      const host =
+        target && (typeof target === 'object' || typeof target === 'function')
+          ? new Proxy(target, {
+              get(value, key) {
+                if (key === 'effect') return undefined;
+                const property = Reflect.get(value, key, value);
+                return typeof property === 'function' ? property.bind(value) : property;
+              },
+            })
+          : target;
+      if (!shouldMountProgressRules(host, config.progressRules)) {
+        try {
+          ctx?.logger?.info?.(
+            '[dsh-agy-codex] standalone progress-rules detected, skipping built-in registration',
+          );
+        } catch {
+          /* 诊断信息失败不影响主流程 */
+        }
+        return;
+      }
+      const disposeProgressRules = registerProgressRules(host, progressRulesConfig);
+      if (typeof disposeProgressRules === 'function') progressRulesDisposer = disposeProgressRules;
+    } catch (error) {
+      warn(
+        ctx,
+        `dsh-agy-codex: progress rules registration failed: ${asText(error && error.message) || String(error)}`,
+      );
+    }
+  };
+
+  const canInjectSystemPrompt = Boolean(ctx && typeof ctx.inject === 'function');
+  const wantsSystemPromptInjection = config.injectPromptContext || progressRulesConfig !== null;
+  const promptInjected =
+    canInjectSystemPrompt && wantsSystemPromptInjection
+      ? injectPromptContext(ctx, store, {
+          includeContext: config.injectPromptContext,
+          mountProgressRules,
+        })
+      : false;
+  const systemPromptHook =
+    config.injectPromptContext && promptInjected ? 'inject:systemPrompt' : mountSystemPrompt(ctx, store);
+  if (!canInjectSystemPrompt && progressRulesConfig !== null) {
+    mountProgressRules(ctx);
+  }
 
   let disposed = false;
   let disposePromise = null;
@@ -439,7 +514,6 @@ async function bootPlugin(ctx, config) {
   /** Idempotent, never throwing, safe to call twice. */
   async function dispose() {
     if (disposed) return { ok: true, alreadyDisposed: true };
-    disposed = true;
     if (!disposePromise) {
       disposePromise = (async () => {
         const errors = [];
@@ -458,12 +532,22 @@ async function bootPlugin(ctx, config) {
           if (pending && typeof pending.dispose === 'function') pending.dispose();
           if (typeof toolMount.injectDisposer === 'function') toolMount.injectDisposer();
         });
+        await attempt('progress-rules', () => {
+          const disposeProgressRules = progressRulesDisposer;
+          progressRulesDisposer = null;
+          if (typeof disposeProgressRules === 'function') disposeProgressRules();
+        });
+        await attempt('codex-driver', () => {
+          // 回收 AppServerTransport 连接池，避免插件卸载后遗留孤儿进程。
+          void codexDriver.close().catch(() => {});
+        });
         await attempt('server', () => serverHandle.close());
         await attempt('delta-ledger', () => deltaLedger && deltaLedger.close());
         await attempt('agy-sessions', () => closeAllAgySessions());
         await attempt('acp-sessions', () => closeAllAcpSessions());
         await attempt('host-adapter', () => hostAdapter.dispose());
         await attempt('store', () => store.dispose());
+        disposed = true;
         return { ok: errors.length === 0, errors };
       })();
     }

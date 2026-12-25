@@ -142,7 +142,7 @@ test('dsh-economy is an ultra-light Codex plugin with zero MCP servers', () => {
   const pluginDir = ECONOMY_PLUGIN_DIR;
   const plugin = readJson(path.join(pluginDir, '.codex-plugin', 'plugin.json'));
   assert.equal(plugin.name, 'dsh-economy');
-  assert.equal(plugin.version, '0.6.0');
+  assert.equal(plugin.version, '0.99.0');
   assert.equal(plugin.skills, './skills/');
   assert.equal(Object.prototype.hasOwnProperty.call(plugin, 'mcpServers'), false);
   assert.equal(fs.existsSync(path.join(pluginDir, '.mcp.json')), false);
@@ -161,7 +161,7 @@ test('dsh-economy is an ultra-light Codex plugin with zero MCP servers', () => {
 
   const versions = readBridgeVersions();
   assert.equal(versions.aligned, true, JSON.stringify(versions));
-  assert.equal(versions.codexEconomyClient, '0.6.0');
+  assert.equal(versions.codexEconomyClient, '0.99.0');
 
   const sourceText = fs
     .readFileSync(path.join(pluginDir, 'bin', 'audit-rollout.mjs'), 'utf8')

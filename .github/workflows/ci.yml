@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-and-scan:
+    name: test + hygiene + dry-run pack (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node-version: [22]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      # 零外部依赖：本仓库刻意不执行 npm install / npm ci。
+      # 一旦有人把第三方包写进 manifest 或 import，下面的门禁会立刻变红。
+      - name: Unit tests (no install — proves zero runtime deps)
+        run: npm test
+
+      - name: Open-source hygiene gate (t24)
+        run: node --test tests/t24-opensource-hygiene.test.mjs
+
+      # sync-bridge-core 默认对同级 ../dsh-agy-bridge 做只读漂移校验；
+      # 单仓 CI 未 checkout 对端仓时明确跳过，避免伪造通过或误红。
+      - name: Sync bridge core drift check (when peer repo is checked out)
+        shell: bash
+        run: |
+          if [ -d ../dsh-agy-bridge ]; then
+            node scripts/sync-bridge-core.mjs --check
+          else
+            echo "Peer repo ../dsh-agy-bridge is not checked out; skipping drift check."
+          fi
+
+      - name: Release lock + zero-deps + whitelist (dry run)
+        run: node scripts/pack-release.mjs --dry-run --skip-tests

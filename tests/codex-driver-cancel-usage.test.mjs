@@ -67,7 +67,7 @@ function usageSnapshot(input, cached, output, reasoning) {
   };
 }
 
-function makeDriver({ spawnFn, killTree, isProcessAlive, ledger, deltaLedger } = {}) {
+function makeDriver({ spawnFn, killTree, isProcessAlive, ledger, deltaLedger, transport, transportMode = 'exec' } = {}) {
   return new CodexDriver({
     allowedWorkspaces: [workspaceRoot],
     probeFn: () => ({
@@ -81,6 +81,8 @@ function makeDriver({ spawnFn, killTree, isProcessAlive, ledger, deltaLedger } =
     isProcessAlive: isProcessAlive || (() => false),
     ledger,
     deltaLedger,
+    ...(transport ? { transport } : {}),
+    ...(transportMode ? { transportMode } : {}),
     heartbeatIntervalMs: 0,
     timeoutSec: 10,
     terminationGraceMs: 10,
@@ -272,6 +274,116 @@ test('JobRuntime cancel 将 ctx.signal/registerPid 传到 CodexDriver 并清理�
   assert.equal(result.termination.pid, 43212);
   assert.equal(result.termination.registered, true);
   assert.equal(result.termination.confirmed, true);
+});
+
+test('app-server 取消：未收到终态或进程退出确认时 driver 不伪造 cancelConfirmed', async () => {
+  const seenSignals = [];
+  const termination = {
+    pid: 7777,
+    registered: true,
+    registeredOk: true,
+    requested: true,
+    killRequested: false,
+    killAttempts: 1,
+    treeKilled: false,
+    exited: false,
+    confirmed: false,
+    escalated: false,
+    method: 'turn/interrupt',
+    error: null,
+  };
+  const transport = {
+    kind: 'app-server',
+    async executeTurn(request) {
+      const signal = request.opts && request.opts.signal;
+      seenSignals.push(signal);
+      return await new Promise((resolve) => {
+        const finish = () =>
+          resolve({
+            spawnError: null,
+            timedOut: false,
+            cancelled: true,
+            cancelReason: 'user_cancel',
+            termination,
+            exitCode: null,
+            signal: null,
+            stderr: '',
+            rawStdout: '',
+            elapsedMs: 1,
+            transportKind: 'app-server',
+            accepted: true,
+            fallbackEligible: false,
+            acceptanceState: 'accepted',
+            submitted: true,
+            threadId: 'thr_cancel_1',
+            turnId: 'turn_cancel_1',
+            state: {
+              text: '',
+              messages: [],
+              threadId: 'thr_cancel_1',
+              turnId: 'turn_cancel_1',
+              model: '',
+              usage: null,
+              tokenCountEventCount: 0,
+              rateLimits: null,
+              eventCount: 0,
+              requestDeltas: [],
+              toolCallsCount: 0,
+              cancelled: true,
+              cancelReason: 'user_cancel',
+              cancelConfirmed: false,
+              timedOut: false,
+              lastError: '',
+              accepted: true,
+              fallbackEligible: false,
+              acceptanceState: 'accepted',
+              submitted: true,
+              termination,
+              _lastCumulativeUsage: null,
+            },
+          });
+        if (!signal) return finish();
+        if (signal.aborted) return finish();
+        signal.addEventListener('abort', finish, { once: true });
+      });
+    },
+    async steer() {
+      return { ok: false, supported: true, code: 'NO_ACTIVE_TURN' };
+    },
+    async interrupt() {
+      return { ok: true, supported: true, result: { ok: true } };
+    },
+    async close() {},
+  };
+
+  let driver;
+  try {
+    driver = makeDriver({ transport, transportMode: 'app-server' });
+    const controller = new AbortController();
+    const running = driver.runTurn({
+      cwd: workspaceRoot,
+      prompt: 'cancel without terminal notification',
+      sandboxMode: 'read-only',
+      signal: controller.signal,
+    });
+    const waitUntil = Date.now() + 1000;
+    while (seenSignals.length === 0 && Date.now() < waitUntil) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    assert.equal(seenSignals.length, 1, 'transport must receive the cancel signal');
+    controller.abort('user_cancel');
+    const result = await running;
+    assert.equal(result.ok, false);
+    assert.equal(result.code, 'CANCELLED');
+    assert.equal(result.cancelled, true);
+    assert.equal(result.cancelReason, 'user_cancel');
+    assert.equal(result.cancelConfirmed, false, 'RPC ack without terminal/exit must not confirm cancel');
+    assert.equal(result.termination.confirmed, false);
+    assert.equal(result.termination.exited, false);
+    assert.equal(seenSignals[0].aborted, true);
+  } finally {
+    if (driver) await driver.close();
+  }
 });
 
 test('usage：累计型事件做差分，重复累计事件不重复记账', () => {

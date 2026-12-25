@@ -55,10 +55,11 @@ export function updateProgress(session, phase, name, chars) {
   if (!session?.running) return;
   const progress = session.progress ??= { streamedChars: 0 };
   const tool = phase === 'streaming_tool_call' || phase === 'running_tool';
-  // A new tool phase without a usable name must clear the previous tool instead
-  // of inheriting it: a stale `ask_user_question` would otherwise keep every
-  // later waits looking like a human-blocking turn.
-  progress.activeToolName = tool && typeof name === 'string' && /^[\w.:/-]{1,128}$/.test(name) ? name : null;
+  // 旧工具名残留修复：进入新工具调用（tool/call 或新的 streaming_tool_call）而工具名缺失/非法时，
+  // **绝不再回退**到上一工具的 activeToolName —— 否则会把「A 工具在跑」误读成「B 工具在跑」。
+  // 退出工具阶段（tool/result、step/start、任意非工具 phase）时同样一律置 null。
+  progress.activeToolName =
+    tool && typeof name === 'string' && /^[\w.:/-]{1,128}$/.test(name) ? name : null;
   progress.phase = phase;
   session.lastEventAt = Date.now();
   if (chars !== null) {

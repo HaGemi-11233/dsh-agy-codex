@@ -56,7 +56,21 @@ import {
 } from './lib/economy-guard.mjs';
 
 const SERVER_NAME = 'tri-codex-bridge';
-const SERVER_VERSION = '0.6.0';
+
+/** Read the thin client version from its shipped Codex plugin manifest. */
+function readServerVersion() {
+  try {
+    const manifest = JSON.parse(
+      fs.readFileSync(new URL('../.codex-plugin/plugin.json', import.meta.url), 'utf8'),
+    );
+    const version = typeof manifest?.version === 'string' ? manifest.version.trim() : '';
+    if (version) return version;
+  } catch {
+    /* fall through to the neutral default */
+  }
+  return '0.0.0';
+}
+const SERVER_VERSION = readServerVersion();
 const DEFAULT_PROTOCOL_VERSION = '2025-06-18';
 
 const BRIDGE_CLIENT_HEADER = `${SERVER_NAME}/${SERVER_VERSION}`;

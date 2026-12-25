@@ -343,21 +343,69 @@ export function resolveEffectiveRoots(options = {}) {
 }
 
 /**
- * Resolve the workspace a dialogue entry points at: a plain path string, or an
- * object carrying `workspaceRoot` / `cwd` / `workspace`.
+ * Resolve every workspace root an entry claims. A legacy object with only a
+ * single `workspaceRoot` yields a one-element list; an explicit `workspaceRoots`
+ * array is authoritative and any legacy primary root is merged into it so a
+ * malformed record can never hide a root from the Every-Root check.
  *
  * @param {unknown} entryOrWorkspace
- * @returns {string}
+ * @returns {string[]}
  */
-function resolveEntryWorkspace(entryOrWorkspace) {
-  if (typeof entryOrWorkspace === 'string') return normalizeWorkspacePath(entryOrWorkspace);
-  if (!entryOrWorkspace || typeof entryOrWorkspace !== 'object') return '';
+function resolveEntryWorkspaceRoots(entryOrWorkspace) {
+  if (typeof entryOrWorkspace === 'string') {
+    const single = normalizeWorkspacePath(entryOrWorkspace);
+    return single === '' ? [] : [single];
+  }
+  if (!entryOrWorkspace || typeof entryOrWorkspace !== 'object' || Array.isArray(entryOrWorkspace)) {
+    return [];
+  }
   const entry = /** @type {Record<string, unknown>} */ (entryOrWorkspace);
+  /** @type {string[]} */
+  const roots = [];
+  const seen = new Set();
+  /** @param {unknown} value */
+  const push = (value) => {
+    const normalized = normalizeWorkspacePath(value);
+    if (normalized === '' || seen.has(normalized)) return;
+    seen.add(normalized);
+    roots.push(normalized);
+  };
+
+  if (Array.isArray(entry.workspaceRoots)) {
+    for (const item of entry.workspaceRoots) push(item);
+    for (const key of ['workspaceRoot', 'workspace', 'cwd', 'root']) {
+      if (entry[key] === undefined || entry[key] === null) continue;
+      const primary = normalizeWorkspacePath(entry[key]);
+      if (primary !== '') {
+        push(primary);
+        break;
+      }
+    }
+    return roots;
+  }
+
   for (const key of ['workspaceRoot', 'workspace', 'cwd', 'root']) {
     const candidate = normalizeWorkspacePath(entry[key]);
-    if (candidate !== '') return candidate;
+    if (candidate !== '') {
+      roots.push(candidate);
+      break;
+    }
   }
-  return '';
+  return roots;
+}
+
+/**
+ * Legacy metadata that never declared `metadataComplete` is treated as
+ * complete for compatibility; only an explicit `false` blocks visibility.
+ *
+ * @param {unknown} entryOrWorkspace
+ * @returns {boolean}
+ */
+function resolveEntryMetadataComplete(entryOrWorkspace) {
+  if (!entryOrWorkspace || typeof entryOrWorkspace !== 'object' || Array.isArray(entryOrWorkspace)) {
+    return true;
+  }
+  return /** @type {Record<string, unknown>} */ (entryOrWorkspace).metadataComplete !== false;
 }
 
 /**
@@ -380,20 +428,42 @@ export function isSessionAllowed(entryOrWorkspace, policyContext) {
     return { allowed: true, code: POLICY_CODES.OK };
   }
 
-  const workspace = resolveEntryWorkspace(entryOrWorkspace);
-  if (workspace === '') {
+  // Every-Root least-privilege rule: a session is visible only when its
+  // metadata is explicitly complete and *all* of its roots are covered by the
+  // effective roots. `scope: 'all'` keeps its dual-switch bypass above.
+  if (resolveEntryMetadataComplete(entryOrWorkspace) === false) {
+    return { allowed: false, code: POLICY_CODES.WORKSPACE_SCOPE_DENIED };
+  }
+
+  const workspaces = resolveEntryWorkspaceRoots(entryOrWorkspace);
+  if (workspaces.length === 0) {
     return { allowed: false, code: POLICY_CODES.WORKSPACE_UNKNOWN };
   }
 
   const roots = Array.isArray(context.effectiveRoots) ? context.effectiveRoots : [];
-  for (const root of roots) {
-    const normalizedRoot = normalizeWorkspacePath(root);
-    if (normalizedRoot === '') continue;
-    if (isPathWithinRoot(workspace, normalizedRoot)) {
-      return { allowed: true, code: POLICY_CODES.OK, matchedRoot: normalizedRoot };
+  /** @type {string | null} */
+  let matchedRoot = null;
+  for (const workspace of workspaces) {
+    /** @type {string | null} */
+    let coveredBy = null;
+    for (const root of roots) {
+      const normalizedRoot = normalizeWorkspacePath(root);
+      if (normalizedRoot === '') continue;
+      if (isPathWithinRoot(workspace, normalizedRoot)) {
+        coveredBy = normalizedRoot;
+        break;
+      }
     }
+    if (coveredBy === null) {
+      return { allowed: false, code: POLICY_CODES.WORKSPACE_SCOPE_DENIED };
+    }
+    if (matchedRoot === null) matchedRoot = coveredBy;
   }
-  return { allowed: false, code: POLICY_CODES.WORKSPACE_SCOPE_DENIED };
+
+  if (matchedRoot === null) {
+    return { allowed: false, code: POLICY_CODES.WORKSPACE_SCOPE_DENIED };
+  }
+  return { allowed: true, code: POLICY_CODES.OK, matchedRoot };
 }
 
 /**

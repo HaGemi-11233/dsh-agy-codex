@@ -3,9 +3,9 @@
  *
  * 覆盖契约 §1–§6：
  *   1. 0 运行时外部依赖：客户端所有 import 只能是 `node:` 内置或客户端目录内的相对路径。
- *   2. 无缝接管命名：plugin.json name=dsh-bridge / version=0.6.0，mcp_config 指向 tri-agy-mcp.mjs。
+ *   2. 无缝接管命名：plugin.json name=dsh-bridge / version=0.99.0，mcp_config 指向 tri-agy-mcp.mjs。
  *   3. 三域密钥自动路由：read / consult / exec 各自命中正确路由，越域 403。
- *   4. stdio JSON-RPC：initialize + tools/list（21 个工具）+ NDJSON / Content-Length 双帧兼容。
+ *   4. stdio JSON-RPC：initialize + tools/list（22 个工具）+ NDJSON / Content-Length 双帧兼容。
  *   5. zero-hop：codex_consult 正常往返；hopDepth:1 被服务端 403 RECURSIVE_CONSULT_DENIED。
  *   6. MCP App：resources/list 与 resources/read 能读出 ui/cli-sessions.html。
  *
@@ -30,7 +30,7 @@ const CLIENT_ROOT = path.join(REPO_ROOT, 'clients', 'agy-plugin');
 const CLIENT_BIN = path.join(CLIENT_ROOT, 'bin', 'tri-agy-mcp.mjs');
 const APP_URI = 'ui://dsh-bridge/cli-sessions.html';
 
-/** 契约枚举：9 read + 6 consult + 6 exec = 21 个工具。 */
+/** 契约枚举：9 read + 7 consult + 6 exec = 22 个工具。 */
 const EXPECTED_TOOLS = [
   // read
   'tri_status',
@@ -49,6 +49,7 @@ const EXPECTED_TOOLS = [
   'codex_status',
   'codex_wait',
   'codex_cancel',
+  'codex_steer',
   'bridge_plan_chunks',
   // exec
   'dsh_exec',
@@ -304,7 +305,7 @@ after(async () => {
 test('initialize handshake identifies the thin client and echoes the protocol version', () => {
   assert.equal(fixture.initResult.protocolVersion, '2025-06-18');
   assert.equal(fixture.initResult.serverInfo.name, 'dsh-bridge-tri-agy-mcp');
-  assert.equal(fixture.initResult.serverInfo.version, '0.6.0');
+  assert.equal(fixture.initResult.serverInfo.version, '0.99.0');
   assert.equal(fixture.initResult.capabilities.tools?.listChanged, false);
   // 面板资源存在 ⇒ 必须声明 resources 能力。
   assert.ok(fixture.initResult.capabilities.resources, 'resources capability must be declared');
@@ -314,7 +315,7 @@ test('initialize handshake identifies the thin client and echoes the protocol ve
  * 2. 工具表
  * ------------------------------------------------------------------ */
 
-test('tools/list exposes exactly the 21 contract tools with object schemas', async () => {
+test('tools/list exposes exactly the 22 contract tools with object schemas', async () => {
   const response = await fixture.client.request('tools/list', {});
   const tools = response.result?.tools;
   assert.ok(Array.isArray(tools), 'tools/list must return an array');
@@ -681,7 +682,14 @@ function walkFiles(root) {
 }
 
 test('the client is self-contained: node: builtins or in-tree relative imports only', () => {
-  const files = walkFiles(CLIENT_ROOT).filter((file) => file.endsWith('.mjs'));
+  // Frontend build sources under ui/src/ are bundled into the single-file
+  // cli-sessions.html artifact and are not Node runtime modules.
+  const uiSourceRoot = path.join(CLIENT_ROOT, 'ui', 'src');
+  const files = walkFiles(CLIENT_ROOT).filter((file) => {
+    if (!file.endsWith('.mjs')) return false;
+    const relative = path.relative(uiSourceRoot, file);
+    return relative.startsWith('..') || path.isAbsolute(relative);
+  });
   assert.ok(files.length >= 5, `expected the client sources, found ${files.length}`);
 
   for (const file of files) {
@@ -718,7 +726,7 @@ test('the client is self-contained: node: builtins or in-tree relative imports o
 test('the manifests keep the seamless dsh-bridge takeover naming', () => {
   const plugin = JSON.parse(fs.readFileSync(path.join(CLIENT_ROOT, 'plugin.json'), 'utf8'));
   assert.equal(plugin.name, 'dsh-bridge');
-  assert.equal(plugin.version, '0.6.0');
+  assert.equal(plugin.version, '0.99.0');
 
   const mcpConfig = JSON.parse(fs.readFileSync(path.join(CLIENT_ROOT, 'mcp_config.json'), 'utf8'));
   assert.deepEqual(Object.keys(mcpConfig.mcpServers), ['dsh', 'fast']);

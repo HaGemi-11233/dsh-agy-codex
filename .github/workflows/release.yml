@@ -1,0 +1,72 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Pack and publish GitHub Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      # 发版第一道闸：tag 与 5 处版本锁必须完全一致（pack-release 内部还会再校验一次）。
+      - name: Verify tag matches all five version locks
+        shell: bash
+        run: |
+          set -eu
+          node --input-type=module <<'NODE'
+          import { readFileSync } from 'node:fs';
+          const files = [
+            'package.json',
+            'dsh-plugin/package.json',
+            'clients/agy-plugin/plugin.json',
+            'clients/codex-plugin/.codex-plugin/plugin.json',
+            'clients/codex-economy-plugin/.codex-plugin/plugin.json',
+          ];
+          const tag = String(process.env.GITHUB_REF_NAME || '').replace(/^v/, '');
+          const versions = files.map((rel) => [rel, JSON.parse(readFileSync(rel, 'utf8')).version]);
+          console.log(`tag=${tag} ` + versions.map(([rel, version]) => `${rel}=${version}`).join(' '));
+          const mismatched = versions.filter(([, version]) => version !== tag);
+          if (!tag || mismatched.length) {
+            console.error(`::error::tag ${process.env.GITHUB_REF_NAME} 与 5 处版本锁不一致：` + (mismatched.map(([rel, version]) => `${rel}=${version}`).join(', ') || 'tag 为空'));
+            process.exit(1);
+          }
+          NODE
+
+      # 零外部依赖：不执行 npm install / npm ci，直接跑测试。
+      - name: Unit tests (no install — proves zero runtime deps)
+        run: npm test
+
+      - name: Open-source hygiene gate (t24)
+        run: node --test tests/t24-opensource-hygiene.test.mjs
+
+      - name: Sync bridge core drift check (when peer repo is checked out)
+        shell: bash
+        run: |
+          if [ -d ../dsh-agy-bridge ]; then
+            node scripts/sync-bridge-core.mjs --check
+          else
+            echo "Peer repo ../dsh-agy-bridge is not checked out; skipping drift check."
+          fi
+
+      # 全量单测 + 隐私门禁 + 版本锁 / 零依赖 / 白名单校验 + 归档，产物落在 build/release/v<version>/
+      - name: Pack release archives
+        run: node scripts/pack-release.mjs
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: build/release/${{ github.ref_name }}/*
+          generate_release_notes: true

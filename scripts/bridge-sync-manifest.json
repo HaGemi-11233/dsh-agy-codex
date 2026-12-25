@@ -1,0 +1,227 @@
+{
+  "schemaVersion": 1,
+  "name": "bridge-sync-manifest",
+  "description": "Declarative drift contract between dsh-agy-codex (tri-bridge source of truth) and dsh-agy-bridge (dual AGY/DSH bridge). Modes: exact (LF-normalized bytes), projection (deterministic product projection), contract (behavior contract markers), forbidden (peer-repo ban scan).",
+  "sourceRepo": {
+    "packageName": "dsh-agy-codex",
+    "root": "."
+  },
+  "peerRepo": {
+    "packageName": "dsh-agy-bridge-workspace",
+    "defaultPath": "../dsh-agy-bridge"
+  },
+  "exact": [
+    {
+      "id": "economy-core",
+      "source": "dsh-plugin/lib/core/economy-core.mjs",
+      "peer": "agy-plugin/bin/lib/economy-core.mjs"
+    },
+    {
+      "id": "host-progress",
+      "source": "dsh-plugin/lib/core/host-progress.mjs",
+      "peer": "dsh-plugin/lib/host-progress.mjs"
+    },
+    {
+      "id": "agy-provider",
+      "source": "dsh-plugin/lib/core/providers/agy-provider.mjs",
+      "peer": "dsh-plugin/lib/providers/agy-provider.mjs"
+    },
+    {
+      "id": "dialogue-workspace-policy",
+      "source": "dsh-plugin/lib/core/dialogue-workspace-policy.mjs",
+      "peer": "dsh-plugin/lib/dialogue-workspace-policy.mjs"
+    },
+    {
+      "id": "external-agy-fast",
+      "source": "clients/agy-plugin/bin/lib/external-agy-fast.mjs",
+      "peer": "agy-plugin/bin/lib/external-agy-fast.mjs"
+    },
+    {
+      "id": "fast-mcp-entry",
+      "source": "clients/agy-plugin/bin/fast-mcp-entry.mjs",
+      "peer": "agy-plugin/bin/fast-mcp-entry.mjs"
+    },
+    {
+      "id": "fast-session-start",
+      "source": "clients/agy-plugin/bin/fast-session-start.mjs",
+      "peer": "agy-plugin/bin/fast-session-start.mjs"
+    },
+    {
+      "id": "vendor-agy-fast",
+      "kind": "glob",
+      "sourceDir": "clients/agy-plugin/bin/vendor/agy-fast",
+      "peerDir": "agy-plugin/bin/vendor/agy-fast",
+      "pattern": "*"
+    },
+    {
+      "id": "progress-rules",
+      "kind": "glob",
+      "sourceDir": "dsh-plugin/lib/progress-rules",
+      "peerDir": "dsh-plugin/lib/progress-rules",
+      "pattern": "*"
+    }
+  ],
+  "projection": [
+    {
+      "id": "wait-contract",
+      "source": "dsh-plugin/lib/core/wait-contract.mjs",
+      "peer": "dsh-plugin/lib/wait-contract.mjs",
+      "projection": "wait-contract-codex-caller",
+      "options": {
+        "ignoreComments": true,
+        "stripCallerCaps": ["codex"]
+      }
+    },
+    {
+      "id": "inline-source-scan",
+      "source": "dsh-plugin/lib/core/inline-source-scan.mjs",
+      "peer": "dsh-plugin/lib/inline-source-scan.mjs",
+      "projection": "inline-source-scan-policy-import",
+      "options": {
+        "ignoreComments": true,
+        "importAliases": {
+          "./permission-policy.mjs": "./security-policy.mjs"
+        }
+      }
+    },
+    {
+      "id": "dialogue-source-reader",
+      "source": "dsh-plugin/lib/core/dialogue-source-reader.mjs",
+      "peer": "dsh-plugin/lib/dialogue-source-reader.mjs",
+      "projection": "dialogue-source-reader-codex-provider",
+      "options": {
+        "ignoreComments": true,
+        "stripArrayValues": {
+          "SOURCE_PROVIDERS": ["codex"]
+        }
+      }
+    },
+    {
+      "id": "hooks-json",
+      "source": "clients/agy-plugin/hooks.json",
+      "peer": "agy-plugin/hooks.json",
+      "projection": "hooks-post-tool-narrow",
+      "options": {
+        "canonicalPrefix": "dsh-bridge-",
+        "tokenReplacements": [
+          ["dsh-agy-bridge", "dsh-bridge"]
+        ],
+        "stripTools": ["codex_wait"],
+        "narrowPostToolUse": ["dsh_wait", "dsh_create_session"]
+      }
+    },
+    {
+      "id": "read-guard",
+      "source": "clients/agy-plugin/bin/read-guard.mjs",
+      "peer": "agy-plugin/bin/read-guard.mjs",
+      "projection": "read-guard-dual-discovery",
+      "options": {
+        "sourceDiscoveryFiles": ["dsh-agy-client.json", "dsh-agy-bridge.json"],
+        "peerDiscoveryFiles": ["dsh-agy-bridge.json"]
+      }
+    },
+    {
+      "id": "ui-cli-sessions",
+      "source": "clients/agy-plugin/ui/cli-sessions.html",
+      "peer": "agy-plugin/ui/cli-sessions.html",
+      "projection": "ui-product-markers",
+      "options": {
+        "required": [
+          { "id": "doctype", "pattern": "<!doctype html", "flags": "i" },
+          { "id": "lang-zh-cn", "pattern": "<html[^>]*\\blang=[\"']zh-CN[\"']", "flags": "i" },
+          { "id": "title-cli-sessions", "pattern": "<title>[^<]*CLI 会话", "flags": "i" },
+          { "id": "mcp-postmessage", "pattern": "postMessage" },
+          { "id": "mcp-tools-call", "pattern": "tools/call" },
+          { "id": "closing-html", "pattern": "</html>" }
+        ],
+        "forbidden": [
+          { "id": "external-cdn-asset", "pattern": "(?:src|href)\\s*=\\s*[\"']https?://", "flags": "i" }
+        ]
+      }
+    },
+    {
+      "id": "ui-src",
+      "kind": "glob",
+      "sourceDir": "clients/agy-plugin/ui/src",
+      "peerDir": "agy-plugin/ui/src",
+      "pattern": "*",
+      "projection": "ui-source-product",
+      "options": {
+        "requiredPeerFiles": [
+          "bridge-settings.mjs",
+          "host-adapter.mjs",
+          "main.mjs",
+          "styles.css"
+        ],
+        "forbidden": [
+          { "id": "codex-tool-string", "pattern": "[\"']codex_[A-Za-z0-9_]+[\"']" }
+        ]
+      }
+    }
+  ],
+  "contract": [
+    {
+      "id": "doctor",
+      "source": "scripts/doctor.mjs",
+      "peer": "scripts/doctor.mjs",
+      "contract": "doctor-production-live-fast-probe",
+      "requirements": {
+        "source": [
+          { "id": "production-bridge-live", "pattern": "production-bridge-live" },
+          { "id": "checkProductionBridgeLive", "pattern": "checkProductionBridgeLive" },
+          { "id": "status-buildId", "pattern": "status\\.buildId" },
+          { "id": "status-stale", "pattern": "status\\.stale" },
+          { "id": "builtin-fast-probe", "pattern": "checkBuiltinFastProbe" },
+          { "id": "vendor-agy-fast", "pattern": "vendor/agy-fast" },
+          { "id": "fast-mcp-entry", "pattern": "fast-mcp-entry\\.mjs" },
+          { "id": "external-agy-fast", "pattern": "external-agy-fast\\.mjs" },
+          { "id": "fast-session-start", "pattern": "fast-session-start\\.mjs" }
+        ],
+        "peer": [
+          { "id": "production-bridge-live", "pattern": "production-bridge-live" },
+          { "id": "checkProductionBridgeLive", "pattern": "checkProductionBridgeLive|productionBridgeLive" },
+          { "id": "status-buildId", "pattern": "status\\.buildId" },
+          { "id": "status-stale", "pattern": "status\\.stale" },
+          { "id": "builtin-fast-probe", "pattern": "checkBuiltinFastProbe" },
+          { "id": "vendor-agy-fast", "pattern": "vendor/agy-fast" },
+          { "id": "fast-mcp-entry", "pattern": "fast-mcp-entry\\.mjs" },
+          { "id": "external-agy-fast", "pattern": "external-agy-fast\\.mjs" },
+          { "id": "fast-session-start", "pattern": "fast-session-start\\.mjs" }
+        ]
+      }
+    }
+  ],
+  "forbidden": [
+    {
+      "id": "peer-forbidden-codex-tools",
+      "repo": "peer",
+      "roots": ["agy-plugin", "dsh-plugin", "scripts", "packages"],
+      "patterns": [
+        {
+          "id": "codex-tool-name",
+          "regex": "(?:['\"]codex_[a-z][a-z0-9_]*['\"]|\\bname\\s*:\\s*['\"]codex_[a-z][a-z0-9_]*['\"])"
+        }
+      ]
+    },
+    {
+      "id": "peer-forbidden-peer-codex-route",
+      "repo": "peer",
+      "roots": ["agy-plugin", "dsh-plugin", "scripts", "packages", "contracts"],
+      "patterns": [
+        {
+          "id": "peer-codex-route",
+          "regex": "/bridge/peer/codex"
+        }
+      ]
+    },
+    {
+      "id": "peer-forbidden-codex-driver",
+      "repo": "peer",
+      "roots": ["agy-plugin", "dsh-plugin", "scripts", "packages", "contracts"],
+      "patterns": [
+        { "id": "codex-driver-path", "regex": "drivers/codex" },
+        { "id": "codex-driver-name", "regex": "codex-driver|codex-app-server|CodexDriver|createCodexDriver" }
+      ]
+    }
+  ]
+}

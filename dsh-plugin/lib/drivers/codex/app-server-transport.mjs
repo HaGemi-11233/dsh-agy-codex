@@ -21,6 +21,7 @@
  * Zero third-party dependencies; Node.js >= 22 built-in ESM only.
  */
 import { spawn as nodeSpawn } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 
@@ -39,9 +40,73 @@ export const APP_SERVER_ERROR_CODES = Object.freeze({
   CANCELLED: 'APP_SERVER_CANCELLED',
   INVALID_STATE: 'APP_SERVER_INVALID_STATE',
   NO_ACTIVE_TURN: 'NO_ACTIVE_TURN',
+  POOL_BUSY: 'POOL_BUSY',
 });
 
-const CLIENT_INFO = Object.freeze({ name: 'dsh-agy-codex', version: '0.6.0' });
+/**
+ * Three-state acceptance marker for a turn submission.
+ *
+ *   - pre_submit_or_rejected: the `turn/start` request was never written, or
+ *     the server explicitly rejected it. Only this state may fall back to
+ *     ExecTransport.
+ *   - submitted_unknown: the request was written but the response was lost /
+ *     timed out / the connection broke. Never re-send or auto-fallback.
+ *   - accepted: the server returned a `turn/start` success response. Never
+ *     fall back.
+ */
+export const APP_SERVER_ACCEPTANCE_STATES = Object.freeze({
+  PRE_SUBMIT_OR_REJECTED: 'pre_submit_or_rejected',
+  SUBMITTED_UNKNOWN: 'submitted_unknown',
+  ACCEPTED: 'accepted',
+});
+
+const READ_ONLY_SANDBOX = 'read-only';
+const NEVER_APPROVAL_POLICY = 'never';
+const STEER_FORBIDDEN_KEYS = Object.freeze([
+  'sandbox',
+  'sandboxMode',
+  'sandboxPolicy',
+  'approvalPolicy',
+  'model',
+  'reasoningEffort',
+  'effort',
+]);
+
+/**
+ * @returns {{ type: 'readOnly' }}
+ */
+function readOnlySandboxPolicy() {
+  return { type: 'readOnly' };
+}
+
+/**
+ * Hard-lock every thread/turn request to read-only + approvalPolicy=never.
+ *
+ * @param {Record<string, any>} params
+ * @returns {Record<string, any>}
+ */
+function lockReadOnlyPolicy(params) {
+  params.sandbox = READ_ONLY_SANDBOX;
+  params.sandboxPolicy = readOnlySandboxPolicy();
+  params.approvalPolicy = NEVER_APPROVAL_POLICY;
+  return params;
+}
+
+/** Read the client version from the root manifest, then the plugin manifest. */
+function readClientVersion() {
+  for (const ref of ['../../../../package.json', '../../../package.json']) {
+    try {
+      const pkg = JSON.parse(readFileSync(new URL(ref, import.meta.url), 'utf8'));
+      const version = typeof pkg?.version === 'string' ? pkg.version.trim() : '';
+      if (version) return version;
+    } catch {
+      /* try the next manifest */
+    }
+  }
+  return '0.0.0';
+}
+
+const CLIENT_INFO = Object.freeze({ name: 'dsh-agy-codex', version: readClientVersion() });
 const APP_SERVER_ARGS = Object.freeze(['app-server', '--listen', 'stdio://']);
 
 const DEFAULT_BIN_PATH = 'codex';
@@ -652,12 +717,7 @@ function buildThreadStartParams(opts, cwd) {
   const params = { cwd };
   const model = typeof opts.model === 'string' ? opts.model.trim() : '';
   if (model !== '') params.model = model;
-  const sandboxMode = typeof opts.sandboxMode === 'string' ? opts.sandboxMode.trim() : '';
-  if (sandboxMode !== '') params.sandboxMode = sandboxMode;
-  if (typeof opts.approvalPolicy === 'string' && opts.approvalPolicy.trim() !== '') {
-    params.approvalPolicy = opts.approvalPolicy.trim();
-  }
-  return params;
+  return lockReadOnlyPolicy(params);
 }
 
 /**
@@ -669,7 +729,9 @@ function buildThreadStartParams(opts, cwd) {
 function buildThreadResumeParams(opts, cwd, threadId) {
   const params = { threadId };
   if (typeof opts.cwd === 'string' && opts.cwd.trim() !== '') params.cwd = cwd;
-  return params;
+  const model = typeof opts.model === 'string' ? opts.model.trim() : '';
+  if (model !== '') params.model = model;
+  return lockReadOnlyPolicy(params);
 }
 
 /**
@@ -689,12 +751,7 @@ function buildTurnStartParams(opts, cwd, prompt, threadId) {
   if (model !== '') params.model = model;
   const effort = firstNonEmpty(opts.reasoningEffort, opts.effort);
   if (effort !== '') params.effort = effort;
-  const sandboxMode = typeof opts.sandboxMode === 'string' ? opts.sandboxMode.trim() : '';
-  if (sandboxMode !== '') params.sandboxMode = sandboxMode;
-  if (typeof opts.approvalPolicy === 'string' && opts.approvalPolicy.trim() !== '') {
-    params.approvalPolicy = opts.approvalPolicy.trim();
-  }
-  return params;
+  return lockReadOnlyPolicy(params);
 }
 
 /**
@@ -711,6 +768,36 @@ function normalizeSteerInput(input, text) {
   }
   const fallback = typeof text === 'string' ? text : '';
   return [{ type: 'text', text: fallback }];
+}
+
+/**
+ * Reject caller attempts to override policy/model fields on a steer call.
+ *
+ * @param {Record<string, any>} args
+ * @returns {string}
+ */
+function findSteerOverrideKey(args) {
+  for (const key of STEER_FORBIDDEN_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(args, key) && args[key] !== undefined && args[key] !== null) {
+      return key;
+    }
+  }
+  return '';
+}
+
+/**
+ * @param {Record<string, any>} args
+ * @returns {{ ok: false, supported: true, code: string, message: string } | null}
+ */
+function steerOverrideResult(args) {
+  const key = findSteerOverrideKey(args);
+  if (key === '') return null;
+  return {
+    ok: false,
+    supported: true,
+    code: 'STEER_OVERRIDE_FORBIDDEN',
+    message: `turn/steer cannot override ${key}; the active turn keeps its read-only/never policy`,
+  };
 }
 
 /**
@@ -772,6 +859,8 @@ function createTurnState(opts) {
     lastError: '',
     accepted: false,
     fallbackEligible: true,
+    acceptanceState: APP_SERVER_ACCEPTANCE_STATES.PRE_SUBMIT_OR_REJECTED,
+    submitted: false,
     termination: createTermination(),
     _lastCumulativeUsage: null,
   };
@@ -887,9 +976,11 @@ export class AppServerTransport {
     let releaseSlot = null;
     let listener = null;
     let timeoutTimer = null;
+    let cancelSettleTimer = null;
     let abortListener = null;
     let activeTurnMarker = null;
     let accepted = false;
+    let turnStartSubmitted = false;
     let outcome = null;
 
     const reportProgress = (payload) => {
@@ -979,6 +1070,11 @@ export class AppServerTransport {
       signalValue = null,
       acceptedValue = accepted === true,
       fallbackEligible = accepted === true ? false : true,
+      acceptanceState = acceptedValue === true
+        ? APP_SERVER_ACCEPTANCE_STATES.ACCEPTED
+        : fallbackEligible === true
+          ? APP_SERVER_ACCEPTANCE_STATES.PRE_SUBMIT_OR_REJECTED
+          : APP_SERVER_ACCEPTANCE_STATES.SUBMITTED_UNKNOWN,
       errorCode = '',
       errorMessage = '',
     } = {}) => {
@@ -986,6 +1082,8 @@ export class AppServerTransport {
       if (state.text === '' && state.messages.length > 0) state.text = state.messages.join('\n');
       state.accepted = acceptedValue === true;
       state.fallbackEligible = fallbackEligible === true;
+      state.acceptanceState = acceptanceState;
+      state.submitted = acceptanceState !== APP_SERVER_ACCEPTANCE_STATES.PRE_SUBMIT_OR_REJECTED;
       state.threadId = state.threadId || requestedThreadId || '';
       const termination = state.termination;
       const built = {
@@ -1004,6 +1102,9 @@ export class AppServerTransport {
         transportKind: 'app-server',
         accepted: acceptedValue === true,
         fallbackEligible: fallbackEligible === true,
+        acceptanceState,
+        submitted: acceptanceState !== APP_SERVER_ACCEPTANCE_STATES.PRE_SUBMIT_OR_REJECTED,
+        cancelConfirmed: state.cancelConfirmed === true,
         threadId: state.threadId || '',
         turnId: state.turnId || '',
         attempt,
@@ -1043,6 +1144,8 @@ export class AppServerTransport {
       state.turnId = '';
       state.accepted = false;
       state.fallbackEligible = true;
+      state.acceptanceState = APP_SERVER_ACCEPTANCE_STATES.PRE_SUBMIT_OR_REJECTED;
+      state.submitted = false;
       return buildOutcome({
         spawnError: timedOut || cancelled ? null : appError,
         timedOut,
@@ -1052,8 +1155,57 @@ export class AppServerTransport {
         signalValue: conn && conn.exitSignal ? conn.exitSignal : null,
         acceptedValue: false,
         fallbackEligible: true,
+        acceptanceState: APP_SERVER_ACCEPTANCE_STATES.PRE_SUBMIT_OR_REJECTED,
         errorCode: appError.code || '',
         errorMessage: appError.message || '',
+      });
+    };
+
+    /**
+     * `turn/start` was written but its outcome was lost (timeout / connection
+     * break / abort while waiting). Never report this as pre-accept: neither
+     * automatic fallback nor a blind re-send is safe.
+     */
+    const submittedUnknownOutcome = (error) => {
+      const appError = toAppServerError(error, APP_SERVER_ERROR_CODES.INVALID_STATE);
+      const cancelled = Boolean(signal && signal.aborted) || appError.code === APP_SERVER_ERROR_CODES.CANCELLED;
+      const timedOut = !cancelled && isTimeoutCode(appError.code);
+      const cancelReason = cancelled ? cancelReasonText(signal, appError.message || 'cancelled') : '';
+      const termination = state.termination;
+      if (conn && conn.pid) {
+        termination.pid = conn.pid;
+        termination.registered = true;
+        termination.registeredOk = true;
+      }
+      if (cancelled) {
+        termination.requested = true;
+        termination.method = 'cancelled';
+      }
+      if (timedOut) termination.method = 'timeout';
+      state.timedOut = timedOut;
+      state.cancelled = cancelled;
+      state.cancelReason = cancelReason;
+      state.accepted = false;
+      state.fallbackEligible = false;
+      state.acceptanceState = APP_SERVER_ACCEPTANCE_STATES.SUBMITTED_UNKNOWN;
+      state.submitted = true;
+      if (!state.lastError) {
+        state.lastError =
+          'app-server turn/start was submitted but the outcome is unknown; ' +
+          'do not resend or fall back automatically';
+      }
+      return buildOutcome({
+        spawnError: timedOut || cancelled ? null : appError,
+        timedOut,
+        cancelled,
+        cancelReason,
+        exitCode: conn && conn.exitCode !== null && conn.exitCode !== undefined ? conn.exitCode : null,
+        signalValue: conn && conn.exitSignal ? conn.exitSignal : null,
+        acceptedValue: false,
+        fallbackEligible: false,
+        acceptanceState: APP_SERVER_ACCEPTANCE_STATES.SUBMITTED_UNKNOWN,
+        errorCode: appError.code || APP_SERVER_ERROR_CODES.INVALID_STATE,
+        errorMessage: state.lastError,
       });
     };
 
@@ -1192,7 +1344,16 @@ export class AppServerTransport {
       // 2. Register the turn notification listener before thread/turn start.
       listener = {
         onNotification: (method, params) => handleNotification(method, params),
-        onDisconnect: (error) => settleTurn({ kind: 'disconnected', error }),
+        onDisconnect: (error) => {
+          // A confirmed connection/process termination is a valid cancel
+          // terminal state even when the turn/completed notification is lost.
+          if (state.cancelled && state.termination.requested && conn && conn.exited) {
+            state.cancelConfirmed = true;
+            state.termination.confirmed = true;
+            state.termination.exited = true;
+          }
+          settleTurn({ kind: 'disconnected', error });
+        },
       };
       conn.turnListeners.add(listener);
 
@@ -1233,17 +1394,30 @@ export class AppServerTransport {
           conn,
           'turn/start',
           buildTurnStartParams(opts, cwd, prompt, state.threadId),
-          { timeoutMs: Math.min(this.requestTimeoutMs, remaining), signal },
+          {
+            timeoutMs: Math.min(this.requestTimeoutMs, remaining),
+            signal,
+            onSent: () => {
+              turnStartSubmitted = true;
+            },
+          },
         );
       } catch (error) {
         const appError = toAppServerError(error, APP_SERVER_ERROR_CODES.INVALID_STATE);
         if (isTimeoutCode(appError.code)) this._evictConnection(conn, appError.code);
+        // An explicit JSON-RPC error is a server rejection; anything lost
+        // after the request hit the wire is submitted_unknown.
+        if (turnStartSubmitted && appError.code !== APP_SERVER_ERROR_CODES.RPC_ERROR) {
+          return submittedUnknownOutcome(appError);
+        }
         return preAcceptOutcome(appError);
       }
 
       accepted = true;
       state.accepted = true;
       state.fallbackEligible = false;
+      state.acceptanceState = APP_SERVER_ACCEPTANCE_STATES.ACCEPTED;
+      state.submitted = true;
       const resultThreadId = extractThreadIdFromTurnResult(turnStartResult);
       if (resultThreadId !== '') state.threadId = resultThreadId;
       const resultTurnId = extractTurnId(turnStartResult);
@@ -1282,8 +1456,9 @@ export class AppServerTransport {
             { timeoutMs: Math.min(this.requestTimeoutMs, INTERRUPT_REQUEST_TIMEOUT_MS) },
           ).then(
             () => {
-              state.cancelConfirmed = true;
-              state.termination.confirmed = true;
+              // RPC ack only proves the request was received; cancelConfirmed
+              // waits for turn/completed(interrupted|cancelled) or a confirmed
+              // connection/process termination.
               state.termination.killAttempts += 1;
               return true;
             },
@@ -1296,6 +1471,30 @@ export class AppServerTransport {
           void reason;
           return interruptPromise;
         };
+        const confirmCancelFromTermination = () => {
+          if (!state.cancelled || !state.termination.requested) return false;
+          if (!conn || !conn.exited) return false;
+          state.cancelConfirmed = true;
+          state.termination.confirmed = true;
+          state.termination.exited = true;
+          return true;
+        };
+        const armCancelSettle = () => {
+          if (turnDoneSettled || cancelSettleTimer) return;
+          if (confirmCancelFromTermination()) {
+            settleTurn({ kind: 'cancelled', reason: state.cancelReason });
+            return;
+          }
+          cancelSettleTimer = setTimeout(() => {
+            cancelSettleTimer = null;
+            if (turnDoneSettled) return;
+            // Graceful turn/interrupt lost: isolate only this connection.
+            if (conn && !conn.exited) this._evictConnection(conn, 'cancel-unsettled');
+            confirmCancelFromTermination();
+            settleTurn({ kind: 'cancelled', reason: state.cancelReason });
+          }, INTERRUPT_SETTLE_WAIT_MS);
+          cancelSettleTimer.unref?.();
+        };
         const handleSignalAbort = () => {
           if (turnDoneSettled) return;
           state.cancelled = true;
@@ -1305,9 +1504,11 @@ export class AppServerTransport {
           const interruptPromise = sendInterrupt(state.cancelReason);
           if (interruptPromise) {
             Promise.resolve(withWaitLimit(interruptPromise, INTERRUPT_SETTLE_WAIT_MS)).then(
-              () => settleTurn({ kind: 'cancelled', reason: state.cancelReason }),
-              () => settleTurn({ kind: 'cancelled', reason: state.cancelReason }),
+              () => armCancelSettle(),
+              () => armCancelSettle(),
             );
+          } else if (!confirmCancelFromTermination()) {
+            armCancelSettle();
           } else {
             settleTurn({ kind: 'cancelled', reason: state.cancelReason });
           }
@@ -1401,6 +1602,11 @@ export class AppServerTransport {
         cancelled = true;
         cancelReason = state.cancelReason || cancelReasonText(signal, 'cancelled');
       }
+      if (cancelled && state.termination.requested && conn && conn.exited) {
+        state.cancelConfirmed = true;
+        state.termination.confirmed = true;
+        state.termination.exited = true;
+      }
 
       return buildOutcome({
         spawnError,
@@ -1437,6 +1643,10 @@ export class AppServerTransport {
       }
     } finally {
       if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (cancelSettleTimer) {
+        clearTimeout(cancelSettleTimer);
+        cancelSettleTimer = null;
+      }
       if (signal && abortListener) {
         try {
           signal.removeEventListener('abort', abortListener);
@@ -1468,12 +1678,34 @@ export class AppServerTransport {
 
   /**
    * Send a `turn/steer` JSON-RPC request to the active persistent connection.
+   * Caller attempts to override sandbox/approval/model are rejected: the
+   * active turn keeps its hard-locked read-only/never policy.
    *
    * @param {{ cwd?: string, threadId?: string, turnId?: string, input?: unknown, text?: string }} [input]
    * @returns {Promise<Record<string, any>>}
    */
   async steer(input = {}) {
-    const args = isObject(input) ? input : {};
+    return await this._steerActiveTurn(input);
+  }
+
+  /**
+   * Same as `steer()`; explicit lower-layer entry for future Wave 2 wiring.
+   *
+   * @param {{ cwd?: string, threadId?: string, turnId?: string, input?: unknown, text?: string }} [input]
+   * @returns {Promise<Record<string, any>>}
+   */
+  async steerTurn(input = {}) {
+    return await this._steerActiveTurn(input);
+  }
+
+  /**
+   * @param {unknown} input
+   * @returns {Promise<Record<string, any>>}
+   */
+  async _steerActiveTurn(input = {}) {
+    const args = isObject(input) ? /** @type {Record<string, any>} */ (input) : {};
+    const override = steerOverrideResult(args);
+    if (override) return override;
     const threadId = typeof args.threadId === 'string' ? args.threadId.trim() : '';
     const turnId = typeof args.turnId === 'string' ? args.turnId.trim() : '';
     const conn = this._resolveActiveTurnConnection(args.cwd, threadId, turnId);
@@ -1586,9 +1818,15 @@ export class AppServerTransport {
     let conn = this._connections.get(cwdInfo.key);
     if (conn && !conn.closed) return conn;
     if (conn && conn.closed) this._connections.delete(cwdInfo.key);
-    while (this._connections.size >= this.maxConnections) {
+    if (this._connections.size >= this.maxConnections) {
       const victim = this._pickEvictionCandidate(cwdInfo.key);
-      if (!victim) break;
+      if (!victim) {
+        throw new AppServerError(
+          APP_SERVER_ERROR_CODES.POOL_BUSY,
+          `app-server connection pool is full (${this.maxConnections}) and every connection is busy`,
+          { maxConnections: this.maxConnections, activeConnections: this._connections.size },
+        );
+      }
       this._evictConnection(victim, 'max-connections');
     }
     conn = this._createConnection(cwdInfo, binPath, baseEnv);
@@ -1605,8 +1843,10 @@ export class AppServerTransport {
     let bestScore = Infinity;
     for (const conn of this._connections.values()) {
       if (!conn || conn.key === excludeKey) continue;
-      const busyPenalty = conn.busy || conn.activeTurn ? 1e12 : 0;
-      const score = busyPenalty + Number(conn.lastUsedAt || 0);
+      // Hard exclusion: an in-flight turn (busy/activeTurn/listener) must
+      // never be evicted to make room for another workspace.
+      if (conn.busy || conn.activeTurn || (conn.turnListeners && conn.turnListeners.size > 0)) continue;
+      const score = Number(conn.lastUsedAt || 0);
       if (score < bestScore) {
         bestScore = score;
         best = conn;
@@ -1957,7 +2197,7 @@ export class AppServerTransport {
    * @param {Record<string, any>} conn
    * @param {string} method
    * @param {Record<string, any>} [params]
-   * @param {{ timeoutMs?: number, signal?: any }} [options]
+   * @param {{ timeoutMs?: number, signal?: any, onSent?: Function }} [options]
    * @returns {Promise<any>}
    */
   _request(conn, method, params = {}, options = {}) {
@@ -2041,6 +2281,13 @@ export class AppServerTransport {
           method,
           params: isObject(params) ? params : {},
         });
+        if (typeof options.onSent === 'function') {
+          try {
+            options.onSent();
+          } catch {
+            /* callbacks must never break the RPC */
+          }
+        }
       } catch (error) {
         if (conn.pending.get(id) === pending) conn.pending.delete(id);
         pending.reject(toAppServerError(error, APP_SERVER_ERROR_CODES.CONNECTION_CLOSED, { method }));

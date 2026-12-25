@@ -79,6 +79,8 @@ const MAX_PROMPT_PREVIEW_CHARS = 200;
 const MAX_NOTIFICATION_ERROR_CHARS = 200;
 const MAX_REQUEST_ID_CHARS = 200;
 const MAX_METADATA_JSON_CHARS = 16_384;
+const MAX_HANDLE_JSON_CHARS = 4_096;
+const MAX_SHARED_HANDLES = 32;
 
 const PROVIDER_LABELS = Object.freeze({ codex: 'Codex', agy: 'AGY', dsh: 'DSH' });
 const STATUS_LABELS = Object.freeze({
@@ -318,6 +320,45 @@ function sanitizeMetadata(metadata) {
   }
 }
 
+/**
+ * 句柄是可选的运行期附属信息（如 app-server turn 的 threadId/turnId 或连接池描述）。
+ * 只接受可 JSON 序列化的普通对象并限制体积，避免把不可控结构写进 meta.json。
+ *
+ * @param {unknown} handle
+ * @returns {Record<string, any>|null}
+ */
+function sanitizeHandle(handle) {
+  if (!handle || typeof handle !== 'object' || Array.isArray(handle)) return null;
+  try {
+    const json = JSON.stringify(handle);
+    if (typeof json !== 'string' || json.length > MAX_HANDLE_JSON_CHARS) return null;
+    const parsed = JSON.parse(json);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 判断一次 `registerPid(pid, options)` 是否登记的是共享持久连接池
+ * （app-server）PID，而不是本任务独占的一次性子进程。
+ *
+ * @param {unknown} options
+ * @returns {boolean}
+ */
+function isSharedPidRegistration(options) {
+  if (options === true) return true;
+  if (typeof options === 'string') {
+    const kind = options.trim().toLowerCase();
+    return kind === 'shared' || kind === 'pool' || kind === 'app-server' || kind === 'app_server' || kind === 'persistent';
+  }
+  if (!options || typeof options !== 'object') return false;
+  const record = /** @type {Record<string, any>} */ (options);
+  if (record.shared === true || record.persistent === true || record.pool === true) return true;
+  const kind = typeof record.kind === 'string' ? record.kind.trim().toLowerCase() : '';
+  return kind === 'shared' || kind === 'pool' || kind === 'app-server' || kind === 'app_server' || kind === 'persistent';
+}
+
 /** 结构化元数据（`meta.json` 的全部字段）。 */
 function serializeMeta(record) {
   return {
@@ -349,6 +390,9 @@ function serializeMeta(record) {
     durationMs: record.durationMs ?? null,
     bootId: record.bootId ?? null,
     pids: Array.isArray(record.pids) ? [...record.pids] : [],
+    sharedPids: Array.isArray(record.sharedPids) ? [...record.sharedPids] : [],
+    sharedHandles: Array.isArray(record.sharedHandles) ? record.sharedHandles.map((handle) => ({ ...handle })) : [],
+    handle: record.handle && typeof record.handle === 'object' ? { ...record.handle } : null,
     progress: record.progress ?? null,
     dir: record.dir ?? null,
     taskPath: record.taskPath ?? null,
@@ -591,6 +635,8 @@ export class JobRuntime {
     for (const method of [
       'submitJob',
       'getJob',
+      'getActiveJob',
+      'setJobHandle',
       'listJobs',
       'waitJob',
       'cancelJob',
@@ -733,6 +779,9 @@ export class JobRuntime {
       durationMs: null,
       bootId: this.bootId,
       pids: [],
+      sharedPids: [],
+      sharedHandles: [],
+      handle: null,
       progress: null,
       dir: directory,
       taskPath: path.join(directory, JOB_FILE_NAMES.task),
@@ -813,7 +862,17 @@ export class JobRuntime {
       action: record.action,
       workspaceRoot: record.workspaceRoot,
       signal: record.controller.signal,
-      registerPid: (pid) => this.#registerPid(record, pid),
+      // 一次性子进程 PID：取消单任务时由 killPid 终止。
+      registerPid: (pid, options) => this.#registerPid(record, pid, options),
+      // 共享持久连接池（app-server）PID/句柄：只记录与去重，单任务取消绝不强杀。
+      registerSharedPid: (pid, handle) => this.#registerPid(record, pid, { shared: true, ...(handle !== undefined ? { handle } : {}) }),
+      registerPoolPid: (pid, handle) => this.#registerPid(record, pid, { shared: true, ...(handle !== undefined ? { handle } : {}) }),
+      registerSharedHandle: (handle) => this.#registerSharedHandle(record, handle),
+      registerPoolHandle: (handle) => this.#registerSharedHandle(record, handle),
+      registerSharedPoolHandle: (handle) => this.#registerSharedHandle(record, handle),
+      // 当前活跃 turn 的 steer 句柄（threadId / turnId 等）。
+      registerHandle: (handle) => this.#registerHandle(record, handle),
+      setHandle: (handle) => this.#registerHandle(record, handle),
       bindThreadId: (threadId) => this.#bindThread(record, threadId),
       touchActivity: (progressText) => this.#touchActivity(record, progressText),
       setStatus: (status) => this.#setStatusFromCallback(record, status),
@@ -859,6 +918,72 @@ export class JobRuntime {
     if (!meta) return { ok: false, code: 'JOB_NOT_FOUND', jobId: id };
     const job = snapshotFromMeta(meta, view);
     return { ok: true, job, ...job };
+  }
+
+  /**
+   * 查询活跃 Job 的归属与句柄，供 steer 路由在调用驱动前校验：
+   *  - 只认内存中的非终态任务（活跃表），已结束/不存在一律 `NO_ACTIVE_TURN`；
+   *  - `clientId` 来自 `metadata.clientId`（peer 异步提交时记录）；
+   *  - `handle` 融合了运行期登记的 steer 句柄（threadId / turnId）与任务句柄。
+   *
+   * @param {string} jobId
+   * @returns {Record<string, any>}
+   */
+  getActiveJob(jobId) {
+    const id = trimString(jobId);
+    if (!id || !isSafeJobId(id)) return { ok: false, code: 'INVALID_JOB_ID', jobId: jobId ?? null };
+    const record = this.jobs.get(id);
+    if (!record) return { ok: false, code: 'NO_ACTIVE_TURN', jobId: id };
+    if (record.settled || isTerminalStatus(record.status)) {
+      return { ok: false, code: 'NO_ACTIVE_TURN', jobId: id, status: record.status };
+    }
+    const metadata =
+      record.metadata && typeof record.metadata === 'object' && !Array.isArray(record.metadata)
+        ? record.metadata
+        : {};
+    const ownerClientId =
+      typeof metadata.clientId === 'string' && metadata.clientId.trim() !== '' ? metadata.clientId.trim() : null;
+    const handle = record.handle && typeof record.handle === 'object' ? { ...record.handle } : {};
+    if (handle.jobId === undefined) handle.jobId = record.jobId;
+    if (handle.threadId === undefined && record.threadId) handle.threadId = record.threadId;
+    return {
+      ok: true,
+      jobId: record.jobId,
+      provider: record.provider,
+      action: record.action,
+      status: record.status,
+      clientId: ownerClientId,
+      ownerClientId,
+      owner: ownerClientId,
+      source: typeof metadata.source === 'string' ? metadata.source : null,
+      metadata: { ...metadata },
+      threadId: record.threadId ?? null,
+      handle,
+      pids: [...record.pids],
+      sharedPids: [...record.sharedPids],
+      sharedHandles: record.sharedHandles.map((entry) => ({ ...entry })),
+      createdAt: record.createdAt ?? null,
+      updatedAt: record.updatedAt ?? null,
+      job: snapshotFromRecord(record, { includePrompt: false }),
+    };
+  }
+
+  /**
+   * 为活跃 Job 登记/更新 steer 句柄（threadId、turnId 等）。只对非终态任务生效。
+   *
+   * @param {string} jobId
+   * @param {object} handle
+   * @returns {Record<string, any>}
+   */
+  setJobHandle(jobId, handle) {
+    const id = trimString(jobId);
+    if (!id || !isSafeJobId(id)) return { ok: false, code: 'INVALID_JOB_ID', jobId: jobId ?? null };
+    const record = this.jobs.get(id);
+    if (!record) return { ok: false, code: 'NO_ACTIVE_TURN', jobId: id };
+    if (record.settled || isTerminalStatus(record.status)) {
+      return { ok: false, code: 'NO_ACTIVE_TURN', jobId: id, status: record.status };
+    }
+    return this.#registerHandle(record, handle);
   }
 
   /**
@@ -1037,8 +1162,11 @@ export class JobRuntime {
     const reason = trimString(options.reason) || 'cancelled';
     record.cancelReason = reason;
     // P0 [401]: abort first so the driver's AbortSignal listener stops
-    // spawning/retrying and tears down its own process tree, then fall back to
-    // terminating every PID registered through ctx.registerPid().
+    // spawning/retrying and tears down its own process tree (app-server sends
+    // a graceful turn/interrupt), then fall back to terminating every one-shot
+    // PID registered through ctx.registerPid(). Shared persistent-pool PIDs
+    // (ctx.registerSharedPid / pool handles) belong to other active turns too
+    // and are never force-killed in per-job cleanup.
     try {
       record.controller.abort(reason);
     } catch (error) {
@@ -1123,10 +1251,31 @@ export class JobRuntime {
     return { ok: true, jobId: record.jobId, updatedAt: now };
   }
 
-  #registerPid(record, pid) {
+  #registerPid(record, pid, options) {
     const value = typeof pid === 'number' ? pid : Number(pid);
     if (!Number.isInteger(value) || value <= 0) return { ok: false, code: 'INVALID_PID', pid };
     if (record.settled) return { ok: false, code: 'JOB_TERMINAL', jobId: record.jobId };
+    const shared = isSharedPidRegistration(options);
+    const handle =
+      options && typeof options === 'object' && !Array.isArray(options) && options.handle !== undefined
+        ? options.handle
+        : null;
+
+    if (shared || record.sharedPids.includes(value)) {
+      // 共享持久连接池（app-server）PID：记录但绝不在单任务取消阶段强杀。
+      if (!record.sharedPids.includes(value)) {
+        record.sharedPids.push(value);
+        const ephemeralIndex = record.pids.indexOf(value);
+        if (ephemeralIndex !== -1) record.pids.splice(ephemeralIndex, 1);
+        this.#persistMetaLight(record);
+      }
+      if (handle !== null) this.#registerSharedHandle(record, handle);
+      if (record.controller.signal.aborted) {
+        return { ok: false, code: 'JOB_ABORTED', pid: value, shared: true, jobId: record.jobId };
+      }
+      return { ok: true, pid: value, shared: true, jobId: record.jobId };
+    }
+
     if (!record.pids.includes(value)) {
       record.pids.push(value);
       this.#persistMetaLight(record);
@@ -1136,6 +1285,36 @@ export class JobRuntime {
       return { ok: false, code: 'JOB_ABORTED', pid: value, jobId: record.jobId };
     }
     return { ok: true, pid: value, jobId: record.jobId };
+  }
+
+  #registerHandle(record, handle) {
+    const clean = sanitizeHandle(handle);
+    if (!clean) return { ok: false, code: 'INVALID_ARGUMENT', detail: 'handle 必须是可序列化的普通对象' };
+    if (record.settled) return { ok: false, code: 'JOB_TERMINAL', jobId: record.jobId };
+    const current = record.handle && typeof record.handle === 'object' && !Array.isArray(record.handle) ? record.handle : {};
+    record.handle = { ...current, ...clean };
+    record.updatedAt = this.now();
+    this.#persistMetaLight(record);
+    return { ok: true, jobId: record.jobId, handle: { ...record.handle } };
+  }
+
+  #registerSharedHandle(record, handle) {
+    const clean = sanitizeHandle(handle);
+    if (!clean) return { ok: false, code: 'INVALID_ARGUMENT', detail: 'handle 必须是可序列化的普通对象' };
+    if (record.settled) return { ok: false, code: 'JOB_TERMINAL', jobId: record.jobId };
+    const handlePid = Number(clean.pid);
+    if (Number.isInteger(handlePid) && handlePid > 0 && !record.sharedPids.includes(handlePid)) {
+      record.sharedPids.push(handlePid);
+      const ephemeralIndex = record.pids.indexOf(handlePid);
+      if (ephemeralIndex !== -1) record.pids.splice(ephemeralIndex, 1);
+    }
+    record.sharedHandles.push(clean);
+    if (record.sharedHandles.length > MAX_SHARED_HANDLES) {
+      record.sharedHandles.splice(0, record.sharedHandles.length - MAX_SHARED_HANDLES);
+    }
+    record.updatedAt = this.now();
+    this.#persistMetaLight(record);
+    return { ok: true, jobId: record.jobId, handle: { ...clean }, shared: true };
   }
 
   #killRegisteredPid(record, pid) {
@@ -1161,9 +1340,18 @@ export class JobRuntime {
 
   #killAllPids(record) {
     const killed = [];
+    const skippedShared = [];
     for (const pid of [...record.pids]) {
+      // 双保险：共享连接池 PID 即使出现在一次性列表里也绝不强杀。
+      if (record.sharedPids.includes(pid)) {
+        skippedShared.push(pid);
+        continue;
+      }
       const result = this.#killRegisteredPid(record, pid);
       if (result.ok) killed.push(pid);
+    }
+    if (skippedShared.length > 0) {
+      this.#log('warn', 'kill_skipped_shared_pid', { jobId: record.jobId, pids: skippedShared });
     }
     return killed;
   }
@@ -1253,6 +1441,11 @@ export class JobRuntime {
       durationMs: null,
       bootId: meta.bootId ?? null,
       pids: Array.isArray(meta.pids) ? [...meta.pids] : [],
+      sharedPids: Array.isArray(meta.sharedPids) ? [...meta.sharedPids] : [],
+      sharedHandles: Array.isArray(meta.sharedHandles)
+        ? meta.sharedHandles.filter((handle) => handle && typeof handle === 'object').map((handle) => ({ ...handle }))
+        : [],
+      handle: meta.handle && typeof meta.handle === 'object' ? { ...meta.handle } : null,
       progress: meta.progress ?? null,
       dir: directory,
       taskPath: path.join(directory, JOB_FILE_NAMES.task),
@@ -1727,6 +1920,14 @@ export function submitJob(options = {}) {
 
 export function getJob(jobId, options = {}) {
   return getSharedRuntime({ jobsRoot: options.jobsRoot }).getJob(jobId, options);
+}
+
+export function getActiveJob(jobId, options = {}) {
+  return getSharedRuntime({ jobsRoot: options.jobsRoot }).getActiveJob(jobId);
+}
+
+export function setJobHandle(jobId, handle, options = {}) {
+  return getSharedRuntime({ jobsRoot: options.jobsRoot }).setJobHandle(jobId, handle);
 }
 
 export function listJobs(filter = {}) {

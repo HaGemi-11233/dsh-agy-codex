@@ -47,7 +47,7 @@
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 
-import { isSessionAllowed } from './dialogue-workspace-policy.mjs';
+import { isSessionAllowed, normalizeWorkspacePath } from './dialogue-workspace-policy.mjs';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -135,6 +135,33 @@ function asText(value) {
  * @param {unknown} value
  * @returns {number | null}
  */
+/**
+ * Normalize an entry's multi-root list, merging the legacy primary root.
+ *
+ * @param {unknown} rootsValue
+ * @param {unknown} primaryValue
+ * @returns {string[]}
+ */
+function normalizeEntryWorkspaceRoots(rootsValue, primaryValue) {
+  /** @type {string[]} */
+  const out = [];
+  const seen = new Set();
+  /** @param {unknown} value */
+  const push = (value) => {
+    const text = asText(value).trim();
+    if (text === '') return;
+    const key = normalizeWorkspacePath(text) || text.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(text);
+  };
+  if (Array.isArray(rootsValue)) {
+    for (const root of rootsValue) push(root);
+  }
+  push(primaryValue);
+  return out;
+}
+
 function toTimeMs(value) {
   if (value == null) return null;
   if (typeof value === 'number') return Number.isFinite(value) ? value : null;
@@ -313,7 +340,7 @@ function resolveSessionDir(archiveRoot, provider, sessionId) {
  * (first occurrence wins).
  *
  * @param {unknown} source
- * @returns {Array<{ key: string, provider: string, sessionId: string, title: string, workspaceRoot: string | null, status: string, searchable: boolean, lastTurnAt: string | null, lastTurnAtMs: number | null, indexedAt: string | null, indexedAtMs: number | null, turnCount: number }>}
+ * @returns {Array<{ key: string, provider: string, sessionId: string, title: string, workspaceRoot: string | null, workspaceRoots: string[], metadataComplete?: boolean, status: string, searchable: boolean, lastTurnAt: string | null, lastTurnAtMs: number | null, indexedAt: string | null, indexedAtMs: number | null, turnCount: number }>}
  */
 export function normalizeSearchEntries(source) {
   /** @type {Array<Record<string, unknown>>} */
@@ -354,13 +381,16 @@ export function normalizeSearchEntries(source) {
     const status = asText(item.status).trim().toLowerCase() || 'degraded';
     const lastTurnAt = asText(item.lastTurnAt).trim() || null;
     const indexedAt = asText(item.indexedAt).trim() || null;
+    const workspaceRoots = normalizeEntryWorkspaceRoots(item.workspaceRoots, item.workspaceRoot);
 
     out.push({
       key,
       provider,
       sessionId,
       title: asText(item.title),
-      workspaceRoot: asText(item.workspaceRoot).trim() || null,
+      workspaceRoot: asText(item.workspaceRoot).trim() || workspaceRoots[0] || null,
+      workspaceRoots,
+      ...(typeof item.metadataComplete === 'boolean' ? { metadataComplete: item.metadataComplete } : {}),
       status,
       // Same default as `dialogue-index-store.mjs#normalizeIndexEntry`.
       searchable: item.searchable === undefined ? status === 'ok' || status === 'empty' : Boolean(item.searchable),

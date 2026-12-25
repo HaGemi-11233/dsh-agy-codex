@@ -358,6 +358,8 @@ test('persistent connection lifecycle reuses the connection and resumes the thre
   assert.equal(outcome.transportKind, 'app-server');
   assert.equal(outcome.accepted, true);
   assert.equal(outcome.fallbackEligible, false);
+  assert.equal(outcome.acceptanceState, 'accepted');
+  assert.equal(outcome.submitted, true);
   assert.equal(outcome.spawnError, null);
   assert.equal(outcome.timedOut, false);
   assert.equal(outcome.cancelled, false);
@@ -407,7 +409,7 @@ test('persistent connection lifecycle reuses the connection and resumes the thre
   assert.equal(server.incoming[0].method, 'initialize');
   assert.equal(server.incoming[1].method, 'initialized');
   assert.deepEqual(server.incoming[0].params, {
-    clientInfo: { name: 'dsh-agy-codex', version: '0.6.0' },
+    clientInfo: { name: 'dsh-agy-codex', version: '0.99.0' },
   });
   assert.equal(server.threadStartCount, 1);
   const turnStart = server.requests.find((msg) => msg.method === 'turn/start');
@@ -415,7 +417,9 @@ test('persistent connection lifecycle reuses the connection and resumes the thre
   assert.equal(turnStart.params.threadId, 'thr_1_1');
   assert.equal(turnStart.params.model, 'gpt-codex');
   assert.equal(turnStart.params.effort, 'high');
-  assert.equal(turnStart.params.sandboxMode, 'read-only');
+  assert.equal(turnStart.params.sandbox, 'read-only');
+  assert.deepEqual(turnStart.params.sandboxPolicy, { type: 'readOnly' });
+  assert.equal(turnStart.params.approvalPolicy, 'never');
   assert.deepEqual(turnStart.params.input, [{ type: 'text', text: 'Say hi' }]);
 
   assert.deepEqual(transport.getStats(), {
@@ -451,12 +455,66 @@ test('persistent connection lifecycle reuses the connection and resumes the thre
   const resumeRequest = server.requests.find((msg) => msg.method === 'thread/resume');
   assert.ok(resumeRequest);
   assert.equal(resumeRequest.params.threadId, 'thr_1_1');
+  assert.equal(resumeRequest.params.sandbox, 'read-only');
+  assert.deepEqual(resumeRequest.params.sandboxPolicy, { type: 'readOnly' });
+  assert.equal(resumeRequest.params.approvalPolicy, 'never');
 
   const stats = transport.getStats();
   assert.equal(stats.activeConnections, 1);
   assert.equal(stats.inFlightTurns, 0);
   assert.equal(stats.totalTurns, 2);
   assert.equal(stats.totalFallbacksEligible, 0);
+});
+
+test('thread/start, thread/resume and turn/start hard-lock read-only + approvalPolicy=never', async (t) => {
+  const server = createMockServer({ replies: [['One.'], ['Two.']] });
+  const transport = createTransport(server);
+  t.after(() => transport.close());
+
+  const first = await transport.executeTurn({
+    opts: {
+      prompt: 'one',
+      cwd: cwdA,
+      timeoutSec: 5,
+      sandboxMode: 'danger-full-access',
+      sandbox: 'danger-full-access',
+      sandboxPolicy: { type: 'dangerFullAccess' },
+      approvalPolicy: 'on-request',
+    },
+  });
+  assert.equal(first.accepted, true);
+  const second = await transport.executeTurn({
+    opts: {
+      prompt: 'two',
+      cwd: cwdA,
+      threadId: first.threadId,
+      timeoutSec: 5,
+      sandboxMode: 'workspace-write',
+      approvalPolicy: 'untrusted',
+    },
+  });
+  assert.equal(second.accepted, true);
+
+  const threadStart = server.requests.find((msg) => msg.method === 'thread/start');
+  const threadResume = server.requests.find((msg) => msg.method === 'thread/resume');
+  assert.ok(threadStart);
+  assert.ok(threadResume);
+  assert.equal(threadStart.params.sandbox, 'read-only');
+  assert.deepEqual(threadStart.params.sandboxPolicy, { type: 'readOnly' });
+  assert.equal(threadStart.params.approvalPolicy, 'never');
+  assert.equal(threadStart.params.sandboxMode, undefined);
+  assert.equal(threadResume.params.sandbox, 'read-only');
+  assert.deepEqual(threadResume.params.sandboxPolicy, { type: 'readOnly' });
+  assert.equal(threadResume.params.approvalPolicy, 'never');
+  assert.equal(threadResume.params.sandboxMode, undefined);
+  const turnStarts = server.requests.filter((msg) => msg.method === 'turn/start');
+  assert.equal(turnStarts.length, 2);
+  for (const request of turnStarts) {
+    assert.equal(request.params.sandbox, 'read-only');
+    assert.deepEqual(request.params.sandboxPolicy, { type: 'readOnly' });
+    assert.equal(request.params.approvalPolicy, 'never');
+    assert.equal(request.params.sandboxMode, undefined);
+  }
 });
 
 test('steer() and interrupt() hit the active connection; idle calls return NO_ACTIVE_TURN', async (t) => {
@@ -485,6 +543,49 @@ test('steer() and interrupt() hit the active connection; idle calls return NO_AC
   assert.equal(steerRequest.params.turnId, turnInfo.turnId);
   assert.equal(steerRequest.params.expectedTurnId, turnInfo.turnId);
   assert.deepEqual(steerRequest.params.input, [{ type: 'text', text: 'focus on tests' }]);
+
+  // steerTurn() is the same lower-layer entry; override attempts are rejected.
+  const steerTurnResult = await transport.steerTurn({
+    cwd: cwdA,
+    threadId: turnInfo.threadId,
+    turnId: turnInfo.turnId,
+    text: 'prefer unit tests',
+  });
+  assert.equal(steerTurnResult.ok, true);
+  assert.equal(steerTurnResult.supported, true);
+  const steerTurnRequest = server.requests.filter((msg) => msg.method === 'turn/steer').at(-1);
+  assert.deepEqual(steerTurnRequest.params.input, [{ type: 'text', text: 'prefer unit tests' }]);
+  const steerRequestCount = server.requests.filter((msg) => msg.method === 'turn/steer').length;
+  for (const forbidden of [
+    { sandbox: 'danger-full-access' },
+    { sandboxMode: 'workspace-write' },
+    { sandboxPolicy: { type: 'dangerFullAccess' } },
+    { approvalPolicy: 'on-request' },
+    { model: 'gpt-other' },
+  ]) {
+    const rejected = await transport.steerTurn({
+      cwd: cwdA,
+      threadId: turnInfo.threadId,
+      turnId: turnInfo.turnId,
+      text: 'try override',
+      ...forbidden,
+    });
+    assert.equal(rejected.ok, false);
+    assert.equal(rejected.code, 'STEER_OVERRIDE_FORBIDDEN');
+  }
+  assert.equal(
+    server.requests.filter((msg) => msg.method === 'turn/steer').length,
+    steerRequestCount,
+    'rejected overrides must not reach the wire',
+  );
+  const wrongThread = await transport.steerTurn({
+    cwd: cwdA,
+    threadId: 'thr_wrong',
+    turnId: turnInfo.turnId,
+    text: 'wrong thread',
+  });
+  assert.equal(wrongThread.ok, false);
+  assert.equal(wrongThread.code, APP_SERVER_ERROR_CODES.NO_ACTIVE_TURN);
 
   const interruptResult = await transport.interrupt({
     cwd: cwdA,
@@ -520,6 +621,14 @@ test('steer() and interrupt() hit the active connection; idle calls return NO_AC
   assert.equal(idleSteer.code, 'NO_ACTIVE_TURN');
   assert.equal(typeof idleSteer.message, 'string');
   assert.ok(idleSteer.message.length > 0);
+  const idleSteerTurn = await transport.steerTurn({
+    cwd: cwdA,
+    threadId: turnInfo.threadId,
+    turnId: turnInfo.turnId,
+    text: 'late steerTurn',
+  });
+  assert.equal(idleSteerTurn.ok, false);
+  assert.equal(idleSteerTurn.code, APP_SERVER_ERROR_CODES.NO_ACTIVE_TURN);
 
   const idleInterrupt = await transport.interrupt({
     cwd: cwdA,
@@ -535,8 +644,8 @@ test('steer() and interrupt() hit the active connection; idle calls return NO_AC
   assert.equal(missingIds.code, 'NO_ACTIVE_TURN');
 });
 
-test('AbortSignal during a turn sends turn/interrupt and resolves cancelled without fallback', async (t) => {
-  const server = createMockServer({ holdTurn: true });
+test('AbortSignal during a turn sends turn/interrupt and confirms cancel only on terminal notification', async (t) => {
+  const server = createMockServer({ holdTurn: true, completeOnInterrupt: true });
   const transport = createTransport(server);
   t.after(() => transport.close());
 
@@ -553,16 +662,61 @@ test('AbortSignal during a turn sends turn/interrupt and resolves cancelled with
   assert.equal(outcome.cancelReason, 'user cancelled');
   assert.equal(outcome.accepted, true);
   assert.equal(outcome.fallbackEligible, false);
+  assert.equal(outcome.acceptanceState, 'accepted');
   assert.equal(outcome.timedOut, false);
   assert.equal(outcome.state.cancelled, true);
   assert.equal(outcome.state.cancelReason, 'user cancelled');
   assert.equal(outcome.state.cancelConfirmed, true);
+  assert.equal(outcome.termination.confirmed, true);
   const interruptRequest = server.requests.find((msg) => msg.method === 'turn/interrupt');
   assert.ok(interruptRequest);
   assert.deepEqual(interruptRequest.params, {
     threadId: turnInfo.threadId,
     turnId: turnInfo.turnId,
   });
+  assert.equal(server.lastChild.exitEmitted, false, 'graceful turn/interrupt must not kill the shared pid');
+});
+
+test('turn/interrupt ack alone does not confirm cancel or kill the pooled connection', async (t) => {
+  const server = createMockServer({ holdTurn: true });
+  const transport = createTransport(server);
+  t.after(() => transport.close());
+
+  const controller = new AbortController();
+  let settled = false;
+  const turnPromise = transport
+    .executeTurn({
+      opts: { prompt: 'Hold on', cwd: cwdA, timeoutSec: 5, signal: controller.signal },
+    })
+    .then((outcome) => {
+      settled = true;
+      return outcome;
+    });
+  const turnInfo = await server.turnReady.promise;
+  await new Promise((resolve) => setImmediate(resolve));
+
+  controller.abort('user cancelled');
+  const waitUntil = Date.now() + 1000;
+  while (!server.requests.some((msg) => msg.method === 'turn/interrupt') && Date.now() < waitUntil) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  const interruptRequest = server.requests.find((msg) => msg.method === 'turn/interrupt');
+  assert.ok(interruptRequest);
+  // RPC ack has been sent by the mock, but no turn/completed terminal yet.
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(settled, false, 'ack must not settle or confirm cancellation');
+  assert.equal(server.children[0].killSignals.length, 0, 'ack must not kill the shared pid');
+
+  server.notify('turn/completed', {
+    threadId: turnInfo.threadId,
+    turn: { id: turnInfo.turnId, status: 'interrupted' },
+  });
+  const outcome = await turnPromise;
+  assert.equal(outcome.cancelled, true);
+  assert.equal(outcome.cancelConfirmed, true);
+  assert.equal(outcome.state.cancelConfirmed, true);
+  assert.equal(outcome.termination.confirmed, true);
+  assert.equal(server.children[0].killSignals.length, 0);
 });
 
 test('spawn ENOENT is pre-accept: accepted false, fallbackEligible true', async (t) => {
@@ -646,7 +800,7 @@ test('initialize timeout is pre-accept with timedOut true and fallbackEligible t
   assert.equal(transport.getStats().totalFallbacksEligible, 1);
 });
 
-test('turn/start failure stays pre-accept with no turnId', async (t) => {
+test('turn/start explicit RPC rejection is pre_submit_or_rejected with no turnId', async (t) => {
   const server = createMockServer({ mode: 'turn-start-error' });
   const transport = createTransport(server);
   t.after(() => transport.close());
@@ -656,6 +810,8 @@ test('turn/start failure stays pre-accept with no turnId', async (t) => {
   });
   assert.equal(outcome.accepted, false);
   assert.equal(outcome.fallbackEligible, true);
+  assert.equal(outcome.acceptanceState, 'pre_submit_or_rejected');
+  assert.equal(outcome.submitted, false);
   assert.equal(outcome.turnId, '');
   assert.equal(outcome.state.accepted, false);
   assert.equal(outcome.threadId, 'thr_1_1');
@@ -663,6 +819,53 @@ test('turn/start failure stays pre-accept with no turnId', async (t) => {
   assert.equal(outcome.spawnError.code, APP_SERVER_ERROR_CODES.RPC_ERROR);
   assert.match(outcome.spawnError.message, /turn start rejected/);
   assert.equal(transport.getStats().totalFallbacksEligible, 1);
+});
+
+test('lost turn/start response is submitted_unknown and never fallback-eligible', async (t) => {
+  const server = createMockServer({ mode: 'turn-start-hang' });
+  const transport = createTransport(server, { requestTimeoutMs: 40 });
+  t.after(() => transport.close());
+
+  const outcome = await transport.executeTurn({
+    opts: { prompt: 'hi', cwd: cwdA, timeoutSec: 5 },
+  });
+  assert.equal(outcome.accepted, false);
+  assert.equal(outcome.fallbackEligible, false);
+  assert.equal(outcome.acceptanceState, 'submitted_unknown');
+  assert.equal(outcome.submitted, true);
+  assert.equal(outcome.state.acceptanceState, 'submitted_unknown');
+  assert.equal(outcome.timedOut, true);
+  assert.equal(outcome.spawnError, null);
+  assert.equal(outcome.errorCode, APP_SERVER_ERROR_CODES.REQUEST_TIMEOUT);
+  assert.match(outcome.state.lastError, /outcome is unknown/i);
+  assert.equal(server.turnStartCount, 1);
+  assert.equal(transport.getStats().totalFallbacksEligible, 0);
+  assert.equal(transport.getStats().activeConnections, 0);
+});
+
+test('transport disconnect while awaiting turn/start response is submitted_unknown', async (t) => {
+  const server = createMockServer({ mode: 'turn-start-hang' });
+  const transport = createTransport(server);
+  t.after(() => transport.close());
+
+  const turnPromise = transport.executeTurn({
+    opts: { prompt: 'hi', cwd: cwdA, timeoutSec: 5 },
+  });
+  const waitUntil = Date.now() + 1000;
+  while (server.turnStartCount === 0 && Date.now() < waitUntil) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(server.turnStartCount, 1);
+  server.lastChild.exit(7, null);
+  const outcome = await turnPromise;
+  assert.equal(outcome.acceptanceState, 'submitted_unknown');
+  assert.equal(outcome.accepted, false);
+  assert.equal(outcome.fallbackEligible, false);
+  assert.equal(outcome.submitted, true);
+  assert.ok(outcome.spawnError);
+  assert.equal(outcome.spawnError.code, APP_SERVER_ERROR_CODES.CONNECTION_CLOSED);
+  assert.equal(server.turnStartCount, 1);
+  assert.equal(transport.getStats().totalFallbacksEligible, 0);
 });
 
 test('disconnect after turn/start acceptance keeps IDs and forbids blind fallback', async (t) => {
@@ -713,6 +916,35 @@ test('pool respects maxConnections and evicts the least recently used idle conne
   assert.equal(server.spawnCalls.length, 2);
   assert.equal(server.children[0].exitEmitted, true);
   assert.equal(server.children[1].exitEmitted, false);
+});
+
+test('full pool with every connection busy throws POOL_BUSY and never evicts in-flight turns', async (t) => {
+  const server = createMockServer({ holdTurn: true });
+  const transport = createTransport(server, { maxConnections: 1 });
+  t.after(() => transport.close());
+
+  const runningTurn = transport.executeTurn({
+    opts: { prompt: 'hold the only slot', cwd: cwdA, timeoutSec: 5 },
+  });
+  await server.turnReady.promise;
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const blocked = await transport.executeTurn({
+    opts: { prompt: 'needs another workspace', cwd: cwdB, timeoutSec: 5 },
+  });
+  assert.equal(blocked.accepted, false);
+  assert.equal(blocked.fallbackEligible, true);
+  assert.equal(blocked.acceptanceState, 'pre_submit_or_rejected');
+  assert.ok(blocked.spawnError);
+  assert.equal(blocked.spawnError.code, APP_SERVER_ERROR_CODES.POOL_BUSY);
+  assert.equal(server.spawnCalls.length, 1, 'no additional connection may be spawned while the pool is full');
+  assert.equal(server.children[0].exitEmitted, false, 'the busy connection must not be evicted or killed');
+
+  server.completeTurn('');
+  const outcome = await runningTurn;
+  assert.equal(outcome.accepted, true);
+  assert.equal(outcome.state.text, 'Part 1');
+  assert.equal(transport.getStats().activeConnections, 1);
 });
 
 test('idle connections are reclaimed after idleTtlMs', async (t) => {

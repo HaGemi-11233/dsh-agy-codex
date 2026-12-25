@@ -25,6 +25,7 @@ import {
   sanitizeHostExecEnv,
   scanArgsForDeniedPaths,
 } from './security-policy.mjs';
+import { scanInlineSource } from './inline-source-scan.mjs';
 import { getSharedRuntime, isTerminalStatus, resolveJobsRoot } from './job-runtime.mjs';
 
 const DEFAULT_TIMEOUT_MS = 120_000;
@@ -388,6 +389,266 @@ function findDestructiveCommand(command) {
 }
 
 /* ------------------------------------------------------------------ *
+ * node 内联源码（-e / --eval）识别
+ * ------------------------------------------------------------------ */
+
+/** node CLI 中后接一段内联 JS 源码的选项。 */
+const NODE_INLINE_EVAL_FLAGS = new Set(['-e', '--eval', '-p', '--print']);
+
+/** node CLI 中「选项本身需要吃掉下一个参数」的选项（值不是脚本路径）。 */
+const NODE_OPTION_VALUE_FLAGS = new Set([
+  '-C',
+  '-r',
+  '--conditions',
+  '--diagnostic-dir',
+  '--env-file',
+  '--experimental-loader',
+  '--icu-data-dir',
+  '--import',
+  '--input-type',
+  '--inspect-port',
+  '--loader',
+  '--max-old-space-size',
+  '--max-semi-space-size',
+  '--openssl-config',
+  '--redirect-warnings',
+  '--report-dir',
+  '--report-filename',
+  '--require',
+  '--stack-size',
+  '--title',
+  '--trace-event-categories',
+  '--trace-event-file-pattern',
+]);
+
+/**
+ * @param {unknown} token
+ * @returns {boolean}
+ */
+function isNodeExecutableToken(token) {
+  if (typeof token !== 'string') return false;
+  const trimmed = token.trim().replace(/^"(.*)"$/, '$1').replace(/^'(.*)'$/, '$1');
+  if (trimmed === '') return false;
+  if (trimmed.toLowerCase() === String(process.execPath).toLowerCase()) return true;
+  const base = path.basename(trimmed).toLowerCase();
+  return base === 'node' || base === 'node.exe' || base === 'nodejs' || base === 'nodejs.exe';
+}
+
+/**
+ * 只识别第一个脚本路径之前的 `-e/--eval`（以及 `-p/--print`）内联代码。
+ * 一旦遇到首个非选项参数（脚本路径）或 `--`，后续 `-e` 都只是脚本参数，
+ * 不再视为 node 内联代码。
+ *
+ * @param {string[]} argv
+ * @returns {{ index: number, source: string, whole: boolean }[] | null}
+ */
+function findNodeInlineEvalArgv(argv) {
+  if (!Array.isArray(argv)) return null;
+  const inline = [];
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = typeof argv[index] === 'string' ? argv[index] : '';
+    if (arg === '--') break;
+    if (!arg.startsWith('-')) break; // 首个非选项 = 脚本路径，选项解析结束
+    if (arg === '-e' || arg === '--eval' || arg === '-p' || arg === '--print') {
+      const next = argv[index + 1];
+      if (typeof next !== 'string') return inline.length > 0 ? inline : null;
+      inline.push({ index: index + 1, source: next, whole: false });
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith('--eval=') || arg.startsWith('--print=')) {
+      const eq = arg.indexOf('=');
+      inline.push({ index, source: arg.slice(eq + 1), whole: true });
+      continue;
+    }
+    if (arg.startsWith('-e=') || arg.startsWith('-p=')) {
+      inline.push({ index, source: arg.slice(3), whole: true });
+      continue;
+    }
+    if (NODE_OPTION_VALUE_FLAGS.has(arg)) {
+      index += 1;
+      continue;
+    }
+    // 其余以 `-` 开头的选项按布尔开关处理（未知选项若带值会退化成
+    // 首个非选项 → 停止识别 → 维持原有严格扫描，属于 fail-closed）。
+  }
+  return inline.length > 0 ? inline : null;
+}
+
+/**
+ * 极简 shell 分词：仅在不存在歧义（未加引号的 shell 元字符 / `$` / 反引号展开 /
+ * 未闭合引号）时返回 token；否则返回 null，调用方维持原严格扫描。
+ *
+ * @param {string} command
+ * @returns {{ value: string, start: number, end: number }[] | null}
+ */
+function splitSimpleShellCommand(command) {
+  if (typeof command !== 'string') return null;
+  const tokens = [];
+  const length = command.length;
+  let index = 0;
+  while (index < length) {
+    while (index < length && /\s/.test(command[index])) {
+      if (command[index] === '\n' || command[index] === '\r') return null;
+      index += 1;
+    }
+    if (index >= length) break;
+    const start = index;
+    let value = '';
+    let quote = '';
+    while (index < length) {
+      const ch = command[index];
+      if (quote === "'") {
+        if (ch === "'") {
+          quote = '';
+          index += 1;
+          continue;
+        }
+        if (ch === '\n' || ch === '\r') return null;
+        value += ch;
+        index += 1;
+        continue;
+      }
+      if (quote === '"') {
+        if (ch === '"') {
+          quote = '';
+          index += 1;
+          continue;
+        }
+        if (ch === '\n' || ch === '\r') return null;
+        if (ch === '$' || ch === '`') return null;
+        if (ch === '\\') {
+          const escaped = command[index + 1];
+          if (escaped === undefined) return null;
+          if (escaped === '\n' || escaped === '\r') {
+            index += 2;
+            continue;
+          }
+          if (escaped === '"' || escaped === '\\' || escaped === '$' || escaped === '`') {
+            value += escaped;
+            index += 2;
+            continue;
+          }
+          value += `\\${escaped}`;
+          index += 2;
+          continue;
+        }
+        value += ch;
+        index += 1;
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
+        quote = ch;
+        index += 1;
+        continue;
+      }
+      if (/\s/.test(ch)) break;
+      if (';&|<>(){}[]*?~^`$'.includes(ch)) return null;
+      if (ch === '\\') {
+        const escaped = command[index + 1];
+        if (escaped === undefined || escaped === '\n' || escaped === '\r') return null;
+        value += escaped;
+        index += 2;
+        continue;
+      }
+      value += ch;
+      index += 1;
+    }
+    if (quote !== '') return null;
+    tokens.push({ value, start, end: index });
+  }
+  return tokens.length > 0 ? tokens : null;
+}
+
+/**
+ * 检测本次 exec 是否通过 node 执行内联源码，并返回：
+ *  - `inline`：需要用 inline-source-scan.mjs 扫描的内联源码片段；
+ *  - `skipArgIndexes`：args[] 中已被内联扫描覆盖、不再做文件系统严格扫描的下标；
+ *  - `commandForScan`：command 文本中内联代码区间被替换为空格后的文本。
+ *
+ * 非 node 脚本或普通参数返回 null，调用方维持原有严格扫描。
+ *
+ * @param {{ resolvedFile: string, command: string, interpreter: string, args: string[] }} input
+ * @returns {{ inline: { source: string }[], skipArgIndexes: Set<number>, commandForScan: string } | null}
+ */
+function detectNodeInlineEval({ resolvedFile, command, interpreter, args }) {
+  const lowered = typeof interpreter === 'string' ? interpreter.trim().toLowerCase() : '';
+  /** @type {{ source: string }[]} */
+  const inline = [];
+  const skipArgIndexes = new Set();
+  let commandForScan = command;
+
+  if (resolvedFile !== '') {
+    if (lowered === 'node' || lowered === 'nodejs') {
+      // spawn 计划为 node <resolvedFile> <args...>：resolvedFile 是脚本路径，
+      // 首个位置参数之前才有 node 选项；若识别到内联代码，映射回 args 下标。
+      const argv = [resolvedFile, ...args];
+      const hints = findNodeInlineEvalArgv(argv);
+      if (!hints) return null;
+      for (const hint of hints) {
+        const argIndex = hint.index - 1;
+        if (argIndex < 0 || argIndex >= args.length) continue;
+        inline.push({ source: hint.source });
+        skipArgIndexes.add(argIndex);
+      }
+      return inline.length > 0 ? { inline, skipArgIndexes, commandForScan } : null;
+    }
+    if (!isNodeExecutableToken(resolvedFile)) return null;
+    const hints = findNodeInlineEvalArgv(args);
+    if (!hints) return null;
+    for (const hint of hints) {
+      inline.push({ source: hint.source });
+      skipArgIndexes.add(hint.index);
+    }
+    return inline.length > 0 ? { inline, skipArgIndexes, commandForScan } : null;
+  }
+
+  if (command === '') return null;
+  // command 整体就是一个 node 可执行文件（含带空格/括号的绝对路径）时，
+  // 内联代码只可能来自 args[]。
+  if (isNodeExecutableToken(command)) {
+    const hints = findNodeInlineEvalArgv(args);
+    if (!hints) return null;
+    for (const hint of hints) {
+      inline.push({ source: hint.source });
+      skipArgIndexes.add(hint.index);
+    }
+    return inline.length > 0 ? { inline, skipArgIndexes, commandForScan } : null;
+  }
+  const needsShell = SHELL_METACHAR_RE.test(command) || (args.length === 0 && /\s/.test(command));
+  if (!needsShell) return null;
+  const tokens = splitSimpleShellCommand(command);
+  if (!tokens || !isNodeExecutableToken(tokens[0].value)) return null;
+  const commandArgv = tokens.slice(1).map((token) => token.value);
+  const argv = [...commandArgv, ...args];
+  const hints = findNodeInlineEvalArgv(argv);
+  if (!hints) return null;
+
+  const scrubRanges = [];
+  for (const hint of hints) {
+    if (hint.index < commandArgv.length) {
+      const token = tokens[hint.index + 1];
+      inline.push({ source: hint.source });
+      scrubRanges.push([token.start, token.end]);
+      continue;
+    }
+    const argIndex = hint.index - commandArgv.length;
+    if (argIndex < 0 || argIndex >= args.length) continue;
+    inline.push({ source: hint.source });
+    skipArgIndexes.add(argIndex);
+  }
+  if (inline.length === 0) return null;
+  if (scrubRanges.length > 0) {
+    const chars = command.split('');
+    for (const [start, end] of scrubRanges) {
+      for (let i = start; i < end; i += 1) chars[i] = ' ';
+    }
+    commandForScan = chars.join('');
+  }
+  return { inline, skipArgIndexes, commandForScan };
+}
+
+/* ------------------------------------------------------------------ *
  * 异步 exec 落盘小工具
  * ------------------------------------------------------------------ */
 
@@ -587,12 +848,37 @@ export class ExecEngine {
 
     const args = Array.isArray(req.args) ? req.args.map((argument) => (typeof argument === 'string' ? argument : String(argument))) : [];
     const command = typeof req.command === 'string' ? req.command.trim() : '';
+    const interpreter =
+      typeof req.interpreter === 'string' && req.interpreter.trim() !== '' ? req.interpreter.trim() : 'auto';
+
+    // ---- node 内联源码（-e / --eval）与文件系统参数扫描解耦 ----
+    // 内联 JS 源码（如 .replace(/\r\n/g, '\n') 中的正则字面量）走词法状态机扫描；
+    // args[] 中其余参数以及非 node 脚本/普通参数继续走原有严格路径扫描。
+    let strictArgs = args;
+    let commandForScan = command;
+    const nodeInline = detectNodeInlineEval({ resolvedFile, command, interpreter, args });
+    if (nodeInline) {
+      for (const entry of nodeInline.inline) {
+        const inlineScan = scanInlineSource(entry.source, { baseDir: resolvedCwd });
+        if (!inlineScan.ok) {
+          return fail(
+            inlineScan.code,
+            inlineScan.reason,
+            inlineScan.token ? { token: inlineScan.token } : {},
+          );
+        }
+      }
+      if (nodeInline.skipArgIndexes.size > 0) {
+        strictArgs = args.filter((_, index) => !nodeInline.skipArgIndexes.has(index));
+      }
+      commandForScan = nodeInline.commandForScan;
+    }
 
     // ---- 参数与命令文本的凭据/UNC 扫描（spawn 前，相对路径按 resolvedCwd 而非宿主 process.cwd() 解释） ----
-    const argScan = scanArgsForDeniedPaths(args, roots, { baseDir: resolvedCwd });
+    const argScan = scanArgsForDeniedPaths(strictArgs, roots, { baseDir: resolvedCwd });
     if (!argScan.ok) return fail(argScan.code, argScan.reason, { token: argScan.token });
     if (command !== '') {
-      const commandScan = scanArgsForDeniedPaths([command], roots, { baseDir: resolvedCwd });
+      const commandScan = scanArgsForDeniedPaths([commandForScan], roots, { baseDir: resolvedCwd });
       if (!commandScan.ok) return fail(commandScan.code, commandScan.reason, { token: commandScan.token });
     }
 
@@ -603,7 +889,6 @@ export class ExecEngine {
     // ---- spawn 计划 ----
     let plan;
     if (resolvedFile !== '') {
-      const interpreter = typeof req.interpreter === 'string' && req.interpreter.trim() !== '' ? req.interpreter.trim() : 'auto';
       plan = buildFileSpawnPlan({ filePath: resolvedFile, args, interpreter });
     } else if (command !== '') {
       plan = buildCommandSpawnPlan({ command, args });

@@ -1,0 +1,20 @@
+# Changelog
+
+## v0.99.0 — 2026-12-25
+
+### 核心变更
+
+- **Codex App Server 传输生命周期加固与默认 `auto`**：`AppServerTransport` 增加连接池、跨回合复用、空闲回收、取消确认与三态受理标记（在受理前允许受控回退，受理后绝不盲目重发）；`CodexDriver` 在未显式传入模式且未设置环境变量时默认使用 `auto`，保留 `DSH_BRIDGE_CODEX_TRANSPORT=exec` 一键回退。
+- **`codex_steer` 极简控制面**：为运行中的异步 Codex consult/review 作业提供只接受 `jobId` 与 `text` 的转向入口，拒绝 sandbox、approval、model、reasoning 等覆盖字段，维持只读且不自动审批的硬约束。
+- **AGY 多根工作区安全鉴权**：多根工作区路径按 Every-Root 逐根鉴权，收紧越界访问，并修复多根场景下的路径漏检问题。
+- **`dsh_exec` 内联脚本词法扫描修复**：以零依赖 JS 词法扫描替换易误判的正则判断，避免字符串与注释中的片段触发误杀，同时保持危险构造拦截。
+- **progress-rules 合入**：统一进度规则实现，供桥接服务与客户端共享使用。
+- **双仓防漂移契约与零依赖发版门禁**：新增桥接同步清单、漂移契约检查与开源发布卫生门禁；仓库保持零外部依赖，不生成 lockfile。
+- **单一权威版本源**：根 `package.json` 成为唯一版本权威源；安装、诊断、升级、Codex 传输与两个薄客户端均动态读取版本，五处版本锁统一为 `0.99.0`。
+
+### 升级说明
+
+- 默认 transport 由 `exec` 切换为 `auto`；如需回退到旧行为，设置环境变量 `DSH_BRIDGE_CODEX_TRANSPORT=exec`。
+- 安装与升级会校验 `~/.codex/plugins/cache/.../<version>` 下两个 Codex 插件的版本化缓存激活状态；旧版本缓存目录保留，便于回滚。
+- `clients/agy-plugin/bin/vendor/agy-fast` 保持独立上游版本 `0.3.4`，不随主仓版本号变化。
+- 根 `package.json` 与 `dsh-plugin/package.json` 不声明任何 `dependencies` / `devDependencies`，仓库不提交 `package-lock.json`。

@@ -148,7 +148,7 @@ test('resolveIndexPaths keeps tri and dual in separate product directories', () 
   assert.notEqual(tri.lockPath, dual.lockPath);
 
   assert.deepEqual([...INDEX_PRODUCTS], ['tri', 'dual']);
-  assert.equal(INDEX_SCHEMA_VERSION, 1);
+  assert.equal(INDEX_SCHEMA_VERSION, 2);
   assert.equal(Object.isFrozen(INDEX_PRODUCTS), true);
 
   assert.throws(() => resolveIndexPaths(root, 'quad'), (error) => {
@@ -161,10 +161,10 @@ test('resolveIndexPaths keeps tri and dual in separate product directories', () 
   });
 });
 
-test('readIndex returns the empty schemaVersion 1 document when nothing exists yet', async () => {
+test('readIndex returns the empty schemaVersion 2 document when nothing exists yet', async () => {
   const root = makeSandbox('empty');
   const index = await readIndex({ archiveRoot: root, product: 'tri' });
-  assert.equal(index.schemaVersion, 1);
+  assert.equal(index.schemaVersion, 2);
   assert.equal(index.product, 'tri');
   assert.equal(index.revision, 0);
   assert.deepEqual(index.entries, {});
@@ -172,7 +172,7 @@ test('readIndex returns the empty schemaVersion 1 document when nothing exists y
   assert.equal(index.recoveredFromBackup, false);
 
   const fresh = createEmptyIndex('dual');
-  assert.equal(fresh.schemaVersion, 1);
+  assert.equal(fresh.schemaVersion, 2);
   assert.equal(fresh.revision, 0);
   assert.deepEqual(fresh.entries, {});
 });
@@ -205,7 +205,7 @@ test('concurrent commitIndexDelta on different keys keeps every entry and revisi
   // The on-disk document must still be a single valid JSON file.
   const paths = resolveIndexPaths(root, 'tri');
   const onDisk = readJson(paths.indexPath);
-  assert.equal(onDisk.schemaVersion, 1);
+  assert.equal(onDisk.schemaVersion, 2);
   assert.equal(Object.keys(onDisk.entries).length, writers);
 });
 

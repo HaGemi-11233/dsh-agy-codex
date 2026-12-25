@@ -13,6 +13,8 @@
  *     sourceSize: number,
  *     sourceFingerprint: string,
  *     workspaceRoot?: string | null,
+ *     workspaceRoots?: string[],
+ *     metadataComplete?: boolean,
  *   }
  *
  * Plain `json`/`jsonl` files and `.jsonl.zstd` files share one pipeline:
@@ -39,6 +41,7 @@ import {
   readZstdChunks,
   splitLines,
 } from './zstd-decoder.mjs';
+import { normalizeWorkspacePath } from './dialogue-workspace-policy.mjs';
 
 // ---------------------------------------------------------------------------
 // Frozen contract constants
@@ -248,12 +251,40 @@ function formatFingerprintNumber(value) {
 // ---------------------------------------------------------------------------
 
 /**
+ * Merge the legacy single `workspaceRoot` with `workspaceRoots`, normalized and
+ * de-duplicated, keeping the authoritative array order.
+ *
+ * @param {Record<string, any>} record
+ * @returns {string[]}
+ */
+function normalizeDescriptorWorkspaceRoots(record) {
+  /** @type {string[]} */
+  const roots = [];
+  const seen = new Set();
+  /** @param {unknown} value */
+  const push = (value) => {
+    const normalized = normalizeWorkspacePath(value);
+    if (normalized === '' || seen.has(normalized)) return;
+    seen.add(normalized);
+    roots.push(normalized);
+  };
+  if (Array.isArray(record.workspaceRoots)) {
+    for (const entry of record.workspaceRoots) push(entry);
+  }
+  push(record.workspaceRoot);
+  return roots;
+}
+
+/**
  * @param {unknown} descriptor
  * @returns {{
  *   provider: string | null,
  *   sessionId: string,
  *   declaredFormat: 'json' | 'jsonl' | 'jsonl.zstd' | null,
  *   files: Array<{ path: string, format: 'json' | 'jsonl' | 'jsonl.zstd' }>,
+ *   workspaceRoot: string | null,
+ *   workspaceRoots: string[],
+ *   metadataComplete: boolean | undefined,
  * }}
  */
 function normalizeDescriptor(descriptor) {
@@ -297,7 +328,23 @@ function normalizeDescriptor(descriptor) {
     format: resolveFileFormat(filePath, declaredFormat),
   }));
 
-  return { provider, sessionId, declaredFormat, files };
+  const workspaceRoots = normalizeDescriptorWorkspaceRoots(record);
+  const workspaceRoot = normalizeWorkspacePath(record.workspaceRoot) || workspaceRoots[0] || null;
+  const metadataComplete = record.metadataComplete === true
+    ? true
+    : record.metadataComplete === false
+      ? false
+      : undefined;
+
+  return {
+    provider,
+    sessionId,
+    declaredFormat,
+    files,
+    workspaceRoot,
+    workspaceRoots,
+    metadataComplete,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -654,6 +701,7 @@ export async function* readSourceLines(descriptor, options = {}) {
  *
  * Result shape:
  *   { provider, sessionId, sourceFormat, sourcePaths, sources,
+ *     workspaceRoot, workspaceRoots, metadataComplete,
  *     text, lines, lineCount, bytes, truncated, maxBytes, maxLines }
  *
  * @param {Parameters<typeof readSourceLines>[0]} descriptor
@@ -664,6 +712,9 @@ export async function* readSourceLines(descriptor, options = {}) {
  *   sourceFormat: string,
  *   sourcePaths: string[],
  *   sources: Array<{ path: string, format: string }>,
+ *   workspaceRoot: string | null,
+ *   workspaceRoots: string[],
+ *   metadataComplete?: boolean,
  *   text: string,
  *   lines: string[],
  *   lineCount: number,
@@ -754,6 +805,9 @@ export async function readSourceHead(descriptor, options = {}) {
     sourceFormat,
     sourcePaths: info.files.map((file) => file.path),
     sources: info.files.map((file) => ({ path: file.path, format: file.format })),
+    workspaceRoot: info.workspaceRoot,
+    workspaceRoots: info.workspaceRoots,
+    ...(info.metadataComplete === undefined ? {} : { metadataComplete: info.metadataComplete }),
     text: lines.join('\n'),
     lines,
     lineCount: lines.length,

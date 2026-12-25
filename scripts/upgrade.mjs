@@ -8,8 +8,8 @@ import {
   CODEX_CLIENT_MARKET, CODEX_CLIENT_NAME, CODEX_ECONOMY_CLIENT_NAME,
   agyClientDir, dshHome, copyTree, collectFiles, sameContent, pathKey, detectState,
   listProfiles, readJsonSafe, runCutover, runRollback, depLinkPath, lstatOrNull, syncAgyClient,
-  resolveHomeRoots, codexClientCacheDir, codexEconomyCacheDir, mirrorTree, syncCodexUserHooks,
-  pruneEmptyDirs,
+  resolveHomeRoots, codexClientCacheDir, codexEconomyCacheDir, verifyCodexPluginCaches, mirrorTree,
+  syncCodexUserHooks, pruneEmptyDirs,
 } from './lib/tri-install.mjs';
 
 const market = CODEX_CLIENT_MARKET;
@@ -126,6 +126,9 @@ function upgrade() {
   const agy = agyClientDir();
   const mounted = lstatOrNull(agy)?.isSymbolicLink() && samePath(agy,AGY_PLUGIN_SOURCE);
   const updateAgy = !mounted && (!matches(AGY_PLUGIN_SOURCE,agy) || plan.agyClient.removed.length > 0);
+  // Cache paths are versioned by the single root package version. Installing a
+  // new version never deletes older versioned cache directories, so rollback
+  // can re-activate the previous plugin build without a network round trip.
   const codexTargets = [
     { name: plugin, source: CODEX_PLUGIN_SOURCE, dest: cache, backupKey: 'codex' },
     { name: economyPlugin, source: CODEX_ECONOMY_PLUGIN_SOURCE, dest: economyCache, backupKey: 'codex-economy' },
@@ -204,7 +207,9 @@ function upgrade() {
       const result = syncAgyClient();
       if (result.error) throw new Error(result.error);
     }
-    if (!samePath(depLinkPath(plan.profile.dir),PLUGIN_SOURCE) ||
+    const codexCaches = verifyCodexPluginCaches({dshHome:roots.dshHome,codexHome:roots.codexHome});
+    if (!codexCaches.ok ||
+        !samePath(depLinkPath(plan.profile.dir),PLUGIN_SOURCE) ||
         !matches(AGY_PLUGIN_SOURCE,agy) ||
         !matches(CODEX_PLUGIN_SOURCE,cache) ||
         !matches(CODEX_ECONOMY_PLUGIN_SOURCE,economyCache)) {

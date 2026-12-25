@@ -60,6 +60,31 @@ export const DISCOVERY_FILENAMES = Object.freeze({
 /** Higher rank subsumes lower rank: exec ⊃ consult ⊃ read. */
 const SCOPE_RANK = Object.freeze({ read: 0, consult: 1, exec: 2 });
 
+/** `codex_steer` 的极简请求契约：只允许 jobId + text。 */
+const STEER_ALLOWED_KEYS = Object.freeze(['jobId', 'text']);
+/** 任何试图改写安全姿态/目标 turn 的覆盖字段都必须被明确拒绝。 */
+const STEER_FORBIDDEN_OVERRIDE_KEYS = Object.freeze([
+  'sandbox',
+  'sandboxMode',
+  'sandbox_mode',
+  'sandboxPolicy',
+  'approval',
+  'approvals',
+  'approvalPolicy',
+  'approval_policy',
+  'model',
+  'reasoningEffort',
+  'reasoning_effort',
+  'effort',
+  'threadId',
+  'thread_id',
+  'turnId',
+  'turn_id',
+  'cwd',
+  'workspaceRoot',
+  'mode',
+]);
+
 const MAX_BODY_BYTES = 1024 * 1024;
 
 const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -2045,7 +2070,13 @@ export async function startUnifiedBridgeServer(options = {}) {
       threadId: asText(forwarded.threadId).trim() || undefined,
       requestId: asText(forwarded.requestId).trim() || undefined,
       prompt: asText(forwarded.prompt !== undefined ? forwarded.prompt : forwarded.question),
-      metadata: { source: 'bridge_peer_async', clientId: ctx.clientId, action },
+      metadata: {
+        source: 'bridge_peer_async',
+        clientId: ctx.clientId,
+        action,
+        sandboxMode: 'read-only',
+        approvalPolicy: 'never',
+      },
       // 回包只带 promptPreview / promptSha256；落盘 task.md / meta.json 仍保留原文。
       includePrompt: false,
       ...(Object.keys(budgets).length > 0 ? { budgets } : {}),
@@ -2058,6 +2089,16 @@ export async function startUnifiedBridgeServer(options = {}) {
           registerPid: jobCtx.registerPid,
           onProgress: (ev) => {
             if (!ev || typeof ev !== 'object') return;
+            // App-server progress reports carry the active turn handle; keep it
+            // on the job record so codex_steer can target this exact turn.
+            if (typeof jobCtx.registerHandle === 'function') {
+              const handle = {};
+              const evThreadId = asText(ev.threadId).trim();
+              const evTurnId = asText(ev.turnId).trim();
+              if (evThreadId !== '') handle.threadId = evThreadId;
+              if (evTurnId !== '') handle.turnId = evTurnId;
+              if (Object.keys(handle).length > 0) jobCtx.registerHandle(handle);
+            }
             const count = Number(ev.eventCount);
             if (Number.isFinite(count) && count > lastEventCount) {
               lastEventCount = count;
@@ -2260,6 +2301,207 @@ export async function startUnifiedBridgeServer(options = {}) {
         clamped: budget.clamped,
         clampReason: budget.clampReason,
         isNormalTimeout: outcome.isNormalTimeout,
+      },
+    };
+  }
+
+  /**
+   * `POST /bridge/peer/codex/steer` — steer the active turn of a running codex
+   * consult/review job. The request body is strictly `{ jobId, text }`: any
+   * sandbox / approval / model / threadId override is a 400, never forwarded.
+   * The active-job table decides existence, ownership and status; the driver
+   * call receives a handle hard-locked to read-only + approval=never.
+   *
+   * @param {{body: Record<string, unknown>, clientId?: string}} ctx
+   * @param {'codex'} provider
+   * @returns {Promise<{status: number, body: object}>}
+   */
+  async function handlePeerJobSteer(ctx, provider) {
+    const body =
+      ctx.body && typeof ctx.body === 'object' && !Array.isArray(ctx.body)
+        ? /** @type {Record<string, unknown>} */ (ctx.body)
+        : {};
+
+    for (const key of Object.keys(body)) {
+      if (STEER_ALLOWED_KEYS.includes(key)) continue;
+      const forbidden = STEER_FORBIDDEN_OVERRIDE_KEYS.includes(key);
+      return {
+        status: 400,
+        body: {
+          ok: false,
+          code: forbidden ? 'STEER_OVERRIDE_FORBIDDEN' : 'UNEXPECTED_PARAMETER',
+          provider,
+          parameter: key,
+          error: forbidden
+            ? `steer cannot override ${key}; the active turn keeps its read-only/never policy`
+            : `codex_steer only accepts jobId and text (got: ${key})`,
+        },
+      };
+    }
+
+    const jobId = asText(body.jobId).trim();
+    if (jobId === '') {
+      return {
+        status: 400,
+        body: { ok: false, code: 'JOB_ID_REQUIRED', provider, error: 'jobId is required' },
+      };
+    }
+    const text = asText(body.text);
+    if (text.trim() === '') {
+      return {
+        status: 400,
+        body: { ok: false, code: 'TEXT_REQUIRED', provider, jobId, error: 'text is required' },
+      };
+    }
+
+    // Active-job table: existence, provider/action, ownership and status.
+    let active = null;
+    if (jobRuntime && typeof jobRuntime.getActiveJob === 'function') {
+      active = jobRuntime.getActiveJob(jobId);
+    } else if (jobRuntime && typeof jobRuntime.getJob === 'function') {
+      const found = jobRuntime.getJob(jobId, { includePrompt: false });
+      if (found && found.ok === true && !TERMINAL_JOB_STATUSES.includes(asText(found.status))) {
+        const metadata = found.metadata && typeof found.metadata === 'object' ? found.metadata : {};
+        active = {
+          ok: true,
+          jobId,
+          provider: found.provider,
+          action: found.action,
+          status: found.status,
+          clientId: metadata.clientId ?? null,
+          metadata,
+          threadId: found.threadId ?? null,
+          handle: null,
+        };
+      }
+    }
+    if (!active || active.ok !== true) {
+      return {
+        status: 404,
+        body: {
+          ok: false,
+          code: 'NO_ACTIVE_TURN',
+          provider,
+          jobId,
+          error: `no active job to steer: ${jobId}`,
+        },
+      };
+    }
+    if (asText(active.provider).trim().toLowerCase() !== provider) {
+      return {
+        status: 404,
+        body: {
+          ok: false,
+          code: 'NO_ACTIVE_TURN',
+          provider,
+          jobId,
+          error: `active job ${jobId} does not belong to ${provider}`,
+        },
+      };
+    }
+    const action = asText(active.action).trim().toLowerCase();
+    if (action !== 'consult' && action !== 'review') {
+      return {
+        status: 409,
+        body: {
+          ok: false,
+          code: 'NO_ACTIVE_TURN',
+          provider,
+          jobId,
+          error: `active job ${jobId} is not a steerable consult/review turn`,
+        },
+      };
+    }
+    const owner = asText(active.clientId || active.owner || active.ownerClientId).trim();
+    if (owner !== '' && asText(ctx.clientId).trim() !== '' && owner !== asText(ctx.clientId).trim()) {
+      return {
+        status: 403,
+        body: {
+          ok: false,
+          code: 'JOB_OWNERSHIP_DENIED',
+          provider,
+          jobId,
+          owner,
+          error: `job ${jobId} belongs to client ${owner}`,
+        },
+      };
+    }
+
+    const driver = codexDriver;
+    if (!driver || typeof driver.steer !== 'function') {
+      return {
+        status: 503,
+        body: {
+          ok: false,
+          code: 'PEER_UNAVAILABLE',
+          provider,
+          error: `${provider} driver is not attached to this bridge`,
+        },
+      };
+    }
+
+    const rawHandle =
+      active.handle && typeof active.handle === 'object' && !Array.isArray(active.handle) ? active.handle : {};
+    const threadId = asText(rawHandle.threadId).trim() || asText(active.threadId).trim();
+    const turnId = asText(rawHandle.turnId).trim();
+    // Caller input is never spread into the driver call. The handle carries the
+    // hard-locked posture so even an extensible driver sees read-only/never.
+    const handle = {
+      jobId,
+      status: 'running',
+      sandboxMode: 'read-only',
+      approvalPolicy: 'never',
+      headlessDenyOnAsk: true,
+    };
+    if (threadId !== '') handle.threadId = threadId;
+    if (turnId !== '') handle.turnId = turnId;
+
+    let result;
+    try {
+      result = await driver.steer(handle, text);
+    } catch (error) {
+      return {
+        status: 500,
+        body: {
+          ok: false,
+          code: asText(error && error.code) || 'STEER_FAILED',
+          provider,
+          jobId,
+          error: error && error.message ? String(error.message) : String(error),
+        },
+      };
+    }
+
+    if (!result || typeof result !== 'object') {
+      return {
+        status: 500,
+        body: { ok: false, code: 'STEER_FAILED', provider, jobId, error: 'driver returned no steer result' },
+      };
+    }
+    if (result.ok !== true) {
+      const code = asText(result.code) || 'STEER_FAILED';
+      const status =
+        code === 'NO_ACTIVE_TURN'
+          ? 409
+          : code === 'TRANSPORT_UNSUPPORTED'
+            ? 501
+            : code === 'STEER_OVERRIDE_FORBIDDEN' || code === 'TEXT_REQUIRED'
+              ? 400
+              : 400;
+      return {
+        status,
+        body: { ...result, ok: false, provider, jobId, code },
+      };
+    }
+    return {
+      status: 200,
+      body: {
+        ...result,
+        ok: true,
+        provider,
+        jobId,
+        sandboxMode: 'read-only',
+        approvalPolicy: 'never',
       },
     };
   }
@@ -2860,6 +3102,8 @@ export async function startUnifiedBridgeServer(options = {}) {
   // zero-hop lock stay exactly as before.
   define('POST', '/bridge/peer/codex/wait', 'consult', (ctx) => handlePeerJobWait(ctx, 'codex'));
   define('POST', '/bridge/peer/codex/cancel', 'consult', (ctx) => handlePeerJobCancel(ctx, 'codex'));
+  // Wave 2: mid-turn control surface for a running codex consult/review job.
+  define('POST', '/bridge/peer/codex/steer', 'consult', (ctx) => handlePeerJobSteer(ctx, 'codex'));
   define('POST', '/bridge/peer/agy/status', 'consult', (ctx) => handlePeerJobStatus(ctx, 'agy'));
   define('POST', '/bridge/peer/agy/wait', 'consult', (ctx) => handlePeerJobWait(ctx, 'agy'));
   define('POST', '/bridge/peer/agy/cancel', 'consult', (ctx) => handlePeerJobCancel(ctx, 'agy'));

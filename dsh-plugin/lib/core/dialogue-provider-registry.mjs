@@ -195,8 +195,15 @@ function adoptDescriptor(providerId, value) {
   const sourcePath = asText(record.sourcePath).trim();
   if (sessionId === '' || sourcePath === '') return null;
   const declared = asText(record.provider).trim().toLowerCase();
+  // Workspace attribution and its completeness flag must survive adoption so
+  // the Every-Root policy downstream sees the same metadata the adapter found.
+  /** @type {Record<string, any>} */
+  const workspace = {};
+  if (record.workspaceRoot !== undefined) workspace.workspaceRoot = record.workspaceRoot;
+  if (Array.isArray(record.workspaceRoots)) workspace.workspaceRoots = record.workspaceRoots.slice();
+  if (typeof record.metadataComplete === 'boolean') workspace.metadataComplete = record.metadataComplete;
   if (declared === providerId) return record;
-  return { ...record, provider: providerId };
+  return { ...record, ...workspace, provider: providerId };
 }
 
 // ---------------------------------------------------------------------------
@@ -311,7 +318,8 @@ export function createProviderRegistry(config = {}) {
    * Enumerate every requested provider. `complete` is the Wave 2 signal: only
    * a complete enumeration may be used to retire a disappeared source.
    *
-   * @param {Record<string, any>} [options]
+   * @param {{ peekWorkspace?: boolean, [key: string]: any }} [options]
+   *   `peekWorkspace` is passed through to every adapter (default `true`).
    * @returns {Promise<{
    *   descriptors: any[],
    *   byProvider: Record<string, number>,
@@ -357,7 +365,9 @@ export function createProviderRegistry(config = {}) {
       enabled.push(id);
     }
 
-    const adapterOptions = { ...opts };
+    // Discovery must sniff full workspace metadata unless the caller explicitly
+    // opts out; `peekWorkspace: true` is the default passed to every adapter.
+    const adapterOptions = { ...opts, peekWorkspace: opts.peekWorkspace !== false };
     delete adapterOptions.providers;
 
     for (const id of enabled) {

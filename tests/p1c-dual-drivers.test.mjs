@@ -96,6 +96,7 @@ function spawnFake(scriptPath, args, options) {
 function makeCodexDriver({ allowedWorkspaces = [nonGitRoot], onSpawn = null, probeFn = null } = {}) {
   return new CodexDriver({
     allowedWorkspaces,
+    transportMode: 'exec',
     probeFn:
       probeFn ||
       (() => ({
@@ -945,6 +946,7 @@ test('CodexDriver Policy B: cold read-only consult allows git repo only when all
   const registeredRoots = new Set();
   const driver = new CodexDriver({
     allowedWorkspaces: [],
+    transportMode: 'exec',
     isRegisteredWorkspace: (root) => registeredRoots.has(path.resolve(root)),
     allowColdReadOnlyConsult: () => registeredRoots.size === 0,
     probeFn: () => ({ available: true, provider: 'codex', binPath: fakeCodex, version: 'test' }),
@@ -1051,6 +1053,7 @@ process.stdout.write(JSON.stringify({ type: 'turn.completed', usage: { input_tok
 function makeCodexDriverWith(fakeBin, { allowedWorkspaces = [nonGitRoot], onSpawn = null, heartbeatIntervalMs = 0 } = {}) {
   return new CodexDriver({
     allowedWorkspaces,
+    transportMode: 'exec',
     heartbeatIntervalMs,
     probeFn: () => ({ available: true, provider: 'codex', binPath: fakeBin, version: 'test' }),
     spawnFn: (binPath, args, spawnOptions) => {
@@ -1224,6 +1227,7 @@ test('cached codex executable path is re-resolved after the file disappears', as
 
   const driver = new CodexDriver({
     allowedWorkspaces: [nonGitRoot],
+    transportMode: 'exec',
     heartbeatIntervalMs: 0,
     probeFn: () => {
       probeCalls += 1;
@@ -1262,6 +1266,7 @@ test('spawn ENOENT with a valid cwd clears cache, re-resolves and retries once',
 
   const driver = new CodexDriver({
     allowedWorkspaces: [nonGitRoot],
+    transportMode: 'exec',
     heartbeatIntervalMs: 0,
     probeFn: () => {
       probeCalls += 1;
@@ -1309,6 +1314,7 @@ test('spawn ENOENT with a missing cwd fails without re-probing or retrying', asy
 
   const driver = new CodexDriver({
     allowedWorkspaces: [missingCwd, nonGitRoot],
+    transportMode: 'exec',
     heartbeatIntervalMs: 0,
     probeFn: () => {
       probeCalls += 1;
@@ -1341,6 +1347,7 @@ test('ENOENT self-heal retries at most once', async () => {
 
   const driver = new CodexDriver({
     allowedWorkspaces: [nonGitRoot],
+    transportMode: 'exec',
     heartbeatIntervalMs: 0,
     probeFn: () => {
       probeCalls += 1;

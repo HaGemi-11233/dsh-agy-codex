@@ -42,6 +42,7 @@ import {
 import { probeCodexCli } from '../dsh-plugin/lib/drivers/codex/codex-bin.mjs';
 import { probeAgyCli } from '../dsh-plugin/lib/drivers/agy/usage-probe.mjs';
 import {
+  BRIDGE_VERSION,
   CODEX_PRE_TOOL_MATCHER,
   CODEX_USER_HOOKS_MANAGED_ID,
   agyClientDir,
@@ -61,8 +62,16 @@ const CLIENTS_DIR = path.join(REPO_ROOT, 'clients');
 const AGY_CLIENT_DIR = path.join(CLIENTS_DIR, 'agy-plugin');
 const CODEX_CLIENT_DIR = path.join(CLIENTS_DIR, 'codex-plugin');
 const CODEX_ECONOMY_CLIENT_DIR = path.join(CLIENTS_DIR, 'codex-economy-plugin');
-const DOCTOR_VERSION = '0.6.0';
-const BRIDGE_VERSION = '0.6.0';
+const BUILTIN_FAST_VENDOR_REL = 'clients/agy-plugin/bin/vendor/agy-fast';
+const BUILTIN_FAST_REQUIRED_FILES = Object.freeze([
+  'clients/agy-plugin/bin/fast-mcp-entry.mjs',
+  'clients/agy-plugin/bin/fast-session-start.mjs',
+  'clients/agy-plugin/bin/lib/external-agy-fast.mjs',
+  'clients/agy-plugin/bin/vendor/agy-fast/LICENSE',
+  'clients/agy-plugin/bin/vendor/agy-fast/mcp-server.mjs',
+  'clients/agy-plugin/bin/vendor/agy-fast/session-start.mjs',
+]);
+const DOCTOR_VERSION = BRIDGE_VERSION;
 const SECRET_RE = /^[0-9a-f]{64}$/;
 const BRIDGE_DISCOVERY_FILES = Object.freeze(['dsh-agy-client.json', 'dsh-codex-client.json']);
 const ISOLATED_ENV_KEYS = Object.freeze([
@@ -750,7 +759,7 @@ async function checkLoopbackZeroHop() {
  * Phase 2 checks: client manifests, lifecycle contract, stdio end-to-end
  * ------------------------------------------------------------------ */
 
-/** 8. The AGY thin client ships a complete, parseable manifest set at 0.6.0. */
+/** 8. The AGY thin client ships a complete, parseable manifest set at the root package version. */
 async function checkAgyClientManifest() {
   const pluginFile = path.join(AGY_CLIENT_DIR, 'plugin.json');
   const plugin = readJsonFile(pluginFile);
@@ -788,8 +797,176 @@ async function checkAgyClientManifest() {
   assert.equal(fs.statSync(binFile).isFile(), true, 'bin/tri-agy-mcp.mjs must exist');
 
   return {
-    detail: 'plugin.json (dsh-bridge 0.6.0), mcp_config, hooks (PreToolUse + PreInvocation) and the CLI sessions UI all validate',
+    detail: `plugin.json (dsh-bridge ${BRIDGE_VERSION}), mcp_config, hooks (PreToolUse + PreInvocation) and the CLI sessions UI all validate`,
     evidence: `${path.join(AGY_CLIENT_DIR, 'plugin.json')}; ${path.join(AGY_CLIENT_DIR, 'hooks.json')}; ${path.join(AGY_CLIENT_DIR, 'ui', 'cli-sessions.html')}`,
+  };
+}
+
+/**
+ * 8b. Built-in agy-fast thin-shell health probe.
+ *
+ * Verifies the bundled vendor directory, the MCP / SessionStart thin entries,
+ * the external agy-fast probe module, relative imports, entry exports and
+ * `node --check` syntax health. It is a pure read-only probe.
+ *
+ * @param {{repoRoot?: string}} [options]
+ */
+export function checkBuiltinFastProbe(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const repoRoot =
+    typeof opts.repoRoot === 'string' && opts.repoRoot.trim() !== ''
+      ? path.resolve(opts.repoRoot.trim())
+      : REPO_ROOT;
+  const missing = [];
+  const sizes = {};
+  for (const rel of BUILTIN_FAST_REQUIRED_FILES) {
+    const abs = path.join(repoRoot, rel);
+    const st = fs.lstatSync(abs, { throwIfNoEntry: false });
+    if (!st) {
+      missing.push(rel);
+      continue;
+    }
+    assert.ok(!st.isSymbolicLink(), `builtin fast file must not be a symlink: ${rel}`);
+    assert.ok(st.isFile(), `builtin fast path must be a regular file: ${rel}`);
+    sizes[rel] = st.size;
+  }
+  assert.equal(missing.length, 0, `builtin fast files missing: ${missing.join(', ')}`);
+  assert.ok(
+    sizes[`clients/agy-plugin/bin/vendor/agy-fast/mcp-server.mjs`] > 1024,
+    'vendor/agy-fast/mcp-server.mjs must not be a stub',
+  );
+  assert.ok(
+    sizes[`clients/agy-plugin/bin/vendor/agy-fast/session-start.mjs`] > 1024,
+    'vendor/agy-fast/session-start.mjs must not be a stub',
+  );
+
+  const tryNodeSyntax = (abs) => {
+    try {
+      const res = spawnSync(process.execPath, ['--check', abs], {
+        encoding: 'utf8',
+        timeout: 30000,
+        windowsHide: true,
+      });
+      if (res.error) return { checked: false, reason: res.error.code || res.error.message || String(res.error) };
+      if (res.status !== 0) {
+        return {
+          checked: true,
+          ok: false,
+          detail: String(res.stderr || res.stdout || '').trim().split('\n').slice(0, 3).join(' | '),
+        };
+      }
+      return { checked: true, ok: true };
+    } catch (error) {
+      return { checked: false, reason: error && error.code ? error.code : String(error) };
+    }
+  };
+
+  const staticEsmSyntaxCheck = (source) => {
+    let body = source.replace(/^#![^\n]*\n/, '');
+    body = body.replace(/^import\s+[\s\S]*?from\s*['"][^'"]+['"]\s*;?/gm, '');
+    body = body.replace(/^import\s*['"][^'"]+['"]\s*;?/gm, '');
+    body = body.replace(/^\s*export\s+(?=(?:default|async|function|class|const|let|var)\b)/gm, '');
+    body = body.replace(/^\s*export\s*\{[^}]*\}\s*(?:from\s*['"][^'"]+['"])?\s*;?/gm, '');
+    body = body.replace(/^\s*export\s*\*\s*from\s*['"][^'"]+['"]\s*;?/gm, '');
+    body = body.replace(/\bimport\.meta\.url\b/g, "'file:///dsh-fast-probe.mjs'");
+    try {
+      // Parse as an async function body so top-level await is accepted too.
+      new Function(`return (async () => {\n${body}\n});`);
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, detail: error && error.message ? error.message : String(error) };
+    }
+  };
+
+  const syntaxEvidence = [];
+  const verifySyntax = (rel) => {
+    const abs = path.join(repoRoot, rel);
+    const nodeCheck = tryNodeSyntax(abs);
+    if (nodeCheck.checked) {
+      assert.equal(nodeCheck.ok, true, `node --check failed for ${rel}: ${nodeCheck.detail}`);
+      syntaxEvidence.push(`${rel.split('/').pop()}:node-check`);
+      return;
+    }
+    const source = fs.readFileSync(abs, 'utf8');
+    const fallback = staticEsmSyntaxCheck(source);
+    assert.equal(fallback.ok, true, `static syntax check failed for ${rel}: ${fallback.detail}`);
+    syntaxEvidence.push(`${rel.split('/').pop()}:static(${nodeCheck.reason})`);
+  };
+
+  const entryFiles = [
+    'clients/agy-plugin/bin/lib/external-agy-fast.mjs',
+    'clients/agy-plugin/bin/fast-mcp-entry.mjs',
+    'clients/agy-plugin/bin/fast-session-start.mjs',
+  ];
+  const importSpecifiers = [];
+  for (const rel of entryFiles) {
+    const abs = path.join(repoRoot, rel);
+    const source = fs.readFileSync(abs, 'utf8');
+    const specifiers = [];
+    const importRe = /\bfrom\s+['"]([^'"]+)['"]|\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)|\bimport\s+['"]([^'"]+)['"]/g;
+    for (const match of source.matchAll(importRe)) {
+      const specifier = match[1] || match[2] || match[3] || '';
+      if (specifier) specifiers.push(specifier);
+    }
+    for (const specifier of specifiers) {
+      assert.ok(
+        specifier.startsWith('node:') || specifier.startsWith('.'),
+        `${rel} must only import node: built-ins or local files, got ${specifier}`,
+      );
+      if (specifier.startsWith('.')) {
+        const resolved = path.resolve(path.dirname(abs), specifier);
+        const st = fs.lstatSync(resolved, { throwIfNoEntry: false });
+        assert.ok(st && st.isFile(), `${rel} imports missing local file: ${specifier}`);
+        importSpecifiers.push(`${rel} -> ${specifier}`);
+      }
+    }
+    verifySyntax(rel);
+  }
+
+  const externalFast = fs.readFileSync(path.join(repoRoot, entryFiles[0]), 'utf8');
+  const versionMatch = externalFast.match(/export\s+const\s+BUILTIN_AGY_FAST_VERSION\s*=\s*['"]([^'"]+)['"]/);
+  assert.ok(versionMatch, 'external-agy-fast.mjs must export BUILTIN_AGY_FAST_VERSION');
+  assert.match(versionMatch[1], /^\d+\.\d+\.\d+/, 'BUILTIN_AGY_FAST_VERSION must be semver');
+  assert.match(externalFast, /export\s+async\s+function\s+probeExternalAgyFast\s*\(/, 'external-agy-fast.mjs must export probeExternalAgyFast');
+
+  const mcpEntry = fs.readFileSync(path.join(repoRoot, entryFiles[1]), 'utf8');
+  assert.match(mcpEntry, /export\s+function\s+minimalMcpReply\s*\(/, 'fast-mcp-entry.mjs must export minimalMcpReply');
+  assert.match(mcpEntry, /export\s+async\s+function\s+runMinimalMcpStdio\s*\(/, 'fast-mcp-entry.mjs must export runMinimalMcpStdio');
+  assert.ok(
+    mcpEntry.includes('./lib/external-agy-fast.mjs') && mcpEntry.includes('./vendor/agy-fast/mcp-server.mjs'),
+    'fast-mcp-entry.mjs must wire external-agy-fast.mjs and vendor/agy-fast/mcp-server.mjs',
+  );
+
+  const sessionEntry = fs.readFileSync(path.join(repoRoot, entryFiles[2]), 'utf8');
+  assert.match(sessionEntry, /export\s+async\s+function\s+runFastSessionStart\s*\(/, 'fast-session-start.mjs must export runFastSessionStart');
+  assert.match(sessionEntry, /export\s+function\s+sessionStartOutputForState\s*\(/, 'fast-session-start.mjs must export sessionStartOutputForState');
+  assert.ok(
+    sessionEntry.includes('./lib/external-agy-fast.mjs') && sessionEntry.includes('./vendor/agy-fast/session-start.mjs'),
+    'fast-session-start.mjs must wire external-agy-fast.mjs and vendor/agy-fast/session-start.mjs',
+  );
+
+  for (const vendorRel of [
+    'clients/agy-plugin/bin/vendor/agy-fast/mcp-server.mjs',
+    'clients/agy-plugin/bin/vendor/agy-fast/session-start.mjs',
+  ]) {
+    const source = fs.readFileSync(path.join(repoRoot, vendorRel), 'utf8');
+    assert.match(source, /agy-fast (?:MCP Stdio Server|SessionStart Hook)/, `${vendorRel} must be the bundled agy-fast vendor build`);
+    verifySyntax(vendorRel);
+  }
+
+  const mcpConfigFile = path.join(repoRoot, 'clients/agy-plugin/mcp_config.json');
+  const mcpConfig = readJsonFile(mcpConfigFile);
+  const fastServer = mcpConfig && mcpConfig.mcpServers ? mcpConfig.mcpServers.fast : null;
+  assert.ok(fastServer, 'mcp_config.json must declare mcpServers.fast');
+  assert.ok(
+    Array.isArray(fastServer.args) &&
+      fastServer.args.some((arg) => typeof arg === 'string' && arg.endsWith('bin/fast-mcp-entry.mjs')),
+    'mcp_config.fast must launch bin/fast-mcp-entry.mjs',
+  );
+
+  return {
+    detail: `builtin agy-fast v${versionMatch[1]} shell healthy: vendor + MCP/SessionStart entries syntax-valid, imports resolved, mcp_config wired`,
+    evidence: `${BUILTIN_FAST_VENDOR_REL}; ${BUILTIN_FAST_REQUIRED_FILES.length} files; ${importSpecifiers.length} local imports resolved; syntax=${syntaxEvidence.join(', ')}; ${mcpConfigFile}`,
   };
 }
 
@@ -874,7 +1051,7 @@ async function checkCodexClientManifest() {
   );
 
   return {
-    detail: 'marketplace → ./clients/codex-plugin + ./clients/codex-economy-plugin; both 0.6.0; 6 exec prompts intact; dsh-economy zero-MCP',
+    detail: `marketplace → ./clients/codex-plugin + ./clients/codex-economy-plugin; both ${BRIDGE_VERSION}; 6 exec prompts intact; dsh-economy zero-MCP`,
     evidence: `${marketplaceFile}; ${mcpFile}; ${economyPluginFile}`,
   };
 }
@@ -1297,8 +1474,9 @@ const CHECKS = [
   ['production-bridge-live', 'Running production bridge is live, current and readonly-capable', checkProductionBridgeLive],
   ['drivers-degradation', 'Single-subscription graceful degradation', checkDriversDegradation],
   ['loopback-3scope-zerohop', 'Loopback gateway: 3 scopes, 6 secrets, zero hop, tier A/B', checkLoopbackZeroHop],
-  ['agy-client-manifest', 'AGY thin client manifest (0.6.0, MCP config, hooks, UI)', checkAgyClientManifest],
-  ['codex-client-manifest', 'Codex thin client manifest (marketplace, 0.6.0, exec prompts)', checkCodexClientManifest],
+  ['agy-client-manifest', `AGY thin client manifest (${BRIDGE_VERSION}, MCP config, hooks, UI)`, checkAgyClientManifest],
+  ['builtin-agy-fast', 'Built-in agy-fast thin shell (vendor, entries, syntax, mcp_config)', checkBuiltinFastProbe],
+  ['codex-client-manifest', `Codex thin client manifest (marketplace, ${BRIDGE_VERSION}, exec prompts)`, checkCodexClientManifest],
   ['codex-pre-tool-guard', 'dsh-economy PreToolUse guard + user-level Codex hooks mount', checkCodexEconomyPreToolGuard],
   ['installed-client-drift', 'Installed thin clients match the repo sources (drift check)', checkInstalledClientDrift],
   ['cordis-lifecycle-contract', 'Cordis ctx.effect double-arrow lifecycle contract', checkCordisLifecycleContract],
