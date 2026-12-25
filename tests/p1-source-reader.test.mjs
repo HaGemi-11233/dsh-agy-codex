@@ -82,6 +82,7 @@ const FAKE_ZSTD_SCRIPT = [
 
 const FAKE_ZSTD = path.join(TMP_ROOT, 'fake-zstd.mjs');
 fs.writeFileSync(FAKE_ZSTD, FAKE_ZSTD_SCRIPT, 'utf8');
+if (process.platform !== 'win32') fs.chmodSync(FAKE_ZSTD, 0o755);
 
 const CLI_OPTIONS = Object.freeze({
   disableNative: true,

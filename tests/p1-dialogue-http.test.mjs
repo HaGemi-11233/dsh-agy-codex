@@ -130,10 +130,9 @@ function readJson(filePath) {
   return JSON.parse(fs.readFileSync(filePath, 'utf8'));
 }
 
-/** Comparison key for a workspace root (Windows paths are case-insensitive). */
+/** Comparison key for a workspace root (matches normalizeWorkspacePath lowercase normalization). */
 function pathKey(value) {
-  const text = path.resolve(String(value || ''));
-  return process.platform === 'win32' ? text.toLowerCase() : text;
+  return path.resolve(String(value || '')).replace(/\\/g, '/').toLowerCase();
 }
 
 /** @param {string} sandbox @param {string} [name] */

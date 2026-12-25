@@ -21,13 +21,20 @@ import {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/** A promise plus its settle functions. */
+/** A promise plus its settle functions (holds a ref while pending so Node 22 does not exit early on unrefed waitForIdle timers). */
 function deferred() {
   let resolve;
   let reject;
+  const hold = setTimeout(() => {}, 10_000);
   const promise = new Promise((res, rej) => {
-    resolve = res;
-    reject = rej;
+    resolve = (value) => {
+      clearTimeout(hold);
+      res(value);
+    };
+    reject = (err) => {
+      clearTimeout(hold);
+      rej(err);
+    };
   });
   return { promise, resolve, reject };
 }
