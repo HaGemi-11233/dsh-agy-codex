@@ -25,16 +25,17 @@
  *
  * Zero external dependencies; Node.js >= 22 built-in ESM only.
  */
-import { spawn as nodeSpawn, spawnSync as nodeSpawnSync } from 'node:child_process';
+import { spawnSync as nodeSpawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import { StringDecoder } from 'node:string_decoder';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 
-import { sanitizePeerSpawnEnv, detectGitWorktree, isSensitiveCredentialPath } from '../../core/security-policy.mjs';
+import { detectGitWorktree, isSensitiveCredentialPath } from '../../core/security-policy.mjs';
 import { normaliseUsage, normaliseRateLimits } from '../../core/unified-ledger.mjs';
 
 import { resolveCodexBinary, probeCodexCli, clearCodexBinaryCache } from './codex-bin.mjs';
+import { CodexTransport, ExecTransport } from './exec-transport.mjs';
+import { AppServerTransport, APP_SERVER_ERROR_CODES } from './app-server-transport.mjs';
 import {
   RATE_LIMITED,
   UPSTREAM_ERROR,
@@ -42,14 +43,13 @@ import {
   shouldRetryCodexTurn,
 } from './upstream-errors.mjs';
 
+export { CodexTransport, ExecTransport, AppServerTransport, APP_SERVER_ERROR_CODES };
+
 const HANDOFF_SCHEMA = 'handoff/v2';
 const DEFAULT_HANDOFF_MAX_BYTES = 4096;
 const PEER_READONLY_GATE = Symbol('codexPeerReadOnlyGate');
 const DEFAULT_HEARTBEAT_MS = 15_000;
 const DEFAULT_TIMEOUT_SEC = 240;
-const MAX_CAPTURED_CHARS = 4_000_000;
-const MAX_LINE_CHARS = 1_000_000;
-const MAX_STDERR_CHARS = 64_000;
 const MAX_ATTEMPTS = 2;
 const PROBE_CACHE_MS = 30_000;
 const DEFAULT_MAX_CONSULT_JOBS = 128;
@@ -57,6 +57,7 @@ const MAX_CONSULT_PROGRESS_ENTRIES = 200;
 
 const HANDOFF_PROVIDERS = new Set(['agy', 'codex', 'dsh']);
 const SENSITIVE_SEGMENTS = new Set(['.dsh', '.codex', '.ssh', '.aws', '.gnupg']);
+const TRANSPORT_MODES = new Set(['exec', 'app-server', 'auto', 'app-server-strict']);
 
 // ---------------------------------------------------------------------------
 // Small pure helpers
@@ -123,6 +124,15 @@ function toStringArray(value) {
 function normalizeProvider(value) {
   const text = String(value ?? '').trim().toLowerCase();
   return HANDOFF_PROVIDERS.has(text) ? /** @type {'agy'|'codex'|'dsh'} */ (text) : 'codex';
+}
+
+/**
+ * @param {unknown} value
+ * @returns {'exec'|'app-server'|'auto'|'app-server-strict'}
+ */
+function normalizeTransportMode(value) {
+  const text = String(value ?? '').trim().toLowerCase();
+  return TRANSPORT_MODES.has(text) ? /** @type {'exec'|'app-server'|'auto'|'app-server-strict'} */ (text) : 'exec';
 }
 
 /**
@@ -914,6 +924,8 @@ export class HandoffCasPool {
  *   - `probeFn` / `binPath` / `binaryResolver`: binary availability injection
  *     for unit tests and single-subscription degradation.
  *   - `spawnFn(binPath, args, spawnOptions)`: child-process injection.
+ *   - `transport`: optional `CodexTransport` instance (must expose
+ *     `executeTurn`); when omitted a default `ExecTransport` is created.
  *   - `killTree(pid, { force, signal, reason })`: process-tree killer injection
  *     (default locks the tree via `taskkill /T /F` on Windows / process group
  *     signals on POSIX).
@@ -933,6 +945,9 @@ export class CodexDriver {
    *   probeFn?: Function,
    *   binaryResolver?: Function,
    *   spawnFn?: Function,
+   *   transport?: object|null,
+   *   transportMode?: 'exec'|'app-server'|'auto'|'app-server-strict',
+   *   fallbackTransport?: object|null,
    *   ledger?: object,
    *   deltaLedger?: object|null,
    *   defaultModel?: string,
@@ -960,6 +975,9 @@ export class CodexDriver {
     spawnFn,
     killTree,
     isProcessAlive,
+    transport = null,
+    transportMode,
+    fallbackTransport = null,
     terminationGraceMs = 1500,
     terminationConfirmTimeoutMs = 3000,
     ledger,
@@ -1032,6 +1050,58 @@ export class CodexDriver {
     this.ignoreUserConfig = ignoreUserConfig !== false;
     this.timeoutSec =
       Number.isFinite(Number(timeoutSec)) && Number(timeoutSec) > 0 ? Number(timeoutSec) : DEFAULT_TIMEOUT_SEC;
+    this.transportMode = normalizeTransportMode(
+      transportMode === undefined ? process.env.DSH_BRIDGE_CODEX_TRANSPORT : transportMode,
+    );
+
+    const suppliedTransport =
+      transport &&
+      (typeof transport === 'object' || typeof transport === 'function') &&
+      typeof transport.executeTurn === 'function'
+        ? transport
+        : null;
+    const suppliedFallback =
+      fallbackTransport &&
+      (typeof fallbackTransport === 'object' || typeof fallbackTransport === 'function') &&
+      typeof fallbackTransport.executeTurn === 'function'
+        ? fallbackTransport
+        : null;
+    const createExecTransport = () =>
+      new ExecTransport({
+        spawnFn: this.spawnFn,
+        killTree: this.killTree,
+        isProcessAlive: this.isProcessAlive,
+        terminationGraceMs: this.terminationGraceMs,
+        terminationConfirmTimeoutMs: this.terminationConfirmTimeoutMs,
+        heartbeatIntervalMs: this.heartbeatIntervalMs,
+        onProgress: this.onProgress,
+        baseEnv: () => this._baseEnv(),
+      });
+    const usesAppServer =
+      this.transportMode === 'app-server' ||
+      this.transportMode === 'auto' ||
+      this.transportMode === 'app-server-strict';
+
+    if (suppliedTransport) {
+      this.transport = suppliedTransport;
+    } else if (usesAppServer) {
+      this.transport = new AppServerTransport({
+        binPath: this.binPath,
+        spawnFn: this.spawnFn,
+        killTree: this.killTree,
+        isProcessAlive: this.isProcessAlive,
+        baseEnv: () => this._baseEnv(),
+        onProgress: this.onProgress,
+      });
+    } else {
+      this.transport = createExecTransport();
+    }
+
+    if (usesAppServer && this.transportMode !== 'app-server-strict') {
+      this.fallbackTransport = suppliedFallback || createExecTransport();
+    } else {
+      this.fallbackTransport = suppliedFallback;
+    }
 
     /** sessionKey -> { threadId, turnCount, updatedAtMs } */
     this._sessions = new Map();
@@ -1047,6 +1117,68 @@ export class CodexDriver {
         ? Math.floor(Number(maxConsultJobs))
         : DEFAULT_MAX_CONSULT_JOBS;
     this._consultJobSeq = 0;
+  }
+
+  /**
+   * @returns {string}
+   */
+  getTransportKind() {
+    return this.transport?.kind || 'exec';
+  }
+
+  /**
+   * Steer the active turn through the mounted transport.
+   *
+   * @param {object} [options]
+   * @returns {Promise<object>}
+   */
+  async steerTurn(options = {}) {
+    if (!this.transport || typeof this.transport.steer !== 'function') {
+      return {
+        ok: false,
+        supported: false,
+        code: 'TRANSPORT_UNSUPPORTED',
+        message: 'transport does not support mid-turn steer',
+      };
+    }
+    return await this.transport.steer(options);
+  }
+
+  /**
+   * Interrupt the active turn through the mounted transport.
+   *
+   * @param {object} [options]
+   * @returns {Promise<object>}
+   */
+  async interruptTurn(options = {}) {
+    if (!this.transport || typeof this.transport.interrupt !== 'function') {
+      return {
+        ok: false,
+        supported: false,
+        code: 'TRANSPORT_UNSUPPORTED',
+        message: 'transport does not support mid-turn interrupt',
+      };
+    }
+    return await this.transport.interrupt(options);
+  }
+
+  /**
+   * Best-effort shutdown of both the primary and fallback transports.
+   *
+   * @returns {Promise<void>}
+   */
+  async close() {
+    const primary = this.transport;
+    const fallback = this.fallbackTransport;
+    const transports = fallback && fallback !== primary ? [primary, fallback] : [primary];
+    for (const transport of transports) {
+      if (!transport || typeof transport.close !== 'function') continue;
+      try {
+        await transport.close();
+      } catch {
+        /* closing is best-effort; still attempt the next transport */
+      }
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -1624,6 +1756,15 @@ export class CodexDriver {
       if (attempt && remainingMs < 1000) break;
       last = await this._spawnOnce(executable, args, { ...turnOpts, timeoutSec: remainingMs / 1000 }, attempt);
       recordAttemptUsage(attempt, last);
+      if (this._isAcceptedAppServerFailure(last)) {
+        last = {
+          ...last,
+          noResend: true,
+          blindResendForbidden: true,
+          recoveryHint: last.recoveryHint || this._acceptedFailureHint(last),
+        };
+        break;
+      }
       if (last.cancelled) break;
       if (this._isSpawnEnoent(last)) {
         // Never retry an ENOENT caused by a missing cwd: the binary cannot fix it.
@@ -1728,7 +1869,7 @@ export class CodexDriver {
       code = RATE_LIMITED;
     }
 
-    const threadId = String(state.threadId || prevThreadId || turnOpts.threadId || '');
+    const threadId = String(state.threadId || last.threadId || prevThreadId || turnOpts.threadId || '');
     const usage = sumUsageList(attemptUsages);
     const rateLimits = normalizeRateLimitsSafe(state.rateLimits);
     const tokenCountEventCount = attemptUsages.reduce(
@@ -1748,7 +1889,7 @@ export class CodexDriver {
       progressText,
       combinedText,
       threadId,
-      turnId: String(state.turnId || ''),
+      turnId: String(state.turnId || last.turnId || ''),
       model: String(state.model || turnOpts.model || ''),
       ...(reasoningEffort ? { reasoningEffort } : {}),
       requestedModel: turnOpts.requestedModel,
@@ -1765,6 +1906,21 @@ export class CodexDriver {
       cwd,
       sandboxMode,
       approvalPolicy,
+      ...(last && last.transportKind === 'app-server'
+        ? {
+            transportKind: 'app-server',
+            accepted: last.accepted === true,
+            fallbackEligible: last.fallbackEligible === true,
+          }
+        : {}),
+      ...(last && last.transportFallback ? { transportFallback: last.transportFallback } : {}),
+      ...(last && last.noResend
+        ? {
+            noResend: true,
+            blindResendForbidden: true,
+            ...(last.recoveryHint ? { recoveryHint: last.recoveryHint } : {}),
+          }
+        : {}),
       ...(cancelled
         ? {
             cancelled: true,
@@ -2114,375 +2270,161 @@ export class CodexDriver {
   }
 
   /**
+   * @param {object} outcome
+   * @returns {boolean}
+   */
+  _isOutcomeSucceeded(outcome) {
+    return Boolean(
+      outcome &&
+        typeof outcome === 'object' &&
+        !outcome.spawnError &&
+        !outcome.timedOut &&
+        !outcome.cancelled &&
+        outcome.exitCode === 0,
+    );
+  }
+
+  /**
+   * @param {object} outcome
+   * @returns {boolean}
+   */
+  _isAppServerOutcome(outcome) {
+    if (!outcome || typeof outcome !== 'object') return false;
+    if (outcome.transportKind === 'app-server') return true;
+    return outcome.transportKind === undefined && Boolean(this.transport && this.transport.kind === 'app-server');
+  }
+
+  /**
+   * A turn was accepted by app-server and then failed/timed out. Such a turn
+   * must never be retried or replayed through the fallback transport.
+   *
+   * @param {object} outcome
+   * @returns {boolean}
+   */
+  _isAcceptedAppServerFailure(outcome) {
+    if (!this._isAppServerOutcome(outcome)) return false;
+    if (!(outcome.accepted === true || outcome.fallbackEligible === false)) return false;
+    if (outcome.cancelled === true) return false;
+    return !this._isOutcomeSucceeded(outcome);
+  }
+
+  /**
+   * @param {object} outcome
+   * @returns {string}
+   */
+  _acceptedFailureHint(outcome) {
+    const state = outcome && outcome.state && typeof outcome.state === 'object' ? outcome.state : {};
+    const threadId = String((outcome && outcome.threadId) || state.threadId || 'unknown');
+    const turnId = String((outcome && outcome.turnId) || state.turnId || 'unknown');
+    return (
+      'app-server turn was already accepted; do not blindly resend or fall back to exec. ' +
+      `Reconcile the thread state (threadId=${threadId}, turnId=${turnId}) before resuming.`
+    );
+  }
+
+  /**
    * @param {string} binPath
    * @param {string[]} args
    * @param {object} opts
    * @param {number} attempt
    * @returns {Promise<object>}
    */
-  _spawnOnce(binPath, args, opts, attempt) {
-    const spawnFn = this.spawnFn || nodeSpawn;
-    const spawnOptions = {
-      cwd: opts.cwd || process.cwd(),
-      env: sanitizePeerSpawnEnv(this._baseEnv()),
-      windowsHide: true,
-      shell: false,
-      detached: process.platform !== 'win32',
-      stdio: ['pipe', 'pipe', 'pipe'],
+  async _spawnOnce(binPath, args, opts, attempt) {
+    const transport = this.transport;
+    if (!transport || typeof transport.executeTurn !== 'function') {
+      throw new Error('CodexDriver transport does not implement executeTurn()');
+    }
+    const requestOpts = opts && typeof opts === 'object' ? opts : {};
+    const request = {
+      binPath,
+      args,
+      opts: requestOpts,
+      attempt,
+      spawnFn: this.spawnFn,
+      killTree: (pid, options) => this.killTree(pid, options),
+      isProcessAlive: (pid) => this.isProcessAlive(pid),
+      terminationGraceMs: this.terminationGraceMs,
+      terminationConfirmTimeoutMs: this.terminationConfirmTimeoutMs,
+      heartbeatIntervalMs: this.heartbeatIntervalMs,
+      onProgress: this.onProgress,
+      baseEnv: () => this._baseEnv(),
+      ingestText: (state, chunk, callOpts, meta) => this._ingestText(state, chunk, callOpts, meta),
+      ingestLine: (state, line, callOpts, meta) => this._ingestLine(state, line, callOpts, meta),
+      ingestEvent: (state, event, callOpts, meta) => this._ingestEvent(state, event, callOpts, meta),
+      appendAssistantMessage: (state, text, callOpts, meta) =>
+        this._appendAssistantMessage(state, text, callOpts, meta),
+      appendRequestDelta: (state, input, callOpts, meta) =>
+        this._appendRequestDelta(state, input, callOpts, meta),
     };
 
-    const state = {
-      text: '',
-      messages: [],
-      threadId: '',
-      turnId: '',
-      model: '',
-      usage: null,
-      tokenCountEventCount: 0,
-      rateLimits: null,
-      eventCount: 0,
-      requestDeltas: [],
-      toolCallsCount: 0,
-      _lastCumulativeUsage: null,
-      _lastDeltaSignature: null,
-      cancelled: false,
-      cancelReason: '',
-      cancelConfirmed: false,
-      termination: {
-        pid: null,
-        registered: false,
-        registeredOk: null,
-        requested: false,
-        killRequested: false,
-        killAttempts: 0,
-        treeKilled: false,
-        exited: false,
-        confirmed: false,
-        escalated: false,
-        method: null,
-        error: null,
-      },
-    };
-    const stdoutDecoder = new StringDecoder('utf8');
-    const stderrDecoder = new StringDecoder('utf8');
+    const outcome = await transport.executeTurn(request);
+    if (!outcome || typeof outcome !== 'object') return outcome;
 
-    return new Promise((resolve) => {
-      const startedAt = Date.now();
-      let child;
-      try {
-        child = spawnFn(binPath, args, spawnOptions);
-      } catch (error) {
-        resolve({
-          spawnError: error instanceof Error ? error : new Error(String(error)),
-          timedOut: false,
-          cancelled: false,
-          termination: state.termination,
-          exitCode: null,
-          signal: null,
-          stderr: '',
-          rawStdout: '',
-          state,
-          elapsedMs: 0,
-        });
-        return;
-      }
+    if (outcome.state && typeof outcome.state === 'object') {
+      if (!outcome.state.threadId && outcome.threadId) outcome.state.threadId = outcome.threadId;
+      if (!outcome.state.turnId && outcome.turnId) outcome.state.turnId = outcome.turnId;
+    }
 
-      // Minimal fake-child support for injected runners that return text only.
-      if (!child || typeof child.on !== 'function') {
-        const raw =
-          child && typeof child === 'object'
-            ? String(/** @type {any} */ (child).stdout ?? /** @type {any} */ (child).text ?? '')
-            : '';
-        this._ingestText(state, raw);
-        const cancelSignal = normalizeCancelSignal(opts.signal || opts.cancelSignal || opts.cancel);
-        const wasAborted = Boolean(cancelSignal && cancelSignal.aborted);
-        if (wasAborted) {
-          state.cancelled = true;
-          state.cancelReason = cancelReasonText(cancelSignal, 'cancelled');
-          state.cancelConfirmed = true;
-          state.termination.requested = true;
-          state.termination.exited = true;
-          state.termination.confirmed = true;
-        }
-        resolve({
-          spawnError: child ? null : new Error('spawnFn returned no child process'),
-          timedOut: false,
-          cancelled: wasAborted,
-          cancelReason: state.cancelReason || null,
-          termination: state.termination,
-          exitCode: child && Number.isFinite(Number(/** @type {any} */ (child).exitCode)) ? Number(/** @type {any} */ (child).exitCode) : 0,
-          signal: null,
-          stderr: '',
-          rawStdout: raw,
-          state,
-          elapsedMs: Date.now() - startedAt,
-        });
-        return;
-      }
+    if (!this._isAppServerOutcome(outcome)) return outcome;
 
-      let stdout = '';
-      let stderr = '';
-      let lineBuffer = '';
-      let discarding = false;
-      let settled = false;
-      let timedOut = false;
-      let spawnError = null;
-      let stdoutTruncated = false;
-      let timer = null;
-      let heartbeat = null;
-      let graceTimer = null;
-      let confirmTimer = null;
-      let cancelSignal = null;
-      let onAbort = null;
-      const termination = state.termination;
-      const pidValue = Number(child.pid);
-      const childPid = Number.isInteger(pidValue) && pidValue > 0 ? pidValue : null;
-      termination.pid = childPid;
-
-      const isAlive = (pid) => {
-        try {
-          return this.isProcessAlive(pid) === true;
-        } catch {
-          return true;
-        }
-      };
-
-      const runKillTree = (force) => {
-        const pid = termination.pid;
-        if (!pid) return;
-        termination.killAttempts += 1;
-        const killOptions = {
-          force: force === true,
-          signal: force === true ? 'SIGKILL' : 'SIGTERM',
-          reason: state.cancelReason,
-          pid,
+    if (outcome.accepted === true || outcome.fallbackEligible === false) {
+      if (this._isAcceptedAppServerFailure(outcome)) {
+        return {
+          ...outcome,
+          noResend: true,
+          blindResendForbidden: true,
+          recoveryHint: outcome.recoveryHint || this._acceptedFailureHint(outcome),
         };
-        const recordOutcome = (outcome) => {
-          if (!outcome || typeof outcome !== 'object') {
-            termination.treeKilled = true;
-            return;
-          }
-          if (outcome.ok !== false) termination.treeKilled = true;
-          if (outcome.method) termination.method = String(outcome.method);
-          if (outcome.ok === false && outcome.error && !termination.error) {
-            termination.error = String(outcome.error.message || outcome.error);
-          }
-        };
-        try {
-          const outcome = this.killTree(pid, killOptions);
-          if (outcome && typeof outcome.then === 'function') {
-            outcome.then(recordOutcome, (error) => {
-              if (!termination.error) termination.error = String((error && error.message) || error);
-            });
-          } else {
-            recordOutcome(outcome);
-          }
-        } catch (error) {
-          if (!termination.error) termination.error = String((error && error.message) || error);
-        }
-      };
-
-      const finish = (exitCode, signal, error) => {
-        if (settled) return;
-        settled = true;
-        try {
-          lineBuffer += stdoutDecoder.end();
-        } catch {
-          /* ignore decoder teardown errors */
-        }
-        if (lineBuffer.trim() !== '') this._ingestLine(state, lineBuffer);
-        if (error) spawnError = error;
-        if (timer) clearTimeout(timer);
-        if (heartbeat) clearInterval(heartbeat);
-        if (graceTimer) clearTimeout(graceTimer);
-        if (confirmTimer) clearTimeout(confirmTimer);
-        if (cancelSignal && onAbort) {
-          try {
-            cancelSignal.removeEventListener('abort', onAbort);
-          } catch {
-            /* ignore listener removal errors */
-          }
-        }
-        if (termination.requested) {
-          if (!termination.pid) {
-            termination.exited = true;
-            termination.confirmed = true;
-            state.cancelConfirmed = true;
-          } else {
-            let alive = isAlive(termination.pid);
-            if (alive && termination.killRequested) {
-              termination.escalated = true;
-              runKillTree(true);
-              alive = isAlive(termination.pid);
-            }
-            termination.exited = !alive;
-            termination.confirmed = !alive;
-            state.cancelConfirmed = !alive;
-          }
-        }
-        resolve({
-          spawnError,
-          timedOut,
-          cancelled: state.cancelled === true,
-          cancelReason: state.cancelReason || null,
-          termination,
-          exitCode: Number.isFinite(Number(exitCode)) ? Number(exitCode) : null,
-          signal: signal || null,
-          stderr,
-          rawStdout: stdout,
-          state,
-          elapsedMs: Date.now() - startedAt,
-          stdoutTruncated,
-        });
-      };
-
-      const requestCancel = (reason) => {
-        if (settled) return;
-        const text = typeof reason === 'string' && reason.trim() !== '' ? reason : 'cancelled';
-        state.cancelled = true;
-        if (!state.cancelReason) state.cancelReason = text;
-        termination.requested = true;
-        if (timer) clearTimeout(timer);
-        if (termination.killRequested) return;
-        termination.killRequested = true;
-        if (!termination.pid) return;
-        runKillTree(false);
-        if (settled) return;
-        graceTimer = setTimeout(() => {
-          if (settled) return;
-          if (!termination.confirmed) {
-            termination.escalated = true;
-            runKillTree(true);
-          }
-        }, Math.max(0, this.terminationGraceMs));
-        graceTimer.unref?.();
-        confirmTimer = setTimeout(() => {
-          if (settled) return;
-          const alive = termination.pid ? isAlive(termination.pid) : false;
-          termination.exited = !alive;
-          termination.confirmed = !alive;
-          state.cancelConfirmed = !alive;
-          finish(null, 'SIGKILL', null);
-        }, Math.max(1, this.terminationConfirmTimeoutMs));
-      };
-
-      const onStdout = (chunk) => {
-        const text = typeof chunk === 'string' ? chunk : stdoutDecoder.write(chunk);
-        if (!text) return;
-        if (stdout.length < MAX_CAPTURED_CHARS) {
-          const remaining = MAX_CAPTURED_CHARS - stdout.length;
-          stdout += text.slice(0, remaining);
-          if (text.length > remaining) stdoutTruncated = true;
-        } else {
-          stdoutTruncated = true;
-        }
-
-        let working = text;
-        let index = working.indexOf('\n');
-        while (index >= 0) {
-          const rawLine = lineBuffer + working.slice(0, index);
-          lineBuffer = '';
-          working = working.slice(index + 1);
-          if (discarding) discarding = false;
-          else if (rawLine.length <= MAX_LINE_CHARS) this._ingestLine(state, rawLine.replace(/\r$/, ''));
-          index = working.indexOf('\n');
-        }
-        lineBuffer += working;
-        if (lineBuffer.length > MAX_LINE_CHARS) {
-          lineBuffer = '';
-          discarding = true;
-        }
-      };
-
-      const onStderr = (chunk) => {
-        const text = typeof chunk === 'string' ? chunk : stderrDecoder.write(chunk);
-        if (!text) return;
-        if (stderr.length >= MAX_STDERR_CHARS) return;
-        stderr += text.slice(0, MAX_STDERR_CHARS - stderr.length);
-      };
-
-      child.stdout?.on('data', onStdout);
-      child.stderr?.on('data', onStderr);
-      child.stdin?.on('error', () => {});
-      child.on('error', (error) => finish(null, null, error instanceof Error ? error : new Error(String(error))));
-      child.on('close', (exitCode, signal) => finish(exitCode, signal, null));
-
-      cancelSignal = normalizeCancelSignal(opts.signal || opts.cancelSignal || opts.cancel);
-      const registerPid = typeof opts.registerPid === 'function' ? opts.registerPid : null;
-      if (childPid && registerPid) {
-        try {
-          const registered = registerPid(childPid);
-          termination.registered = true;
-          termination.registeredOk = !(registered && registered.ok === false);
-          if (registered && registered.ok === false && registered.code === 'JOB_ABORTED') {
-            requestCancel(cancelReasonText(cancelSignal, 'aborted'));
-          }
-        } catch (error) {
-          termination.registered = true;
-          termination.registeredOk = false;
-          if (!termination.error) termination.error = String((error && error.message) || error);
-        }
       }
+      return outcome;
+    }
 
-      try {
-        if (child.stdin && typeof child.stdin.write === 'function') {
-          if (opts.prompt) child.stdin.write(opts.prompt);
-          child.stdin.end();
-        }
-      } catch {
-        /* stdin may already be gone; the close handler settles the turn */
-      }
+    const fallback = this.fallbackTransport;
+    const preAcceptFailure =
+      outcome.accepted === false &&
+      outcome.fallbackEligible === true &&
+      outcome.cancelled !== true &&
+      !this._isOutcomeSucceeded(outcome);
+    if (
+      !preAcceptFailure ||
+      !fallback ||
+      fallback === transport ||
+      typeof fallback.executeTurn !== 'function' ||
+      this.transportMode === 'app-server-strict'
+    ) {
+      return outcome;
+    }
 
-      const timeoutMs = Math.max(1, Number(opts.timeoutSec) || DEFAULT_TIMEOUT_SEC) * 1000;
-      timer = setTimeout(() => {
-        timedOut = true;
-        try {
-          child.kill('SIGTERM');
-        } catch {
-          /* ignore */
-        }
-        const force = setTimeout(() => {
-          try {
-            child.kill('SIGKILL');
-          } catch {
-            /* ignore */
-          }
-        }, 1_500);
-        force.unref?.();
-      }, timeoutMs);
-      timer.unref?.();
-
-      if (cancelSignal) {
-        onAbort = () => requestCancel(cancelReasonText(cancelSignal, 'cancelled'));
-        if (cancelSignal.aborted) {
-          requestCancel(cancelReasonText(cancelSignal, 'cancelled'));
-        } else {
-          try {
-            cancelSignal.addEventListener('abort', onAbort, { once: true });
-          } catch {
-            onAbort = null;
-          }
-        }
-      }
-
-      const progressSink = typeof opts.onProgress === 'function' ? opts.onProgress : this.onProgress;
-      if (this.heartbeatIntervalMs > 0 && progressSink) {
-        heartbeat = setInterval(() => {
-          try {
-            progressSink({
-              elapsedMs: Date.now() - startedAt,
-              stage: 'streaming',
-              eventCount: state.eventCount,
-              attempt,
-            });
-          } catch {
-            /* progress callbacks must never break the turn */
-          }
-        }, this.heartbeatIntervalMs);
-        heartbeat.unref?.();
-      }
-    });
+    const reason = String(
+      (outcome.spawnError && outcome.spawnError.message) || outcome.stderr || 'pre_accept_failure',
+    );
+    try {
+      const fallbackOutcome = await fallback.executeTurn(request);
+      const normalized = fallbackOutcome && typeof fallbackOutcome === 'object' ? fallbackOutcome : {};
+      return {
+        ...normalized,
+        transportFallback: {
+          from: 'app-server',
+          to: fallback.kind || 'exec',
+          reason,
+        },
+      };
+    } catch (error) {
+      return {
+        ...outcome,
+        transportFallback: {
+          from: 'app-server',
+          to: fallback.kind || 'exec',
+          reason,
+          error: String((error && error.message) || error),
+        },
+      };
+    }
   }
+
+
+
+
 
   /**
    * P2-1: record one assistant message. `messages` keeps every message in
@@ -2673,10 +2615,13 @@ export class CodexDriver {
       return reason ? `codex turn cancelled: ${reason}` : 'codex turn cancelled';
     }
     const stderr = String(last && last.stderr ? last.stderr : '').trim();
-    if (stderr !== '') return stderr.slice(-1_000);
-    if (last && last.spawnError) return String(last.spawnError.message || last.spawnError);
-    if (last && last.timedOut) return 'codex turn timed out';
-    return `codex exited with code ${last && last.exitCode !== null ? last.exitCode : 'unknown'}`;
+    let detail;
+    if (stderr !== '') detail = stderr.slice(-1_000);
+    else if (last && last.spawnError) detail = String(last.spawnError.message || last.spawnError);
+    else if (last && last.timedOut) detail = 'codex turn timed out';
+    else detail = `codex exited with code ${last && last.exitCode !== null ? last.exitCode : 'unknown'}`;
+    const hint = last && typeof last.recoveryHint === 'string' ? last.recoveryHint.trim() : '';
+    return hint !== '' ? `${detail} | ${hint}` : detail;
   }
 
   // -------------------------------------------------------------------------
