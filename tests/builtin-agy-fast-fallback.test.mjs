@@ -242,7 +242,11 @@ test('LS 请求失败或超时均回退文件系统探测', async (t) => {
     cwd,
     homeDir: home,
     timeoutMs: 15,
-    requester: () => new Promise(() => {}),
+    requester: (_url, init) => new Promise(() => {
+      const hold = setTimeout(() => {}, 1000);
+      t.after(() => clearTimeout(hold));
+      init?.signal?.addEventListener('abort', () => clearTimeout(hold), { once: true });
+    }),
   });
   assert.ok(Date.now() - startedAt < 1000, 'LS 超时回退必须快速完成');
   assert.equal(timedOut.source, 'filesystem');
