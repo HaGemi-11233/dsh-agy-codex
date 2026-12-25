@@ -314,11 +314,19 @@ async function checkCodeFreshness() {
  * dead port (offline machine) and isolated test envs skip cleanly so the
  * offline gate stays green; a reachable but stale/old bridge is a hard failure.
  */
-async function checkProductionBridgeLive() {
+async function checkProductionBridgeLive(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
   const isolatedBy = isolationEnvKey();
-  const discoveryDir = dshHome();
-  const sourceBuildId = computePluginBuildId(PLUGIN_ROOT);
-  if (isolatedBy !== '') {
+  const discoveryDir =
+    typeof opts.discoveryDir === 'string' && opts.discoveryDir.trim() !== ''
+      ? path.resolve(opts.discoveryDir.trim())
+      : dshHome();
+  const sourceBuildId =
+    typeof opts.sourceBuildId === 'string' && opts.sourceBuildId.trim() !== ''
+      ? opts.sourceBuildId.trim()
+      : computePluginBuildId(PLUGIN_ROOT);
+  const allowIsolated = opts.allowIsolated === true;
+  if (isolatedBy !== '' && !allowIsolated) {
     return {
       detail: `skipped: isolated environment (${isolatedBy} set); live production bridge probe not applicable`,
       evidence: `discoveryDir=${toPosix(discoveryDir)}; sourceBuildId=${sourceBuildId.slice(0, 12)}…`,
@@ -1372,3 +1380,4 @@ if (isEntryPoint) {
 }
 
 export { runDoctor, CHECKS };
+export { checkProductionBridgeLive, checkCodexEconomyPreToolGuard, checkInstalledClientDrift };
