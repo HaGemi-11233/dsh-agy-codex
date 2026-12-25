@@ -1675,3 +1675,408 @@ test('CodexDriver.consult forwards heartbeat progress events to caller onProgres
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+/* ------------------------------------------------------------------ *
+ * 9. Client-side auto-continue loops (shared original absolute deadline)
+ * ------------------------------------------------------------------ */
+
+/**
+ * Boot the real stdio client against a scripted bridge that records every call.
+ *
+ * @param {(call: {method: string, pathname: string, body: any, index: number}) => any} handler
+ * @param {(ctx: {client: any, calls: any[]}) => Promise<void>} fn
+ * @param {Record<string, string>} [extraEnv]
+ */
+async function withScriptedBridgeClient(handler, fn, extraEnv = {}) {
+  const calls = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('end', async () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      let body = null;
+      try {
+        body = raw === '' ? null : JSON.parse(raw);
+      } catch {
+        body = null;
+      }
+      const url = new URL(req.url, 'http://127.0.0.1');
+      const entry = {
+        method: req.method,
+        pathname: url.pathname,
+        secret: req.headers['x-bridge-secret'],
+        body,
+      };
+      calls.push(entry);
+
+      let scripted;
+      try {
+        scripted = await handler({ ...entry, index: calls.length });
+      } catch {
+        scripted = { status: 500, body: { ok: false, code: 'MOCK_BRIDGE_ERROR' } };
+      }
+      const status =
+        scripted && Number.isFinite(Number(scripted.status)) ? Number(scripted.status) : 200;
+      const payload = scripted && scripted.body !== undefined ? scripted.body : scripted;
+      res.writeHead(status, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(payload ?? {}));
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-p2c-continue-'));
+  const discoveryFile = path.join(dir, 'dsh-codex-client.json');
+  fs.writeFileSync(
+    discoveryFile,
+    JSON.stringify({
+      clientId: 'codex',
+      host: '127.0.0.1',
+      port: server.address().port,
+      readSecret: DIALOGUE_SECRETS.read,
+      consultSecret: DIALOGUE_SECRETS.consult,
+      execSecret: DIALOGUE_SECRETS.exec,
+    }),
+    'utf8',
+  );
+
+  const client = startClient({
+    DSH_CODEX_CLIENT_FILE: discoveryFile,
+    DSH_BRIDGE_VERBOSE_RESPONSE: '',
+    DSH_BRIDGE_CLIENT_AUTO_CONTINUE: 'on',
+    DSH_BRIDGE_CODEX_AUTO_CONTINUE: 'on',
+    ...extraEnv,
+  });
+  try {
+    const init = await client.request('initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {},
+    });
+    assert.ok(init.message.result, `initialize failed: ${JSON.stringify(init.message)}`);
+    await fn({ client, calls });
+  } finally {
+    await client.close();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('agy_wait auto-continues within the original deadline and stops on completion', async () => {
+  let waitCalls = 0;
+  await withScriptedBridgeClient(
+    ({ pathname }) => {
+      if (pathname !== '/bridge/peer/agy/wait') {
+        return { status: 404, body: { ok: false, code: 'NOT_FOUND' } };
+      }
+      waitCalls += 1;
+      if (waitCalls < 3) {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            provider: 'agy',
+            jobId: 'agj_auto_1',
+            status: 'running',
+            settled: false,
+            taskStatus: 'running',
+            waitStatus: 'timeout',
+            isNormalTimeout: true,
+          },
+        };
+      }
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          provider: 'agy',
+          jobId: 'agj_auto_1',
+          status: 'completed',
+          settled: true,
+          taskStatus: 'completed',
+          waitStatus: 'completed',
+          result: { text: 'merged-final' },
+        },
+      };
+    },
+    async ({ client, calls }) => {
+      const result = parseBridgeResult(
+        await callTool(client, 'agy_wait', { jobId: 'agj_auto_1', timeoutMs: 2000, verbose: true }),
+      );
+      assert.equal(result.status, 200);
+      assert.equal(result.body.ok, true);
+      assert.equal(result.body.jobId, 'agj_auto_1');
+      assert.equal(result.body.waitStatus, 'completed');
+      assert.equal(result.body.taskStatus, 'completed');
+      assert.deepEqual(result.body.result, { text: 'merged-final' });
+
+      const waits = calls.filter((call) => call.pathname === '/bridge/peer/agy/wait');
+      assert.equal(waits.length, 3, 'two continuation rounds plus the terminal round');
+      for (const call of waits) {
+        assert.equal(call.body.jobId, 'agj_auto_1', 'every round must reuse the same jobId');
+        assert.ok(call.body.timeoutMs > 0 && call.body.timeoutMs <= 2000);
+      }
+      assert.ok(
+        waits[1].body.timeoutMs < waits[0].body.timeoutMs,
+        'continuation must be sliced from the remaining budget, never refresh the deadline',
+      );
+    },
+  );
+});
+
+test('agy_wait stops at the original deadline and returns timeout', async () => {
+  await withScriptedBridgeClient(
+    ({ pathname }) => {
+      if (pathname !== '/bridge/peer/agy/wait') {
+        return { status: 404, body: { ok: false, code: 'NOT_FOUND' } };
+      }
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          provider: 'agy',
+          jobId: 'agj_deadline_1',
+          status: 'running',
+          settled: false,
+          taskStatus: 'running',
+          waitStatus: 'timeout',
+          isNormalTimeout: true,
+        },
+      };
+    },
+    async ({ client, calls }) => {
+      const result = parseBridgeResult(
+        await callTool(client, 'agy_wait', {
+          jobId: 'agj_deadline_1',
+          timeoutMs: 400,
+          verbose: true,
+        }),
+      );
+      assert.equal(result.status, 200);
+      assert.equal(result.body.ok, true);
+      assert.equal(result.body.waitStatus, 'timeout');
+      assert.equal(result.body.taskStatus, 'running');
+
+      const waits = calls.filter((call) => call.pathname === '/bridge/peer/agy/wait');
+      assert.ok(waits.length >= 2, 'must continue more than once while inside the original deadline');
+      for (const call of waits) {
+        assert.equal(call.body.jobId, 'agj_deadline_1');
+        assert.ok(
+          call.body.timeoutMs > 0 && call.body.timeoutMs <= 400,
+          'each segment timeout must stay within the original deadline',
+        );
+      }
+    },
+  );
+});
+
+test('agy_wait auto-continue is disabled by DSH_BRIDGE_CODEX_AUTO_CONTINUE=off', async () => {
+  await withScriptedBridgeClient(
+    ({ pathname }) => {
+      if (pathname !== '/bridge/peer/agy/wait') {
+        return { status: 404, body: { ok: false, code: 'NOT_FOUND' } };
+      }
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          provider: 'agy',
+          jobId: 'agj_off_1',
+          status: 'running',
+          settled: false,
+          taskStatus: 'running',
+          waitStatus: 'timeout',
+        },
+      };
+    },
+    async ({ client, calls }) => {
+      const result = parseBridgeResult(
+        await callTool(client, 'agy_wait', { jobId: 'agj_off_1', timeoutMs: 2000, verbose: true }),
+      );
+      assert.equal(result.status, 200);
+      assert.equal(result.body.waitStatus, 'timeout');
+      assert.equal(
+        calls.filter((call) => call.pathname === '/bridge/peer/agy/wait').length,
+        1,
+        'env opt-out must fall back to a single wait segment',
+      );
+    },
+    { DSH_BRIDGE_CODEX_AUTO_CONTINUE: 'off' },
+  );
+});
+
+test('dsh_create_session continues by waiting on the created session and never recreates it', async () => {
+  let waitCalls = 0;
+  await withScriptedBridgeClient(
+    ({ pathname }) => {
+      if (pathname === '/bridge/session/create') {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            sessionId: 'sess-auto-1',
+            promptSent: true,
+            waitCompleted: false,
+            waitId: 'w-create-1',
+            receiptStatus: 'still_running_budget',
+            waitStatus: 'timeout',
+            taskStatus: 'running',
+            nextSeq: 0,
+            waitResult: {
+              ok: true,
+              sessionId: 'sess-auto-1',
+              running: true,
+              status: 'still_running',
+              replyReceived: false,
+              waitStatus: 'timeout',
+              taskStatus: 'running',
+              messages: [],
+              nextSeq: 0,
+            },
+          },
+        };
+      }
+      if (pathname === '/bridge/wait') {
+        waitCalls += 1;
+        if (waitCalls === 1) {
+          return {
+            status: 200,
+            body: {
+              ok: true,
+              sessionId: 'sess-auto-1',
+              running: true,
+              status: 'still_running',
+              replyReceived: false,
+              waitStatus: 'timeout',
+              taskStatus: 'running',
+              receiptStatus: 'still_running_budget',
+              targetCursors: [{ sessionId: 'sess-auto-1', nextSeq: 4 }],
+              messages: [{ seq: 4, text: 'partial' }],
+            },
+          };
+        }
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            sessionId: 'sess-auto-1',
+            running: false,
+            status: 'completed',
+            replyReceived: true,
+            waitStatus: 'completed',
+            taskStatus: 'completed',
+            receiptStatus: 'completed',
+            waitCompleted: true,
+            targetCursors: [{ sessionId: 'sess-auto-1', nextSeq: 7 }],
+            nextSeq: 7,
+            messages: [{ seq: 7, text: 'final' }],
+          },
+        };
+      }
+      return { status: 404, body: { ok: false, code: 'NOT_FOUND' } };
+    },
+    async ({ client, calls }) => {
+      const result = parseBridgeResult(
+        await callTool(client, 'dsh_create_session', {
+          prompt: 'continue me',
+          waitTimeoutSec: 2,
+          verbose: true,
+        }),
+      );
+      assert.equal(result.status, 200);
+      assert.equal(result.body.ok, true);
+      assert.equal(result.body.sessionId, 'sess-auto-1');
+      assert.equal(result.body.waitStatus, 'completed');
+      assert.equal(result.body.waitCompleted, true);
+
+      const creates = calls.filter((call) => call.pathname === '/bridge/session/create');
+      const waits = calls.filter((call) => call.pathname === '/bridge/wait');
+      assert.equal(creates.length, 1, 'the create route must be called exactly once');
+      assert.equal(waits.length, 2, 'continuation must go through /bridge/wait');
+      assert.equal(waits[0].body.sessionId, 'sess-auto-1');
+      assert.equal(waits[0].body.sinceSeq, 0);
+      assert.equal(waits[1].body.sessionId, 'sess-auto-1');
+      assert.equal(waits[1].body.sinceSeq, 4, 'next wait uses the delivered cursor');
+      for (const wait of waits) {
+        assert.equal(wait.body.waitTimeoutSec, undefined, 'must not replay create-session args');
+        assert.equal(wait.body.prompt, undefined, 'must not replay create-session args');
+        assert.equal(wait.body.requestId, undefined, 'must not replay create-session args');
+        assert.ok(wait.body.timeoutMs > 0 && wait.body.timeoutMs <= 2000);
+        assert.ok(wait.body.timeoutSec > 0 && wait.body.timeoutSec <= 2);
+      }
+
+      const messages = Array.isArray(result.body.messages) ? result.body.messages : [];
+      assert.deepEqual(
+        messages.map((message) => message.seq).sort((left, right) => left - right),
+        [4, 7],
+        'messages from every wait round must be merged',
+      );
+    },
+  );
+});
+
+test('dsh_create_session stops at the original deadline without re-calling create', async () => {
+  await withScriptedBridgeClient(
+    ({ pathname }) => {
+      if (pathname === '/bridge/session/create') {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            sessionId: 'sess-deadline-1',
+            waitCompleted: false,
+            receiptStatus: 'still_running_budget',
+            waitStatus: 'timeout',
+            taskStatus: 'running',
+            nextSeq: 0,
+            waitResult: {
+              ok: true,
+              sessionId: 'sess-deadline-1',
+              running: true,
+              status: 'still_running',
+              messages: [],
+            },
+          },
+        };
+      }
+      if (pathname === '/bridge/wait') {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            sessionId: 'sess-deadline-1',
+            running: true,
+            status: 'still_running',
+            waitStatus: 'timeout',
+            taskStatus: 'running',
+            receiptStatus: 'still_running_budget',
+            waitCompleted: false,
+            targetCursors: [{ sessionId: 'sess-deadline-1', nextSeq: 0 }],
+          },
+        };
+      }
+      return { status: 404, body: { ok: false, code: 'NOT_FOUND' } };
+    },
+    async ({ client, calls }) => {
+      const result = parseBridgeResult(
+        await callTool(client, 'dsh_create_session', {
+          prompt: 'deadline test',
+          waitTimeoutSec: 0.4,
+          verbose: true,
+        }),
+      );
+      assert.equal(result.status, 200);
+      assert.equal(result.body.ok, true);
+      assert.equal(result.body.sessionId, 'sess-deadline-1');
+      assert.equal(result.body.waitStatus, 'timeout');
+      assert.notEqual(result.body.waitCompleted, true);
+
+      const creates = calls.filter((call) => call.pathname === '/bridge/session/create');
+      const waits = calls.filter((call) => call.pathname === '/bridge/wait');
+      assert.equal(creates.length, 1, 'deadline continuation must never recreate the session');
+      assert.ok(waits.length >= 2, 'must poll /bridge/wait more than once within the budget');
+      for (const wait of waits) {
+        assert.equal(wait.body.sessionId, 'sess-deadline-1');
+        assert.ok(wait.body.timeoutMs > 0 && wait.body.timeoutMs <= 400);
+      }
+    },
+  );
+});

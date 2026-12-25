@@ -21,7 +21,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { performance } from 'node:perf_hooks';
+import { Worker } from 'node:worker_threads';
 
 import { isSensitiveCredentialPath, isUncPath } from './security-policy.mjs';
 
@@ -38,27 +38,9 @@ export const READONLY_MAX_SCAN_FILES = READONLY_MAX_SEARCH_FILES;
 export const READONLY_MAX_SEARCH_DURATION_MS = 1500;
 export const READONLY_MAX_REGEX_LENGTH = 512;
 const REGEX_MAX_NESTING = 32;
-const SEARCH_YIELD_FILES = 8;
-const SEARCH_YIELD_BYTES = 256 * 1024;
-const SEARCH_YIELD_LINES = 2048;
-const SEARCH_YIELD_ENTRIES = 128;
-
-const SEARCH_SKIP_DIRS = new Set([
-  '.git',
-  'node_modules',
-  '.venv',
-  'venv',
-  '__pycache__',
-  'dist',
-  'build',
-  '.tmp',
-  '.next',
-  '.cache',
-  'coverage',
-  '.turbo',
-  'target',
-  'vendor',
-]);
+// Worker soft deadline is maxDurationMs; the main thread terminates a stuck
+// worker shortly after, leaving room for worker startup and result delivery.
+const READONLY_SEARCH_HARD_TIMEOUT_GRACE_MS = 250;
 
 const OUTLINE_PATTERNS = [
   /^\s{0,3}#{1,6}\s+\S/,
@@ -640,31 +622,7 @@ export function analyzeRegexSafety(pattern) {
   return analyzeRegexAst(ast);
 }
 
-// ---- Event-loop yielding and scan budget helpers --------------------------
-
-function nowMs() {
-  return performance.now();
-}
-
-function yieldToEventLoop() {
-  return new Promise((resolve) => setImmediate(resolve));
-}
-
-async function safeStatAsync(p) {
-  try {
-    return await fs.promises.stat(p);
-  } catch {
-    return null;
-  }
-}
-
-async function realpathOrEmptyAsync(p) {
-  try {
-    return await fs.promises.realpath(p);
-  } catch {
-    return '';
-  }
-}
+// ---- Search scan budget resolution (enforced inside the worker) -----------
 
 function pickBudgetValue(body, options, keys, fallback, max, allowZero) {
   const nestedBody = isPlainObject(body.budget) ? body.budget : null;
@@ -684,7 +642,14 @@ function pickBudgetValue(body, options, keys, fallback, max, allowZero) {
   return fallback;
 }
 
-function createScanBudget(body, options) {
+/**
+ * Resolve scan budget limits on the validating main thread. The worker gets
+ * concrete numbers and owns its own counters and soft deadline.
+ *
+ * @param {object} body
+ * @param {object} options
+ */
+function resolveScanLimits(body, options) {
   return {
     maxBytes: pickBudgetValue(
       body,
@@ -710,33 +675,7 @@ function createScanBudget(body, options) {
       READONLY_MAX_SEARCH_DURATION_MS,
       true,
     ),
-    bytesScanned: 0,
-    filesScanned: 0,
-    startedAt: nowMs(),
-    exhaustedReason: '',
   };
-}
-
-function markExhausted(budget, reason) {
-  if (!budget.exhaustedReason) budget.exhaustedReason = reason;
-  return budget.exhaustedReason;
-}
-
-function timeBudgetExhausted(budget) {
-  if (budget.exhaustedReason === 'MAX_DURATION_MS') return true;
-  if (nowMs() - budget.startedAt >= budget.maxDurationMs) {
-    markExhausted(budget, 'MAX_DURATION_MS');
-    return true;
-  }
-  return false;
-}
-
-function budgetExhaustedReason(budget) {
-  if (budget.exhaustedReason) return budget.exhaustedReason;
-  if (budget.filesScanned >= budget.maxFiles) return markExhausted(budget, 'MAX_FILES');
-  if (budget.bytesScanned >= budget.maxBytes) return markExhausted(budget, 'MAX_SCAN_BYTES');
-  if (nowMs() - budget.startedAt >= budget.maxDurationMs) return markExhausted(budget, 'MAX_DURATION_MS');
-  return '';
 }
 
 /** @param {string} target @param {string} root */
@@ -1128,89 +1067,6 @@ function globToRegExp(glob) {
 }
 
 /**
- * Collect candidate files under a validated start path asynchronously,
- * yielding to the event loop while walking and stopping at the file/time budget.
- *
- * @param {string} startReal
- * @param {string} cwd
- * @param {{resolved:string, real:string}[]} roots
- * @param {string} [home]
- * @param {number} limit
- * @param {object} budget
- */
-async function collectSearchFiles(startReal, cwd, roots, home, limit, budget) {
-  const files = [];
-  let limitReached = false;
-  let truncatedReason = '';
-  if (budget.exhaustedReason) {
-    return { files, limitReached: true, truncatedReason: budget.exhaustedReason };
-  }
-  const stat = await safeStatAsync(startReal);
-  if (!stat) return { files, limitReached, truncatedReason };
-  const toRel = (real) => {
-    const rel = path.relative(cwd, real);
-    return (rel === '' ? path.basename(real) : rel).replace(/\\/g, '/');
-  };
-  if (stat.isFile()) {
-    files.push({ real: startReal, rel: toRel(startReal) });
-    return { files, limitReached, truncatedReason };
-  }
-  if (!stat.isDirectory()) return { files, limitReached, truncatedReason };
-
-  let entriesSinceYield = 0;
-  const walk = async (dir, depth) => {
-    if (limitReached || depth > 32) return;
-    if (timeBudgetExhausted(budget)) {
-      limitReached = true;
-      truncatedReason = budget.exhaustedReason || 'MAX_DURATION_MS';
-      return;
-    }
-    let entries;
-    try {
-      entries = await fs.promises.readdir(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    entries.sort((a, b) => String(a.name).localeCompare(String(b.name)));
-    for (const entry of entries) {
-      if (limitReached) return;
-      if (timeBudgetExhausted(budget)) {
-        limitReached = true;
-        truncatedReason = budget.exhaustedReason || 'MAX_DURATION_MS';
-        return;
-      }
-      entriesSinceYield += 1;
-      if (entriesSinceYield >= SEARCH_YIELD_ENTRIES) {
-        entriesSinceYield = 0;
-        await yieldToEventLoop();
-      }
-      const name = asText(entry.name);
-      if (name === '' || entry.isSymbolicLink()) continue;
-      const full = path.join(dir, name);
-      if (isReadonlySensitivePath(full, home)) continue;
-      if (entry.isDirectory()) {
-        if (SEARCH_SKIP_DIRS.has(name.toLowerCase())) continue;
-        const realDir = await realpathOrEmptyAsync(full);
-        if (realDir === '' || !isReallyInsideRoots(roots, realDir)) continue;
-        await walk(realDir, depth + 1);
-        continue;
-      }
-      if (!entry.isFile()) continue;
-      if (files.length >= limit) {
-        limitReached = true;
-        truncatedReason = 'MAX_FILES';
-        return;
-      }
-      const realFile = await realpathOrEmptyAsync(full);
-      if (realFile === '' || !isReallyInsideRoots(roots, realFile)) continue;
-      files.push({ real: realFile, rel: toRel(realFile) });
-    }
-  };
-  await walk(startReal, 0);
-  return { files, limitReached, truncatedReason };
-}
-
-/**
  * Trim a search result until its serialized JSON fits `cap` bytes.
  *
  * @param {{ok:boolean, queries:object[], totalMatches:number, truncated:boolean}} result
@@ -1246,12 +1102,110 @@ function fitSearchResult(result, cap) {
 }
 
 /**
+ * Run one validated search job inside a dedicated worker thread.
+ *
+ * The main thread owns the hard timeout timer: on expiry it calls
+ * `worker.terminate()` immediately so a slow scan or regex cannot keep
+ * occupying the bridge. Every terminal path (message / timeout / error /
+ * exit) clears the timer and settles exactly once.
+ *
+ * @param {object} job
+ * @param {number} maxDurationMs
+ * @returns {Promise<
+ *   | {kind: 'message', message: unknown}
+ *   | {kind: 'timeout'}
+ *   | {kind: 'error', error: unknown}
+ *   | {kind: 'exit', code: number}
+ * >}
+ */
+function runReadonlySearchWorker(job, maxDurationMs) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer = null;
+    let worker = null;
+    const terminateWorker = () => {
+      if (!worker) return;
+      try {
+        const pending = worker.terminate();
+        if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+      } catch {
+        // Best-effort resource reclamation; never surface teardown errors.
+      }
+    };
+    const finish = (outcome) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      resolve(outcome);
+    };
+    try {
+      worker = new Worker(new URL('./readonly-search-worker.mjs', import.meta.url), {
+        workerData: job,
+      });
+    } catch (error) {
+      resolve({ kind: 'error', error });
+      return;
+    }
+    const hardTimeoutMs =
+      Math.max(0, Number(maxDurationMs) || 0) + READONLY_SEARCH_HARD_TIMEOUT_GRACE_MS;
+    timer = setTimeout(() => {
+      if (settled) return;
+      terminateWorker();
+      finish({ kind: 'timeout' });
+    }, hardTimeoutMs);
+    worker.once('message', (message) => {
+      terminateWorker();
+      finish({ kind: 'message', message });
+    });
+    worker.once('error', (error) => {
+      terminateWorker();
+      finish({ kind: 'error', error });
+    });
+    worker.once('exit', (code) => {
+      if (settled) return;
+      finish({ kind: 'exit', code });
+    });
+  });
+}
+
+/**
+ * Standard MAX_DURATION_MS truncation response when the hard timer terminates
+ * the worker (matches the soft-budget result shape).
+ *
+ * @param {{pattern: string, isRegex: boolean}[]} compiled
+ */
+function buildSearchTimeoutResult(compiled) {
+  const queries = compiled.map((query) => ({
+    pattern: query.pattern,
+    regex: query.isRegex,
+    totalMatches: 0,
+    filesWithHits: 0,
+    truncated: true,
+    hits: [],
+    truncatedReason: 'MAX_DURATION_MS',
+  }));
+  return {
+    ok: true,
+    queries,
+    totalMatches: 0,
+    truncated: true,
+    truncatedReason: 'MAX_DURATION_MS',
+  };
+}
+
+/**
  * POST /bridge/readonly/search handler core.
  *
- * The scan is async and yields to the event loop in batches. A single request
- * is bounded by total scanned bytes, files and wall-clock duration (overridable
- * for tests through `maxScanBytes` / `maxFiles` / `maxDurationMs`). Unsafe
- * regex patterns are statically rejected before compilation.
+ * The main thread validates inputs, path/root boundaries, credentials and
+ * UNSAFE_REGEX statically, then runs the directory walk and file-content
+ * matching in a dedicated `worker_threads` worker. A single request is
+ * bounded by total scanned bytes, files and wall-clock duration (overridable
+ * for tests through `maxScanBytes` / `maxFiles` / `maxDurationMs`); on hard
+ * timeout the worker is terminated and a MAX_DURATION_MS truncation response
+ * is returned.
  *
  * @param {unknown} payload
  * @param {{allowedRoots?: unknown, home?: string, maxScanBytes?: number, maxFiles?: number, maxDurationMs?: number}} [options]
@@ -1280,7 +1234,6 @@ export async function readonlySearch(payload, options = {}) {
 
   const cap = normalizeCap(body.maxTotalBytes);
   const compiled = [];
-  const fileCache = new Map();
 
   for (const rawQuery of rawQueries) {
     const query = isPlainObject(rawQuery) ? rawQuery : {};
@@ -1348,145 +1301,46 @@ export async function readonlySearch(payload, options = {}) {
     });
   }
 
-  const scanBudget = createScanBudget(body, safeOptions);
-  const collectionLimit = Math.min(READONLY_MAX_SEARCH_FILES, scanBudget.maxFiles);
-  const queries = [];
-  let totalMatches = 0;
-  let scanTruncated = false;
-  let scanTruncatedReason = '';
-  const noteScanTruncation = (reason) => {
-    scanTruncated = true;
-    if (!scanTruncatedReason) scanTruncatedReason = reason || 'MAX_FILES';
-  };
-
-  for (const query of compiled) {
-    if (!fileCache.has(query.startKey)) {
-      if (scanBudget.exhaustedReason) {
-        fileCache.set(query.startKey, {
-          files: [],
-          limitReached: true,
-          truncatedReason: scanBudget.exhaustedReason,
-        });
-      } else {
-        fileCache.set(
-          query.startKey,
-          await collectSearchFiles(query.startReal, cwdResult.cwd, roots, home, collectionLimit, scanBudget),
-        );
-      }
-    }
-    const collected = fileCache.get(query.startKey);
-    if (collected.limitReached) noteScanTruncation(collected.truncatedReason || 'MAX_FILES');
-
-    const hits = [];
-    let queryMatches = 0;
-    let filesWithHits = 0;
-    let queryTruncated = collected.limitReached;
-    let queryTruncatedReason = collected.limitReached ? collected.truncatedReason || 'MAX_FILES' : '';
-    let filesSinceYield = 0;
-    let bytesSinceYield = 0;
-    let stoppedByBudget = false;
-
-    for (const file of collected.files) {
-      if (queryMatches >= READONLY_MAX_SEARCH_MATCHES) {
-        queryTruncated = true;
-        if (!queryTruncatedReason) queryTruncatedReason = 'MAX_MATCHES';
-        break;
-      }
-      const exhausted = budgetExhaustedReason(scanBudget);
-      if (exhausted) {
-        noteScanTruncation(exhausted);
-        queryTruncated = true;
-        if (!queryTruncatedReason) queryTruncatedReason = exhausted;
-        break;
-      }
-      if (query.globMatcher) {
-        const base = file.rel.slice(file.rel.lastIndexOf('/') + 1);
-        const target = query.globHasSlash ? file.rel : base;
-        if (!query.globMatcher.test(target)) continue;
-      }
-      const stat = await safeStatAsync(file.real);
-      if (!stat || !stat.isFile() || stat.size > READONLY_MAX_SEARCH_FILE_BYTES) continue;
-      if (scanBudget.bytesScanned > 0 && scanBudget.bytesScanned + stat.size > scanBudget.maxBytes) {
-        const reason = markExhausted(scanBudget, 'MAX_SCAN_BYTES');
-        noteScanTruncation(reason);
-        queryTruncated = true;
-        if (!queryTruncatedReason) queryTruncatedReason = reason;
-        break;
-      }
-      let text;
-      try {
-        text = await fs.promises.readFile(file.real, 'utf8');
-      } catch {
-        continue;
-      }
-      scanBudget.filesScanned += 1;
-      const fileBytes = Buffer.byteLength(text, 'utf8');
-      scanBudget.bytesScanned += fileBytes;
-      filesSinceYield += 1;
-      bytesSinceYield += fileBytes;
-
-      if (!text.includes('\u0000')) {
-        const lines = splitLines(text);
-        let fileMatched = false;
-        for (let index = 0; index < lines.length; index += 1) {
-          if (index > 0 && index % SEARCH_YIELD_LINES === 0) {
-            await yieldToEventLoop();
-            if (timeBudgetExhausted(scanBudget)) {
-              const reason = scanBudget.exhaustedReason || 'MAX_DURATION_MS';
-              noteScanTruncation(reason);
-              queryTruncated = true;
-              if (!queryTruncatedReason) queryTruncatedReason = reason;
-              stoppedByBudget = true;
-              break;
-            }
-          }
-          const line = lines[index];
-          if (!query.matcher.test(line)) continue;
-          fileMatched = true;
-          queryMatches += 1;
-          if (hits.length < query.maxHits) {
-            hits.push({ path: file.rel, line: index + 1, text: line.trim().slice(0, 160) });
-          }
-          if (queryMatches >= READONLY_MAX_SEARCH_MATCHES) {
-            queryTruncated = true;
-            if (!queryTruncatedReason) queryTruncatedReason = 'MAX_MATCHES';
-            break;
-          }
-        }
-        if (fileMatched) filesWithHits += 1;
-      }
-      if (stoppedByBudget) break;
-      if (queryMatches >= READONLY_MAX_SEARCH_MATCHES) break;
-      if (filesSinceYield >= SEARCH_YIELD_FILES || bytesSinceYield >= SEARCH_YIELD_BYTES) {
-        await yieldToEventLoop();
-        filesSinceYield = 0;
-        bytesSinceYield = 0;
-      }
-    }
-    if (queryMatches > hits.length) {
-      queryTruncated = true;
-      if (!queryTruncatedReason) queryTruncatedReason = 'MAX_HITS';
-    }
-    totalMatches += queryMatches;
-    const queryResult = {
+  const limits = resolveScanLimits(body, safeOptions);
+  const job = {
+    cwd: cwdResult.cwd,
+    roots: roots.map((root) => ({ resolved: root.resolved, real: root.real })),
+    home: typeof home === 'string' ? home : undefined,
+    queries: compiled.map((query) => ({
       pattern: query.pattern,
-      regex: query.isRegex,
-      totalMatches: queryMatches,
-      filesWithHits,
-      truncated: queryTruncated,
-      hits,
-    };
-    if (queryTruncated && queryTruncatedReason) queryResult.truncatedReason = queryTruncatedReason;
-    queries.push(queryResult);
-  }
-
-  if (scanBudget.exhaustedReason && !scanTruncated) noteScanTruncation(scanBudget.exhaustedReason);
-  const result = {
-    ok: true,
-    queries,
-    totalMatches,
-    truncated: scanTruncated,
+      isRegex: query.isRegex,
+      matcherSource: query.matcher.source,
+      matcherFlags: query.matcher.flags,
+      startReal: query.startReal,
+      startKey: query.startKey,
+      globSource: query.globMatcher ? query.globMatcher.source : '',
+      globFlags: query.globMatcher ? query.globMatcher.flags : '',
+      globHasSlash: query.globHasSlash,
+      maxHits: query.maxHits,
+    })),
+    limits,
   };
-  if (scanTruncated) result.truncatedReason = scanTruncatedReason || 'MAX_FILES';
-  return { status: 200, body: fitSearchResult(result, cap) };
+
+  const outcome = await runReadonlySearchWorker(job, limits.maxDurationMs);
+  if (outcome.kind === 'timeout') {
+    return { status: 200, body: fitSearchResult(buildSearchTimeoutResult(compiled), cap) };
+  }
+  if (outcome.kind === 'message' && isPlainObject(outcome.message) && outcome.message.ok === true) {
+    const result = outcome.message.result;
+    if (isPlainObject(result)) {
+      return { status: 200, body: fitSearchResult(result, cap) };
+    }
+  }
+  let detail = 'readonly search worker failed';
+  if (outcome.kind === 'message' && isPlainObject(outcome.message)) {
+    detail = asText(outcome.message.error) || detail;
+  } else if (outcome.kind === 'error' && outcome.error && outcome.error.message) {
+    detail = String(outcome.error.message);
+  } else if (outcome.kind === 'exit') {
+    detail = `readonly search worker exited with code ${String(outcome.code)}`;
+  }
+  return {
+    status: 500,
+    body: { ok: false, code: 'SEARCH_WORKER_FAILED', error: detail },
+  };
 }

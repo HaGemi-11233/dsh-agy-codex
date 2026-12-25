@@ -542,3 +542,111 @@ test('search: event loop stays responsive while scanning a large directory', asy
   assert.ok(ticks >= 4, `expected event loop ticks during search, got ${ticks}`);
   assert.ok(maxGapMs < 200, `event loop was blocked for ${maxGapMs}ms`);
 });
+
+test('search worker: normal scan returns consistent results off the main thread', async () => {
+  const h = await harness();
+  let ticks = 0;
+  let done = false;
+  const tick = () => {
+    if (done) return;
+    ticks += 1;
+    setImmediate(tick);
+  };
+  setImmediate(tick);
+
+  let res;
+  try {
+    res = await postSearch(h, {
+      cwd: h.workspace,
+      queries: [{ pattern: 'BULK_TOKEN', glob: '*.txt', maxHits: 5 }],
+    });
+  } finally {
+    done = true;
+  }
+
+  assert.equal(res.status, 200);
+  assert.equal(res.json.ok, true);
+  assert.equal(res.json.truncated, false);
+  const query = res.json.queries[0];
+  assert.equal(query.pattern, 'BULK_TOKEN');
+  assert.equal(query.regex, false);
+  assert.equal(query.totalMatches, 400);
+  assert.equal(query.filesWithHits, 1);
+  assert.equal(query.hits.length, 5);
+  assert.equal(query.truncated, true);
+  assert.equal(query.truncatedReason, 'MAX_HITS');
+  assert.ok(query.hits.every((hit) => hit.path === 'src/bulk.txt'));
+  assert.ok(ticks >= 2, `expected main event loop ticks during worker scan, got ${ticks}`);
+});
+
+test('search worker: timeout returns MAX_DURATION_MS and keeps the main loop responsive', async () => {
+  const h = await harness();
+  const dir = path.join(h.workspace, 'worker-timeout');
+  fs.mkdirSync(dir, { recursive: true });
+  const chunk = `TIMEOUT_TOKEN ${'a'.repeat(200)}\n`;
+  for (let index = 0; index < 40; index += 1) {
+    fs.writeFileSync(path.join(dir, `t-${String(index).padStart(2, '0')}.txt`), chunk.repeat(128));
+  }
+
+  let ticks = 0;
+  let maxGapMs = 0;
+  let last = performance.now();
+  let done = false;
+  const tick = () => {
+    if (done) return;
+    const now = performance.now();
+    const gap = now - last;
+    if (gap > maxGapMs) maxGapMs = gap;
+    last = now;
+    ticks += 1;
+    setImmediate(tick);
+  };
+  setImmediate(tick);
+
+  let res;
+  const started = performance.now();
+  try {
+    res = await postSearch(h, {
+      cwd: h.workspace,
+      queries: [{ pattern: 'TIMEOUT_TOKEN', path: 'worker-timeout' }],
+      maxDurationMs: 0,
+    });
+  } finally {
+    done = true;
+  }
+  const elapsed = performance.now() - started;
+
+  assert.equal(res.status, 200);
+  assert.equal(res.json.ok, true);
+  assert.equal(res.json.truncated, true);
+  assert.equal(res.json.truncatedReason, 'MAX_DURATION_MS');
+  const query = res.json.queries[0];
+  assert.equal(query.truncated, true);
+  assert.equal(query.truncatedReason, 'MAX_DURATION_MS');
+  assert.ok(Array.isArray(query.hits));
+  assert.ok(elapsed < 1500, `timeout response took ${elapsed}ms`);
+  assert.ok(ticks >= 2, `expected main event loop ticks during timeout, got ${ticks}`);
+  assert.ok(maxGapMs < 200, `main loop was blocked for ${maxGapMs}ms during timeout`);
+});
+
+test('search worker: UNSAFE_REGEX is still rejected on the main thread before worker launch', async () => {
+  const h = await harness();
+  const started = performance.now();
+  const direct = await readonlySearch(
+    { cwd: h.workspace, queries: [{ pattern: '(a+)+', regex: true }] },
+    { allowedRoots: [h.workspace] },
+  );
+  const elapsed = performance.now() - started;
+  assert.equal(direct.status, 400);
+  assert.equal(direct.body.ok, false);
+  assert.equal(direct.body.code, 'UNSAFE_REGEX');
+  assert.ok(elapsed < 50, `UNSAFE_REGEX rejection took ${elapsed}ms`);
+
+  const viaHttp = await postSearch(h, {
+    cwd: h.workspace,
+    queries: [{ pattern: '(a|aa)+', regex: true }],
+  });
+  assert.equal(viaHttp.status, 400);
+  assert.equal(viaHttp.json.ok, false);
+  assert.equal(viaHttp.json.code, 'UNSAFE_REGEX');
+});

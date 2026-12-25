@@ -18,10 +18,11 @@
  */
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
   DEFAULT_MAX_READ_BYTES,
@@ -75,6 +76,20 @@ function evaluate(command, options = {}) {
     tool_input: { [inputKey]: command },
   };
   return evaluatePreToolGuard(payload, { env, stateDir, cwd });
+}
+
+function runGuardWorker(script) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    let stderr = '';
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk;
+    });
+    child.on('error', reject);
+    child.on('close', (code) => resolve({ code, stderr }));
+  });
 }
 
 test('unbounded full read of a big file is denied with Codex PreToolUse JSON', () => {
@@ -172,6 +187,55 @@ test('the 5th local read/scan command in the same turn is denied', () => {
   assert.equal(otherSession.readCount, 1);
 });
 
+test('missing session_id isolates by cwd hash and skips aggregation when cwd is also missing', () => {
+  const stateFile = path.join(makeTempDir(), 'turn-reads.json');
+  const basePayload = {
+    hook_event_name: 'PreToolUse',
+    turn_id: 'turn-shared',
+    tool_name: 'Bash',
+    tool_input: { command: 'rg TODO src' },
+  };
+  const options = { env: {}, stateFile, maxReadsPerTurn: 1 };
+  const cwdA = path.join(fixtureDir, 'isolated-a');
+  const cwdB = path.join(fixtureDir, 'isolated-b');
+
+  const firstA = evaluatePreToolGuard({ ...basePayload, cwd: cwdA }, options);
+  assert.equal(firstA.decision, 'allow');
+  assert.equal(firstA.readCount, 1);
+  const secondA = evaluatePreToolGuard({ ...basePayload, cwd: cwdA }, options);
+  assert.equal(secondA.decision, 'deny');
+  assert.equal(secondA.code, 'turn-read-limit');
+  const firstB = evaluatePreToolGuard({ ...basePayload, cwd: cwdB }, options);
+  assert.equal(firstB.decision, 'allow');
+  assert.equal(firstB.readCount, 1);
+  const otherTurnA = evaluatePreToolGuard(
+    { ...basePayload, cwd: cwdA, turn_id: 'turn-other' },
+    options,
+  );
+  assert.equal(otherTurnA.decision, 'allow');
+  assert.equal(otherTurnA.readCount, 1);
+
+  const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  const keys = Object.keys(state.turns);
+  assert.equal(keys.length, 3);
+  assert.ok(keys.every((key) => /^cwd:[0-9a-f]{12}::turn-/.test(key)), keys.join(', '));
+  assert.equal(keys.some((key) => key.includes('no-session')), false);
+  assert.equal(new Set(keys.map((key) => key.split('::')[0])).size, 2);
+
+  const noCwdStateFile = path.join(makeTempDir(), 'no-cwd.json');
+  const noCwdOptions = { env: {}, stateFile: noCwdStateFile, maxReadsPerTurn: 0 };
+  for (let index = 0; index < 3; index += 1) {
+    const result = evaluatePreToolGuard(basePayload, noCwdOptions);
+    assert.equal(result.decision, 'allow');
+    assert.equal(result.readCount, undefined);
+  }
+  assert.equal(
+    fs.existsSync(noCwdStateFile),
+    false,
+    'missing session_id and cwd must not write a shared no-session bucket',
+  );
+});
+
 test('DSH_ECONOMY_MAX_READS_PER_TURN overrides the per-turn budget', () => {
   const stateDir = makeTempDir();
   const options = {
@@ -185,6 +249,85 @@ test('DSH_ECONOMY_MAX_READS_PER_TURN overrides the per-turn budget', () => {
   const third = evaluate(`Get-Content "${smallFile}" -TotalCount 1`, options);
   assert.equal(third.decision, 'deny');
   assert.equal(third.code, 'turn-read-limit');
+});
+
+test('concurrent writers to the same state file keep every count with an atomic lock', async () => {
+  const stateFile = path.join(makeTempDir(), 'turn-reads.json');
+  const guardUrl = pathToFileURL(
+    path.join(ROOT, 'clients', 'codex-economy-plugin', 'bin', 'pre-tool-guard.mjs'),
+  ).href;
+  const sessionId = 'sess-concurrent';
+  const turnId = 'turn-concurrent';
+  const workers = 5;
+  const iterations = 4;
+  const script = `
+import { evaluatePreToolGuard } from ${JSON.stringify(guardUrl)};
+const options = {
+  env: { DSH_ECONOMY_MAX_READS_PER_TURN: '100000' },
+  stateFile: ${JSON.stringify(stateFile)},
+};
+for (let i = 0; i < ${iterations}; i += 1) {
+  evaluatePreToolGuard(
+    {
+      hook_event_name: 'PreToolUse',
+      session_id: ${JSON.stringify(sessionId)},
+      turn_id: ${JSON.stringify(turnId)},
+      cwd: ${JSON.stringify(fixtureDir)},
+      tool_name: 'Bash',
+      tool_input: { command: 'rg TODO src' },
+    },
+    options,
+  );
+}
+`;
+  const results = await Promise.all(
+    Array.from({ length: workers }, () => runGuardWorker(script)),
+  );
+  for (const { code, stderr } of results) {
+    assert.equal(code, 0, stderr);
+  }
+  const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  assert.equal(state.turns[`${sessionId}::${turnId}`].count, workers * iterations);
+  assert.equal(fs.existsSync(`${stateFile}.lock`), false, 'lock file must be released');
+  assert.deepEqual(
+    fs.readdirSync(path.dirname(stateFile)).filter((name) => name.endsWith('.tmp')),
+    [],
+    'no temp files may remain',
+  );
+});
+
+test('stale state locks are reclaimed and lock timeout fails open', () => {
+  const stateFile = path.join(makeTempDir(), 'turn-reads.json');
+  const lockFile = `${stateFile}.lock`;
+  const payload = {
+    hook_event_name: 'PreToolUse',
+    session_id: 'sess-lock',
+    turn_id: 'turn-lock',
+    cwd: fixtureDir,
+    tool_name: 'Bash',
+    tool_input: { command: 'rg TODO src' },
+  };
+
+  fs.writeFileSync(lockFile, JSON.stringify({ pid: 999999, createdAt: Date.now() - 60_000 }));
+  const first = evaluatePreToolGuard(payload, { env: {}, stateFile });
+  assert.equal(first.decision, 'allow');
+  assert.equal(first.readCount, 1);
+  assert.equal(fs.existsSync(lockFile), false);
+
+  fs.writeFileSync(lockFile, '');
+  const old = new Date(Date.now() - 60_000);
+  fs.utimesSync(lockFile, old, old);
+  const second = evaluatePreToolGuard(payload, { env: {}, stateFile });
+  assert.equal(second.decision, 'allow');
+  assert.equal(second.readCount, 2);
+
+  fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, createdAt: Date.now() }));
+  const blocked = evaluatePreToolGuard(payload, { env: {}, stateFile, lockTimeoutMs: 30 });
+  assert.equal(blocked.decision, 'allow');
+  assert.equal(blocked.readCount, undefined);
+  const persisted = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  assert.equal(persisted.turns['sess-lock::turn-lock'].count, 2);
+  fs.rmSync(lockFile, { force: true });
 });
 
 test('small files and bounded slices are allowed', () => {
@@ -360,6 +503,33 @@ test('0.180 exec / code_mode_host payloads extract inner shell commands statical
     );
     assert.equal(result.decision, 'deny', JSON.stringify(payload));
     assert.equal(result.code, 'big-file-read', JSON.stringify(payload));
+  }
+});
+
+test('code_mode_host JS extraction handles templates, multiline args and array args', () => {
+  const winPath = bigFile.replace(/\\/g, '\\\\');
+  const cases = [
+    'await tools.exec_command({\n  cmd: `\n    Get-Content "' + winPath + '" -Raw\n  `,\n});',
+    'await tools.exec_command({ cmd: `Get-Content "${"big.txt"}" -Raw` });',
+    'await tools.exec_command(\n  {\n    cmd:\n      "Get-Content ' + winPath + '",\n  },\n);',
+    'await tools.exec_command({ command: ["cat", "' + winPath + '"] });',
+    'execFileSync(\n  "cat",\n  [\n    "' + winPath + '",\n  ],\n  { encoding: "utf8" },\n);',
+    'await tools.spawnSync(`cat`, [`' + winPath + '`]);',
+  ];
+  for (const code of cases) {
+    const result = evaluatePreToolGuard(
+      {
+        hook_event_name: 'PreToolUse',
+        session_id: 'sess-exec-extract',
+        turn_id: 'turn-exec-extract',
+        cwd: fixtureDir,
+        tool_name: 'exec',
+        tool_input: { code },
+      },
+      { env: {}, stateDir: makeTempDir(), maxReadsPerTurn: 100 },
+    );
+    assert.equal(result.decision, 'deny', code);
+    assert.equal(result.code, 'big-file-read', code);
   }
 });
 

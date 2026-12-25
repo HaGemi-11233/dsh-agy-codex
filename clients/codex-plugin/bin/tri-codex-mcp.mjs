@@ -33,9 +33,10 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 
-import { clampWaitSegmentMs, isWaitRoute, waitOptions } from './lib/wait-timeout.mjs';
+import { clampWaitSegmentMs, isWaitRoute, waitOptions, WAIT_SEGMENT_MAX_MS } from './lib/wait-timeout.mjs';
 import { compactResponse, isVerboseResponse } from './lib/sparse-response.mjs';
 import {
+  AUTO_CONTINUE_TOTAL_BUDGET_CAP_MS,
   CLIENT_WAIT_MAX_EXTRA_ATTEMPTS,
   CLIENT_WAIT_TOTAL_BUDGET_MS,
   advanceBatchWaitCursors,
@@ -48,7 +49,9 @@ import {
   recordBatchDeliveredCursors,
   recordDeliveredCursor,
   shapeWaitResponse,
+  shouldAutoContinueAgyWait,
   shouldAutoContinueBatchWait,
+  shouldAutoContinueSessionWait,
   shouldAutoContinueWait,
 } from './lib/economy-guard.mjs';
 
@@ -1078,6 +1081,426 @@ async function requestWaitWithAutoContinue(
  * @param {string} name
  * @param {Record<string, unknown>} args
  */
+/** 自动续等轮次之间的短暂间隔，避免服务端立即返回时热循环。 */
+const AUTO_CONTINUE_RETRY_DELAY_MS = 10;
+
+function trimmedString(value) {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function sleepBetweenContinueRounds(ms) {
+  const wait = Math.floor(Number(ms));
+  if (!Number.isFinite(wait) || wait <= 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    setTimeout(resolve, wait);
+  });
+}
+
+function parseBridgeJsonResponse(response) {
+  try {
+    const parsed = JSON.parse(response && response.text);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function maxSeqFromWaitPayload(payload) {
+  let max = null;
+  const lists = [];
+  if (Array.isArray(payload?.messages)) lists.push(payload.messages);
+  if (payload?.transcript && Array.isArray(payload.transcript.messages)) {
+    lists.push(payload.transcript.messages);
+  }
+  if (payload?.waitResult && typeof payload.waitResult === 'object') {
+    if (Array.isArray(payload.waitResult.messages)) lists.push(payload.waitResult.messages);
+    if (payload.waitResult.transcript && Array.isArray(payload.waitResult.transcript.messages)) {
+      lists.push(payload.waitResult.transcript.messages);
+    }
+  }
+  for (const list of lists) {
+    for (const message of list) {
+      const seq = Number(message && message.seq);
+      if (!Number.isFinite(seq) || seq < 0) continue;
+      const floored = Math.floor(seq);
+      if (max === null || floored > max) max = floored;
+    }
+  }
+  return max;
+}
+
+function resolveContinueSinceSeq(payload, fallback) {
+  const baseNumber = Number(fallback);
+  const base = Number.isFinite(baseNumber) && baseNumber > 0 ? Math.floor(baseNumber) : 0;
+  const cursors = payload && Array.isArray(payload.targetCursors) ? payload.targetCursors : [];
+  const cursorNext = Number(cursors[0] && cursors[0].nextSeq);
+  if (Number.isFinite(cursorNext)) return Math.max(base, Math.floor(cursorNext));
+  const deliveredMax = maxSeqFromWaitPayload(payload);
+  if (deliveredMax !== null) return Math.max(base, deliveredMax);
+  const next = Number(payload && payload.nextSeq);
+  if (Number.isFinite(next)) return Math.max(base, Math.floor(next));
+  return base;
+}
+
+function sessionWaitCompleted(payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false;
+  if (payload.waitCompleted === true || payload.replyReceived === true) return true;
+  const waitStatus = trimmedString(payload.waitStatus).toLowerCase();
+  if (waitStatus === 'completed') return true;
+  const status = trimmedString(payload.status).toLowerCase();
+  if (status === 'completed') return true;
+  const receiptStatus = trimmedString(payload.receiptStatus).toLowerCase();
+  return receiptStatus === 'completed';
+}
+
+function normalizeAgyDeadlinePayload(payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return payload;
+  if (payload.ok === false) return payload;
+  const waitStatus = trimmedString(payload.waitStatus).toLowerCase();
+  if (
+    waitStatus === 'completed' ||
+    waitStatus === 'error' ||
+    waitStatus === 'stalled' ||
+    waitStatus === 'interrupted' ||
+    waitStatus === 'cancelled' ||
+    waitStatus === 'failed' ||
+    waitStatus === 'steer_interrupted'
+  ) {
+    return payload;
+  }
+  if (waitStatus === 'timeout') return payload;
+  return {
+    ...payload,
+    waitStatus: 'timeout',
+    taskStatus: trimmedString(payload.taskStatus) || trimmedString(payload.status) || 'running',
+    isNormalTimeout: true,
+  };
+}
+
+function normalizeCreateSessionDeadlinePayload(payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return payload;
+  if (payload.ok === false) return payload;
+  const waitStatus = trimmedString(payload.waitStatus).toLowerCase();
+  if (
+    waitStatus === 'completed' ||
+    waitStatus === 'error' ||
+    waitStatus === 'stalled' ||
+    waitStatus === 'interrupted' ||
+    waitStatus === 'steer_interrupted'
+  ) {
+    return payload;
+  }
+  if (waitStatus === 'timeout' && payload.waitCompleted !== true) return payload;
+  return {
+    ...payload,
+    waitCompleted: false,
+    waitStatus: 'timeout',
+    taskStatus: trimmedString(payload.taskStatus) || trimmedString(payload.status) || 'running',
+    isNormalTimeout: true,
+  };
+}
+
+function mergeCreateSessionContinueResult(createPayload, waitRounds) {
+  if (
+    !createPayload ||
+    typeof createPayload !== 'object' ||
+    Array.isArray(createPayload) ||
+    !Array.isArray(waitRounds) ||
+    waitRounds.length === 0
+  ) {
+    return null;
+  }
+  const waitInputs = [];
+  if (
+    createPayload.waitResult &&
+    typeof createPayload.waitResult === 'object' &&
+    !Array.isArray(createPayload.waitResult)
+  ) {
+    waitInputs.push(createPayload.waitResult);
+  }
+  for (const round of waitRounds) {
+    if (round && typeof round === 'object' && !Array.isArray(round)) waitInputs.push(round);
+  }
+  const lastWait = waitRounds[waitRounds.length - 1];
+  const mergedWaitRaw = mergeWaitPayloads(waitInputs);
+  const mergedWait =
+    mergedWaitRaw && typeof mergedWaitRaw === 'object' && !Array.isArray(mergedWaitRaw)
+      ? mergedWaitRaw
+      : lastWait;
+  if (!mergedWait || typeof mergedWait !== 'object' || Array.isArray(mergedWait)) return null;
+  const fallbackSince = resolveContinueSinceSeq(createPayload, 0);
+  const nextSeq = resolveContinueSinceSeq(
+    lastWait,
+    resolveContinueSinceSeq(mergedWait, fallbackSince),
+  );
+  const merged = {
+    ...createPayload,
+    ...mergedWait,
+    ok: createPayload.ok !== false && mergedWait.ok !== false && lastWait.ok !== false,
+    sessionId: createPayload.sessionId,
+    waitResult: mergedWait,
+    waitCompleted: sessionWaitCompleted(lastWait) || sessionWaitCompleted(mergedWait),
+    nextSeq,
+  };
+  if (lastWait && lastWait.waitId !== undefined) merged.waitId = lastWait.waitId;
+  if (lastWait && lastWait.receiptStatus !== undefined) {
+    merged.receiptStatus = lastWait.receiptStatus;
+  }
+  if (lastWait && lastWait.waitStatus !== undefined) merged.waitStatus = lastWait.waitStatus;
+  if (lastWait && lastWait.taskStatus !== undefined) merged.taskStatus = lastWait.taskStatus;
+  if (lastWait && lastWait.status !== undefined) merged.status = lastWait.status;
+  return merged;
+}
+
+/**
+ * `agy_wait`（/bridge/peer/agy/wait）的客户端无思考自动续等循环。
+ *
+ * 共享同一个原始绝对 deadline（`startedAt + totalBudgetMs`，上限 600s）：
+ * 服务端返回预算内超时且 job 仍 running 时复用同一 `jobId` 继续等待；
+ * 命中终态立刻停止；超过原始 deadline 以 `timeout` 结束；多轮回包合并返回。
+ *
+ * @param {string} baseUrl
+ * @param {'GET'|'POST'} method
+ * @param {string} routePath
+ * @param {string} secret
+ * @param {Record<string, unknown>} initialPayload
+ * @param {number} totalBudgetMs
+ * @param {number} initialTimeoutMs
+ * @returns {Promise<{status: number, text: string}>}
+ */
+async function requestJobWaitWithAutoContinue(
+  baseUrl,
+  method,
+  routePath,
+  secret,
+  initialPayload,
+  totalBudgetMs,
+  initialTimeoutMs,
+) {
+  const startedAt = Date.now();
+  const budgetMs = Math.max(
+    1,
+    Math.min(AUTO_CONTINUE_TOTAL_BUDGET_CAP_MS, Math.floor(Number(totalBudgetMs) || 1)),
+  );
+  const originalDeadlineAt = startedAt + budgetMs;
+  const rounds = [];
+  let payload = initialPayload;
+  let lastResponse = null;
+  let stoppedByDeadline = false;
+  let roundIndex = 0;
+
+  for (;;) {
+    const remainingBefore = originalDeadlineAt - Date.now();
+    if (roundIndex > 0 && remainingBefore <= 0) {
+      stoppedByDeadline = true;
+      break;
+    }
+    const requestTimeoutMs =
+      roundIndex === 0
+        ? initialTimeoutMs
+        : Math.min(
+            BRIDGE_HTTP_TIMEOUT_CAP_MS,
+            Math.max(1000, remainingBefore + BRIDGE_HTTP_TIMEOUT_MARGIN_MS),
+          );
+    let response;
+    try {
+      response = await requestBridge(baseUrl, method, routePath, secret, payload, requestTimeoutMs);
+    } catch (error) {
+      if (rounds.length === 0) throw error;
+      break;
+    }
+    lastResponse = response;
+    const parsed = parseBridgeJsonResponse(response);
+    if (!parsed) break;
+    rounds.push(parsed);
+
+    const remainingAfter = originalDeadlineAt - Date.now();
+    if (!shouldAutoContinueAgyWait(parsed, { remainingBudgetMs: remainingAfter })) break;
+    if (remainingAfter <= 0) {
+      stoppedByDeadline = true;
+      break;
+    }
+    await sleepBetweenContinueRounds(Math.min(AUTO_CONTINUE_RETRY_DELAY_MS, remainingAfter));
+    const nextRemaining = originalDeadlineAt - Date.now();
+    if (nextRemaining <= 0) {
+      stoppedByDeadline = true;
+      break;
+    }
+    const nextWaitMs = Math.max(1, Math.min(Math.floor(nextRemaining), WAIT_SEGMENT_MAX_MS));
+    payload = {
+      ...payload,
+      jobId: trimmedString(parsed.jobId) || payload.jobId,
+      timeoutMs: nextWaitMs,
+      timeoutSec: Math.max(0.001, Math.round(nextWaitMs) / 1000),
+    };
+    roundIndex += 1;
+  }
+
+  if (rounds.length === 0) return lastResponse;
+  if (rounds.length === 1) {
+    if (stoppedByDeadline) {
+      const only = normalizeAgyDeadlinePayload(rounds[0]);
+      if (only !== rounds[0] && lastResponse) {
+        return { status: lastResponse.status, text: JSON.stringify(only) };
+      }
+    }
+    return lastResponse;
+  }
+  const mergedRaw = mergeWaitPayloads(rounds);
+  let merged = mergedRaw ? { ...rounds[0], ...mergedRaw } : null;
+  if (merged) {
+    const last = rounds[rounds.length - 1];
+    merged.ok = last.ok !== undefined ? last.ok : merged.ok !== undefined ? merged.ok : true;
+    merged.jobId = trimmedString(last.jobId) || trimmedString(rounds[0].jobId) || merged.jobId || null;
+    if (stoppedByDeadline) merged = normalizeAgyDeadlinePayload(merged);
+  }
+  if (merged && lastResponse) return { status: lastResponse.status, text: JSON.stringify(merged) };
+  return lastResponse;
+}
+
+/**
+ * `dsh_create_session(waitTimeoutSec)` 的客户端无思考自动续等循环。
+ *
+ * 首轮只调用一次 `/bridge/session/create`；拿到 `sessionId` 但未完成时，
+ * 后续一律轮询已创建会话的 `/bridge/wait`（同一 sessionId + 合适 sinceSeq +
+ * 剩余 timeoutSec），绝不重复调用创建接口；共享原始绝对 deadline（上限 600s），
+ * 合并最终结果返回。
+ *
+ * @param {string} baseUrl
+ * @param {'GET'|'POST'} method
+ * @param {string} routePath
+ * @param {string} secret
+ * @param {Record<string, unknown>} initialPayload
+ * @param {number} totalBudgetMs
+ * @param {number} initialTimeoutMs
+ * @returns {Promise<{status: number, text: string}>}
+ */
+async function requestCreateSessionWithAutoContinue(
+  baseUrl,
+  method,
+  routePath,
+  secret,
+  initialPayload,
+  totalBudgetMs,
+  initialTimeoutMs,
+) {
+  const startedAt = Date.now();
+  const budgetMs = Math.max(
+    1,
+    Math.min(AUTO_CONTINUE_TOTAL_BUDGET_CAP_MS, Math.floor(Number(totalBudgetMs) || 1)),
+  );
+  const originalDeadlineAt = startedAt + budgetMs;
+  const firstResponse = await requestBridge(
+    baseUrl,
+    method,
+    routePath,
+    secret,
+    initialPayload,
+    initialTimeoutMs,
+  );
+  const firstParsed = parseBridgeJsonResponse(firstResponse);
+  if (!firstParsed) return firstResponse;
+  if (firstParsed.ok === false) return firstResponse;
+  const sessionId = trimmedString(firstParsed.sessionId);
+  if (sessionId === '') return firstResponse;
+  if (
+    !shouldAutoContinueSessionWait(firstParsed, {
+      remainingBudgetMs: originalDeadlineAt - Date.now(),
+      requireSessionId: true,
+    })
+  ) {
+    return firstResponse;
+  }
+
+  const waitRounds = [];
+  let lastResponse = firstResponse;
+  let sinceSeq = resolveContinueSinceSeq(firstParsed, 0);
+  let stoppedByDeadline = false;
+
+  for (;;) {
+    const remainingBefore = originalDeadlineAt - Date.now();
+    if (remainingBefore <= 0) {
+      stoppedByDeadline = true;
+      break;
+    }
+    await sleepBetweenContinueRounds(Math.min(AUTO_CONTINUE_RETRY_DELAY_MS, remainingBefore));
+    const remaining = originalDeadlineAt - Date.now();
+    if (remaining <= 0) {
+      stoppedByDeadline = true;
+      break;
+    }
+    const waitTimeoutMs = Math.max(1, Math.min(Math.floor(remaining), WAIT_SEGMENT_MAX_MS));
+    const waitPayload = {
+      sessionId,
+      sinceSeq,
+      timeoutMs: waitTimeoutMs,
+      timeoutSec: Math.max(0.001, Math.round(waitTimeoutMs) / 1000),
+    };
+    const waitMode = trimmedString(initialPayload.waitMode);
+    if (waitMode !== '') waitPayload.waitMode = waitMode;
+    const messagesMode = trimmedString(initialPayload.messagesMode);
+    if (messagesMode !== '') waitPayload.messagesMode = messagesMode;
+    const requestTimeoutMs = Math.min(
+      BRIDGE_HTTP_TIMEOUT_CAP_MS,
+      Math.max(1000, remaining + BRIDGE_HTTP_TIMEOUT_MARGIN_MS),
+    );
+    let response;
+    try {
+      response = await requestBridge(
+        baseUrl,
+        'POST',
+        '/bridge/wait',
+        secret,
+        waitPayload,
+        requestTimeoutMs,
+      );
+    } catch {
+      break;
+    }
+    lastResponse = response;
+    const parsed = parseBridgeJsonResponse(response);
+    if (!parsed) break;
+    waitRounds.push(parsed);
+    sinceSeq = resolveContinueSinceSeq(parsed, sinceSeq);
+    const current = {
+      ...parsed,
+      ok: firstParsed.ok !== false && parsed.ok !== false,
+      sessionId,
+      waitResult: parsed,
+      waitCompleted: sessionWaitCompleted(parsed),
+    };
+    const remainingAfter = originalDeadlineAt - Date.now();
+    if (
+      !shouldAutoContinueSessionWait(current, {
+        remainingBudgetMs: remainingAfter,
+        requireSessionId: true,
+      })
+    ) {
+      break;
+    }
+    if (remainingAfter <= 0) {
+      stoppedByDeadline = true;
+      break;
+    }
+  }
+
+  if (waitRounds.length === 0) {
+    if (lastResponse !== firstResponse) return lastResponse;
+    if (stoppedByDeadline) {
+      const normalized = normalizeCreateSessionDeadlinePayload(firstParsed);
+      if (normalized !== firstParsed) {
+        return { status: firstResponse.status, text: JSON.stringify(normalized) };
+      }
+    }
+    return firstResponse;
+  }
+  const merged = mergeCreateSessionContinueResult(firstParsed, waitRounds);
+  if (!merged) return lastResponse;
+  const finalPayload = stoppedByDeadline ? normalizeCreateSessionDeadlinePayload(merged) : merged;
+  return { status: lastResponse.status, text: JSON.stringify(finalPayload) };
+}
+
 function isAgyAsyncDefaultEnabled(env = process.env) {
   const raw =
     env && env.DSH_BRIDGE_CODEX_AGY_ASYNC_DEFAULT !== undefined
@@ -1181,6 +1604,8 @@ async function callTool(name, args) {
   // `/bridge/peer/<p>/wait` 同理：HTTP 预算必须比服务端的等待预算更长。
   let payload = callArgs;
   let timeoutMs = spec.timeoutMs;
+  let autoContinueWaitBudgetMs = 0;
+  let autoContinueKind = '';
   if (isPureJobLookup || isAsyncPeerCall) {
     timeoutMs = READ_TIMEOUT_MS;
   } else if (isPeerConsultTool && Number.isFinite(Number(callArgs.timeoutSec)) && Number(callArgs.timeoutSec) > 0) {
@@ -1193,8 +1618,22 @@ async function callTool(name, args) {
     payload = resolved.payload;
     timeoutMs = resolved.httpMs;
   } else if (name === 'dsh_create_session' && Number.isFinite(Number(callArgs.waitTimeoutSec)) && Number(callArgs.waitTimeoutSec) > 0) {
-    // 同步等待短任务收口：服务端最多等 150s，客户端预算给足余量并封顶 180s。
-    timeoutMs = Math.min(180_000, Math.ceil(Math.min(150, Number(callArgs.waitTimeoutSec))) * 1000 + 25_000);
+    // 同步等待短任务收口：服务端单轮最多等 150s，客户端总预算按 waitTimeoutSec
+    // 计并封顶 600s；未完成时后续只走 /bridge/wait 等待已创建的会话。
+    const requestedWaitSec = Number(callArgs.waitTimeoutSec);
+    autoContinueWaitBudgetMs = Math.max(
+      1,
+      Math.min(AUTO_CONTINUE_TOTAL_BUDGET_CAP_MS, Math.floor(requestedWaitSec * 1000)),
+    );
+    autoContinueKind = 'dsh_create_session';
+    timeoutMs = Math.min(
+      BRIDGE_HTTP_TIMEOUT_CAP_MS,
+      Math.min(
+        180_000,
+        Math.ceil(Math.min(150, requestedWaitSec)) * 1000 + BRIDGE_HTTP_TIMEOUT_MARGIN_MS,
+      ),
+      autoContinueWaitBudgetMs + BRIDGE_HTTP_TIMEOUT_MARGIN_MS,
+    );
   } else if (name === 'dsh_exec') {
     // 长命令 / 异步领取等待：服务端最多等 600s，客户端预算必须比服务端晚放手，封顶 625s。
     if (Number.isFinite(Number(callArgs.timeoutSec)) && Number(callArgs.timeoutSec) > 0) {
@@ -1226,14 +1665,49 @@ async function callTool(name, args) {
       BRIDGE_HTTP_TIMEOUT_CAP_MS,
       Math.max(waitMs + BRIDGE_HTTP_TIMEOUT_MARGIN_MS, 20_000),
     );
+    autoContinueWaitBudgetMs = waitMs;
+    autoContinueKind = 'agy_wait';
   }
 
   let response;
   try {
-    response =
-      (routePath === '/bridge/wait' || routePath === '/bridge/wait-batch') && isAutoContinueEnabled()
-        ? await requestWaitWithAutoContinue(discovery.baseUrl, method, routePath, secret, payload, timeoutMs)
-        : await requestBridge(discovery.baseUrl, method, routePath, secret, payload, timeoutMs);
+    const autoContinue = isAutoContinueEnabled();
+    if ((routePath === '/bridge/wait' || routePath === '/bridge/wait-batch') && autoContinue) {
+      response = await requestWaitWithAutoContinue(
+        discovery.baseUrl,
+        method,
+        routePath,
+        secret,
+        payload,
+        timeoutMs,
+      );
+    } else if (autoContinueKind === 'agy_wait' && autoContinueWaitBudgetMs > 0 && autoContinue) {
+      response = await requestJobWaitWithAutoContinue(
+        discovery.baseUrl,
+        method,
+        routePath,
+        secret,
+        payload,
+        autoContinueWaitBudgetMs,
+        timeoutMs,
+      );
+    } else if (
+      autoContinueKind === 'dsh_create_session' &&
+      autoContinueWaitBudgetMs > 0 &&
+      autoContinue
+    ) {
+      response = await requestCreateSessionWithAutoContinue(
+        discovery.baseUrl,
+        method,
+        routePath,
+        secret,
+        payload,
+        autoContinueWaitBudgetMs,
+        timeoutMs,
+      );
+    } else {
+      response = await requestBridge(discovery.baseUrl, method, routePath, secret, payload, timeoutMs);
+    }
   } catch (error) {
     return textResult(`BRIDGE_UNREACHABLE: ${error && error.message ? error.message : String(error)}`, true);
   }

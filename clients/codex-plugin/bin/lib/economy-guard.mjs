@@ -28,6 +28,8 @@ export { CURSOR_MAP_MAX_ENTRIES, LIVE_PREVIEW_MAX_CHARS, PREVIEW_HISTORY_MAX_ITE
 export const CLIENT_WAIT_TOTAL_BUDGET_MS = 240_000;
 /** 第一次等待之后最多额外续等的次数。 */
 export const CLIENT_WAIT_MAX_EXTRA_ATTEMPTS = 2;
+/** agy_wait / dsh_create_session 客户端自动续等的总预算硬上限（不击穿 600s）。 */
+export const AUTO_CONTINUE_TOTAL_BUDGET_CAP_MS = 600_000;
 /** dsh_context 默认单条正文上限。 */
 export const DEFAULT_CONTEXT_MAX_CHARS = 3000;
 
@@ -94,14 +96,20 @@ export function resolveContextDefaultMaxChars(env = process.env) {
 }
 
 /**
- * 是否允许 dsh_wait 在活跃 still_running 时自动续等。
+ * 是否允许客户端自动续等（dsh_wait / agy_wait / dsh_create_session）。
+ *
+ * 兼容两个一键回退开关：`DSH_BRIDGE_CLIENT_AUTO_CONTINUE` 与
+ * `DSH_BRIDGE_CODEX_AUTO_CONTINUE`；任一为 `off`/`0`/`false`/`no`/`disabled`
+ * 即退回单段等待。
  *
  * @param {Record<string, unknown>} [env]
  * @returns {boolean}
  */
 export function isAutoContinueEnabled(env = process.env) {
-  const value = normalizedEnvValue(env, 'DSH_BRIDGE_CLIENT_AUTO_CONTINUE');
-  return !DISABLE_VALUES.has(value);
+  const codex = normalizedEnvValue(env, 'DSH_BRIDGE_CODEX_AUTO_CONTINUE');
+  if (DISABLE_VALUES.has(codex)) return false;
+  const legacy = normalizedEnvValue(env, 'DSH_BRIDGE_CLIENT_AUTO_CONTINUE');
+  return !DISABLE_VALUES.has(legacy);
 }
 
 function resolveCursorMapMaxEntries(env = process.env) {
@@ -604,6 +612,178 @@ export function shouldAutoContinueBatchWait(prevPayload, currPayload, options = 
     if (currentProgress.messageCount > 0) return true;
   }
   return false;
+}
+
+/* ------------------------------------------------------------------ *
+ * agy_wait / dsh_create_session 客户端自动续等判定（共享原始 deadline）
+ * ------------------------------------------------------------------ */
+
+const CONTINUE_ACTIVE_TASK_STATUSES = new Set([
+  'queued',
+  'starting',
+  'running',
+  'finalizing',
+]);
+
+const CONTINUE_TERMINAL_TASK_STATUSES = new Set([
+  'completed',
+  'failed',
+  'cancelled',
+  'canceled',
+  'timed_out',
+  'orphaned',
+  'steer_interrupted',
+  'interrupted',
+  'error',
+  'stalled',
+  'incomplete',
+  'waiting_for_user',
+  'waiting_input',
+]);
+
+const CONTINUE_TERMINAL_WAIT_STATUSES = new Set([
+  'completed',
+  'error',
+  'stalled',
+  'interrupted',
+  'cancelled',
+  'canceled',
+  'failed',
+  'steer_interrupted',
+  'waiting_for_user',
+]);
+
+const CONTINUE_TERMINAL_RECEIPT_STATUSES = new Set([
+  'urgent',
+  'cancelled',
+  'canceled',
+  'failed',
+  'completed',
+]);
+
+function statusText(value) {
+  return typeof value === 'string' ? value.trim().toLowerCase() : '';
+}
+
+function hasRunningEvidence(payload) {
+  if (!payload || typeof payload !== 'object') return false;
+  if (payload.running === true) return true;
+  const waitResult =
+    payload.waitResult && typeof payload.waitResult === 'object' && !Array.isArray(payload.waitResult)
+      ? payload.waitResult
+      : null;
+  const job =
+    payload.job && typeof payload.job === 'object' && !Array.isArray(payload.job)
+      ? payload.job
+      : null;
+  for (const source of [payload, waitResult, job]) {
+    if (!source || typeof source !== 'object' || Array.isArray(source)) continue;
+    const status = statusText(source.status);
+    const taskStatus = statusText(source.taskStatus);
+    if (status === 'still_running') return true;
+    if (CONTINUE_ACTIVE_TASK_STATUSES.has(status)) return true;
+    if (CONTINUE_ACTIVE_TASK_STATUSES.has(taskStatus)) return true;
+  }
+  return false;
+}
+
+function remainingBudgetAllows(options) {
+  const opts = options && typeof options === 'object' ? options : {};
+  if (opts.remainingBudgetMs === undefined) return true;
+  const remaining = toFiniteNumber(opts.remainingBudgetMs);
+  return remaining !== null && remaining > 0;
+}
+
+/**
+ * `agy_wait`（/bridge/peer/agy/wait）回包是否仍处于运行中、应在原始 deadline
+ * 内继续等待：
+ *   - 预算内超时且 job 仍在运行（`waitStatus === 'timeout'` + running/taskStatus
+ *     活跃，或仅给出 timeout 而没有任何终态/非运行证据）；
+ *   - `receiptStatus === 'still_running_budget'`；
+ *   - 命中 completed/failed/cancelled/steer_interrupted/stalled/error 等终态立刻停止。
+ *
+ * @param {unknown} payload
+ * @param {{ remainingBudgetMs?: number }} [options]
+ * @returns {boolean}
+ */
+export function shouldAutoContinueAgyWait(payload, options = {}) {
+  if (!remainingBudgetAllows(options)) return false;
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false;
+  if (payload.ok === false) return false;
+  if (payload.steerInterrupted === true) return false;
+  if (payload.failed === true || payload.blockedOnUserQuestion === true) return false;
+  if (payload.settled === true) return false;
+  if (typeof payload.cancelReason === 'string' && payload.cancelReason.trim() !== '') return false;
+
+  const waitStatus = statusText(payload.waitStatus);
+  const taskStatus = statusText(payload.taskStatus);
+  const status = statusText(payload.status);
+  const receiptStatus = statusText(payload.receiptStatus);
+
+  if (CONTINUE_TERMINAL_WAIT_STATUSES.has(waitStatus)) return false;
+  if (CONTINUE_TERMINAL_TASK_STATUSES.has(taskStatus)) return false;
+  if (CONTINUE_TERMINAL_TASK_STATUSES.has(status)) return false;
+  const jobStatus = statusText(
+    payload.job && typeof payload.job === 'object' ? payload.job.status : '',
+  );
+  if (CONTINUE_TERMINAL_TASK_STATUSES.has(jobStatus)) return false;
+
+  if (receiptStatus !== '') {
+    if (receiptStatus === 'still_running_budget') return true;
+    if (receiptStatus !== 'timeout') return false;
+  }
+
+  if (hasRunningEvidence(payload)) return true;
+  if (waitStatus === 'still_running') return true;
+  if (
+    waitStatus === 'timeout' &&
+    taskStatus === '' &&
+    status === '' &&
+    jobStatus === '' &&
+    payload.running !== false
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * `dsh_create_session(waitTimeoutSec)` 首轮回包以及其后 `/bridge/wait` 回包
+ * 是否仍应在原始 deadline 内继续等待同一个 session：
+ *   - 首轮已拿到 sessionId 且 `waitCompleted !== true`；
+ *   - `receiptStatus === 'still_running_budget'`，或预算内超时但仍 running；
+ *   - 永不触发再次调用 `/bridge/session/create`（由调用方的续等循环保证）；
+ *   - 命中 completed / urgent / cancelled / failed / waiting_for_user 等立刻停止。
+ *
+ * @param {unknown} payload
+ * @param {{ remainingBudgetMs?: number, requireSessionId?: boolean }} [options]
+ * @returns {boolean}
+ */
+export function shouldAutoContinueSessionWait(payload, options = {}) {
+  if (!remainingBudgetAllows(options)) return false;
+  const opts = options && typeof options === 'object' ? options : {};
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false;
+  if (payload.ok === false) return false;
+  if (payload.waitCompleted === true) return false;
+  if (opts.requireSessionId === true && normalizeSid(payload.sessionId) === '') return false;
+  if (payload.steerInterrupted === true) return false;
+  if (payload.blockedOnUserQuestion === true) return false;
+  if (payload.replyReceived === true) return false;
+
+  const waitStatus = statusText(payload.waitStatus);
+  const taskStatus = statusText(payload.taskStatus);
+  const status = statusText(payload.status);
+  const receiptStatus = statusText(payload.receiptStatus);
+
+  if (CONTINUE_TERMINAL_WAIT_STATUSES.has(waitStatus)) return false;
+  if (CONTINUE_TERMINAL_TASK_STATUSES.has(taskStatus)) return false;
+  if (CONTINUE_TERMINAL_TASK_STATUSES.has(status)) return false;
+  if (CONTINUE_TERMINAL_RECEIPT_STATUSES.has(receiptStatus)) return false;
+  if (receiptStatus === 'still_running_budget') return true;
+  if (receiptStatus !== '' && receiptStatus !== 'timeout') return false;
+  if (waitStatus === 'still_running' || status === 'still_running') return true;
+
+  return hasRunningEvidence(payload);
 }
 
 function messageSeqOf(message) {
@@ -1178,6 +1358,7 @@ export function paginateMessagePayload(input, options = {}) {
 export default {
   CLIENT_WAIT_TOTAL_BUDGET_MS,
   CLIENT_WAIT_MAX_EXTRA_ATTEMPTS,
+  AUTO_CONTINUE_TOTAL_BUDGET_CAP_MS,
   LIVE_PREVIEW_MAX_CHARS,
   DEFAULT_CONTEXT_MAX_CHARS,
   PREVIEW_HISTORY_MAX_ITEMS,
@@ -1185,6 +1366,8 @@ export default {
   isAutoCursorEnabled,
   resolveContextDefaultMaxChars,
   isAutoContinueEnabled,
+  shouldAutoContinueAgyWait,
+  shouldAutoContinueSessionWait,
   createEconomyState,
   waitTargetKey,
   recordDeliveredCursor,

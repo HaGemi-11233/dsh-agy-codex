@@ -25,6 +25,7 @@
  * under os.tmpdir()/dsh-economy/. Pure helpers are exported for unit tests.
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -41,6 +42,12 @@ export const GUARD_REASON =
 
 const STATE_TTL_MS = 24 * 60 * 60 * 1000;
 const STATE_MAX_ENTRIES = 256;
+const STATE_LOCK_STALE_MS = 10_000;
+const STATE_LOCK_TIMEOUT_MS = 1_500;
+const STATE_LOCK_RETRY_MAX_MS = 40;
+const RENAME_RETRY_ATTEMPTS = 5;
+const RENAME_RETRY_DELAY_MS = 15;
+const CWD_SESSION_HASH_LENGTH = 12;
 const DISABLED_VALUES = new Set(['off', '0', 'false', 'no', 'disabled']);
 const SHELL_TOOL_NAMES = new Set(['bash', 'exec_command', 'shell', 'shell_command', 'exec']);
 const COMMAND_TEXT_KEYS = ['command', 'cmd', 'script'];
@@ -207,58 +214,432 @@ function decodeStaticStringLiteral(literal) {
   return out;
 }
 
-function findClosingBrace(code, openIndex) {
+const SHELL_CODE_FUNCTIONS = new Set([
+  'exec_command',
+  'shell_command',
+  'shell',
+  'bash',
+  'execCommand',
+  'shellCommand',
+]);
+const FILE_EXEC_FUNCTIONS = new Set([
+  'execFileSync',
+  'execFile',
+  'execSync',
+  'spawnSync',
+  'spawn',
+]);
+const EMBEDDED_FUNCTION_NAMES = new Set([...SHELL_CODE_FUNCTIONS, ...FILE_EXEC_FUNCTIONS]);
+
+function skipQuotedLiteral(code, index) {
+  const quote = code[index];
+  let cursor = index + 1;
+  while (cursor < code.length) {
+    const ch = code[cursor];
+    if (ch === '\\') {
+      cursor += 2;
+      continue;
+    }
+    if (ch === quote) return cursor + 1;
+    cursor += 1;
+  }
+  return code.length;
+}
+
+function skipLineComment(code, index) {
+  let cursor = index + 2;
+  while (cursor < code.length && code[cursor] !== '\n' && code[cursor] !== '\r') {
+    cursor += 1;
+  }
+  return cursor;
+}
+
+function skipBlockComment(code, index) {
+  const end = code.indexOf('*/', index + 2);
+  return end === -1 ? code.length : end + 2;
+}
+
+function findMatchingDelimiter(code, openIndex, openChar, closeChar) {
   let depth = 0;
-  let quote = '';
-  for (let index = openIndex; index < code.length; index += 1) {
-    const ch = code[index];
-    if (quote) {
-      if (ch === '\\') {
-        index += 1;
-        continue;
-      }
-      if (ch === quote) quote = '';
+  let cursor = openIndex;
+  while (cursor < code.length) {
+    const ch = code[cursor];
+    if (ch === '/' && code[cursor + 1] === '/') {
+      cursor = skipLineComment(code, cursor);
+      continue;
+    }
+    if (ch === '/' && code[cursor + 1] === '*') {
+      cursor = skipBlockComment(code, cursor);
       continue;
     }
     if (ch === '"' || ch === "'" || ch === '`') {
-      quote = ch;
+      cursor = skipStringLiteral(code, cursor);
       continue;
     }
-    if (ch === '{') depth += 1;
-    else if (ch === '}') {
+    if (ch === openChar) depth += 1;
+    else if (ch === closeChar) {
       depth -= 1;
-      if (depth === 0) return index;
+      if (depth === 0) return cursor;
     }
+    cursor += 1;
   }
   return -1;
 }
 
-const EMBEDDED_CALL_RE =
-  /(?:(?:tools|host|code_mode_host)\s*\.\s*)?(?:exec_command|shell_command|shell|bash)\s*\(\s*\{/gi;
-const EMBEDDED_PROP_RE =
-  /(?:^|[,{\s])["']?(?:cmd|command|script)["']?\s*:\s*("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`)/;
-
-function extractEmbeddedCommands(code) {
-  const results = [];
-  EMBEDDED_CALL_RE.lastIndex = 0;
-  let match = EMBEDDED_CALL_RE.exec(code);
-  while (match !== null) {
-    const openIndex = match.index + match[0].length - 1;
-    const closeIndex = findClosingBrace(code, openIndex);
-    if (closeIndex === -1) {
-      match = EMBEDDED_CALL_RE.exec(code);
+function skipTemplateLiteral(code, index) {
+  let cursor = index + 1;
+  while (cursor < code.length) {
+    const ch = code[cursor];
+    if (ch === '\\') {
+      cursor += 2;
       continue;
     }
-    const objectBody = code.slice(openIndex + 1, closeIndex);
-    const propertyMatch = objectBody.match(EMBEDDED_PROP_RE);
-    if (propertyMatch) {
-      const command = decodeStaticStringLiteral(propertyMatch[1]).trim();
-      if (command !== '') results.push(command);
+    if (ch === '`') return cursor + 1;
+    if (ch === '$' && code[cursor + 1] === '{') {
+      const close = findMatchingDelimiter(code, cursor + 1, '{', '}');
+      if (close === -1) return code.length;
+      cursor = close + 1;
+      continue;
     }
-    EMBEDDED_CALL_RE.lastIndex = closeIndex + 1;
-    match = EMBEDDED_CALL_RE.exec(code);
+    cursor += 1;
   }
-  EMBEDDED_CALL_RE.lastIndex = 0;
+  return code.length;
+}
+
+function skipStringLiteral(code, index) {
+  const quote = code[index];
+  if (quote === '`') return skipTemplateLiteral(code, index);
+  if (quote === '"' || quote === "'") return skipQuotedLiteral(code, index);
+  return index + 1;
+}
+
+function splitTopLevel(text, delimiter = ',') {
+  const parts = [];
+  let start = 0;
+  let depth = 0;
+  let cursor = 0;
+  while (cursor < text.length) {
+    const ch = text[cursor];
+    if (ch === '/' && text[cursor + 1] === '/') {
+      cursor = skipLineComment(text, cursor);
+      continue;
+    }
+    if (ch === '/' && text[cursor + 1] === '*') {
+      cursor = skipBlockComment(text, cursor);
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      cursor = skipStringLiteral(text, cursor);
+      continue;
+    }
+    if (ch === '(' || ch === '[' || ch === '{') depth += 1;
+    else if (ch === ')' || ch === ']' || ch === '}') depth = Math.max(0, depth - 1);
+    else if (depth === 0 && ch === delimiter) {
+      parts.push(text.slice(start, cursor).trim());
+      start = cursor + 1;
+    }
+    cursor += 1;
+  }
+  parts.push(text.slice(start).trim());
+  return parts;
+}
+
+function findTopLevelChar(text, target) {
+  let depth = 0;
+  let cursor = 0;
+  while (cursor < text.length) {
+    const ch = text[cursor];
+    if (ch === '/' && text[cursor + 1] === '/') {
+      cursor = skipLineComment(text, cursor);
+      continue;
+    }
+    if (ch === '/' && text[cursor + 1] === '*') {
+      cursor = skipBlockComment(text, cursor);
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      cursor = skipStringLiteral(text, cursor);
+      continue;
+    }
+    if (ch === '(' || ch === '[' || ch === '{') depth += 1;
+    else if (ch === ')' || ch === ']' || ch === '}') depth = Math.max(0, depth - 1);
+    else if (depth === 0 && ch === target) return cursor;
+    cursor += 1;
+  }
+  return -1;
+}
+
+function decodeTemplateLiteral(literal) {
+  if (typeof literal !== 'string' || literal.length < 2) return '';
+  const body = literal.slice(1, -1);
+  const keepBackslashes = /[A-Za-z]:\\/.test(body);
+  let out = '';
+  let cursor = 0;
+  while (cursor < body.length) {
+    const ch = body[cursor];
+    if (ch === '\\') {
+      const next = body[cursor + 1];
+      if (next === undefined) break;
+      if (next === '\n') {
+        cursor += 2;
+        continue;
+      }
+      if (next === '\r') {
+        cursor += body[cursor + 2] === '\n' ? 3 : 2;
+        continue;
+      }
+      if (next === '\\') {
+        out += '\\';
+        cursor += 2;
+        continue;
+      }
+      if (next === '`' || next === '$') {
+        out += next;
+        cursor += 2;
+        continue;
+      }
+      if (next === 'n' || next === 'r' || next === 't' || next === 'b' || next === 'f' || next === 'v') {
+        if (keepBackslashes && (next === 'n' || next === 'r')) {
+          out += `\\${next}`;
+        } else {
+          const escapes = { n: '\n', r: '\r', t: '\t', b: '\b', f: '\f', v: '\v' };
+          out += escapes[next];
+        }
+        cursor += 2;
+        continue;
+      }
+      if (next === 'x') {
+        const hex = body.slice(cursor + 2, cursor + 4);
+        if (/^[0-9a-fA-F]{2}$/.test(hex)) {
+          out += String.fromCharCode(parseInt(hex, 16));
+          cursor += 4;
+        } else {
+          out += keepBackslashes ? '\\x' : 'x';
+          cursor += 2;
+        }
+        continue;
+      }
+      if (next === 'u') {
+        if (body[cursor + 2] === '{') {
+          const close = body.indexOf('}', cursor + 3);
+          const hex = close === -1 ? '' : body.slice(cursor + 3, close);
+          if (/^[0-9a-fA-F]{1,6}$/.test(hex)) {
+            const codePoint = parseInt(hex, 16);
+            if (codePoint <= 0x10ffff) {
+              out += String.fromCodePoint(codePoint);
+              cursor = close + 1;
+              continue;
+            }
+          }
+          out += keepBackslashes ? '\\u' : 'u';
+          cursor += 2;
+          continue;
+        }
+        const hex = body.slice(cursor + 2, cursor + 6);
+        if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+          out += String.fromCharCode(parseInt(hex, 16));
+          cursor += 6;
+        } else {
+          out += keepBackslashes ? '\\u' : 'u';
+          cursor += 2;
+        }
+        continue;
+      }
+      if (next === '0') {
+        out += '\0';
+        cursor += 2;
+        continue;
+      }
+      out += keepBackslashes ? `\\${next}` : next;
+      cursor += 2;
+      continue;
+    }
+    if (ch === '$' && body[cursor + 1] === '{') {
+      const close = findMatchingDelimiter(body, cursor + 1, '{', '}');
+      if (close === -1) {
+        out += body.slice(cursor);
+        break;
+      }
+      const expression = body.slice(cursor + 2, close);
+      const staticValue = evaluateStaticValue(expression);
+      out += staticValue === null ? `\${${expression}}` : staticValue;
+      cursor = close + 1;
+      continue;
+    }
+    out += ch;
+    cursor += 1;
+  }
+  return out;
+}
+
+function formatArrayElement(value) {
+  const text = String(value);
+  if (text === '' || /[\s"'|&;()<>]/.test(text)) {
+    return `"${text.replace(/"/g, "'")}"`;
+  }
+  return text;
+}
+
+function evaluateStaticValue(source) {
+  const text = typeof source === 'string' ? source.trim() : '';
+  if (text === '') return null;
+  if (text[0] === '(') {
+    const close = findMatchingDelimiter(text, 0, '(', ')');
+    if (close === text.length - 1) return evaluateStaticValue(text.slice(1, -1));
+  }
+  if (text[0] === '"' || text[0] === "'") {
+    const end = skipQuotedLiteral(text, 0);
+    if (end === text.length) return decodeStaticStringLiteral(text);
+  }
+  if (text[0] === '`') {
+    const end = skipTemplateLiteral(text, 0);
+    if (end === text.length) return decodeTemplateLiteral(text);
+  }
+  if (text[0] === '[') {
+    const close = findMatchingDelimiter(text, 0, '[', ']');
+    if (close === text.length - 1) {
+      const values = [];
+      for (const element of splitTopLevel(text.slice(1, close), ',')) {
+        if (element === '') continue;
+        const value = evaluateStaticValue(element);
+        if (value === null) return null;
+        values.push(value);
+      }
+      return values.map(formatArrayElement).join(' ');
+    }
+  }
+  if (/^-?\d+(?:\.\d+)?$/.test(text)) return text;
+  const plusParts = splitTopLevel(text, '+');
+  if (plusParts.length > 1) {
+    let combined = '';
+    for (const part of plusParts) {
+      const value = evaluateStaticValue(part);
+      if (value === null) return null;
+      combined += value;
+    }
+    return combined;
+  }
+  return null;
+}
+
+function extractObjectCommand(source) {
+  const text = source.trim();
+  if (!text.startsWith('{')) return '';
+  const close = findMatchingDelimiter(text, 0, '{', '}');
+  if (close === -1) return '';
+  const body = text.slice(1, close);
+  let command = '';
+  let extraArgs = '';
+  for (const entry of splitTopLevel(body, ',')) {
+    if (entry === '') continue;
+    const colon = findTopLevelChar(entry, ':');
+    if (colon === -1) continue;
+    let key = entry.slice(0, colon).trim();
+    if (
+      key.length >= 2 &&
+      ((key.startsWith('"') && key.endsWith('"')) || (key.startsWith("'") && key.endsWith("'")))
+    ) {
+      key = decodeStaticStringLiteral(key);
+    }
+    if (!/^[A-Za-z_$][\w$]*$/.test(key)) continue;
+    const valueSource = entry.slice(colon + 1).trim();
+    if (key === 'cmd' || key === 'command' || key === 'script') {
+      if (command === '') {
+        const parsed = evaluateStaticValue(valueSource);
+        if (typeof parsed === 'string' && parsed.trim() !== '') command = parsed.trim();
+      }
+    } else if (key === 'args' || key === 'argv') {
+      if (extraArgs === '') {
+        const parsed = evaluateStaticValue(valueSource);
+        if (typeof parsed === 'string' && parsed.trim() !== '') extraArgs = parsed.trim();
+      }
+    }
+  }
+  if (command === '') return '';
+  return extraArgs === '' ? command : `${command} ${extraArgs}`;
+}
+
+function extractCallArgsCommand(functionName, argsText) {
+  const args = splitTopLevel(argsText, ',').filter((part) => part !== '');
+  if (args.length === 0) return '';
+  const first = args[0];
+  if (first.startsWith('{')) {
+    const objectCommand = extractObjectCommand(first);
+    if (objectCommand !== '') return objectCommand;
+  }
+  if (SHELL_CODE_FUNCTIONS.has(functionName)) {
+    const direct = evaluateStaticValue(first);
+    return typeof direct === 'string' && direct.trim() !== '' ? direct.trim() : '';
+  }
+  if (FILE_EXEC_FUNCTIONS.has(functionName)) {
+    const executable = evaluateStaticValue(first);
+    if (typeof executable !== 'string' || executable.trim() === '') return '';
+    if (args.length > 1) {
+      const extra = evaluateStaticValue(args[1]);
+      if (typeof extra === 'string' && extra.trim() !== '') {
+        return `${executable.trim()} ${extra.trim()}`;
+      }
+    }
+    return executable.trim();
+  }
+  return '';
+}
+
+function extractEmbeddedCommands(code) {
+  if (typeof code !== 'string' || code === '') return [];
+  const results = [];
+  let cursor = 0;
+  while (cursor < code.length) {
+    const ch = code[cursor];
+    if (ch === '/' && code[cursor + 1] === '/') {
+      cursor = skipLineComment(code, cursor);
+      continue;
+    }
+    if (ch === '/' && code[cursor + 1] === '*') {
+      cursor = skipBlockComment(code, cursor);
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      cursor = skipStringLiteral(code, cursor);
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      let end = cursor + 1;
+      while (end < code.length && /[\w$]/.test(code[end])) end += 1;
+      const name = code.slice(cursor, end);
+      if (EMBEDDED_FUNCTION_NAMES.has(name)) {
+        let open = end;
+        while (open < code.length) {
+          const gap = code[open];
+          if (gap === ' ' || gap === '\t' || gap === '\n' || gap === '\r') {
+            open += 1;
+            continue;
+          }
+          if (gap === '/' && code[open + 1] === '/') {
+            open = skipLineComment(code, open);
+            continue;
+          }
+          if (gap === '/' && code[open + 1] === '*') {
+            open = skipBlockComment(code, open);
+            continue;
+          }
+          break;
+        }
+        if (code[open] === '(') {
+          const close = findMatchingDelimiter(code, open, '(', ')');
+          if (close !== -1) {
+            const command = extractCallArgsCommand(name, code.slice(open + 1, close)).trim();
+            if (command !== '') results.push(command);
+            cursor = open + 1;
+            continue;
+          }
+        }
+      }
+      cursor = end;
+      continue;
+    }
+    cursor += 1;
+  }
   return results;
 }
 
@@ -654,16 +1035,158 @@ function loadState(file, nowMs) {
   }
 }
 
-function saveState(file, turns) {
+const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSync(ms) {
+  if (!(ms > 0)) return;
   try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify({ version: 1, turns }), 'utf8');
-    fs.renameSync(tmp, file);
-    return true;
+    Atomics.wait(SLEEP_BUFFER, 0, 0, Math.ceil(ms));
+  } catch {
+    const deadline = Date.now() + ms;
+    while (Date.now() < deadline) {
+      // Busy fallback when Atomics.wait is unavailable.
+    }
+  }
+}
+
+function isLockStale(lockFile, nowMs, staleMs) {
+  try {
+    const stat = fs.statSync(lockFile);
+    if (nowMs - stat.mtimeMs > staleMs) return true;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
+      const createdAt = Number(parsed && parsed.createdAt);
+      if (Number.isFinite(createdAt) && nowMs - createdAt > staleMs) return true;
+    } catch {
+      // Empty or partially written lock: rely on mtime above.
+    }
+    return false;
   } catch {
     return false;
   }
+}
+
+function reclaimStaleLock(lockFile, staleMs, nowMs) {
+  if (!isLockStale(lockFile, nowMs, staleMs)) return false;
+  try {
+    fs.unlinkSync(lockFile);
+    return true;
+  } catch (error) {
+    return Boolean(error && error.code === 'ENOENT');
+  }
+}
+
+function acquireStateLock(file, opts = {}) {
+  const lockFile = `${file}.lock`;
+  const timeoutMs =
+    typeof opts.lockTimeoutMs === 'number' &&
+    Number.isFinite(opts.lockTimeoutMs) &&
+    opts.lockTimeoutMs >= 0
+      ? opts.lockTimeoutMs
+      : STATE_LOCK_TIMEOUT_MS;
+  const staleMs =
+    typeof opts.lockStaleMs === 'number' &&
+    Number.isFinite(opts.lockStaleMs) &&
+    opts.lockStaleMs > 0
+      ? opts.lockStaleMs
+      : STATE_LOCK_STALE_MS;
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+  } catch {
+    // Let openSync decide whether the lock directory is usable.
+  }
+  const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const payload = JSON.stringify({ pid: process.pid, createdAt: Date.now(), token });
+  const deadline = Date.now() + timeoutMs;
+  let attempt = 0;
+  while (true) {
+    try {
+      const fd = fs.openSync(lockFile, 'wx');
+      try {
+        fs.writeFileSync(fd, payload, 'utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
+      return { lockFile, token };
+    } catch (error) {
+      const code = error && typeof error === 'object' ? error.code : '';
+      if (code !== 'EEXIST' && code !== 'EPERM' && code !== 'EACCES' && code !== 'EBUSY') {
+        return null;
+      }
+      const nowMs = Date.now();
+      if (reclaimStaleLock(lockFile, staleMs, nowMs)) continue;
+      if (nowMs >= deadline) return null;
+      attempt += 1;
+      const backoff = Math.min(
+        STATE_LOCK_RETRY_MAX_MS,
+        4 + attempt * 3 + Math.floor(Math.random() * 4),
+      );
+      sleepSync(Math.min(backoff, Math.max(1, deadline - nowMs)));
+    }
+  }
+}
+
+function releaseStateLock(lock) {
+  if (!lock || typeof lock.lockFile !== 'string') return;
+  try {
+    let owned = false;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(lock.lockFile, 'utf8'));
+      owned = Boolean(parsed && parsed.token === lock.token);
+    } catch {
+      owned = false;
+    }
+    if (owned) fs.unlinkSync(lock.lockFile);
+  } catch {
+    // Lock already released or inaccessible: fail-open.
+  }
+}
+
+function writeFileAtomic(file, data) {
+  const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+  try {
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+    } catch {
+      // Surface the failure through writeFileSync below.
+    }
+    fs.writeFileSync(tmp, data, 'utf8');
+    for (let attempt = 0; attempt < RENAME_RETRY_ATTEMPTS; attempt += 1) {
+      try {
+        fs.renameSync(tmp, file);
+        return true;
+      } catch (error) {
+        const code = error && typeof error === 'object' ? error.code : '';
+        if (code !== 'EPERM' && code !== 'EACCES' && code !== 'EBUSY') break;
+        if (attempt + 1 < RENAME_RETRY_ATTEMPTS) {
+          sleepSync(RENAME_RETRY_DELAY_MS * (attempt + 1));
+        }
+      }
+    }
+    try {
+      fs.copyFileSync(tmp, file);
+      return true;
+    } catch {
+      try {
+        fs.writeFileSync(file, data, 'utf8');
+        return true;
+      } catch {
+        return false;
+      }
+    }
+  } catch {
+    return false;
+  } finally {
+    try {
+      if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+    } catch {
+      // Best-effort temp cleanup.
+    }
+  }
+}
+
+function saveState(file, turns) {
+  return writeFileAtomic(file, JSON.stringify({ version: 1, turns }));
 }
 
 function bumpTurnReadCount(key, opts) {
@@ -673,19 +1196,46 @@ function bumpTurnReadCount(key, opts) {
   else nowMs = Date.now();
   if (!Number.isFinite(nowMs)) nowMs = Date.now();
   const file = resolveStateFile(opts);
-  const turns = loadState(file, nowMs);
-  const previous =
-    turns[key] && typeof turns[key].count === 'number' && Number.isFinite(turns[key].count)
-      ? turns[key].count
-      : 0;
-  const next = previous + 1;
-  turns[key] = { count: next, updatedAt: nowMs };
-  if (!saveState(file, turns)) return null;
-  return next;
+  const lock = acquireStateLock(file, {
+    lockTimeoutMs: opts.lockTimeoutMs,
+    lockStaleMs: opts.lockStaleMs,
+  });
+  if (!lock) return null;
+  try {
+    const turns = loadState(file, nowMs);
+    const previous =
+      turns[key] && typeof turns[key].count === 'number' && Number.isFinite(turns[key].count)
+        ? turns[key].count
+        : 0;
+    const next = previous + 1;
+    turns[key] = { count: next, updatedAt: nowMs };
+    if (!saveState(file, turns)) return null;
+    return next;
+  } finally {
+    releaseStateLock(lock);
+  }
 }
 
-function turnKeyFor(sessionId, turnId) {
-  return `${sessionId || 'no-session'}::${turnId || 'no-turn'}`;
+function hashCwdForSessionKey(cwd) {
+  const text = typeof cwd === 'string' ? cwd.trim() : '';
+  if (text === '') return '';
+  try {
+    return crypto
+      .createHash('sha256')
+      .update(text, 'utf8')
+      .digest('hex')
+      .slice(0, CWD_SESSION_HASH_LENGTH);
+  } catch {
+    return '';
+  }
+}
+
+function turnKeyFor(sessionId, turnId, inputCwd) {
+  const turn = turnId || 'no-turn';
+  if (sessionId) return `${sessionId}::${turn}`;
+  const hash = hashCwdForSessionKey(inputCwd);
+  if (hash === '') return '';
+  return `cwd:${hash}::${turn}`;
 }
 
 /**
@@ -728,8 +1278,8 @@ export function evaluatePreToolGuard(payload, opts = {}) {
   const command = extractCommand(data, toolName).trim();
   if (!command) return allow('no-command');
 
-  const cwd =
-    firstString(data.cwd, data.workdir, data.working_directory, options.cwd) || process.cwd();
+  const inputCwd = firstString(data.cwd, data.workdir, data.working_directory, options.cwd);
+  const cwd = inputCwd || process.cwd();
   const maxReadBytes =
     Number.isInteger(options.maxReadBytes) && options.maxReadBytes > 0
       ? options.maxReadBytes
@@ -770,7 +1320,9 @@ export function evaluatePreToolGuard(payload, opts = {}) {
       data.conversationId,
     );
     const turnId = firstString(data.turn_id, data.turnId, data.turn);
-    const count = bumpTurnReadCount(turnKeyFor(sessionId, turnId), options);
+    const turnKey = turnKeyFor(sessionId, turnId, inputCwd);
+    if (turnKey === '') return allow('read-scan-allowed');
+    const count = bumpTurnReadCount(turnKey, options);
     if (count !== null && count > maxReadsPerTurn) {
       return deny(
         'turn-read-limit',
