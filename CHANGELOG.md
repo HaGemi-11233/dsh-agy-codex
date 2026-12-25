@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.99.1 — 2026-12-25
+
+### 核心变更
+
+- **跨平台 CI/CD 兼容性加固**：修复 GitHub Actions `windows-latest` 默认 `core.autocrlf=true` 检出 CRLF 导致的 UI 源文件同步测试误报；改为基于 LF 归一化文本校验内容非空与 LF 结尾，同时保持既有 LF 归一化字节比对契约不变。
+- **测试稳定性加固**：放宽 `stall clock ignores other sessions and tracks content-free heartbeats` 用例在 Windows 高负载 Runner 上的等待裕度，并在等待期间稳定产生进度计数，避免调度抖动造成流式字符计数断言偶发失败；无关会话噪声隔离与 `stalled` 断言语义保持不变。
+- **版本号统一递增**：全仓五处版本锁及对应测试、客户端文档中的当前版本统一升级为 `0.99.1`；独立上游 `clients/agy-plugin/bin/vendor/agy-fast` 保持 `0.3.4` 不变。
+
+### 升级说明
+
+- 仓库继续保持零外部依赖，不声明 `dependencies` / `devDependencies`，不生成 `package-lock.json`。
+- 除版本号与跨平台 CI 稳定性修复外，v0.99.0 的全部能力与接口保持不变。
+
 ## v0.99.0 — 2026-12-25
 
 ### 核心变更

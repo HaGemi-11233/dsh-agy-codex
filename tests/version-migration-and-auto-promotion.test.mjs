@@ -1,11 +1,11 @@
 /**
- * v0.99.0 版本迁移与默认 auto transport 契约测试。
+ * v0.99.1 版本迁移与默认 auto transport 契约测试。
  *
  * 纯 `node:test` + `node:assert/strict`，不启动子进程。
  * 覆盖：
- *   1. 五处版本锁统一为 0.99.0，vendor/agy-fast 保持独立上游 0.3.4；
+ *   1. 五处版本锁统一为 0.99.1，vendor/agy-fast 保持独立上游 0.3.4；
  *   2. tri-install / doctor / upgrade 不再硬编码旧版本号；
- *   3. 隔离临时 $HOME 下模拟 0.6.0 -> 0.99.0 双插件缓存激活并保留旧缓存；
+ *   3. 隔离临时 $HOME 下模拟 0.6.0 -> 0.99.1 双插件缓存激活并保留旧缓存；
  *   4. CodexDriver 默认 transport 为 auto，环境变量 exec 一键回退。
  */
 import test from 'node:test';
@@ -34,7 +34,7 @@ import {
 } from '../dsh-plugin/lib/drivers/codex/codex-driver.mjs';
 
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
-const VERSION = '0.99.0';
+const VERSION = '0.99.1';
 const LEGACY_VERSION = '0.6.0';
 const VERSION_LOCK_FILES = Object.freeze([
   'package.json',
@@ -48,7 +48,7 @@ function readUtf8(rel) {
   return fs.readFileSync(path.join(REPO_ROOT, ...rel.split('/')), 'utf8');
 }
 
-test('v0.99.0 五处版本锁统一，vendor/agy-fast 保持独立上游 0.3.4', () => {
+test('v0.99.1 五处版本锁统一，vendor/agy-fast 保持独立上游 0.3.4', () => {
   assert.equal(VERSION_LOCK_FILES.length, 5);
   for (const rel of VERSION_LOCK_FILES) {
     const parsed = JSON.parse(readUtf8(rel));
@@ -110,7 +110,7 @@ test('tri-install、doctor 与 upgrade 不再硬编码旧版本号', () => {
   assert.match(codexMcp, /readServerVersion\(\)/);
 });
 
-test('隔离 HOME 下模拟 0.6.0 -> 0.99.0 双插件缓存激活并保留旧缓存', async () => {
+test('隔离 HOME 下模拟 0.6.0 -> 0.99.1 双插件缓存激活并保留旧缓存', async () => {
   await withIsolatedHome(async (sandbox) => {
     const cacheRoot = path.join(sandbox.codexHome, 'plugins', 'cache', CODEX_CLIENT_MARKET);
     const oldClient = codexClientCacheDir({ version: LEGACY_VERSION });

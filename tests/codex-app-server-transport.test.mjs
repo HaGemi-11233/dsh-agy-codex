@@ -409,7 +409,7 @@ test('persistent connection lifecycle reuses the connection and resumes the thre
   assert.equal(server.incoming[0].method, 'initialize');
   assert.equal(server.incoming[1].method, 'initialized');
   assert.deepEqual(server.incoming[0].params, {
-    clientInfo: { name: 'dsh-agy-codex', version: '0.99.0' },
+    clientInfo: { name: 'dsh-agy-codex', version: '0.99.1' },
   });
   assert.equal(server.threadStartCount, 1);
   const turnStart = server.requests.find((msg) => msg.method === 'turn/start');

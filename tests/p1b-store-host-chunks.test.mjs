@@ -1028,12 +1028,15 @@ test('stall clock ignores other sessions and tracks content-free heartbeats', as
   const store = freshStore(t);
   const {sessionId} = store.createSession({workspaceRoot:wsA,clientId:'agy'});
   store.noteSessionActivity(sessionId,true);
-  const wait = () => store.waitForActivity({sessionId,timeoutMs:160,stallTimeoutSec:0.06});
+  const wait = () => store.waitForActivity({sessionId,timeoutMs:260,stallTimeoutSec:0.12});
   const noise = setInterval(() => store.noteSessionActivity('unrelated',true), 10);
   t.after(() => clearInterval(noise));
   assert.equal((await wait()).stalled,true);
   const pulse = setInterval(() => store.noteProgress(sessionId,'streaming_text',null,1), 10);
   t.after(() => clearInterval(pulse));
+  // Prime progress once so the count is non-zero even if the Windows runner
+  // delays the first interval tick; the interval keeps it advancing during wait().
+  store.noteProgress(sessionId,'streaming_text',null,1);
   const result = await wait();
   assert.equal(result.timedOut,true);
   assert.equal(result.stalled,false);

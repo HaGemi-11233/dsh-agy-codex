@@ -91,8 +91,10 @@ test('ui source mirror contains the four LF-normalized files with valid syntax',
     assert.equal(stat.isFile(), true, `UI source is not a regular file: ${file}`);
     const bytes = fs.readFileSync(abs);
     assert.ok(bytes.length > 0, `UI source is empty: ${file}`);
-    assert.equal(bytes.includes(0x0d), false, `UI source must use LF only: ${file}`);
-    const text = bytes.toString('utf8');
+    // GitHub Actions windows-latest checks out text with core.autocrlf=true,
+    // so validate the LF-normalized content instead of raw checkout bytes.
+    const text = normalizeLf(bytes.toString('utf8'));
+    assert.ok(text.length > 0, `UI source is empty after LF normalization: ${file}`);
     assert.ok(text.endsWith('\n'), `UI source must end with LF: ${file}`);
   }
 
