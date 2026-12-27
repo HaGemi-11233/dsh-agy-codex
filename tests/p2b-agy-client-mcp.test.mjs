@@ -514,6 +514,19 @@ test('codex_wait: timeoutSec (including >=200) and timeoutMs are honoured, clamp
   );
 });
 
+test('codex_wait: default budget is 210s (210000ms)', async () => {
+  await withCodexMockFixture(
+    async ({ client, calls }) => {
+      const result = await client.callTool('codex_wait', { jobId: 'job-default' });
+      assert.notEqual(result.isError, true, `codex_wait default failed: ${JSON.stringify(result)}`);
+      assert.equal(result.structuredContent.waitStatus, 'timeout');
+      assert.equal(calls.at(-1).body.timeoutMs, 210_000, 'codex_wait default must be 210000ms');
+      assert.equal(calls.at(-1).body.timeoutSec, undefined, 'default must not backfill timeoutSec');
+    },
+    { DSH_BRIDGE_HOOK_STEER_CHECK: 'off' },
+  );
+});
+
 test('codex_wait: Steer interrupt returns waitStatus=steer_interrupted promptly and keeps jobId', async () => {
   await withCodexMockFixture(async ({ client, calls, signalFile }) => {
     const startedAt = Date.now();

@@ -54,7 +54,7 @@ export const TERMINAL_JOB_STATUSES = Object.freeze(['completed', 'failed', 'canc
 /** 四类时间预算（秒）。 */
 export const DEFAULT_JOB_BUDGETS = Object.freeze({
   submitTimeoutSec: 10,
-  waitTimeoutSec: 120,
+  waitTimeoutSec: 210,
   stallTimeoutSec: 120,
   executionTimeoutSec: 900,
 });

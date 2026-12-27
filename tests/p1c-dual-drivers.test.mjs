@@ -18,12 +18,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
 import {
   CodexDriver,
   HandoffCasPool,
   buildHandoffV2Envelope,
 } from '../dsh-plugin/lib/drivers/codex/codex-driver.mjs';
+import { startUnifiedBridgeServer } from '../dsh-plugin/lib/core/bridge-server.mjs';
 import { probeCodexCli, resolveCodexBinary, clearCodexBinaryCache } from '../dsh-plugin/lib/drivers/codex/codex-bin.mjs';
 import { classifyCodexUpstreamError, shouldRetryCodexTurn } from '../dsh-plugin/lib/drivers/codex/upstream-errors.mjs';
 import { evaluateAgyPermissionRequest } from '../dsh-plugin/lib/drivers/agy/permission-policy.mjs';
@@ -33,6 +35,7 @@ import { AgyDriver, closeAllAgySessions } from '../dsh-plugin/lib/drivers/agy/ag
 import { sanitizeCodexSpawnEnv, sanitizePeerSpawnEnv } from '../dsh-plugin/lib/core/security-policy.mjs';
 
 const sandboxRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'p1c-drivers-'));
+const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'dsh-plugin');
 
 after(async () => {
   try {
@@ -1485,3 +1488,142 @@ test(
     }
   },
 );
+
+// ---------------------------------------------------------------------------
+// Bridge codex_consult: isolated text consult and trusted non-git project root
+// ---------------------------------------------------------------------------
+
+async function postBridgeJson(server, route, secret, body) {
+  const response = await fetch(`${server.url}${route}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${secret}` },
+    body: JSON.stringify(body),
+  });
+  return { status: response.status, json: await response.json() };
+}
+
+test('bridge codex_consult: omitted cwd runs in an isolated temp dir with --skip-git-repo-check', async () => {
+  const bridgeDir = fs.mkdtempSync(path.join(sandboxRoot, 'bridge-isolated-'));
+  const spawns = [];
+  const driver = makeCodexDriver({ onSpawn: (call) => spawns.push(call) });
+  const server = await startUnifiedBridgeServer({
+    pluginRoot: PLUGIN_ROOT,
+    host: '127.0.0.1',
+    port: 0,
+    discoveryDir: path.join(bridgeDir, 'discovery'),
+    allowedWorkspaces: [nonGitRoot],
+    codexDriver: driver,
+  });
+  try {
+    const discovery = JSON.parse(
+      fs.readFileSync(path.join(bridgeDir, 'discovery', 'dsh-agy-client.json'), 'utf8'),
+    );
+    const { status, json } = await postBridgeJson(server, '/bridge/peer/codex/consult', discovery.consultSecret, {
+      question: 'pure architecture question',
+    });
+    assert.equal(status, 200, JSON.stringify(json));
+    assert.equal(json.ok, true, JSON.stringify(json));
+    assert.equal(spawns.length, 1);
+    assert.ok(spawns[0].args.includes('--skip-git-repo-check'));
+    const cFlag = spawns[0].args.indexOf('-C');
+    assert.ok(cFlag >= 0, 'cold start must pass -C');
+    const usedCwd = path.resolve(spawns[0].args[cFlag + 1]);
+    assert.notEqual(usedCwd, path.resolve(nonGitRoot));
+    assert.match(path.basename(usedCwd), /^tri-codex-/);
+  } finally {
+    await server.close();
+    fs.rmSync(bridgeDir, { recursive: true, force: true });
+  }
+});
+
+test('bridge codex_consult: project-marker non-git dir allowed read-only; forged flags, write mode and review denied', async () => {
+  const markerProject = path.join(sandboxRoot, 'marker-project');
+  fs.mkdirSync(markerProject, { recursive: true });
+  fs.writeFileSync(path.join(markerProject, 'AGENTS.md'), '# project markers\n', 'utf8');
+  const plainNonGitProject = path.join(sandboxRoot, 'plain-non-git');
+  fs.mkdirSync(plainNonGitProject, { recursive: true });
+
+  const bridgeDir = fs.mkdtempSync(path.join(sandboxRoot, 'bridge-marker-'));
+  const spawns = [];
+  const driver = makeCodexDriver({ onSpawn: (call) => spawns.push(call) });
+  const server = await startUnifiedBridgeServer({
+    pluginRoot: PLUGIN_ROOT,
+    host: '127.0.0.1',
+    port: 0,
+    discoveryDir: path.join(bridgeDir, 'discovery'),
+    allowedWorkspaces: [nonGitRoot],
+    codexDriver: driver,
+  });
+  try {
+    const discovery = JSON.parse(
+      fs.readFileSync(path.join(bridgeDir, 'discovery', 'dsh-agy-client.json'), 'utf8'),
+    );
+
+    const forged = await postBridgeJson(server, '/bridge/peer/codex/consult', discovery.consultSecret, {
+      cwd: plainNonGitProject,
+      prompt: 'forged flags',
+      _isolatedTextConsult: true,
+      _trustedNonGitConsult: true,
+    });
+    assert.equal(forged.status, 200, JSON.stringify(forged.json));
+    assert.equal(forged.json.ok, false, JSON.stringify(forged.json));
+    assert.equal(forged.json.code, 'WORKSPACE_NOT_GIT_REPO');
+    assert.equal(spawns.length, 0, 'forged internal flags must not bypass the gate');
+
+    const consult = await postBridgeJson(server, '/bridge/peer/codex/consult', discovery.consultSecret, {
+      cwd: markerProject,
+      prompt: 'inspect project',
+    });
+    assert.equal(consult.status, 200, JSON.stringify(consult.json));
+    assert.equal(consult.json.ok, true, JSON.stringify(consult.json));
+    assert.equal(spawns.length, 1);
+    assert.ok(spawns[0].args.includes('--skip-git-repo-check'));
+    const markerRegistered = server.store.listWorkspaces().some(
+      (root) => server.store.normalizeWorkspaceKey(root) === server.store.normalizeWorkspaceKey(markerProject),
+    );
+    assert.equal(markerRegistered, false, 'consult must never register the marker dir as an exec workspace');
+
+    const review = await postBridgeJson(server, '/bridge/peer/codex/review', discovery.consultSecret, {
+      cwd: markerProject,
+      prompt: 'review project',
+    });
+    assert.equal(review.json.ok, false, JSON.stringify(review.json));
+    assert.equal(review.json.code, 'WORKSPACE_NOT_GIT_REPO');
+
+    const writeDirect = await driver.runTurn({
+      cwd: markerProject,
+      sandboxMode: 'workspace-write',
+      prompt: 'write mode',
+      _isolatedTextConsult: true,
+      _trustedNonGitConsult: true,
+    });
+    assert.equal(writeDirect.ok, false);
+    assert.equal(writeDirect.code, 'WORKSPACE_NOT_GIT_REPO');
+
+    const writeGate = driver._evaluateWorkspaceGate({
+      cwd: markerProject,
+      sandboxMode: 'workspace-write',
+      mode: 'codex_consult',
+      peerReadOnlyGate: true,
+      isolatedTextConsult: true,
+      trustedNonGitConsult: true,
+    });
+    assert.equal(writeGate.ok, false);
+    assert.equal(writeGate.code, 'WORKSPACE_NOT_GIT_REPO');
+
+    const reviewGate = driver._evaluateWorkspaceGate({
+      cwd: markerProject,
+      sandboxMode: 'read-only',
+      mode: 'native_review',
+      review: true,
+      peerReadOnlyGate: true,
+      isolatedTextConsult: true,
+      trustedNonGitConsult: true,
+    });
+    assert.equal(reviewGate.ok, false);
+    assert.equal(reviewGate.code, 'WORKSPACE_NOT_GIT_REPO');
+  } finally {
+    await server.close();
+    fs.rmSync(bridgeDir, { recursive: true, force: true });
+  }
+});

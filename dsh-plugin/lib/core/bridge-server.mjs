@@ -27,6 +27,7 @@ import { fileURLToPath } from 'node:url';
 import { checkPluginCodeFreshness } from './code-freshness.mjs';
 import {
   ExecTicketManager,
+  detectGitWorktree,
   isSensitiveCredentialPath,
   isUncPath,
 } from './security-policy.mjs';
@@ -364,6 +365,7 @@ export async function startUnifiedBridgeServer(options = {}) {
   const store = opts.store && typeof opts.store === 'object' ? opts.store : new BridgeStore();
   const ledger = opts.ledger && typeof opts.ledger === 'object' ? opts.ledger : null;
   let isolatedAgyRoot;
+  let isolatedCodexRoot;
   const hostAdapter = opts.hostAdapter && typeof opts.hostAdapter === 'object' ? opts.hostAdapter : null;
   const codexDriver = opts.codexDriver && typeof opts.codexDriver === 'object' ? opts.codexDriver : null;
   const agyDriver = opts.agyDriver && typeof opts.agyDriver === 'object' ? opts.agyDriver : null;
@@ -603,6 +605,7 @@ export async function startUnifiedBridgeServer(options = {}) {
    */
   const PROJECT_MARKER_NAMES = Object.freeze([
     '.git',
+    'agents.md',
     'package.json',
     'pyproject.toml',
     'cargo.toml',
@@ -2639,6 +2642,53 @@ export async function startUnifiedBridgeServer(options = {}) {
     delete forwarded.addDirs;
     delete forwarded.ignoreUserConfig;
     delete forwarded.engine;
+    if (provider === 'codex' && action === 'consult') {
+      // Never trust forged internal flags from the request body.
+      delete forwarded._isolatedTextConsult;
+      delete forwarded._trustedNonGitConsult;
+      const cwd = asText(forwarded.cwd).trim();
+      const hasFiles = Array.isArray(forwarded.files)
+        ? forwarded.files.length > 0
+        : forwarded.files !== undefined && forwarded.files !== null;
+      const hasThreadId = asText(forwarded.threadId).trim() !== '';
+      if (cwd === '' && !hasFiles && !hasThreadId) {
+        // Text-only consults run in an isolated empty dir with --skip-git-repo-check.
+        isolatedCodexRoot ??= fs.mkdtempSync(path.join(os.tmpdir(), 'tri-codex-'));
+        forwarded.cwd = isolatedCodexRoot;
+        forwarded._isolatedTextConsult = true;
+      } else if (cwd !== '' && path.isAbsolute(cwd) && !hasThreadId &&
+          !isSensitiveCredentialPath(cwd) && !isUncPath(cwd)) {
+        // A real local project root (host-registered, configured allow root, or
+        // carrying project markers) may be used for this read-only consult
+        // without registering it or widening the exec boundary.
+        const resolved = resolveLocalProjectCandidate(cwd);
+        const roots = currentWorkspaceRoots();
+        const registered = roots.some(root => sameWorkspaceKey(root, cwd) ||
+          (resolved !== '' && sameWorkspaceKey(root, resolved)));
+        let isGitRepo = false;
+        try {
+          isGitRepo = detectGitWorktree(resolved !== '' ? resolved : cwd)?.isGitRepo === true;
+        } catch {
+          isGitRepo = false;
+        }
+        if (!registered && !isGitRepo) {
+          let hostHit = false;
+          if (hostAdapter && typeof hostAdapter.ensureWorkspace === 'function') {
+            try {
+              const hit = await hostAdapter.ensureWorkspace(cwd, { autoRegister: false });
+              hostHit = hit?.source === 'host' &&
+                asText(hit.workspaceRoot).trim() !== '' &&
+                sameWorkspaceKey(hit.workspaceRoot, cwd);
+            } catch {
+              hostHit = false;
+            }
+          }
+          const localHit = resolved !== '' &&
+            (matchesConfiguredAllowRoot(resolved) || hasProjectMarker(resolved));
+          if (hostHit || localHit) forwarded._trustedNonGitConsult = true;
+        }
+      }
+    }
     if (provider === 'agy') {
       if (action === 'review' && (forwarded.requirementText || forwarded.diffText)) {
         forwarded.prompt = [
@@ -3394,6 +3444,9 @@ export async function startUnifiedBridgeServer(options = {}) {
       sockets.clear();
       if (isolatedAgyRoot) {
         try { fs.rmdirSync(isolatedAgyRoot); } catch { /* leave non-empty or busy directories alone */ }
+      }
+      if (isolatedCodexRoot) {
+        try { fs.rmdirSync(isolatedCodexRoot); } catch { /* leave non-empty or busy directories alone */ }
       }
       for (const file of Object.values(discoveryFiles)) {
         try {

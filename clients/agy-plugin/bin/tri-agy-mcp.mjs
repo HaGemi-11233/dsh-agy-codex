@@ -371,13 +371,13 @@ const TOOLS = [
   {
     name: 'codex_wait',
     description:
-      'Block up to timeoutMs / timeoutSec on one async Codex job (default 120s, capped at 600s). A timeout returns waitStatus="timeout" with the job still running and never cancels it; a local user Steer interrupt returns waitStatus="steer_interrupted" within ~2s while keeping jobId (the background job is never cancelled). Never resend codex_consult after a timeout: wait on the same jobId again.',
+      'Block up to timeoutMs / timeoutSec on one async Codex job (default 210s, recommended 210-240s, capped at 600s; 210-240s leaves a top reasoning model enough single-thought time without crossing the AGY 5-minute KV cache window). A timeout returns waitStatus="timeout" with the job still running and never cancels it; a local user Steer interrupt returns waitStatus="steer_interrupted" within ~2s while keeping jobId (the background job is never cancelled). Never resend codex_consult after a timeout: wait on the same jobId again.',
     inputSchema: {
       type: 'object',
       properties: {
         jobId: { type: 'string', description: 'Job id returned by codex_consult / codex_review with async: true.' },
-        timeoutMs: { type: 'number', description: 'Blocking budget in milliseconds (default 120000, capped at 600000).' },
-        timeoutSec: { type: 'number', description: 'Same budget expressed in seconds (e.g. 200; capped at 600).' },
+        timeoutMs: { type: 'number', description: 'Blocking budget in milliseconds (default 210000, recommended 210000-240000, capped at 600000).' },
+        timeoutSec: { type: 'number', description: 'Same budget expressed in seconds (default 210, recommended 210-240, capped at 600).' },
       },
       required: ['jobId'],
       additionalProperties: false,
@@ -824,7 +824,7 @@ function dialogueLibraryStatusQuery(payload, verbose) {
  * ------------------------------------------------------------------ */
 
 const DISABLED_SWITCH = new Set(['off', '0', 'false', 'no', 'disabled']);
-const CODEX_WAIT_DEFAULT_MS = 120_000;
+const CODEX_WAIT_DEFAULT_MS = 210_000;
 const CODEX_WAIT_MAX_MS = 600_000;
 const CODEX_WAIT_STEER_SLICE_MS = 1_500;
 const STEER_SIGNAL_FILE = 'steer-interrupt.json';

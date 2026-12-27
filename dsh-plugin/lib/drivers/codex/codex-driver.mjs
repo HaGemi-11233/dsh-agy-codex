@@ -1622,6 +1622,8 @@ export class CodexDriver {
       review,
       hasThreadId,
       peerReadOnlyGate: true,
+      isolatedTextConsult: options._isolatedTextConsult === true,
+      trustedNonGitConsult: options._trustedNonGitConsult === true,
     });
     if (!gate.ok) return withGateHint({ ok: false, code: gate.code, provider: 'codex', error: gate.error }, gate);
 
@@ -1730,7 +1732,16 @@ export class CodexDriver {
 
     const peerReadOnlyGate = options[PEER_READONLY_GATE] === true;
     const hasThreadId = Boolean(String(options.threadId || '').trim());
-    const gate = this._evaluateWorkspaceGate({ cwd, sandboxMode, mode, review, hasThreadId, peerReadOnlyGate });
+    const gate = this._evaluateWorkspaceGate({
+      cwd,
+      sandboxMode,
+      mode,
+      review,
+      hasThreadId,
+      peerReadOnlyGate,
+      isolatedTextConsult: options._isolatedTextConsult === true,
+      trustedNonGitConsult: options._trustedNonGitConsult === true,
+    });
     if (!gate.ok) return withGateHint({ ok: false, code: gate.code, provider: 'codex', error: gate.error }, gate);
     if (prompt === '' && !review) {
       return { ok: false, code: 'PROMPT_REQUIRED', provider: 'codex', error: 'prompt is required' };
@@ -2165,7 +2176,7 @@ export class CodexDriver {
    * Decide whether a Codex turn may run in `cwd`, and whether the cold-start
    * args need `--skip-git-repo-check`.
    *
-   * @param {{ cwd?: string, sandboxMode?: string, mode?: string, review?: boolean, resume?: boolean, hasThreadId?: boolean, peerReadOnlyGate?: boolean }} [input]
+   * @param {{ cwd?: string, sandboxMode?: string, mode?: string, review?: boolean, resume?: boolean, hasThreadId?: boolean, peerReadOnlyGate?: boolean, isolatedTextConsult?: boolean, trustedNonGitConsult?: boolean }} [input]
    * @returns {{ ok: boolean, code?: string, error?: string, isGitRepo?: boolean, skipGitRepoCheck?: boolean }}
    */
   _evaluateWorkspaceGate({
@@ -2176,6 +2187,8 @@ export class CodexDriver {
     resume = false,
     hasThreadId = false,
     peerReadOnlyGate = false,
+    isolatedTextConsult = false,
+    trustedNonGitConsult = false,
   } = {}) {
     const target = String(cwd || '').trim();
     if (target === '') return { ok: false, code: 'WORKSPACE_REQUIRED', error: 'cwd is required' };
@@ -2216,17 +2229,6 @@ export class CodexDriver {
       }
       return { ok: true, isGitRepo: true, skipGitRepoCheck: false };
     }
-    if (!registered) {
-      return {
-        ok: false,
-        code: 'WORKSPACE_NOT_GIT_REPO',
-        error: `workspace is not registered and is not a git repository: ${target}`,
-        hint:
-          'Pick one: (a) register this workspace root in DSH and retry a read-only turn, or ' +
-          '(b) pass a path inside a git repository (git init / git clone). Registration is never automatic.',
-      };
-    }
-
     const nativeReview = review === true || mode === 'native_review' || mode === 'codex_review';
     if (nativeReview) {
       return {
@@ -2248,6 +2250,26 @@ export class CodexDriver {
           'write modes and native review always require a git repository and are never relaxed.',
       };
     }
+    if (!registered) {
+      const nonGitConsultAllowed =
+        peerReadOnlyGate === true &&
+        sandboxMode === 'read-only' &&
+        !nativeReview &&
+        !resume &&
+        !hasThreadId &&
+        (isolatedTextConsult === true || trustedNonGitConsult === true);
+      if (nonGitConsultAllowed) {
+        return { ok: true, isGitRepo: false, skipGitRepoCheck: true };
+      }
+      return {
+        ok: false,
+        code: 'WORKSPACE_NOT_GIT_REPO',
+        error: `workspace is not registered and is not a git repository: ${target}`,
+        hint:
+          'Pick one: (a) register this workspace root in DSH and retry a read-only turn, or ' +
+          '(b) pass a path inside a git repository (git init / git clone). Registration is never automatic.',
+      };
+    }
     // Read-only cold start or resume inside a registered umbrella (non-git) workspace.
     return { ok: true, isGitRepo: false, skipGitRepoCheck: true };
   }
@@ -2264,6 +2286,8 @@ export class CodexDriver {
         sandboxMode: options.sandboxMode,
         mode: options.mode,
         review: options.review,
+        isolatedTextConsult: options._isolatedTextConsult === true,
+        trustedNonGitConsult: options._trustedNonGitConsult === true,
       });
     if (!gate.ok) throw gateError(gate);
 
@@ -2298,6 +2322,8 @@ export class CodexDriver {
         sandboxMode: options.sandboxMode,
         mode: options.mode,
         resume: true,
+        isolatedTextConsult: options._isolatedTextConsult === true,
+        trustedNonGitConsult: options._trustedNonGitConsult === true,
       });
     if (!gate.ok) throw gateError(gate);
 

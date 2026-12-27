@@ -127,7 +127,7 @@ test('resolveJobsRoot 优先级：overrideDir > DSH_BRIDGE_JOBS_DIR > ~/.dsh/bri
 test('DEFAULT_JOB_BUDGETS 冻结为四类预算，且预算合并只接受非负数值', () => {
   assert.deepEqual(DEFAULT_JOB_BUDGETS, {
     submitTimeoutSec: 10,
-    waitTimeoutSec: 120,
+    waitTimeoutSec: 210,
     stallTimeoutSec: 120,
     executionTimeoutSec: 900,
   });
