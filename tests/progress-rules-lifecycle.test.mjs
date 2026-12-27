@@ -24,7 +24,9 @@ import {
   shouldMountProgressRules,
 } from '../dsh-plugin/lib/progress-rules/index.mjs';
 import {
+  DEFAULT_REMINDER as STATE_DEFAULT_REMINDER,
   DEFAULT_SECTION_NAME,
+  DEFAULT_SECTION_TEXT,
   createState,
   decideReminder,
   markInjected,
@@ -198,9 +200,12 @@ test('progress-rules：可见正文 vs thinking 通道，只有可见正文才�
   assert.equal(textResult.complied, true);
   assert.equal(state.silentRun, 0);
 
-  // 宿主接缝层：thinking-only 步骤触发“请补可见正文”的提醒；正文出现后不再提醒。
+  // 宿主接缝层：默认不传 reminder 时也必须触发“请补可见正文（非 thinking）”的提醒；正文出现后不再提醒。
+  assert.equal(STATE_DEFAULT_REMINDER, DEFAULT_REMINDER, 'state.mjs 与 templates.mjs 的 DEFAULT_REMINDER 必须逐字一致');
+  assert.match(DEFAULT_SECTION_TEXT, /可见回复正文/);
+  assert.match(DEFAULT_SECTION_TEXT, /思考链|thinking/);
   const rig = createFakeCtx();
-  const dispose = registerProgressRules(rig.ctx, { everySteps: 1, reminder: DEFAULT_REMINDER });
+  const dispose = registerProgressRules(rig.ctx, { everySteps: 1 });
   assert.equal(rig.sections.length, 1);
   assert.equal(rig.sections[0].name, DEFAULT_SECTION_NAME);
   const session = createSession();
