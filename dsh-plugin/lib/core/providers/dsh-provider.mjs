@@ -51,7 +51,7 @@ import {
   detectSourceFormat,
   readSourceHead,
 } from '../dialogue-source-reader.mjs';
-import { normalizeWorkspacePath } from '../dialogue-workspace-policy.mjs';
+import { providerWorkspacePath } from '../dialogue-workspace-policy.mjs';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -414,7 +414,7 @@ function makeDescriptor(input) {
     sourceFingerprint: computeSourceFingerprint([
       { path: file.path, size: file.size, mtimeMs: file.mtimeMs },
     ]),
-    workspaceRoot: normalizeWorkspacePath(input.workspaceRoot) || null,
+    workspaceRoot: providerWorkspacePath(input.workspaceRoot) || null,
   };
 }
 

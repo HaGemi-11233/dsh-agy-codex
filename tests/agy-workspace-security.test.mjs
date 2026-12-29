@@ -46,6 +46,13 @@ after(() => {
   }
 });
 
+test('host lookup preserves the exact case of POSIX directories', () => {
+  const cwd = '/tmp/Session-ABcdEf/Project';
+  const result = scanAgyWorkspaceMetadata(JSON.stringify({ role: 'system', cwd }));
+  assert.equal(result.workspaceRoot, cwd);
+  assert.deepEqual(result.workspaceRoots, [cwd]);
+});
+
 function userInformation(command, activeWorkspaces) {
   const lines = [
     '<user_information>',
@@ -93,7 +100,7 @@ describe('AGY 完整导出的可信工作区扫描', () => {
     const folders = ['project one', 'project-two'].map((name) => path.join(home, name));
     for (const folder of folders) fs.mkdirSync(folder);
     const uris = folders.map((folder) => pathToFileURL(folder).href.replace(/^(file:\/\/\/[A-Za-z]):\//, '$1%3A/'));
-    const roots = folders.map((folder) => folder.toLowerCase().replaceAll('\\', '/'));
+    const roots = folders.map(folder => process.platform === 'win32' ? folder.toLowerCase().replaceAll('\\', '/') : folder);
     const transcript = [
       line({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '<cwd>E:/fake</cwd>' }),
       line({ step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', tool_calls: [{ cwd: SECRET }] }),

@@ -1010,13 +1010,18 @@ function policyGate(candidate, policy, sessionId, claimed) {
   // Every-Root: pass every discovered root plus the completeness flag so the
   // policy denies multi-root sessions whose other root is out of scope and
   // rejects metadataComplete=false outright.
+  // A host registration can be the long spelling of a transcript's 8.3
+  // Windows path. Use the same native comparison as workspaceVerdict.
+  const expandAlias = root => typeof root === 'string' && process.platform === 'win32' &&
+    /^[a-z]:[\\/]/i.test(root) && /~\d+(?:[.\\/]|$)/.test(root)
+    ? normalizeWorkspacePath(root) : root;
   const verdict = isSessionAllowed(
     {
-      workspaceRoot: candidate.workspaceRoot,
-      workspaceRoots: candidate.workspaceRoots,
+      workspaceRoot: expandAlias(candidate.workspaceRoot),
+      workspaceRoots: candidate.workspaceRoots?.map(expandAlias),
       metadataComplete: candidate.metadataComplete,
     },
-    policy,
+    { ...policy, effectiveRoots: policy.effectiveRoots?.map(expandAlias) },
   );
   if (verdict.allowed === true) return null;
 

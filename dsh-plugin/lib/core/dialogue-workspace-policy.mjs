@@ -65,6 +65,16 @@ function asText(value) {
  * @returns {string}
  */
 export function normalizeWorkspacePath(value) {
+  return normalizeRootText(value, false);
+}
+
+// Comparisons use the normalized key. The host must receive the actual
+// directory spelling when looking up a case-sensitive POSIX path.
+export function providerWorkspacePath(value) {
+  return normalizeRootText(value, true);
+}
+
+function normalizeRootText(value, preservePosixCase) {
   let text = asText(value).trim();
   if (text === '') return '';
 
@@ -110,7 +120,7 @@ export function normalizeWorkspacePath(value) {
     // A path made only of `.`/`..` that cancelled out is not a workspace.
     return '';
   }
-  return (prefix + joined).toLowerCase();
+  return preservePosixCase && prefix === '/' ? prefix + joined : (prefix + joined).toLowerCase();
 }
 
 /**

@@ -1490,7 +1490,10 @@ export async function startUnifiedBridgeServer(options = {}) {
       });
       if (hit?.ok !== true || hit.source !== 'host' || !resolveLocalProjectCandidate(hit.workspaceRoot) ||
           !matchWorkspaceRoot(target, [hit.workspaceRoot], options).ok) return false;
-      roots.push(resolved.canonicalPath);
+      // The policy compares lexical paths. Keep a verified Windows short
+      // name in the same spelling as the request and indexed entries.
+      const shortName = process.platform === 'win32' && /~\d+(?:[.\\/]|$)/.test(raw);
+      roots.push(shortName ? raw : resolved.canonicalPath);
       return true;
     } catch {
       return false;

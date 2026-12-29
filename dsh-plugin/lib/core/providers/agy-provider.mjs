@@ -42,7 +42,7 @@ import {
   detectSourceFormat,
   readSourceHead,
 } from '../dialogue-source-reader.mjs';
-import { isPathWithinRoot, normalizeWorkspacePath } from '../dialogue-workspace-policy.mjs';
+import { isPathWithinRoot, providerWorkspacePath } from '../dialogue-workspace-policy.mjs';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -416,7 +416,7 @@ function normalizeRoots(candidates) {
   const out = [];
   const seen = new Set();
   for (const candidate of candidates) {
-    const normalized = normalizeWorkspacePath(candidate);
+    const normalized = providerWorkspacePath(candidate);
     if (normalized === '' || seen.has(normalized)) continue;
     seen.add(normalized);
     out.push(normalized);
@@ -789,7 +789,7 @@ function makeDescriptor(input) {
   if (Array.isArray(input.workspaceRoots)) requestedRoots.push(...input.workspaceRoots);
   if (typeof input.workspaceRoot === 'string') requestedRoots.push(input.workspaceRoot);
   const workspaceRoots = normalizeRoots(requestedRoots);
-  const workspaceRoot = normalizeWorkspacePath(input.workspaceRoot) || workspaceRoots[0] || '';
+  const workspaceRoot = providerWorkspacePath(input.workspaceRoot) || workspaceRoots[0] || '';
   const truncated = input.workspaceScanTruncated === true || sorted.length > 1;
 
   return {
