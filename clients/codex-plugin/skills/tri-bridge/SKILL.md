@@ -15,7 +15,7 @@ description: Codex 侧使用三方统一桥（DSH x Antigravity x Codex）的规
 | consult | `agy_consult`、`agy_review`、`bridge_plan_chunks` | `consultSecret` | 否 |
 | exec | `dsh_exec`、`dsh_create_session`、`dsh_send_message`、`dsh_cancel_turn`、`dsh_dialogue_sync`、`dsh_dispatch_chunks` | `execSecret` | **每次调用都弹审批** |
 
-特权工具在 `.mcp.json` 里显式配置了 `"approval_mode": "prompt"`，其余工具走 `"default_tools_approval_mode": "approve"` 免弹窗。**严禁为降摩擦全局取消或绕过 exec 审批**；但允许把同一条验收链「构建 + 测试 + `git diff --stat`」合并为单次 `dsh_exec` 审批（一次审批对应一件事，不要把无关操作硬塞在一起）。
+`.mcp.json` 使用精确免审列表：默认 `"default_tools_approval_mode": "prompt"`，仅目录标记 `codexAutoAllow=true` 的安全工具显式 `"approval_mode": "approve"`（含 `dsh_exec_status`），执行/破坏类工具（如 `dsh_exec`）显式 `"approval_mode": "prompt"`。**严禁为降摩擦全局取消或绕过 exec 审批**；但允许把同一条验收链「构建 + 测试 + `git diff --stat`」合并为单次 `dsh_exec` 审批（一次审批对应一件事，不要把无关操作硬塞在一起）。
 
 ## 2. 只读问诊：`agy_consult` / `agy_review`
 

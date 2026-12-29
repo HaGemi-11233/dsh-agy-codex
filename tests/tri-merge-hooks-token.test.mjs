@@ -43,7 +43,7 @@ import {
 import {
   buildWaitIdOverwrite,
   handlePreToolUse,
-  matchDshTool,
+  matchCreateSessionWaitTool,
 } from '../clients/agy-plugin/bin/hook-pre-tool-use.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -53,6 +53,14 @@ const CLIENT_ROOT = path.join(REPO_ROOT, 'clients', 'agy-plugin');
 /* ------------------------------------------------------------------ *
  * Helpers
  * ------------------------------------------------------------------ */
+
+/** Never consult the real ~/.dsh health/discovery files during circuit tests. */
+const ISOLATED_CIRCUIT_DEPS = Object.freeze({
+  healthFile: false,
+  bridgeHealthFile: false,
+  skipDefaultHealthFile: true,
+  skipDefaultDiscovery: true,
+});
 
 function makeTempDir(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-tri-merge-'));
@@ -548,6 +556,7 @@ test('circuit-breaker: reverse tiny-edit detection, forceDelegate and persistent
     wrapped = observeCircuitBreaker(
       { conversationId: 'conv-enforce', toolCall: { name: 'read_file', args: { Path: '/virtual/x' } } },
       env,
+      ISOLATED_CIRCUIT_DEPS,
     );
   }
   assert.equal(wrapped.level, 'trip_budget');
@@ -557,6 +566,7 @@ test('circuit-breaker: reverse tiny-edit detection, forceDelegate and persistent
   const off = observeCircuitBreaker(
     { conversationId: 'conv-off', toolCall: { name: 'read_file', args: {} } },
     { DSH_BRIDGE_CIRCUIT_BREAKER_MODE: 'off' },
+    ISOLATED_CIRCUIT_DEPS,
   );
   assert.equal(off.action, 'allow');
   assert.equal(off.triggered, false);
@@ -590,6 +600,7 @@ test('hook-pre-tool-use: circuit reverse enforce + strict protojson, waitId and 
   const denied = handlePreToolUse(
     { conversationId: 'conv-reverse-deny', toolCall: tinyCreate },
     baseEnv,
+    ISOLATED_CIRCUIT_DEPS,
   );
   assertProtojson(denied);
   assert.equal(denied.decision, 'deny');
@@ -632,7 +643,7 @@ test('hook-pre-tool-use: circuit reverse enforce + strict protojson, waitId and 
       Arguments: { cwd: '/virtual/repo', waitTimeoutSec: 30 },
     },
   };
-  const createMatched = matchDshTool(createWait);
+  const createMatched = matchCreateSessionWaitTool(createWait);
   assert.equal(createMatched?.tool, 'dsh_create_session');
   const createOverwrite = buildWaitIdOverwrite(createWait, createMatched, {}, () => 'wrc_create');
   assert.equal(createOverwrite.Arguments.waitId, 'wrc_create');
@@ -646,7 +657,7 @@ test('hook-pre-tool-use: circuit reverse enforce + strict protojson, waitId and 
           Arguments: { cwd: '/virtual/repo' },
         },
       },
-      matchDshTool({
+      matchCreateSessionWaitTool({
         name: 'call_mcp_tool',
         args: {
           ServerName: 'dsh-bridge_dsh',
@@ -965,6 +976,7 @@ test('circuit-breaker: readGuardDenyCount 仅保留兼容统计，不再升级�
         readGuardAction: i % 2 === 0 ? 'deny_duplicate_read' : 'deny_ranged_oversize',
       },
       enforceEnv,
+      ISOLATED_CIRCUIT_DEPS,
     );
     assert.equal(observed.action, 'allow');
     assert.equal(observed.level, 'normal');
@@ -983,6 +995,7 @@ test('circuit-breaker: readGuardDenyCount 仅保留兼容统计，不再升级�
       },
     },
     enforceEnv,
+    ISOLATED_CIRCUIT_DEPS,
   );
   assert.equal(reverseDelegation.direction, 'reverse');
   assert.equal(reverseDelegation.action, 'allow');

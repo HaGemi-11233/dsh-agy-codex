@@ -23,9 +23,15 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { callBridge, readClientDiscovery, waitOptions } from './lib/bridge-client.mjs';
+import {
+  callBridge as callBridgeRaw,
+  readClientDiscovery,
+  resolveCallerSessionId,
+  waitOptions,
+} from './lib/bridge-client.mjs';
 import { startMcpStdioServer } from './lib/mcp-stdio.mjs';
 import { compactResponse, isVerboseResponse } from './lib/sparse-response.mjs';
+import { getMcpAnnotations } from './lib/tool-catalog.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -45,6 +51,17 @@ function readClientVersion() {
   return '0.0.0';
 }
 const CLIENT_VERSION = readClientVersion();
+
+/**
+ * 本 MCP 进程生命周期内稳定的 caller session id：宿主 env 优先，缺失时在
+ * 启动阶段生成一次；R4 服务端严格校验，客户端绝不发空值。
+ */
+const MCP_CALLER_SESSION_ID = resolveCallerSessionId(process.env, 'agy');
+
+/** 统一把进程级 callerSessionId 附到每条桥接请求上。 */
+function callBridge(routePath, options = {}) {
+  return callBridgeRaw(routePath, { callerSessionId: MCP_CALLER_SESSION_ID, ...options });
+}
 
 /** 单条工具回包的正文上限，避免把整段大 payload 塞回 AGY 上下文。 */
 const MAX_TEXT_CHARS = 12_000;
@@ -441,7 +458,7 @@ const TOOLS = [
   {
     name: 'dsh_exec',
     description:
-      'Run a shell command / script on the DSH host (no AGY Stage 2/3 tax). Prefer {file, args, cwd}; judge by exitCode.',
+      'Run a shell command / script on the DSH host (no AGY Stage 2/3 tax). Prefer {file, args, cwd}; judge by exitCode. For polling an existing job prefer the read-only dsh_exec_status tool (no approval / ticket).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -456,7 +473,25 @@ const TOOLS = [
         cwd: { type: 'string' },
         timeoutSec: { type: 'number', description: 'Seconds (1-600, def 120).' },
         maxOutputChars: { type: 'number', description: 'Def 20000.' },
+        async: { type: 'boolean', description: 'Run in background; returns jobId.' },
+        jobId: { type: 'string', description: 'Read-only status lookup for an async job; prefer dsh_exec_status.' },
+        waitTimeoutMs: { type: 'number', description: 'Optional wait budget (ms) for a jobId lookup.' },
       },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dsh_exec_status',
+    description:
+      'Read-only exec job status/claim (read scope, zero ticket/approval): pass jobId; optional waitTimeoutMs or action="wait". Prefer this for polling; no approval prompt.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        jobId: { type: 'string', description: 'Async exec job id returned by dsh_exec(async:true).' },
+        waitTimeoutMs: { type: 'number', description: 'Optional bounded wait (ms) for the job to settle.' },
+        action: { type: 'string', description: 'Optional action: status (default) | wait.' },
+      },
+      required: ['jobId'],
       additionalProperties: false,
     },
   },
@@ -566,6 +601,8 @@ for (const tool of TOOLS) {
       description: 'Return the full unsimplified bridge payload (def false: sparse).',
     };
   }
+  const annotations = getMcpAnnotations(tool.name);
+  if (annotations) tool.annotations = annotations;
 }
 
 /**
@@ -592,6 +629,7 @@ const ROUTES = Object.freeze({
   codex_steer: { scope: 'consult', method: 'POST', path: '/bridge/peer/codex/steer' },
   bridge_plan_chunks: { scope: 'consult', method: 'POST', path: '/bridge/plan-chunks' },
   dsh_exec: { scope: 'exec', method: 'POST', path: '/bridge/exec' },
+  dsh_exec_status: { scope: 'read', method: 'POST', path: '/v1/exec/status' },
   dsh_create_session: { scope: 'exec', method: 'POST', path: '/bridge/session/create' },
   dsh_dispatch_chunks: { scope: 'exec', method: 'POST', path: '/bridge/chunks/dispatch' },
   dsh_send_message: { scope: 'exec', method: 'POST', path: '/bridge/session/send' },
@@ -743,7 +781,7 @@ function renderQuoteResult(result, options = {}) {
  * 失败回包：4xx/5xx 的结构化 body 必须一并带出（code/status/body），
  * 否则模型只能看到「Tool error: ...」而无法判断是越权、缺票还是路由缺失。
  */
-function failResult({ tool, code, status, error, body }) {
+function failResult({ tool, code, status, error, body, reconnected, retryable, previousBootId, currentBootId }) {
   const label = code || (status ? `HTTP_${status}` : 'BRIDGE_ERROR');
   // A quote grant 403 must reach the model with its grant fields intact.
   const failureBody = body && typeof body === 'object' && !Array.isArray(body) ? body : null;
@@ -754,6 +792,12 @@ function failResult({ tool, code, status, error, body }) {
     }
   }
   const grantText = Object.keys(grantFields).length > 0 ? `\n${JSON.stringify(grantFields)}` : '';
+  const reconnectFields = {
+    ...(reconnected === true ? { reconnected: true } : {}),
+    ...(retryable === true ? { retryable: true } : {}),
+    ...(typeof previousBootId === 'string' && previousBootId ? { previousBootId } : {}),
+    ...(typeof currentBootId === 'string' && currentBootId ? { currentBootId } : {}),
+  };
   return {
     content: [
       {
@@ -767,6 +811,7 @@ function failResult({ tool, code, status, error, body }) {
       status: status ?? null,
       code: label,
       error: error || 'request failed',
+      ...reconnectFields,
       ...(body !== undefined ? { body } : {}),
     },
     isError: true,
@@ -1086,9 +1131,25 @@ async function dispatchTool(toolName, args) {
     return okResult({ ...sparse, _route: routePath, _scope: 'read' });
   }
 
-  const route = ROUTES[toolName];
+  let route = ROUTES[toolName];
   if (!route) {
     return failResult({ tool: toolName, code: 'UNKNOWN_ROUTE', error: `no route is mapped for tool ${toolName}` });
+  }
+  // 向后兼容：dsh_exec({ jobId }) 是纯只读状态查询，改走 read 域 status 端点，
+  // 不消耗票据、不触发审批（新调用应优先使用 dsh_exec_status）。
+  const isPureExecJobLookup =
+    toolName === 'dsh_exec' &&
+    typeof payload.jobId === 'string' &&
+    payload.jobId.trim() !== '' &&
+    !payload.command &&
+    !payload.file;
+  if (isPureExecJobLookup) {
+    route = ROUTES.dsh_exec_status;
+    const lookup = { jobId: payload.jobId.trim() };
+    if (payload.waitTimeoutMs !== undefined) lookup.waitTimeoutMs = payload.waitTimeoutMs;
+    if (typeof payload.action === 'string' && payload.action.trim() !== '') lookup.action = payload.action.trim();
+    for (const key of Object.keys(payload)) delete payload[key];
+    Object.assign(payload, lookup);
   }
 
   // `/bridge/peer/codex/wait` blocks server-side; segmented + Steer-aware dispatch.
@@ -1143,8 +1204,14 @@ async function dispatchTool(toolName, args) {
     }
   }
   const createWaitTimeoutSec = Number(payload.waitTimeoutSec);
+  const execStatusWaitMs = Number(payload.waitTimeoutMs);
+  const isExecStatusCall = toolName === 'dsh_exec_status' || isPureExecJobLookup;
   const timeoutMs =
-    toolName === 'dsh_exec'
+    isExecStatusCall
+      ? Number.isFinite(execStatusWaitMs) && execStatusWaitMs > 0
+        ? Math.min(615_000, Math.floor(execStatusWaitMs) + 15_000)
+        : 30_000
+      : toolName === 'dsh_exec'
       ? Math.min(615_000, Math.max(1, Math.min(600, Number(payload.timeoutSec) || 120)) * 1000 + 15_000)
       : toolName === 'dsh_dispatch_chunks'
         ? 60_000
@@ -1188,6 +1255,10 @@ function toFailure(toolName, error) {
     status: error?.status,
     error: error?.message || String(error),
     body: error?.body,
+    reconnected: error?.reconnected === true,
+    retryable: error?.retryable === true,
+    previousBootId: error?.previousBootId,
+    currentBootId: error?.currentBootId,
   });
 }
 

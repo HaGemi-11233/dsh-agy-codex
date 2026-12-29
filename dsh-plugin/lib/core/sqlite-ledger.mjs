@@ -62,6 +62,78 @@ export function isSqliteAvailable() {
 }
 
 /* ------------------------------------------------------------------ *
+ * P2-A: SQLite 锁死 / 损坏故障隔离
+ * ------------------------------------------------------------------ */
+
+export const LEDGER_ERROR_CODES = Object.freeze({
+  LOCKED: 'LEDGER_LOCKED',
+  CORRUPTED: 'LEDGER_CORRUPTED',
+  UNAVAILABLE: 'LEDGER_UNAVAILABLE',
+  CLOSED: 'LEDGER_CLOSED',
+  WRITE_FAILED: 'LEDGER_WRITE_FAILED',
+});
+
+const SQLITE_HEADER = 'SQLite format 3\u0000';
+
+function errorTextOf(error) {
+  if (error instanceof Error) {
+    return [error.code, error.errcode, error.errstr, error.message]
+      .filter((part) => part !== undefined && part !== null)
+      .map(String)
+      .join(' ');
+  }
+  return String(error ?? '');
+}
+
+function isSqliteLockedError(error) {
+  const text = errorTextOf(error);
+  return /SQLITE_BUSY|SQLITE_LOCKED|database is locked|database table is locked|database schema is locked/i.test(
+    text,
+  );
+}
+
+function isSqliteCorruptError(error) {
+  const text = errorTextOf(error);
+  return /SQLITE_CORRUPT|SQLITE_NOTADB|file is not a database|database disk image is malformed|malformed database|invalid file header|not a database/i.test(
+    text,
+  );
+}
+
+function hasInvalidSqliteHeader(dbPath) {
+  try {
+    const stat = fs.statSync(dbPath);
+    if (!stat.isFile() || stat.size === 0) return false;
+    const fd = fs.openSync(dbPath, 'r');
+    try {
+      const buffer = Buffer.alloc(16);
+      const read = fs.readSync(fd, buffer, 0, 16, 0);
+      if (read < 16) return stat.size > 0;
+      return buffer.toString('latin1') !== SQLITE_HEADER;
+    } finally {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        /* ignore */
+      }
+    }
+  } catch {
+    return false;
+  }
+}
+
+function ledgerFailurePayload(code, message, extra = {}) {
+  return {
+    ok: false,
+    degraded: true,
+    code,
+    retryable: true,
+    writeError: message,
+    error: message,
+    ...extra,
+  };
+}
+
+/* ------------------------------------------------------------------ *
  * 基础归一化工具（与 unified-ledger.mjs 同风格）
  * ------------------------------------------------------------------ */
 
@@ -1182,14 +1254,11 @@ export function evaluateKeepaliveBenefit(input = {}) {
 
 export class SqliteDeltaLedger {
   /**
-   * @param {{ dbPath?: string, inMemory?: boolean }} [options]
+   * @param {{ dbPath?: string, inMemory?: boolean, busyTimeoutMs?: number }} [options]
    */
   constructor(options = {}) {
     const opts = options && typeof options === 'object' ? options : {};
     const sqlite = loadSqlite();
-    if (!sqlite) {
-      throw new Error('node:sqlite DatabaseSync is not available in this Node.js runtime');
-    }
     const inMemory = Boolean(opts.inMemory) || opts.dbPath === ':memory:';
     let dbPath;
     if (inMemory) {
@@ -1206,17 +1275,384 @@ export class SqliteDeltaLedger {
 
     this.inMemory = inMemory;
     this.dbPath = dbPath;
-    this.db = new sqlite.DatabaseSync(dbPath);
-    if (!inMemory) this.db.exec('PRAGMA journal_mode = WAL;');
-    this.db.exec('PRAGMA busy_timeout = 5000;');
-    this.db.exec(SCHEMA_SQL);
-    this._migrateRequestDeltaColumns();
-    this.db.exec(POST_MIGRATION_INDEX_SQL);
-    this._insertDeltaStatement = this.db.prepare(INSERT_DELTA_SQL);
-    this._insertQuotaStatement = this.db.prepare(INSERT_QUOTA_SQL);
-    this._selectByDedupeStatement = this.db.prepare(
-      `SELECT ${SELECT_DELTA_COLUMNS} FROM request_deltas WHERE dedupe_key = ? LIMIT 1`,
-    );
+    this._sqlite = sqlite;
+    this.db = null;
+    const busyNumeric = Number(opts.busyTimeoutMs);
+    this._busyTimeoutMs =
+      Number.isFinite(busyNumeric) && busyNumeric >= 0 ? Math.trunc(busyNumeric) : 5000;
+    this._closed = false;
+    this._degraded = null;
+    this._pendingRecovery = null;
+    this._lastRecovery = null;
+    this._lastError = '';
+    this._lastErrorCode = '';
+    this._consecutiveFailures = 0;
+    this._lastSuccessAt = 0;
+    this._updatedAt = Date.now();
+    this._quarantinePaths = [];
+
+    if (!sqlite) {
+      this._degraded = {
+        code: LEDGER_ERROR_CODES.UNAVAILABLE,
+        message: 'node:sqlite DatabaseSync is not available in this Node.js runtime',
+        retryable: true,
+      };
+      this._lastError = this._degraded.message;
+      this._lastErrorCode = LEDGER_ERROR_CODES.UNAVAILABLE;
+      return;
+    }
+    this._initializeOrRecover();
+  }
+
+  _openSqlite() {
+    const sqlite = this._sqlite;
+    if (!sqlite) throw new Error('node:sqlite DatabaseSync is not available in this Node.js runtime');
+    const db = new sqlite.DatabaseSync(this.dbPath);
+    try {
+      if (!this.inMemory) db.exec('PRAGMA journal_mode = WAL;');
+      db.exec(`PRAGMA busy_timeout = ${this._busyTimeoutMs};`);
+      db.exec(SCHEMA_SQL);
+      this.db = db;
+      this._migrateRequestDeltaColumns();
+      db.exec(POST_MIGRATION_INDEX_SQL);
+      this._insertDeltaStatement = db.prepare(INSERT_DELTA_SQL);
+      this._insertQuotaStatement = db.prepare(INSERT_QUOTA_SQL);
+      this._selectByDedupeStatement = db.prepare(
+        `SELECT ${SELECT_DELTA_COLUMNS} FROM request_deltas WHERE dedupe_key = ? LIMIT 1`,
+      );
+    } catch (error) {
+      this.db = null;
+      try {
+        db.close();
+      } catch {
+        /* ignore */
+      }
+      throw error;
+    }
+  }
+
+  _initializeOrRecover() {
+    if (!this.inMemory && hasInvalidSqliteHeader(this.dbPath)) {
+      const message = `Invalid SQLite file header detected for ledger: ${this.dbPath}`;
+      const quarantinedPaths = this._quarantineCorruptedFile('invalid-header');
+      this._lastRecovery = {
+        code: LEDGER_ERROR_CODES.CORRUPTED,
+        message,
+        quarantinedPaths,
+        recoveredAt: Date.now(),
+        rebuilt: false,
+      };
+      this._pendingRecovery = { ...this._lastRecovery };
+      this._lastError = message;
+      this._lastErrorCode = LEDGER_ERROR_CODES.CORRUPTED;
+      this._updatedAt = Date.now();
+    }
+    try {
+      this._openSqlite();
+      if (this._lastRecovery) {
+        this._lastRecovery.rebuilt = true;
+        if (this._pendingRecovery) this._pendingRecovery = { ...this._lastRecovery };
+      }
+      return true;
+    } catch (error) {
+      if (isSqliteCorruptError(error)) {
+        const message = errorTextOf(error);
+        this._closeHandle();
+        const quarantinedPaths = this._quarantineCorruptedFile('corrupt-open');
+        const recovery = {
+          code: LEDGER_ERROR_CODES.CORRUPTED,
+          message,
+          quarantinedPaths,
+          recoveredAt: Date.now(),
+          rebuilt: false,
+        };
+        this._lastRecovery = recovery;
+        this._pendingRecovery = { ...recovery };
+        this._lastError = message;
+        this._lastErrorCode = LEDGER_ERROR_CODES.CORRUPTED;
+        this._updatedAt = Date.now();
+        try {
+          this._openSqlite();
+          recovery.rebuilt = true;
+          this._pendingRecovery = { ...recovery };
+          return true;
+        } catch (secondError) {
+          this._lastError = errorTextOf(secondError);
+          this._degraded = {
+            code: LEDGER_ERROR_CODES.CORRUPTED,
+            message: this._lastError,
+            retryable: true,
+          };
+          this._lastErrorCode = LEDGER_ERROR_CODES.CORRUPTED;
+          this._updatedAt = Date.now();
+          return false;
+        }
+      }
+      if (isSqliteLockedError(error)) {
+        const message = errorTextOf(error);
+        this._closeHandle();
+        this._degraded = {
+          code: LEDGER_ERROR_CODES.LOCKED,
+          message,
+          retryable: true,
+        };
+        this._lastError = message;
+        this._lastErrorCode = LEDGER_ERROR_CODES.LOCKED;
+        this._updatedAt = Date.now();
+        return false;
+      }
+      // 其他错误（例如路径是目录/无权限）保留原抛错语义，由上层 L2 加载器捕获降级。
+      this._closeHandle();
+      throw error;
+    }
+  }
+
+  _quarantineCorruptedFile(reason = 'corrupt') {
+    if (this.inMemory || !this.dbPath) return [];
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const targets = [
+      this.dbPath,
+      `${this.dbPath}-wal`,
+      `${this.dbPath}-shm`,
+      `${this.dbPath}-journal`,
+    ];
+    const quarantined = [];
+    for (const target of targets) {
+      try {
+        if (!fs.existsSync(target)) continue;
+        let destination = `${target}.${reason}.corrupted-${stamp}`;
+        let suffix = 1;
+        while (fs.existsSync(destination)) {
+          destination = `${target}.${reason}.corrupted-${stamp}-${suffix}`;
+          suffix += 1;
+        }
+        try {
+          fs.renameSync(target, destination);
+        } catch {
+          try {
+            fs.copyFileSync(target, destination);
+            fs.unlinkSync(target);
+          } catch {
+            continue;
+          }
+        }
+        quarantined.push(destination);
+      } catch {
+        /* best effort; never block the main flow */
+      }
+    }
+    this._quarantinePaths.push(...quarantined);
+    return quarantined;
+  }
+
+  _closeHandle() {
+    const db = this.db;
+    this.db = null;
+    if (!db) return;
+    try {
+      db.close();
+    } catch {
+      /* already closed or invalid */
+    }
+  }
+
+  _clearDegraded() {
+    this._degraded = null;
+    this._lastError = '';
+    this._lastErrorCode = '';
+  }
+
+  _markOperationSuccess() {
+    this._consecutiveFailures = 0;
+    this._lastSuccessAt = Date.now();
+    this._updatedAt = this._lastSuccessAt;
+    if (this._degraded && this._degraded.code === LEDGER_ERROR_CODES.LOCKED) this._clearDegraded();
+  }
+
+  _beforeOperation() {
+    if (this._closed) {
+      return ledgerFailurePayload(LEDGER_ERROR_CODES.CLOSED, 'SqliteDeltaLedger is closed', {
+        retryable: false,
+        supervisor: 'SQLite',
+      });
+    }
+    if (this._pendingRecovery !== null) {
+      const notice = this._pendingRecovery;
+      this._pendingRecovery = null;
+      return ledgerFailurePayload(
+        LEDGER_ERROR_CODES.CORRUPTED,
+        notice.message || 'SQLite ledger file was corrupted and quarantined.',
+        {
+          supervisor: 'SQLite',
+          quarantinedPaths: Array.isArray(notice.quarantinedPaths)
+            ? notice.quarantinedPaths.slice()
+            : [],
+          recovered: Boolean(this.db && notice.rebuilt === true),
+        },
+      );
+    }
+    if (!this.db && this._degraded && this._degraded.code === LEDGER_ERROR_CODES.LOCKED) {
+      try {
+        this._openSqlite();
+        this._clearDegraded();
+      } catch (error) {
+        if (isSqliteCorruptError(error)) {
+          return this._handleOperationError(error, { label: 'reopen' });
+        }
+        if (isSqliteLockedError(error)) {
+          const message = errorTextOf(error);
+          this._degraded = { code: LEDGER_ERROR_CODES.LOCKED, message, retryable: true };
+          this._lastError = message;
+          this._lastErrorCode = LEDGER_ERROR_CODES.LOCKED;
+          this._updatedAt = Date.now();
+          return ledgerFailurePayload(LEDGER_ERROR_CODES.LOCKED, message, {
+            supervisor: 'SQLite',
+          });
+        }
+        this._degraded = {
+          code: LEDGER_ERROR_CODES.UNAVAILABLE,
+          message: errorTextOf(error),
+          retryable: true,
+        };
+        this._lastError = this._degraded.message;
+        this._lastErrorCode = LEDGER_ERROR_CODES.UNAVAILABLE;
+        return ledgerFailurePayload(LEDGER_ERROR_CODES.UNAVAILABLE, this._lastError, {
+          supervisor: 'SQLite',
+        });
+      }
+    }
+    if (!this.db) {
+      const code = this._degraded ? this._degraded.code : LEDGER_ERROR_CODES.UNAVAILABLE;
+      const message = this._degraded
+        ? this._degraded.message
+        : 'SQLite ledger is unavailable';
+      return ledgerFailurePayload(code, message, {
+        supervisor: 'SQLite',
+        retryable: this._degraded ? this._degraded.retryable !== false : true,
+      });
+    }
+    return null;
+  }
+
+  _handleOperationError(error, context = {}) {
+    const message = error instanceof Error ? error.message : String(error);
+    this._lastError = message;
+    this._updatedAt = Date.now();
+    this._consecutiveFailures += 1;
+    const text = errorTextOf(error);
+    if (isSqliteCorruptError(error)) {
+      this._lastErrorCode = LEDGER_ERROR_CODES.CORRUPTED;
+      this._closeHandle();
+      const quarantinedPaths = this._quarantineCorruptedFile(context.label || 'corrupt');
+      let rebuilt = false;
+      try {
+        this._openSqlite();
+        rebuilt = true;
+      } catch (rebuildError) {
+        this._lastError = errorTextOf(rebuildError);
+        this._degraded = {
+          code: LEDGER_ERROR_CODES.CORRUPTED,
+          message: this._lastError,
+          retryable: true,
+        };
+      }
+      this._lastRecovery = {
+        code: LEDGER_ERROR_CODES.CORRUPTED,
+        message,
+        quarantinedPaths,
+        recoveredAt: Date.now(),
+        rebuilt,
+      };
+      return ledgerFailurePayload(LEDGER_ERROR_CODES.CORRUPTED, message, {
+        supervisor: 'SQLite',
+        quarantinedPaths,
+        recovered: rebuilt,
+      });
+    }
+    if (isSqliteLockedError(error)) {
+      this._lastErrorCode = LEDGER_ERROR_CODES.LOCKED;
+      this._degraded = { code: LEDGER_ERROR_CODES.LOCKED, message, retryable: true };
+      return ledgerFailurePayload(LEDGER_ERROR_CODES.LOCKED, message, {
+        supervisor: 'SQLite',
+      });
+    }
+    if (/SqliteDeltaLedger is closed/i.test(text)) {
+      this._lastErrorCode = LEDGER_ERROR_CODES.CLOSED;
+      return ledgerFailurePayload(LEDGER_ERROR_CODES.CLOSED, message, {
+        retryable: false,
+        supervisor: 'SQLite',
+      });
+    }
+    this._lastErrorCode = LEDGER_ERROR_CODES.WRITE_FAILED;
+    return ledgerFailurePayload(LEDGER_ERROR_CODES.WRITE_FAILED, message, {
+      retryable: false,
+      supervisor: 'SQLite',
+    });
+  }
+
+  getHealthSnapshot() {
+    const dbReady = Boolean(this.db);
+    const pendingRecovery = this._pendingRecovery !== null;
+    const degraded =
+      Boolean(this._degraded) || pendingRecovery || (!dbReady && !this._closed);
+    const updatedAt = this._updatedAt;
+    return {
+      name: 'SQLite',
+      tier: 'L2',
+      status: this._closed ? 'unavailable' : degraded ? 'degraded' : 'ready',
+      ready: dbReady && !this._degraded && !pendingRecovery,
+      degraded,
+      code: this._degraded
+        ? this._degraded.code
+        : pendingRecovery
+          ? LEDGER_ERROR_CODES.CORRUPTED
+          : this._closed
+            ? LEDGER_ERROR_CODES.CLOSED
+            : null,
+      retryable: this._degraded ? this._degraded.retryable !== false : false,
+      available: this._sqlite !== null,
+      inMemory: this.inMemory,
+      dbPath: this.dbPath,
+      lastError: this._lastError || '',
+      lastErrorCode: this._lastErrorCode || '',
+      consecutiveFailures: this._consecutiveFailures,
+      quarantinedPaths: this._quarantinePaths.slice(),
+      lastRecovery: this._lastRecovery
+        ? {
+            ...this._lastRecovery,
+            quarantinedPaths: Array.isArray(this._lastRecovery.quarantinedPaths)
+              ? this._lastRecovery.quarantinedPaths.slice()
+              : [],
+          }
+        : null,
+      lastSuccessAt: this._lastSuccessAt || null,
+      updatedAt,
+      timeoutMs: 5000,
+      concurrencyLimit: 1,
+      circuitOpenUntil: 0,
+    };
+  }
+
+  /** 手动尝试从锁死/不可用状态恢复（不抛异常）。 */
+  recover() {
+    if (this._closed) {
+      return ledgerFailurePayload(LEDGER_ERROR_CODES.CLOSED, 'SqliteDeltaLedger is closed', {
+        retryable: false,
+        supervisor: 'SQLite',
+      });
+    }
+    if (this.db) {
+      this._clearDegraded();
+      return { ok: true, supervisor: 'SQLite' };
+    }
+    try {
+      this._openSqlite();
+      this._clearDegraded();
+      this._updatedAt = Date.now();
+      return { ok: true, supervisor: 'SQLite' };
+    } catch (error) {
+      return this._handleOperationError(error, { label: 'recover' });
+    }
   }
 
   /** 幂等安全迁移：仅对旧库缺失的 W3 可选列执行 ALTER TABLE ADD COLUMN。 */
@@ -1249,6 +1685,8 @@ export class SqliteDeltaLedger {
    * @returns {Record<string, any>}
    */
   recordRequestDelta(entry = {}) {
+    const gate = this._beforeOperation();
+    if (gate !== null) return { ...emptyDeltaRecord(), ...gate };
     let record = null;
     try {
       const source = entry && typeof entry === 'object' && !Array.isArray(entry) ? entry : {};
@@ -1413,7 +1851,10 @@ export class SqliteDeltaLedger {
       const db = this._requireDb();
       if (record.dedupeKey !== null) {
         const existing = this._selectByDedupeStatement.get(record.dedupeKey);
-        if (existing) return { ...rowToDelta(existing), deduplicated: true };
+        if (existing) {
+          this._markOperationSuccess();
+          return { ...rowToDelta(existing), deduplicated: true };
+        }
       }
       const result = db
         .prepare(INSERT_DELTA_SQL)
@@ -1462,9 +1903,16 @@ export class SqliteDeltaLedger {
           record.totalExecCount,
           record.taskSuccess === null ? null : record.taskSuccess ? 1 : 0,
         );
+      this._markOperationSuccess();
       return { id: Number(result.lastInsertRowid), ...record };
     } catch (error) {
-      if (record && record.dedupeKey) {
+      const failure = this._handleOperationError(error, { label: 'record-request-delta' });
+      if (
+        record &&
+        record.dedupeKey &&
+        failure.code !== LEDGER_ERROR_CODES.LOCKED &&
+        failure.code !== LEDGER_ERROR_CODES.CORRUPTED
+      ) {
         try {
           const existing = this._requireDb()
             .prepare(
@@ -1477,10 +1925,7 @@ export class SqliteDeltaLedger {
         }
       }
       const fallback = record ?? emptyDeltaRecord();
-      return {
-        ...fallback,
-        writeError: error instanceof Error ? error.message : String(error),
-      };
+      return { ...fallback, ...failure };
     }
   }
 
@@ -1491,6 +1936,18 @@ export class SqliteDeltaLedger {
    * @returns {Record<string, any>}
    */
   recordQuota(entry = {}) {
+    const gate = this._beforeOperation();
+    if (gate !== null) {
+      return {
+        provider: 'dsh',
+        timestamp: new Date().toISOString(),
+        planType: null,
+        source: 'sqlite-delta-ledger',
+        window5h: null,
+        window7d: null,
+        ...gate,
+      };
+    }
     let row = null;
     try {
       const source = entry && typeof entry === 'object' && !Array.isArray(entry) ? entry : {};
@@ -1518,8 +1975,10 @@ export class SqliteDeltaLedger {
       const result = this._requireDb()
         .prepare(INSERT_QUOTA_SQL)
         .run(provider, timestamp, tsMs, planType, sourceLabel, window5hJson, window7dJson);
+      this._markOperationSuccess();
       return { id: Number(result.lastInsertRowid), ...row };
     } catch (error) {
+      const failure = this._handleOperationError(error, { label: 'record-quota' });
       return {
         ...(row ?? {
           provider: 'codex',
@@ -1529,7 +1988,7 @@ export class SqliteDeltaLedger {
           window5h: null,
           window7d: null,
         }),
-        writeError: error instanceof Error ? error.message : String(error),
+        ...failure,
       };
     }
   }
@@ -1585,8 +2044,32 @@ export class SqliteDeltaLedger {
       params.push(Math.trunc(limitNumeric));
     }
 
-    const rows = this._requireDb().prepare(sql).all(...params);
-    return rows.map(rowToDelta);
+    try {
+      const rows = this._requireDb().prepare(sql).all(...params);
+      this._markOperationSuccess();
+      return rows.map(rowToDelta);
+    } catch (error) {
+      const failure = this._handleOperationError(error, { label: 'query-deltas' });
+      const empty = [];
+      for (const key of [
+        'ok',
+        'degraded',
+        'code',
+        'retryable',
+        'writeError',
+        'error',
+        'quarantinedPaths',
+      ]) {
+        if (failure[key] !== undefined) {
+          Object.defineProperty(empty, key, {
+            value: failure[key],
+            enumerable: false,
+            configurable: true,
+          });
+        }
+      }
+      return empty;
+    }
   }
 
   /**
@@ -1818,6 +2301,8 @@ export class SqliteDeltaLedger {
 
   /** 安全关闭连接（幂等）。 */
   close() {
+    this._closed = true;
+    this._updatedAt = Date.now();
     if (!this.db) return;
     const db = this.db;
     this.db = null;

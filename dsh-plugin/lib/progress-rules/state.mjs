@@ -5,19 +5,24 @@
  *
  * 两个计数器绝不能合并：
  *   silentRun -- 自上次正文以来，连续「只有工具调用、没有正文」的步数。决定*何时*提醒。
- *   streak    -- 连续被无视的提醒次数。决定用*哪一级*文案，以及何时彻底停止提醒。
+ *   streak    -- 连续被无视的提醒次数。决定用*哪一级*文案，以及何时进入冷却。
  *
- * 停止条件是「连续未遵守」熔断，而不是每回合硬上限：一个健康的 97 步任务在
- * `everySteps: 3` 下会触发约 20 次提醒，若每回合最多 6 次就会在最需要保护的
- * 长任务上悄悄失效。
+ * 停止条件是「连续未遵守」后进入冷却，而不是每回合硬上限：达到
+ * `maxConsecutiveMisses` 后不再每步刷屏，而是在冷却 `cooldownSteps` 步后以
+ * 每 `recoveryEverySteps` 步的简短低频恢复提醒继续，直到收到真实可见正文或
+ * 真实新用户回合才完整重置。熔断计数只在首次进入冷却时累加一次。
  */
 
 /** 默认连续静默步数阈值。 */
 export const DEFAULT_EVERY_STEPS = 3;
 /** 默认硬约束文案起始 streak。 */
 export const DEFAULT_HARD_AFTER = 3;
-/** 默认连续被无视的提醒次数上限，到达后暂停注入。 */
+/** 默认连续被无视的提醒次数上限，到达后进入冷却。 */
 export const DEFAULT_MAX_CONSECUTIVE_MISSES = 4;
+/** 默认进入冷却后到首次恢复提醒的静默步数间隔。 */
+export const DEFAULT_COOLDOWN_STEPS = 6;
+/** 默认低频恢复期的提醒间隔（每多少静默步）。 */
+export const DEFAULT_RECOVERY_EVERY_STEPS = 6;
 /** S1 摘要默认引用的最近静默步数。 */
 export const DEFAULT_DYNAMIC_CONTEXT_MAX_TOOLS = 3;
 /** S1 摘要默认字符预算。 */
@@ -87,6 +92,8 @@ export function normalizeConfig(raw = {}) {
     escalate: config.escalate === true,
     hardAfter: clampInt(config.hardAfter, DEFAULT_HARD_AFTER, 2),
     maxConsecutiveMisses: clampInt(config.maxConsecutiveMisses, DEFAULT_MAX_CONSECUTIVE_MISSES, 1),
+    cooldownSteps: clampInt(config.cooldownSteps, DEFAULT_COOLDOWN_STEPS, 1),
+    recoveryEverySteps: clampInt(config.recoveryEverySteps, DEFAULT_RECOVERY_EVERY_STEPS, 1),
     dynamicContext: config.dynamicContext === true,
     dynamicContextMaxTools: clampInt(config.dynamicContextMaxTools, DEFAULT_DYNAMIC_CONTEXT_MAX_TOOLS, 1, 5),
     dynamicContextMaxChars: clampInt(config.dynamicContextMaxChars, DEFAULT_DYNAMIC_CONTEXT_MAX_CHARS, 20),
@@ -112,6 +119,8 @@ export function createState() {
     silentRun: 0,
     streak: 0,
     awaitingCompliance: false,
+    coolingDown: false,
+    cooldownRecovered: false,
     totalSilentSinceText: 0,
     lastAssistantSeq: null,
     lastUserSeq: null,
@@ -193,6 +202,8 @@ export function markUserBoundary(state) {
   state.silentRun = 0;
   state.streak = 0;
   state.awaitingCompliance = false;
+  state.coolingDown = false;
+  state.cooldownRecovered = false;
   state.totalSilentSinceText = 0;
   state.lastAssistantSeq = null;
   state.blockedStepKey = null;
@@ -229,13 +240,16 @@ export function observeAssistant(state, observation, config) {
     state.silentRun = 0;
     state.streak = 0;
     state.awaitingCompliance = false;
+    state.coolingDown = false;
+    state.cooldownRecovered = false;
     state.totalSilentSinceText = 0;
     state.blockedStepKey = null;
     return { counted: 'text', complied };
   }
 
   if (state.awaitingCompliance === true) {
-    state.streak += 1;
+    // 冷却/低频恢复期冻结被无视计数，只在首次进入冷却时累加熔断计数。
+    if (state.coolingDown !== true) state.streak += 1;
     state.awaitingCompliance = false;
   }
   state.silentRun += 1;
@@ -258,15 +272,28 @@ export function observeAssistant(state, observation, config) {
  */
 export function decideReminder(state, config) {
   const silentRun = state.silentRun;
+  if (state.coolingDown === true) {
+    const interval = state.cooldownRecovered === true
+      ? clampInt(config?.recoveryEverySteps, DEFAULT_RECOVERY_EVERY_STEPS, 1)
+      : clampInt(config?.cooldownSteps, DEFAULT_COOLDOWN_STEPS, 1);
+    if (silentRun < interval) {
+      return { inject: false, reason: 'cooldown', level: 0, silentRun, recovery: false };
+    }
+    return { inject: true, reason: 'recovery', level: 1, silentRun, recovery: true };
+  }
+
   const everySteps = clampInt(config?.everySteps, DEFAULT_EVERY_STEPS, 1);
-  if (silentRun < everySteps) return { inject: false, reason: 'below-threshold', level: 0, silentRun };
+  if (silentRun < everySteps) {
+    return { inject: false, reason: 'below-threshold', level: 0, silentRun, recovery: false };
+  }
   const maxMisses = clampInt(config?.maxConsecutiveMisses, DEFAULT_MAX_CONSECUTIVE_MISSES, 1);
   if (state.streak >= maxMisses) {
+    state.coolingDown = true;
+    state.cooldownRecovered = false;
     state.circuitBrokenCount += 1;
-    state.silentRun = 0;
-    return { inject: false, reason: 'circuit-broken', level: 0, silentRun };
+    return { inject: false, reason: 'circuit-broken', level: 0, silentRun, recovery: false };
   }
-  return { inject: true, reason: 'due', level: state.streak + 1, silentRun };
+  return { inject: true, reason: 'due', level: state.streak + 1, silentRun, recovery: false };
 }
 
 /**
@@ -283,6 +310,30 @@ export function markInjected(state, decision) {
   state.lastNoticeLevel = level;
   state.silentRun = 0;
   state.awaitingCompliance = true;
+  if (state.coolingDown === true) state.cooldownRecovered = true;
+}
+
+/** 显式硬闸豁免的用户交互 / 取消 / 恢复类工具名。 */
+export const HARD_GATE_EXEMPT_TOOLS = Object.freeze([
+  'ask_user_question',
+  'await_user',
+  'job_kill',
+  'update_goal',
+  'schedule_edit',
+]);
+
+const HARD_GATE_EXEMPT_PATTERN = /(?:^|[_.:-])(?:cancel|resume|abort|interrupt|pause|unpause)(?:$|[_.:-])|ask_user_question|await_user/i;
+
+/**
+ * 硬闸是否应豁免某个工具：用户交互、取消、恢复路径绝不能被静默硬闸拦下。
+ * @param {unknown} toolName - 工具名。
+ * @returns {boolean} 豁免返回 true。
+ */
+export function isHardGateExemptTool(toolName) {
+  const name = String(toolName ?? '').trim();
+  if (name === '') return false;
+  if (HARD_GATE_EXEMPT_TOOLS.includes(name.toLowerCase())) return true;
+  return HARD_GATE_EXEMPT_PATTERN.test(name);
 }
 
 /**
@@ -293,17 +344,20 @@ export function markInjected(state, decision) {
  * 共享同一个 `stepKey`，从而保证拦截原子化、每步只计一次配额。
  *
  * @param {object} state - 原地修改。
- * @param {{ stepKey: string|number, hasText: boolean }} input - 本步锚点与正文状态。
+ * @param {{ stepKey: string|number, hasText: boolean, toolName?: string }} input - 本步锚点、正文状态与工具名。
  * @param {object} config - 解析后的配置。
  * @returns {{ deny: boolean, reason: string }}
  */
-export function decideToolBlock(state, { stepKey, hasText }, config) {
+export function decideToolBlock(state, { stepKey, hasText, toolName } = {}, config) {
   const gate = config?.hardGate ?? {};
   if (gate.enabled !== true) return { deny: false, reason: 'disabled' };
+  if (isHardGateExemptTool(toolName) === true) return { deny: false, reason: 'exempt' };
 
   if (hasText === true) {
     state.streak = 0;
     state.awaitingCompliance = false;
+    state.coolingDown = false;
+    state.cooldownRecovered = false;
     state.blockedStepKey = null;
     return { deny: false, reason: 'compliant' };
   }
@@ -343,6 +397,8 @@ export function snapshot(state) {
     silentRun: state.silentRun,
     streak: state.streak,
     awaitingCompliance: state.awaitingCompliance,
+    coolingDown: state.coolingDown,
+    cooldownRecovered: state.cooldownRecovered,
     lastNoticeLevel: state.lastNoticeLevel,
   };
 }

@@ -5,8 +5,8 @@
  *   1. Persistence write/read, canonicalization, record shape and updates.
  *   2. Atomic same-directory tmp + rename writes leave no temporary residue.
  *   3. Drive/filesystem roots and the home directory itself are rejected.
- *   4. Codex trusted-project import is off by default and validated when the
- *      explicit switch is enabled.
+ *   4. Codex trusted-project import is ON by default (D3), disabled by
+ *      `DSH_BRIDGE_IMPORT_CODEX_TRUSTED=off|0|false|no`, and validated.
  *   5. Cold-start `/bridge/readonly/*` serves persisted roots (without any
  *      prior exec), still denies unauthorized directories with 403, and the
  *      exec boundary (`currentWorkspaceRoots()`) never includes read-only-only
@@ -32,11 +32,33 @@ import {
   loadReadonlyWorkspaceRoots,
   normalizeReadonlyRoot,
   registerReadonlyWorkspaceRoot,
+  resolveReadonlyWorkspacesFile,
   saveReadonlyWorkspaceRoots,
 } from '../dsh-plugin/lib/core/readonly-roots.mjs';
 import { startUnifiedBridgeServer } from '../dsh-plugin/lib/core/bridge-server.mjs';
 
 const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'dsh-plugin');
+
+// Strict environment isolation: never read the host ~/.codex, ~/.dsh or
+// readonly persistence file. Every path points inside a throwaway temp tree.
+const TEST_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-ro-test-env-'));
+const TEST_HOME = path.join(TEST_ROOT, 'home');
+const TEST_CODEX_HOME = path.join(TEST_ROOT, 'codex-home');
+const TEST_READONLY_FILE = path.join(TEST_ROOT, 'readonly-workspaces.json');
+fs.mkdirSync(TEST_HOME, { recursive: true });
+fs.mkdirSync(TEST_CODEX_HOME, { recursive: true });
+const ISOLATED_ENV = {
+  HOME: TEST_HOME,
+  USERPROFILE: TEST_HOME,
+  CODEX_HOME: TEST_CODEX_HOME,
+  DSH_BRIDGE_READONLY_WORKSPACES_FILE: TEST_READONLY_FILE,
+};
+/** @type {Map<string, string|undefined>} */
+const SAVED_ENV = new Map();
+for (const [key, value] of Object.entries(ISOLATED_ENV)) {
+  SAVED_ENV.set(key, process.env[key]);
+  process.env[key] = value;
+}
 
 /** @param {string} url @param {{method?: string, headers?: Record<string,string>, body?: unknown}} [options] */
 function requestJson(url, options = {}) {
@@ -46,6 +68,7 @@ function requestJson(url, options = {}) {
   const payload = opts.body === undefined ? null : Buffer.from(JSON.stringify(opts.body), 'utf8');
   const headers = {
     accept: 'application/json',
+    'x-bridge-caller-session': 'readonly-roots-test-session',
     ...(payload ? { 'content-type': 'application/json', 'content-length': String(payload.length) } : {}),
     ...(opts.headers || {}),
   };
@@ -126,6 +149,15 @@ after(() => {
     } catch {
       /* best-effort test cleanup */
     }
+  }
+  for (const [key, value] of SAVED_ENV) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  try {
+    fs.rmSync(TEST_ROOT, { recursive: true, force: true });
+  } catch {
+    /* best-effort test cleanup */
   }
 });
 
@@ -238,7 +270,7 @@ test('rejects drive/filesystem roots, home and unsafe paths', () => {
   assert.equal(fs.existsSync(file), false);
 });
 
-test('Codex trusted project import is off by default and validated when enabled', () => {
+test('Codex trusted project import is on by default (D3), disabled by env, and validated', () => {
   const sandbox = makeSandbox('dsh-ro-roots-');
   const fakeHome = path.join(sandbox, 'home');
   const codexDir = path.join(fakeHome, '.codex');
@@ -270,9 +302,22 @@ test('Codex trusted project import is off by default and validated when enabled'
   );
   const file = path.join(sandbox, 'state', 'readonly-workspaces.json');
 
+  // D3: trusted import is ON by default and only imports trusted local dirs.
   withEnv({ [IMPORT_CODEX_TRUSTED_ENV]: undefined }, () => {
+    const defaultRecords = loadReadonlyWorkspaceRootRecords({
+      file,
+      homeDir: fakeHome,
+      codexConfigFile: configFile,
+    });
+    assert.equal(defaultRecords.length, 1);
+    assert.equal(defaultRecords[0].canonicalRoot, canonical(trustedRoot));
+    assert.equal(defaultRecords[0].source, 'codex-trusted');
+    assert.equal(defaultRecords[0].scope, 'readonly');
+  });
+
+  withEnv({ [IMPORT_CODEX_TRUSTED_ENV]: 'off' }, () => {
     assert.deepEqual(
-      loadReadonlyWorkspaceRootRecords({ file, homeDir: fakeHome, codexConfigFile: configFile }),
+      loadReadonlyWorkspaceRoots({ file, homeDir: fakeHome, codexConfigFile: configFile }),
       [],
     );
   });
@@ -408,4 +453,82 @@ test('cold-start readonly routes allow persisted roots, deny others and keep exe
       else process.env[key] = value;
     }
   }
+});
+
+test('CODEX_HOME and HOME/USERPROFILE isolation drive config and persistence paths', () => {
+  const sandbox = makeSandbox('dsh-ro-env-isolation-');
+  const fakeHome = path.join(sandbox, 'home');
+  const envCodexHome = path.join(sandbox, 'env-codex-home');
+  fs.mkdirSync(path.join(envCodexHome), { recursive: true });
+  const envTrustedRoot = path.join(sandbox, 'env-trusted-project');
+  fs.mkdirSync(envTrustedRoot, { recursive: true });
+  fs.writeFileSync(
+    path.join(envCodexHome, 'config.toml'),
+    [`[projects.'${envTrustedRoot}']`, 'trust_level = "trusted"', ''].join('\n'),
+    'utf8',
+  );
+
+  // A decoy config under HOME/.codex must NOT be used while CODEX_HOME points
+  // elsewhere; the env-pointed CODEX_HOME wins.
+  const decoyHome = path.join(sandbox, 'decoy-home');
+  fs.mkdirSync(path.join(decoyHome, '.codex'), { recursive: true });
+  const decoyTrusted = path.join(sandbox, 'decoy-trusted-project');
+  fs.mkdirSync(decoyTrusted, { recursive: true });
+  fs.writeFileSync(
+    path.join(decoyHome, '.codex', 'config.toml'),
+    [`[projects.'${decoyTrusted}']`, 'trust_level = "trusted"', ''].join('\n'),
+    'utf8',
+  );
+
+  const file = path.join(sandbox, 'state', 'readonly-workspaces.json');
+  withEnv(
+    {
+      CODEX_HOME: envCodexHome,
+      HOME: decoyHome,
+      USERPROFILE: decoyHome,
+      [IMPORT_CODEX_TRUSTED_ENV]: undefined,
+      [READONLY_WORKSPACES_FILE_ENV]: file,
+    },
+    () => {
+      const records = loadReadonlyWorkspaceRootRecords({ file, homeDir: fakeHome });
+      assert.deepEqual(
+        records.map((record) => record.canonicalRoot),
+        [canonical(envTrustedRoot)],
+      );
+      assert.equal(records[0].source, 'codex-trusted');
+      assert.equal(resolveReadonlyWorkspacesFile(), path.resolve(file));
+    },
+  );
+
+  // Without CODEX_HOME, HOME (or USERPROFILE) supplies the .codex directory.
+  const homeCodexHome = path.join(fakeHome, '.codex');
+  fs.mkdirSync(homeCodexHome, { recursive: true });
+  const homeTrustedRoot = path.join(sandbox, 'home-trusted-project');
+  fs.mkdirSync(homeTrustedRoot, { recursive: true });
+  fs.writeFileSync(
+    path.join(homeCodexHome, 'config.toml'),
+    [`[projects.'${homeTrustedRoot}']`, 'trust_level = "trusted"', ''].join('\n'),
+    'utf8',
+  );
+
+  withEnv(
+    {
+      CODEX_HOME: undefined,
+      HOME: fakeHome,
+      USERPROFILE: fakeHome,
+      [IMPORT_CODEX_TRUSTED_ENV]: undefined,
+      [READONLY_WORKSPACES_FILE_ENV]: undefined,
+    },
+    () => {
+      const records = loadReadonlyWorkspaceRootRecords({ file, homeDir: fakeHome });
+      assert.deepEqual(
+        records.map((record) => record.canonicalRoot),
+        [canonical(homeTrustedRoot)],
+      );
+      assert.equal(
+        resolveReadonlyWorkspacesFile(),
+        path.join(fakeHome, '.dsh', 'readonly-workspaces.json'),
+      );
+    },
+  );
 });

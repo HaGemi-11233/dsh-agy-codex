@@ -665,6 +665,9 @@ function startMcpClient(extraEnv = {}) {
     cwd: ROOT,
     env: {
       ...process.env,
+      // 子进程不得触达真实 ~/.dsh 健康文件/discovery。
+      DSH_BRIDGE_HEALTH_FILE: path.join(os.tmpdir(), `w4-isolated-health-${process.pid}.json`),
+      DSH_BRIDGE_DISCOVERY_DIR: path.join(os.tmpdir(), `w4-isolated-discovery-${process.pid}`),
       DSH_BRIDGE_CLIENT_AUTO_CURSOR: 'on',
       DSH_BRIDGE_CLIENT_AUTO_CONTINUE: 'on',
       DSH_BRIDGE_CONTEXT_DEFAULT_MAX_CHARS: '',

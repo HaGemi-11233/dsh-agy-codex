@@ -13,14 +13,68 @@
         "USERPROFILE",
         "PATH"
       ],
-      "default_tools_approval_mode": "approve",
+      "default_tools_approval_mode": "prompt",
       "startup_timeout_sec": 10,
       "tool_timeout_sec": 660,
       "tools": {
+        "tri_status": {
+          "approval_mode": "approve"
+        },
+        "dsh_context": {
+          "approval_mode": "approve"
+        },
+        "dsh_wait": {
+          "approval_mode": "approve"
+        },
+        "dsh_notify": {
+          "approval_mode": "approve"
+        },
+        "dsh_ask": {
+          "approval_mode": "approve"
+        },
+        "dsh_approve": {
+          "approval_mode": "approve"
+        },
+        "dsh_quote_session": {
+          "approval_mode": "approve"
+        },
+        "dsh_cli_sessions": {
+          "approval_mode": "prompt"
+        },
+        "dsh_dialogue_library": {
+          "approval_mode": "approve"
+        },
+        "dsh_dialogue_sync": {
+          "approval_mode": "prompt"
+        },
+        "codex_consult": {
+          "approval_mode": "prompt"
+        },
+        "codex_review": {
+          "approval_mode": "prompt"
+        },
+        "codex_status": {
+          "approval_mode": "prompt"
+        },
+        "codex_wait": {
+          "approval_mode": "prompt"
+        },
+        "codex_cancel": {
+          "approval_mode": "prompt"
+        },
+        "codex_steer": {
+          "approval_mode": "prompt"
+        },
+        "bridge_plan_chunks": {
+          "approval_mode": "approve"
+        },
         "dsh_exec": {
           "approval_mode": "prompt"
         },
         "dsh_create_session": {
+          "approval_mode": "prompt"
+        },
+        "dsh_dispatch_chunks": {
           "approval_mode": "prompt"
         },
         "dsh_send_message": {
@@ -29,10 +83,43 @@
         "dsh_cancel_turn": {
           "approval_mode": "prompt"
         },
-        "dsh_dialogue_sync": {
+        "dsh_read_batch": {
+          "approval_mode": "approve"
+        },
+        "dsh_search": {
+          "approval_mode": "approve"
+        },
+        "agy_consult": {
+          "approval_mode": "approve"
+        },
+        "agy_review": {
+          "approval_mode": "approve"
+        },
+        "agy_status": {
+          "approval_mode": "approve"
+        },
+        "agy_wait": {
+          "approval_mode": "approve"
+        },
+        "agy_cancel": {
           "approval_mode": "prompt"
         },
-        "dsh_dispatch_chunks": {
+        "dsh_exec_status": {
+          "approval_mode": "approve"
+        },
+        "cli_app_usage": {
+          "approval_mode": "prompt"
+        },
+        "cli_app_stats": {
+          "approval_mode": "prompt"
+        },
+        "cli_app_list": {
+          "approval_mode": "prompt"
+        },
+        "cli_app_get": {
+          "approval_mode": "prompt"
+        },
+        "cli_app_continue": {
           "approval_mode": "prompt"
         }
       }

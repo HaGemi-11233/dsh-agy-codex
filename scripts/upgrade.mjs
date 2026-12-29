@@ -9,7 +9,7 @@ import {
   agyClientDir, dshHome, copyTree, collectFiles, sameContent, pathKey, detectState,
   listProfiles, readJsonSafe, runCutover, runRollback, depLinkPath, lstatOrNull, syncAgyClient,
   resolveHomeRoots, codexClientCacheDir, codexEconomyCacheDir, verifyCodexPluginCaches, mirrorTree,
-  syncCodexUserHooks, pruneEmptyDirs,
+  syncCodexUserHooks, syncAgyPermissions, pruneEmptyDirs,
 } from './lib/tri-install.mjs';
 
 const market = CODEX_CLIENT_MARKET;
@@ -109,7 +109,13 @@ function refreshFiles(source, dest, backup, undo) {
 
 function upgrade() {
   const argv = process.argv.slice(2);
-  if (argv.some(arg => !/^(--dry-run|--profile=[^/\\]+)$/.test(arg))) throw new Error('Expected --dry-run or --profile=NAME');
+  const allowedFlag = /^(--dry-run|--profile=[^/\\]+|--skip-permissions|--skip-perms|--skip-sync|--revert-permissions|--revert)$/;
+  if (argv.some(arg => !allowedFlag.test(arg))) throw new Error('Expected --dry-run or --profile=NAME');
+  const skipPermissions = argv.some(arg => arg === '--skip-permissions' || arg === '--skip-perms' || arg === '--skip-sync');
+  const revertPermissions = argv.some(arg => arg === '--revert-permissions' || arg === '--revert');
+  if (skipPermissions && revertPermissions) {
+    throw new Error('--skip-permissions and --revert-permissions are mutually exclusive');
+  }
   let profile = argv.find(arg => arg.startsWith('--profile='))?.slice(10);
   if (!profile) {
     const candidates = listProfiles().profiles.filter(p => p.hasPackage &&
@@ -119,7 +125,7 @@ function upgrade() {
   const roots = resolveHomeRoots();
   const cache = codexClientCacheDir();
   const economyCache = codexEconomyCacheDir();
-  const plan = runCutover({profile,dryRun:true,syncCodex:false});
+  const plan = runCutover({profile,dryRun:true,syncCodex:false,skipPermissions:true});
   if (!plan.ok) throw new Error(plan.error);
   profile = plan.profile.name;
   const refresh = plan.stateBefore === 'switched' && !plan.changes.length && plan.link.status === 'unchanged';
@@ -136,7 +142,22 @@ function upgrade() {
   const updateCodex = !matches(CODEX_PLUGIN_SOURCE,cache);
   const updateCodexEconomy = !matches(CODEX_ECONOMY_PLUGIN_SOURCE,economyCache);
   const summary = {profile,action:refresh?'refresh':'switch',updateAgy,updateCodex,updateCodexEconomy};
-  if (argv.includes('--dry-run')) return {...summary,dryRun:true};
+  if (argv.includes('--dry-run')) {
+    const agyPermissions = syncAgyPermissions({ dryRun: true, skipPermissions, revertPermissions });
+    if (!agyPermissions.ok) {
+      throw new Error('AGY permissions plan failed: ' + (agyPermissions.error || agyPermissions.code || 'unknown'));
+    }
+    return {
+      ...summary,
+      dryRun: true,
+      agyPermissions: {
+        ok: true,
+        skipped: Boolean(agyPermissions.skipped),
+        changed: Boolean(agyPermissions.changed),
+        agyHome: agyPermissions.agyHome,
+      },
+    };
+  }
   if (plan.stateBefore === 'mixed') throw new Error('Mixed legacy and unified dependencies: resolve the conflicting profile before switching');
   if (plan.agyClient.error || plan.link.status === 'conflict') throw new Error('Installation target conflict');
   if (refresh && updateAgy && lstatOrNull(agy)?.isSymbolicLink()) throw new Error('Unexpected AGY junction');
@@ -192,7 +213,7 @@ function upgrade() {
       }
     }
     if (!refresh) {
-      const switched = runCutover({profile,syncCodex:false});
+      const switched = runCutover({profile,syncCodex:false,skipPermissions:true});
       if (!switched.ok) throw new Error(switched.error);
       if (switched.snapshot.created) undo.push(() => {
         const result = runRollback({profile});
@@ -215,7 +236,7 @@ function upgrade() {
         !matches(CODEX_ECONOMY_PLUGIN_SOURCE,economyCache)) {
       throw new Error('Installed plugin verification failed');
     }
-    const hooks = syncCodexUserHooks({dshHome:roots.dshHome,codexHome:roots.codexHome});
+    const hooks = syncCodexUserHooks({dshHome:roots.dshHome,codexHome:roots.codexHome,skipPermissions});
     if (!hooks.ok) throw new Error('Codex hooks sync failed: '+(hooks.error || hooks.code));
     summary.hooks = {
       path: hooks.path,
@@ -223,6 +244,17 @@ function upgrade() {
       backupPath: hooks.backupPath || null,
       guardPath: hooks.guardPath,
       guardChanged: Boolean(hooks.guard && hooks.guard.changed),
+    };
+    const agyPermissions = syncAgyPermissions({ skipPermissions, revertPermissions });
+    if (!agyPermissions.ok) {
+      throw new Error('AGY permissions sync failed: ' + (agyPermissions.error || agyPermissions.code || 'unknown'));
+    }
+    summary.agyPermissions = {
+      ok: true,
+      skipped: Boolean(agyPermissions.skipped),
+      changed: Boolean(agyPermissions.changed),
+      agyHome: agyPermissions.agyHome,
+      ledgerFile: agyPermissions.ledgerFile,
     };
     return {...summary,verified:true};
   } catch (error) {

@@ -32,6 +32,7 @@ import { createProgressSink } from './host-progress.mjs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { BridgeStore } from './bridge-store.mjs';
+import { isPathWithinRoot, pathComparisonKey, resolveCanonicalPath } from './workspace-policy.mjs';
 
 const DEFAULT_PERMISSION_PRESET = 'workspace-write';
 const DEFAULT_APPROVAL_POLICY = 'ask';
@@ -295,10 +296,23 @@ export class DshHostAdapter {
    * @param {object} [ctx] Cordis context; may be `null` in unit tests
    * @param {import('./bridge-store.mjs').BridgeStore} [store]
    */
-  constructor(ctx = null, store = null) {
+  constructor(ctx = null, store = null, options = {}) {
     this.ctx = ctx && typeof ctx === 'object' ? ctx : null;
     this.store = store && typeof store === 'object' ? store : new BridgeStore();
     this.policyState = { permissionMode: '', approvalPolicy: '' };
+    const opts = options && typeof options === 'object' ? options : {};
+    const numberOption = (value, fallback, minimum = 0) => {
+      const numeric = Number(value);
+      return Number.isFinite(numeric) ? Math.max(minimum, Math.floor(numeric)) : fallback;
+    };
+    this.permissionOptions = {
+      retryBaseMs: numberOption(opts.retryBaseMs, 50),
+      retryMaxMs: numberOption(opts.retryMaxMs, 1000),
+      maxRetries: numberOption(opts.maxRetries, 3),
+      autoRetryTimers: opts.autoRetryTimers !== false,
+    };
+    /** @type {Map<string, object>} sessionId -> session-scoped permission FSM state */
+    this.permissionStates = new Map();
   }
 
   /** @returns {object|null} */
@@ -351,24 +365,46 @@ export class DshHostAdapter {
    * @param {string} cwd
    * @param {{ autoRegister?: boolean }} [options]
    */
-  ensureWorkspace(cwd, { autoRegister = true } = {}) {
+  ensureWorkspace(cwd, { autoRegister = false } = {}) {
     const raw = asText(cwd).trim();
     if (raw === '') {
       return { ok: false, code: 'WORKSPACE_REQUIRED', error: 'ensureWorkspace requires a non-empty cwd' };
     }
     const workspaceRoot = resolveRoot(raw);
-    const workspaceKey = workspaceKeyOf(workspaceRoot);
-    const known = this.store.hasWorkspace(workspaceRoot);
+    const canonicalInfo = resolveCanonicalPath(raw);
+    const canonicalTarget = canonicalInfo.ok ? canonicalInfo.canonicalPath : workspaceRoot;
     const registry = this.getService('workspaceRegistry');
 
     let workspaceId = '';
     let hostRoot = '';
+    let matchedBy = '';
     if (registry) {
       try {
         if (typeof registry.resolveByPath === 'function') {
-          const hit = registry.resolveByPath(workspaceRoot);
-          workspaceId = workspaceIdOf(hit);
-          hostRoot = workspacePathOf(hit);
+          let hit = registry.resolveByPath(canonicalTarget);
+          if (!hit && canonicalTarget !== workspaceRoot) {
+            try {
+              hit = registry.resolveByPath(workspaceRoot);
+            } catch {
+              hit = null;
+            }
+          }
+          if (hit) {
+            const hitPath = workspacePathOf(hit);
+            if (hitPath === '') {
+              workspaceId = workspaceIdOf(hit);
+              matchedBy = 'exact';
+            } else {
+              const hitInfo = resolveCanonicalPath(hitPath);
+              const hitCanonical = hitInfo.ok ? hitInfo.canonicalPath : resolveRoot(hitPath);
+              const exact = pathComparisonKey(hitCanonical) === pathComparisonKey(canonicalTarget);
+              if (exact || isPathWithinRoot(canonicalTarget, hitCanonical)) {
+                workspaceId = workspaceIdOf(hit);
+                hostRoot = hitPath;
+                matchedBy = exact ? 'exact' : 'ancestor';
+              }
+            }
+          }
         }
       } catch {
         /* a throwing registry degrades to the store, it does not fail the call */
@@ -376,14 +412,27 @@ export class DshHostAdapter {
       if (workspaceId === '' && typeof registry.list === 'function') {
         try {
           const listed = asArray(registry.list());
+          let best = null;
           for (const record of listed) {
             const candidate = workspacePathOf(record);
             if (candidate === '') continue;
-            if (workspaceKeyOf(candidate) === workspaceKey) {
-              workspaceId = workspaceIdOf(record);
-              hostRoot = candidate;
-              break;
+            const candidateInfo = resolveCanonicalPath(candidate);
+            const candidateCanonical = candidateInfo.ok ? candidateInfo.canonicalPath : resolveRoot(candidate);
+            const exact = pathComparisonKey(candidateCanonical) === pathComparisonKey(canonicalTarget);
+            if (!exact && !isPathWithinRoot(canonicalTarget, candidateCanonical)) continue;
+            const depth = candidateCanonical.length;
+            if (
+              best === null ||
+              (exact && !best.exact) ||
+              (exact === best.exact && depth > best.depth)
+            ) {
+              best = { record, candidate, exact, depth };
             }
+          }
+          if (best) {
+            workspaceId = workspaceIdOf(best.record);
+            hostRoot = best.candidate;
+            matchedBy = best.exact ? 'exact' : 'ancestor';
           }
         } catch {
           /* ignore a broken list() */
@@ -394,7 +443,7 @@ export class DshHostAdapter {
     const effectiveRoot = hostRoot !== '' ? resolveRoot(hostRoot) : workspaceRoot;
     if (autoRegister) {
       try {
-        this.store.registerWorkspace(effectiveRoot);
+        this.store.registerWorkspace(effectiveRoot, { source: 'host' });
       } catch {
         /* registration is idempotent and best-effort here */
       }
@@ -403,10 +452,11 @@ export class DshHostAdapter {
     return {
       ok: true,
       workspaceRoot: effectiveRoot,
-      workspaceKey,
+      workspaceKey: workspaceKeyOf(effectiveRoot),
       workspaceId,
+      matchedBy,
       source: workspaceId !== '' ? 'host' : 'store',
-      knownToStore: known,
+      knownToStore: this.store.hasWorkspace(effectiveRoot),
       needsHostCreate: workspaceId === '' && Boolean(registry && typeof registry.create === 'function'),
     };
   }
@@ -443,28 +493,224 @@ export class DshHostAdapter {
   }
 
   async #applyHostPolicy({ sessionId, permissionMode, approvalPolicy, notes }) {
+    const note = (message) => {
+      if (Array.isArray(notes) && typeof message === 'string' && message !== '') notes.push(message);
+    };
     try {
       const agent = this.getService('agents')?.get?.(sessionId);
-      if (!agent?.session) throw Error('agent unavailable');
+      if (!agent?.session) {
+        const error = 'agent unavailable';
+        note(error);
+        return { ok: false, reason: 'AGENT_UNAVAILABLE', error };
+      }
+      let readbackVerified = false;
       for (const [name, setter, getter, target, expected] of [
         ['permissionPresets', 'set', 'current', agent.session, permissionMode],
         ['approval', 'setPolicy', 'getPolicy', agent, approvalPolicy],
       ]) {
         const service = this.getService(name);
-        if (typeof service?.[setter] !== 'function') throw Error(name + ' unavailable');
+        if (typeof service?.[setter] !== 'function') {
+          const error = `${name} unavailable`;
+          note(error);
+          return { ok: false, reason: 'SETTER_UNAVAILABLE', error };
+        }
         const result = await callWithTimeout(service[setter].bind(service), [target, expected], POLICY_TIMEOUT_MS);
-        if (!result.ok || result.value === false || result.value?.ok === false) throw Error(name + ' rejected');
+        if (!result.ok) {
+          const error = `${name} setter failed: ${describeFailure(result)}`;
+          note(error);
+          return { ok: false, reason: 'SETTER_ERROR', error };
+        }
+        if (result.value === false || result.value?.ok === false) {
+          const error = `${name} rejected`;
+          note(error);
+          return { ok: false, reason: 'SETTER_REJECTED', error };
+        }
         if (typeof service[getter] === 'function') {
           const read = await callWithTimeout(service[getter].bind(service), [target], POLICY_TIMEOUT_MS);
-          if (!read.ok || (read.value?.name ?? read.value?.id ?? read.value) !== expected) throw Error(name + ' mismatch');
+          if (!read.ok) {
+            const error = `${name} readback failed: ${describeFailure(read)}`;
+            note(error);
+            return { ok: false, reason: 'SETTER_ERROR', error };
+          }
+          const actual = read.value?.name ?? read.value?.id ?? read.value;
+          if (actual !== expected) {
+            const error = `${name} readback mismatch`;
+            note(error);
+            return { ok: false, reason: 'READBACK_MISMATCH', error };
+          }
+          readbackVerified = true;
         }
       }
-      this.policyState = {permissionMode, approvalPolicy};
-      return true;
+      this.policyState = { permissionMode, approvalPolicy };
+      return { ok: true, reason: '', verification: readbackVerified ? 'readback' : 'setter' };
     } catch (err) {
-      notes.push(err.message);
-      return false;
+      const error = err && err.message ? err.message : String(err);
+      note(error);
+      return { ok: false, reason: 'SETTER_ERROR', error };
     }
+  }
+
+  /** @returns {object|null} */
+  getPermissionState(sessionId) {
+    const id = asText(sessionId).trim();
+    const state = this.permissionStates.get(id);
+    if (!state) return null;
+    return {
+      sessionId: id,
+      status: state.status,
+      reason: state.reason,
+      verification: state.verification,
+      permissionMode: state.permissionMode,
+      approvalPolicy: state.approvalPolicy,
+      attempts: state.attempts,
+    };
+  }
+
+  #clearPermissionTimer(state) {
+    if (state && state.retryTimer) {
+      clearTimeout(state.retryTimer);
+      state.retryTimer = null;
+    }
+  }
+
+  #syncPermissionRecord(sessionId, state) {
+    const record = this.store.getSession(sessionId);
+    if (record) record.permissionState = state.status;
+  }
+
+  #schedulePermissionRetry(sessionId, state) {
+    if (this.#disposed) return;
+    if (!this.permissionOptions.autoRetryTimers) return;
+    if (state.status !== 'retryable') return;
+    if (state.attempts > this.permissionOptions.maxRetries) return;
+    this.#clearPermissionTimer(state);
+    const exponent = Math.max(0, state.attempts - 1);
+    const delay = Math.min(
+      this.permissionOptions.retryMaxMs,
+      this.permissionOptions.retryBaseMs * 2 ** exponent,
+    );
+    state.retryTimer = setTimeout(() => {
+      state.retryTimer = null;
+      if (this.#disposed) return;
+      void this.recheckPermission(sessionId).catch(() => {});
+    }, Math.max(1, delay));
+  }
+
+  #recordPermissionOutcome(sessionId, outcome, config) {
+    let state = this.permissionStates.get(sessionId);
+    if (!state) {
+      state = {
+        sessionId,
+        status: 'retryable',
+        reason: '',
+        verification: 'none',
+        attempts: 0,
+        permissionMode: config.permissionMode,
+        approvalPolicy: config.approvalPolicy,
+        hostSessionId: config.hostSessionId || sessionId,
+        retryTimer: null,
+      };
+      this.permissionStates.set(sessionId, state);
+    }
+    this.#clearPermissionTimer(state);
+    state.permissionMode = config.permissionMode;
+    state.approvalPolicy = config.approvalPolicy;
+    state.hostSessionId = config.hostSessionId || state.hostSessionId || sessionId;
+    if (outcome && outcome.ok === true) {
+      state.status = 'confirmed';
+      state.reason = '';
+      state.verification = outcome.verification === 'readback' ? 'readback' : 'setter';
+      state.attempts = 0;
+    } else {
+      state.attempts += 1;
+      state.verification = 'none';
+      const reason = outcome && outcome.reason ? outcome.reason : 'SETTER_ERROR';
+      state.reason = reason;
+      if (reason === 'SETTER_REJECTED') {
+        state.status = 'denied';
+      } else {
+        state.status =
+          state.attempts <= this.permissionOptions.maxRetries ? 'retryable' : 'degraded-readonly';
+      }
+    }
+    this.#syncPermissionRecord(sessionId, state);
+    this.#schedulePermissionRetry(sessionId, state);
+    return state;
+  }
+
+  /**
+   * Explicitly retry host policy confirmation for one session only.
+   * @param {string} sessionId
+   */
+  async recheckPermission(sessionId) {
+    const id = asText(sessionId).trim();
+    const state = this.permissionStates.get(id);
+    if (!state) {
+      return {
+        ok: false,
+        sessionId: id,
+        code: 'PERMISSION_NOT_TRACKED',
+        status: '',
+        reason: 'PERMISSION_NOT_TRACKED',
+      };
+    }
+    if (state.status === 'revoked') {
+      return {
+        ok: false,
+        sessionId: id,
+        code: 'PERMISSION_NOT_CONFIRMED',
+        status: state.status,
+        reason: state.reason,
+      };
+    }
+    const notes = [];
+    const outcome = await this.#applyHostPolicy({
+      sessionId: state.hostSessionId || id,
+      permissionMode: state.permissionMode,
+      approvalPolicy: state.approvalPolicy,
+      notes,
+    });
+    const next = this.#recordPermissionOutcome(id, outcome, {
+      hostSessionId: state.hostSessionId || id,
+      permissionMode: state.permissionMode,
+      approvalPolicy: state.approvalPolicy,
+    });
+    return {
+      ok: next.status === 'confirmed',
+      sessionId: id,
+      status: next.status,
+      permissionState: next.status,
+      reason: next.reason,
+      verification: next.verification,
+      notes,
+      ...(next.status === 'confirmed' ? {} : { code: 'PERMISSION_NOT_CONFIRMED' }),
+    };
+  }
+
+  /** Explicitly revoke one session's permission (never other sessions). */
+  revokeSessionPermission(sessionId, reason = '') {
+    const id = asText(sessionId).trim();
+    let state = this.permissionStates.get(id);
+    if (!state) {
+      state = {
+        sessionId: id,
+        status: 'revoked',
+        reason: asText(reason) || 'REVOKED',
+        verification: 'none',
+        attempts: 0,
+        permissionMode: '',
+        approvalPolicy: '',
+        hostSessionId: id,
+        retryTimer: null,
+      };
+      this.permissionStates.set(id, state);
+    }
+    this.#clearPermissionTimer(state);
+    state.status = 'revoked';
+    state.reason = asText(reason) || 'REVOKED';
+    state.verification = 'none';
+    this.#syncPermissionRecord(id, state);
+    return true;
   }
 
   /**
@@ -483,7 +729,7 @@ export class DshHostAdapter {
     }
 
     const notes = [];
-    const workspace = await this.#ensureHostWorkspace(cwdInput, { autoRegister: opts.autoRegister !== false });
+    const workspace = await this.#ensureHostWorkspace(cwdInput, { autoRegister: opts.autoRegister === true });
     if (!workspace.ok) return workspace;
 
     const clientId = asText(opts.clientId, 'default') || 'default';
@@ -518,9 +764,9 @@ export class DshHostAdapter {
       }
     }
 
-    let confirmed = true;
+    let policyOutcome = { ok: true, reason: '', verification: 'none' };
     if (hostSessionId !== '') {
-      confirmed = await this.#applyHostPolicy({ sessionId: hostSessionId, permissionMode, approvalPolicy, notes });
+      policyOutcome = await this.#applyHostPolicy({ sessionId: hostSessionId, permissionMode, approvalPolicy, notes });
     }
 
     const storeOptions = {
@@ -540,9 +786,24 @@ export class DshHostAdapter {
     const sessionId = created.sessionId;
     const record = this.store.getSession(sessionId);
     if (hostSessionId) record.hostManaged = true;
-    if (!confirmed) {
-      record.permissionBlocked = true;
-      return {ok:false, sessionId, permissionConfirmed:false, promptSent:false, code:'PERMISSION_NOT_CONFIRMED', notes};
+    let permissionState = null;
+    if (hostSessionId !== '') {
+      permissionState = this.#recordPermissionOutcome(sessionId, policyOutcome, {
+        hostSessionId,
+        permissionMode,
+        approvalPolicy,
+      });
+      if (permissionState.status !== 'confirmed') {
+        return {
+          ok: false,
+          sessionId,
+          permissionState: permissionState.status,
+          permissionConfirmed: false,
+          promptSent: false,
+          code: 'PERMISSION_NOT_CONFIRMED',
+          notes,
+        };
+      }
     }
 
     const result = {
@@ -556,6 +817,8 @@ export class DshHostAdapter {
       hostMethod,
       degraded: hostSessionId === '',
       reused: created.reused === true,
+      permissionConfirmed: permissionState ? permissionState.status === 'confirmed' : true,
+      permissionState: permissionState ? permissionState.status : 'confirmed',
       notes,
       session: this.#snapshot(sessionId),
     };
@@ -662,7 +925,19 @@ export class DshHostAdapter {
     if (!session) {
       return { ok: false, code: 'SESSION_NOT_FOUND', error: `session not found: ${sessionId}` };
     }
-    if (session.permissionBlocked) return {ok:false, sessionId, accepted:false, code:'PERMISSION_NOT_CONFIRMED'};
+    const trackedPermission = this.permissionStates.get(sessionId);
+    const permissionStatus = trackedPermission
+      ? trackedPermission.status
+      : asText(session.permissionState).trim();
+    if (permissionStatus !== '' && permissionStatus !== 'confirmed') {
+      return {
+        ok: false,
+        sessionId,
+        accepted: false,
+        code: 'PERMISSION_NOT_CONFIRMED',
+        permissionState: permissionStatus,
+      };
+    }
     if (text.trim() === '') {
       return { ok: false, code: 'EMPTY_TEXT', error: 'text must not be empty', sessionId };
     }
@@ -1049,6 +1324,8 @@ export class DshHostAdapter {
   dispose() {
     if (this.#disposed) return;
     this.#disposed = true;
+    for (const state of this.permissionStates.values()) this.#clearPermissionTimer(state);
+    this.permissionStates.clear();
     const dispose = this.#lifecycleDispose;
     this.#lifecycleDispose = null;
     if (typeof dispose === 'function') {
@@ -1068,8 +1345,8 @@ export class DshHostAdapter {
  * @param {import('./bridge-store.mjs').BridgeStore} store store to drive
  * @returns {DshHostAdapter}
  */
-export function createHostAdapter(ctx, store) {
-  return new DshHostAdapter(ctx, store);
+export function createHostAdapter(ctx, store, options = {}) {
+  return new DshHostAdapter(ctx, store, options);
 }
 
 export default { createHostAdapter, DshHostAdapter };

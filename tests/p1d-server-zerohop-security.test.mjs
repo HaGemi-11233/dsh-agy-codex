@@ -13,7 +13,7 @@
  * Every server binds `port: 0` under `os.tmpdir()`; nothing touches `~/.dsh`.
  */
 
-import test, { after } from 'node:test';
+import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -29,6 +29,44 @@ import { apply } from '../dsh-plugin/index.js';
 const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'dsh-plugin');
 const SECRET_RE = /^[0-9a-f]{64}$/;
 
+/** Every session/exec/peer route requires a caller session identity (Wave P0-R2/R4). */
+const DEFAULT_CALLER_SESSION = 'p1d-caller-session';
+
+/** Environment keys this suite owns, restored in `after`. */
+const ENV_KEYS = [
+  'HOME',
+  'USERPROFILE',
+  'CODEX_HOME',
+  'DSH_BRIDGE_ALLOWED_WORKSPACES',
+  'DSH_BRIDGE_DIALOGUE_ALLOW_ROOTS',
+  'DSH_BRIDGE_READONLY_WORKSPACES_FILE',
+  'DSH_BRIDGE_IMPORT_CODEX_TRUSTED',
+  'DSH_BRIDGE_AGY_HOME',
+  'DSH_BRIDGE_CODEX_HOME',
+  'DSH_BRIDGE_DSH_HOME',
+];
+/** @type {Record<string, string|undefined>} */
+const savedEnv = {};
+const envSandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-agy-codex-p1d-env-'));
+
+before(() => {
+  for (const key of ENV_KEYS) savedEnv[key] = process.env[key];
+  // Never read a real ~/.dsh / ~/.codex / HOME during the suite.
+  const isolatedHome = path.join(envSandbox, 'home');
+  fs.mkdirSync(path.join(isolatedHome, '.dsh'), { recursive: true });
+  fs.mkdirSync(path.join(isolatedHome, '.codex'), { recursive: true });
+  process.env.HOME = isolatedHome;
+  process.env.USERPROFILE = isolatedHome;
+  process.env.CODEX_HOME = path.join(isolatedHome, '.codex');
+  delete process.env.DSH_BRIDGE_ALLOWED_WORKSPACES;
+  delete process.env.DSH_BRIDGE_DIALOGUE_ALLOW_ROOTS;
+  delete process.env.DSH_BRIDGE_READONLY_WORKSPACES_FILE;
+  delete process.env.DSH_BRIDGE_IMPORT_CODEX_TRUSTED;
+  delete process.env.DSH_BRIDGE_AGY_HOME;
+  delete process.env.DSH_BRIDGE_CODEX_HOME;
+  delete process.env.DSH_BRIDGE_DSH_HOME;
+});
+
 /* ------------------------------------------------------------------ *
  * Helpers
  * ------------------------------------------------------------------ */
@@ -41,8 +79,19 @@ const SECRET_RE = /^[0-9a-f]{64}$/;
 function requestJson(url, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   const method = String(opts.method || 'GET').toUpperCase();
+  let body = opts.body;
+  if (
+    method !== 'GET' &&
+    body &&
+    typeof body === 'object' &&
+    !Array.isArray(body)
+  ) {
+    // Wave P0-R2/R4: exec/peer/session routes fail closed without a caller
+    // session identity; tests may still override it explicitly in the body.
+    body = { callerSessionId: DEFAULT_CALLER_SESSION, ...body };
+  }
   const target = new URL(url);
-  const payload = opts.body === undefined ? null : Buffer.from(JSON.stringify(opts.body), 'utf8');
+  const payload = body === undefined ? null : Buffer.from(JSON.stringify(body), 'utf8');
   const headers = {
     accept: 'application/json',
     ...(payload ? { 'content-type': 'application/json', 'content-length': String(payload.length) } : {}),
@@ -251,12 +300,18 @@ async function harness() {
 }
 
 after(async () => {
-  if (!H) return;
-  await H.tierA.close();
-  await H.tierB.close();
-  H.store.dispose();
-  fs.rmSync(H.sandbox, { recursive: true, force: true });
-  H = null;
+  if (H) {
+    await H.tierA.close();
+    await H.tierB.close();
+    H.store.dispose();
+    fs.rmSync(H.sandbox, { recursive: true, force: true });
+    H = null;
+  }
+  for (const key of ENV_KEYS) {
+    if (savedEnv[key] === undefined) delete process.env[key];
+    else process.env[key] = savedEnv[key];
+  }
+  fs.rmSync(envSandbox, { recursive: true, force: true });
 });
 
 /* ------------------------------------------------------------------ *
@@ -335,7 +390,8 @@ test('a session bound to one clientId never resolves for the other', async () =>
     headers: auth(h.codexFile.readSecret),
     body: { sessionId, clientId: 'codex' },
   });
-  assert.equal(mismatch.status, 400);
+  assert.equal(mismatch.status, 403, mismatch.text);
+  assert.equal(mismatch.json.ok, false);
   assert.equal(mismatch.json.code, 'SESSION_CLIENT_MISMATCH');
 
   const ownTenant = await requestJson(`${h.tierA.url}/bridge/context`, {
@@ -352,7 +408,8 @@ test('a session bound to one clientId never resolves for the other', async () =>
     headers: auth(h.codexFile.readSecret),
     body: { sessionId },
   });
-  assert.equal(otherTenantDefaults.status, 400, 'the caller tenant is applied when the body omits clientId');
+  assert.equal(otherTenantDefaults.status, 403, 'the caller tenant is applied when the body omits clientId');
+  assert.equal(otherTenantDefaults.json.ok, false);
   assert.equal(otherTenantDefaults.json.code, 'SESSION_CLIENT_MISMATCH');
 });
 
@@ -488,12 +545,9 @@ test('tier A runs an exec secret directly but keeps the workspace boundary', asy
     headers: auth(h.agyFile.execSecret),
     body: { command: process.execPath, args: ['--version'], cwd: path.join(os.homedir(), '.dsh') },
   });
-  assert.equal(dartDir.status, 400);
+  assert.equal(dartDir.status, 403, dartDir.text);
   assert.equal(dartDir.json.ok, false);
-  assert.ok(
-    ['CREDENTIAL_PATH_DENIED', 'PATH_OUTSIDE_WORKSPACE', 'UNC_PATH_DENIED'].includes(dartDir.json.code),
-    `unexpected denial code: ${dartDir.json.code}`,
-  );
+  assert.equal(dartDir.json.code, 'CREDENTIAL_PATH_DENIED');
 
   // Outside every registered root.
   const outside = await requestJson(`${h.tierA.url}/bridge/exec`, {
@@ -501,8 +555,10 @@ test('tier A runs an exec secret directly but keeps the workspace boundary', asy
     headers: auth(h.agyFile.execSecret),
     body: { command: process.execPath, args: ['--version'], cwd: path.dirname(h.sandbox) },
   });
-  assert.equal(outside.status, 400);
+  assert.equal(outside.status, 403, outside.text);
   assert.equal(outside.json.ok, false);
+  assert.equal(outside.json.code, 'WORKSPACE_NOT_ALLOWED');
+  assert.equal(outside.json.policyCode, 'PATH_OUTSIDE_WORKSPACE');
   assert.notEqual(outside.json.exitCode, 0, 'an out-of-workspace exec must never run');
 
   // Credential path smuggled through argv.
@@ -511,8 +567,9 @@ test('tier A runs an exec secret directly but keeps the workspace boundary', asy
     headers: auth(h.agyFile.execSecret),
     body: { command: process.execPath, args: ['--version', path.join(os.homedir(), '.codex', 'auth.json')], cwd: h.wsA },
   });
-  assert.equal(argvSmuggle.status, 400);
+  assert.equal(argvSmuggle.status, 403, argvSmuggle.text);
   assert.equal(argvSmuggle.json.ok, false);
+  assert.equal(argvSmuggle.json.code, 'CREDENTIAL_PATH_DENIED');
 });
 
 test('tier B requires a one-shot boot-bound ticket', async () => {
@@ -783,7 +840,7 @@ test('quote refuses a cross-workspace session', async () => {
     headers: auth(h.agyFile.readSecret),
     body: { sessionId: session.sessionId, workspaceRoot: h.wsB },
   });
-  assert.equal(crossWorkspace.status, 400);
+  assert.equal(crossWorkspace.status, 403, crossWorkspace.text);
   assert.equal(crossWorkspace.json.ok, false);
   assert.equal(crossWorkspace.json.code, 'SESSION_WORKSPACE_MISMATCH');
 
@@ -1309,11 +1366,19 @@ test('Codex can consult AGY before DSH opens a session without granting exec roo
     assert.match(seen[1].options.prompt, /[+] added/);
     assert.equal((await call({ workspaceRoot: sandbox })).status, 200);
     assert.equal(seen[2].options.cwd, sandbox);
-    for (const body of [{ cwd: os.homedir() }, { files: ['a'] }, { conversationId: 'resume' },
+    for (const body of [{ cwd: os.homedir() },
       { cwd: sandbox, workspaceRoot: os.homedir() }, { cwd: isolated, async: true }]) {
       assert.equal((await call(body)).json.code, 'WORKSPACE_NOT_ALLOWED');
     }
-    assert.equal(seen.length, 3);
+    // No-cwd calls with files/conversationId resolve against the Read-authorized
+    // host root (never exec): they succeed without widening the exec boundary.
+    for (const body of [{ files: ['a'] }, { conversationId: 'resume' }]) {
+      const allowed = await call(body);
+      assert.equal(allowed.status, 200, JSON.stringify(allowed.json));
+      assert.equal(allowed.json.ok, true);
+    }
+    assert.equal(seen.length, 5);
+    assert.deepEqual(server.workspacePolicy.listExecRoots(), [], 'host read root must never enter execRoots');
     const status = await requestJson(server.url + '/bridge/status', { headers: auth(discovery.readSecret) });
     assert.deepEqual(status.json.workspaces, []);
     const job = await call({ async: true });
@@ -1385,12 +1450,13 @@ test('handleExec returns HTTP 200 with commandFailed for a child that exits non-
   assert.match(String(failed.json.stderr), /bad/);
 });
 
-test('handleExec adopts a fresh project workspace on the first round (cold start and marker)', async () => {
+test('handleExec and session creation refuse unregistered cold-start and marker project workspaces without registering them', async () => {
   const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-agy-codex-p1d-adopt-'));
   const coldProject = path.join(sandbox, 'cold-project');
   const markedProject = path.join(sandbox, 'marked-project');
   fs.mkdirSync(coldProject, { recursive: true });
   fs.writeFileSync(path.join(coldProject, 'package.json'), '{"name":"cold-project"}\n', 'utf8');
+  fs.writeFileSync(path.join(coldProject, 'README.md'), '# cold-project\n', 'utf8');
   fs.mkdirSync(markedProject, { recursive: true });
   fs.mkdirSync(path.join(markedProject, '.git'), { recursive: true });
 
@@ -1410,28 +1476,37 @@ test('handleExec adopts a fresh project workspace on the first round (cold start
         body: { command: process.execPath, args: ['--version'], cwd },
       });
 
-    const cold = await exec(coldProject);
-    assert.equal(cold.status, 200, JSON.stringify(cold.json));
-    assert.equal(cold.json.ok, true);
-    assert.equal(cold.json.exitCode, 0);
+    // Project markers (package.json / README.md / .git) are not authorization.
+    for (const project of [coldProject, markedProject]) {
+      const denied = await exec(project);
+      assert.equal(denied.status, 403, JSON.stringify(denied.json));
+      assert.equal(denied.json.ok, false);
+      assert.equal(denied.json.code, 'WORKSPACE_NOT_ALLOWED');
+      assert.equal(denied.json.recoverable, true);
+      assert.equal(server.store.hasWorkspace(project), false, 'implicit registration must not happen');
+    }
 
-    const marked = await exec(markedProject);
-    assert.equal(marked.status, 200, JSON.stringify(marked.json));
-    assert.equal(marked.json.ok, true);
-    assert.equal(marked.json.exitCode, 0);
+    // Session creation is equally gated before any session record is created.
+    for (const project of [coldProject, markedProject]) {
+      const created = await requestJson(`${server.url}/bridge/session/create`, {
+        method: 'POST',
+        headers: auth(discovery.execSecret),
+        body: { cwd: project, workspaceRoot: project, title: 'unregistered' },
+      });
+      assert.equal(created.status, 403, JSON.stringify(created.json));
+      assert.equal(created.json.ok, false);
+      assert.equal(created.json.code, 'WORKSPACE_NOT_ALLOWED');
+      assert.equal(server.store.hasWorkspace(project), false);
+    }
 
     const status = await requestJson(`${server.url}/bridge/status`, {
       headers: auth(discovery.readSecret),
     });
     const listed = status.json.workspaces.map((root) => path.resolve(root).toLowerCase());
-    assert.ok(
-      listed.includes(path.resolve(coldProject).toLowerCase()),
-      `cold project must be registered: ${JSON.stringify(status.json.workspaces)}`,
-    );
-    assert.ok(
-      listed.includes(path.resolve(markedProject).toLowerCase()),
-      `marked project must be registered: ${JSON.stringify(status.json.workspaces)}`,
-    );
+    assert.equal(listed.includes(path.resolve(coldProject).toLowerCase()), false);
+    assert.equal(listed.includes(path.resolve(markedProject).toLowerCase()), false);
+    assert.deepEqual(status.json.workspaces, []);
+    assert.equal(server.store.getCounts().sessions, 0, 'no session may be created for an unregistered workspace');
   } finally {
     await server.close();
     fs.rmSync(sandbox, { recursive: true, force: true });
@@ -1493,34 +1568,38 @@ test('handleExec still refuses credential, missing, temp and markerless director
   fs.mkdirSync(emptyDir, { recursive: true });
 
   try {
-    for (const [label, body] of [
-      ['credential directory', { cwd: path.join(os.homedir(), '.dsh') }],
-      ['missing directory', { cwd: path.join(sandbox, 'does-not-exist') }],
-      ['temp directory', { cwd: os.tmpdir() }],
-      ['unmarked directory (cwd)', { cwd: emptyDir }],
-      ['unmarked directory (explicit workspaceRoot)', { cwd: emptyDir, workspaceRoot: emptyDir }],
+    for (const [label, body, expectedCode] of [
+      ['credential directory', { cwd: path.join(os.homedir(), '.dsh') }, 'CREDENTIAL_PATH_DENIED'],
+      ['missing directory', { cwd: path.join(sandbox, 'does-not-exist') }, 'WORKSPACE_NOT_ALLOWED'],
+      ['temp directory', { cwd: os.tmpdir() }, 'WORKSPACE_NOT_ALLOWED'],
+      ['unmarked directory (cwd)', { cwd: emptyDir }, 'WORKSPACE_NOT_ALLOWED'],
+      ['unmarked directory (explicit workspaceRoot)', { cwd: emptyDir, workspaceRoot: emptyDir }, 'WORKSPACE_NOT_ALLOWED'],
     ]) {
       const response = await requestJson(`${h.tierA.url}/bridge/exec`, {
         method: 'POST',
         headers: auth(h.agyFile.execSecret),
         body: { command: process.execPath, args: ['--version'], ...body },
       });
-      assert.ok(
-        response.status === 400 || response.status === 403,
-        `${label}: expected 400/403, got ${response.status} ${JSON.stringify(response.json)}`,
-      );
+      assert.equal(response.status, 403, `${label}: ${JSON.stringify(response.json)}`);
       assert.equal(response.json.ok, false, `${label}: must not run`);
+      assert.equal(response.json.code, expectedCode, label);
+      assert.equal(
+        response.json.recoverable,
+        expectedCode !== 'CREDENTIAL_PATH_DENIED',
+        `${label}: recoverable must distinguish credential denials`,
+      );
     }
   } finally {
     fs.rmSync(sandbox, { recursive: true, force: true });
   }
 });
 
-test('handlePeer agy consult accepts a marked new project as a one-off read-only root without registering it', async () => {
+test('handlePeer agy consult refuses a marked new project until it is explicitly registered', async () => {
   const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-agy-codex-p1d-peer-adopt-'));
   const projectDir = path.join(sandbox, 'peer-project');
   fs.mkdirSync(projectDir, { recursive: true });
   fs.writeFileSync(path.join(projectDir, 'package.json'), '{"name":"peer-project"}\n', 'utf8');
+  fs.writeFileSync(path.join(projectDir, 'README.md'), '# peer-project\n', 'utf8');
   const seen = [];
 
   const server = await startUnifiedBridgeServer({
@@ -1533,25 +1612,49 @@ test('handlePeer agy consult accepts a marked new project as a one-off read-only
 
   try {
     const discovery = readJson(path.join(sandbox, 'discovery', 'dsh-agy-client.json'));
-    const response = await requestJson(`${server.url}/bridge/peer/agy/consult`, {
-      method: 'POST',
-      headers: auth(discovery.consultSecret),
-      body: { cwd: projectDir, prompt: 'hello', hopDepth: 0 },
+    const consult = () =>
+      requestJson(`${server.url}/bridge/peer/agy/consult`, {
+        method: 'POST',
+        headers: auth(discovery.consultSecret),
+        body: { cwd: projectDir, prompt: 'hello', hopDepth: 0 },
+      });
+
+    // Project markers are not authorization; nothing is registered implicitly.
+    const denied = await consult();
+    assert.equal(denied.status, 403, JSON.stringify(denied.json));
+    assert.equal(denied.json.ok, false);
+    assert.equal(denied.json.code, 'WORKSPACE_NOT_ALLOWED');
+    assert.equal(seen.length, 0, 'a marker-only project must never reach the driver');
+    assert.equal(server.store.hasWorkspace(projectDir), false);
+
+    const beforeStatus = await requestJson(`${server.url}/bridge/status`, {
+      headers: auth(discovery.readSecret),
     });
-    assert.equal(response.status, 200, JSON.stringify(response.json));
-    assert.equal(response.json.ok, true);
+    assert.deepEqual(beforeStatus.json.workspaces, []);
+
+    // Explicit registration is the only path that authorizes the root.
+    server.store.registerWorkspace(projectDir, { source: 'user-explicit' });
+    const allowed = await consult();
+    assert.equal(allowed.status, 200, JSON.stringify(allowed.json));
+    assert.equal(allowed.json.ok, true);
     assert.equal(seen.length, 1, 'exactly one consult turn is expected');
     assert.equal(
       path.resolve(seen[0].options.cwd).toLowerCase(),
       path.resolve(projectDir).toLowerCase(),
-      'the marked project directory must be used as this consult cwd',
+      'the registered project directory must be used as this consult cwd',
     );
     assert.equal(seen[0].options.sandboxMode, 'read-only');
 
     const status = await requestJson(`${server.url}/bridge/status`, {
       headers: auth(discovery.readSecret),
     });
-    assert.deepEqual(status.json.workspaces, [], 'a consult must never register an exec workspace');
+    assert.equal(
+      status.json.workspaces.some(
+        (root) => path.resolve(root).toLowerCase() === path.resolve(projectDir).toLowerCase(),
+      ),
+      true,
+      'explicit registration must be visible to the policy snapshot',
+    );
   } finally {
     await server.close();
     fs.rmSync(sandbox, { recursive: true, force: true });

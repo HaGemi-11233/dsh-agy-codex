@@ -44,11 +44,26 @@ import { WaitReceiptStore, countAssistantTurns, resolveWaitId } from './wait-rec
 import { ALLOW_ROOTS_ENV, isPathWithinRoot, parseAllowRoots } from './dialogue-workspace-policy.mjs';
 import { readonlyReadBatch, readonlySearch } from './readonly-io.mjs';
 import { loadReadonlyWorkspaceRoots } from './readonly-roots.mjs';
+import {
+  POLICY_CODES as WORKSPACE_POLICY_CODES,
+  POLICY_SCOPES as WORKSPACE_POLICY_SCOPES,
+  WorkspacePolicy,
+  resolveSessionIdReference,
+} from './workspace-policy.mjs';
+import {
+  CapabilityHealthRegistry,
+  buildBridgeHealth,
+  withTimeoutProbe,
+} from './capability-health.mjs';
+import { detectZstdCapability } from './zstd-decoder.mjs';
 
 export const SERVICE_NAME = '@local/dsh-agy-codex';
 export const DEFAULT_BRIDGE_PORT = 47821;
 export const DEFAULT_BRIDGE_HOST = '127.0.0.1';
 export const DEFAULT_DISCOVERY_DIR_NAME = 'dsh-agy-codex-discovery';
+export const HEALTH_FILE_ENV = 'DSH_BRIDGE_HEALTH_FILE';
+export const HOST_SECRET_ENV = 'DSH_BRIDGE_HOST_SECRET';
+export const EXEC_STATUS_PATH = '/v1/exec/status';
 
 export const CLIENT_IDS = Object.freeze(['agy', 'codex']);
 export const SCOPES = Object.freeze(['read', 'consult', 'exec']);
@@ -254,20 +269,265 @@ export function resolveDiscoveryDir(value) {
  * @param {string} target
  * @param {object} data
  */
-function writeJsonAtomic(target, data) {
-  const tmp = `${target}.${process.pid}.${Date.now().toString(36)}.tmp`;
-  const text = `${JSON.stringify(data, null, 2)}\n`;
-  fs.writeFileSync(tmp, text, { encoding: 'utf8', mode: 0o600 });
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
-    fs.chmodSync(tmp, 0o600);
-  } catch {
-    /* chmod is best-effort on filesystems without POSIX modes */
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // EPERM means the process exists but belongs to another user/privilege level
+    return Boolean(error && error.code === 'EPERM');
   }
-  fs.renameSync(tmp, target);
+}
+
+function inspectStaleLockFile(filePath, staleMs = 5000, liveForceStaleMs = 30_000) {
+  let stat = null;
   try {
-    fs.chmodSync(target, 0o600);
+    stat = fs.statSync(filePath);
   } catch {
-    /* same */
+    return { stale: false, token: null, mtimeMs: 0, size: 0 };
+  }
+  const now = Date.now();
+  const mtimeAge = now - stat.mtimeMs;
+  const forceStaleMs = Math.max(staleMs, liveForceStaleMs);
+  try {
+    const raw = fs.readFileSync(filePath, 'utf8').trim();
+    if (!raw) {
+      return { stale: mtimeAge > staleMs, token: null, mtimeMs: stat.mtimeMs, size: stat.size, emptyOrCorrupt: true };
+    }
+    const meta = JSON.parse(raw);
+    const ownerPid = meta && typeof meta === 'object' ? Number(meta.pid) : NaN;
+    const ownerAt = meta && typeof meta === 'object' ? Number(meta.at) : NaN;
+    const ownerToken = meta && typeof meta === 'object' && typeof meta.token === 'string' && meta.token ? meta.token : null;
+    const age = Number.isFinite(ownerAt) ? now - ownerAt : mtimeAge;
+    if (Number.isInteger(ownerPid) && ownerPid > 0) {
+      if (isProcessAlive(ownerPid)) {
+        // Hard upper bound prevents permanent deadlock if a live process failed to release its lock.
+        return { stale: age > forceStaleMs, token: ownerToken, mtimeMs: stat.mtimeMs, size: stat.size, emptyOrCorrupt: !ownerToken };
+      }
+      return { stale: age > staleMs, token: ownerToken, mtimeMs: stat.mtimeMs, size: stat.size, emptyOrCorrupt: !ownerToken };
+    }
+    return { stale: mtimeAge > staleMs, token: ownerToken, mtimeMs: stat.mtimeMs, size: stat.size, emptyOrCorrupt: !ownerToken };
+  } catch {
+    // Truncated/corrupted JSON lock file can still be reclaimed once older than staleMs
+    return { stale: mtimeAge > staleMs, token: null, mtimeMs: stat.mtimeMs, size: stat.size, emptyOrCorrupt: true };
+  }
+}
+
+function unlinkLockFileChecked(filePath, expected, waitBuf = null) {
+  const maxAttempts = 4;
+  let lastError = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      if (expected && typeof expected.token === 'string' && expected.token) {
+        const meta = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+        if (!meta || typeof meta !== 'object' || meta.token !== expected.token) {
+          return { removed: false };
+        }
+      } else if (expected && expected.emptyOrCorrupt === true) {
+        const stat = fs.statSync(filePath);
+        if (stat.mtimeMs !== expected.mtimeMs || stat.size !== expected.size) {
+          return { removed: false };
+        }
+        const raw = fs.readFileSync(filePath, 'utf8').trim();
+        if (raw) {
+          try {
+            const parsed = JSON.parse(raw);
+            if (parsed && typeof parsed === 'object' && typeof parsed.token === 'string' && parsed.token) {
+              return { removed: false };
+            }
+          } catch {
+            /* still corrupted, safe to unlink */
+          }
+        }
+      } else {
+        return { removed: false };
+      }
+      fs.unlinkSync(filePath);
+      return { removed: true };
+    } catch (error) {
+      if (error && error.code === 'ENOENT') {
+        return { removed: true };
+      }
+      lastError = error;
+      const code = error && typeof error === 'object' ? error.code : '';
+      if (attempt < maxAttempts && (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES')) {
+        if (waitBuf) {
+          try {
+            Atomics.wait(waitBuf, 0, 0, 5);
+          } catch {
+            /* fallback */
+          }
+        }
+        continue;
+      }
+      return { removed: false, error: lastError };
+    }
+  }
+  return { removed: false, error: lastError };
+}
+
+function cleanupFailedLockWrite(filePath, expectedToken, waitBuf = null) {
+  const checked = unlinkLockFileChecked(filePath, { token: expectedToken }, waitBuf);
+  if (checked.removed) return;
+  try {
+    const raw = fs.readFileSync(filePath, 'utf8').trim();
+    if (!raw) {
+      fs.unlinkSync(filePath);
+      return;
+    }
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && parsed.token === expectedToken) {
+        fs.unlinkSync(filePath);
+      }
+    } catch {
+      // Truncated JSON written by this failed attempt
+      fs.unlinkSync(filePath);
+    }
+  } catch {
+    /* already gone or inaccessible */
+  }
+}
+
+/**
+ * Execute `fn` under a cross-process lockfile in `lockDir` so concurrent bridge
+ * startup writes and old-instance shutdown cleanups cannot race (TOCTOU).
+ * Never executes `fn` if the lock cannot be acquired.
+ */
+function withDiscoveryOwnershipLock(lockDir, fn, timeoutMs = 1500) {
+  if (!lockDir) return { acquired: true, value: fn() };
+  fs.mkdirSync(lockDir, { recursive: true });
+  const lockPath = path.join(lockDir, '.bridge-ownership.lock');
+  const reclaimLockPath = `${lockPath}.reclaim`;
+  const lockToken = `${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+  const waitBuf = typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(4)) : null;
+  const deadline = Date.now() + Math.max(0, Number(timeoutMs) || 0);
+  let acquired = false;
+  let attempts = 0;
+  while (attempts === 0 || Date.now() < deadline) {
+    attempts += 1;
+    let mainFd = null;
+    let mainCreated = false;
+    try {
+      mainFd = fs.openSync(lockPath, 'wx', 0o600);
+      mainCreated = true;
+      fs.writeFileSync(mainFd, JSON.stringify({ pid: process.pid, at: Date.now(), token: lockToken }), 'utf8');
+      const fdToClose = mainFd;
+      mainFd = null;
+      fs.closeSync(fdToClose);
+      acquired = true;
+      break;
+    } catch (error) {
+      if (mainFd !== null) {
+        try { fs.closeSync(mainFd); } catch { /* ignore */ }
+      }
+      if (mainCreated) {
+        cleanupFailedLockWrite(lockPath, lockToken, waitBuf);
+        return { acquired: false, error };
+      }
+      if (!error || error.code !== 'EEXIST') {
+        return { acquired: false, error };
+      }
+      if (Date.now() >= deadline) break;
+      let reclaimFd = null;
+      let reclaimCreated = false;
+      const reclaimToken = `${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+      try {
+        reclaimFd = fs.openSync(reclaimLockPath, 'wx', 0o600);
+        reclaimCreated = true;
+        fs.writeFileSync(reclaimFd, JSON.stringify({ pid: process.pid, at: Date.now(), token: reclaimToken }), 'utf8');
+        const rfd = reclaimFd;
+        reclaimFd = null;
+        fs.closeSync(rfd);
+        const staleMain = inspectStaleLockFile(lockPath, 5000, 30_000);
+        if (staleMain.stale) {
+          unlinkLockFileChecked(lockPath, staleMain, waitBuf);
+        }
+      } catch (reclaimErr) {
+        if (reclaimErr && reclaimErr.code === 'EEXIST') {
+          const staleReclaim = inspectStaleLockFile(reclaimLockPath, 15_000, 30_000);
+          if (staleReclaim.stale) {
+            unlinkLockFileChecked(reclaimLockPath, staleReclaim, waitBuf);
+          }
+        }
+      } finally {
+        if (reclaimFd !== null) {
+          try { fs.closeSync(reclaimFd); } catch { /* ignore */ }
+        }
+        if (reclaimCreated) {
+          cleanupFailedLockWrite(reclaimLockPath, reclaimToken, waitBuf);
+        }
+      }
+      if (Date.now() >= deadline) break;
+      if (waitBuf) {
+        try {
+          Atomics.wait(waitBuf, 0, 0, Math.min(10, Math.max(1, deadline - Date.now())));
+        } catch {
+          /* fallback */
+        }
+      }
+    }
+  }
+  if (!acquired) {
+    return { acquired: false, error: new Error('DISCOVERY_OWNERSHIP_LOCK_TIMEOUT') };
+  }
+  let releaseResult = { removed: true };
+  try {
+    const value = fn();
+    releaseResult = unlinkLockFileChecked(lockPath, { token: lockToken }, waitBuf);
+    return {
+      acquired: true,
+      value,
+      ...(releaseResult.error ? { releaseError: releaseResult.error } : {}),
+    };
+  } catch (err) {
+    unlinkLockFileChecked(lockPath, { token: lockToken }, waitBuf);
+    throw err;
+  }
+}
+
+function writeJsonAtomic(target, data) {
+  const tmp = `${target}.${process.pid}.${Date.now().toString(36)}.${crypto.randomBytes(3).toString('hex')}.tmp`;
+  const text = `${JSON.stringify(data, null, 2)}\n`;
+  let renamed = false;
+  try {
+    fs.writeFileSync(tmp, text, { encoding: 'utf8', mode: 0o600 });
+    try {
+      fs.chmodSync(tmp, 0o600);
+    } catch {
+      /* chmod is best-effort on filesystems without POSIX modes */
+    }
+    const maxAttempts = process.platform === 'win32' ? 3 : 1;
+    let lastError = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        fs.renameSync(tmp, target);
+        renamed = true;
+        lastError = null;
+        break;
+      } catch (error) {
+        lastError = error;
+        const code = error && typeof error === 'object' ? error.code : '';
+        if (attempt >= maxAttempts || (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES')) {
+          throw error;
+        }
+      }
+    }
+    if (lastError) throw lastError;
+    try {
+      fs.chmodSync(target, 0o600);
+    } catch {
+      /* same */
+    }
+  } finally {
+    if (!renamed) {
+      try {
+        fs.unlinkSync(tmp);
+      } catch {
+        /* best-effort cleanup so failed renames never leak temp files */
+      }
+    }
   }
 }
 
@@ -498,6 +758,393 @@ export async function startUnifiedBridgeServer(options = {}) {
     throw new TypeError('execTicketManager.bootId must equal the server bootId');
   }
 
+  // ---- P0/P1: capability health, workspace policy, hook identity ----
+  const capabilityHealth =
+    opts.capabilityHealth instanceof CapabilityHealthRegistry
+      ? opts.capabilityHealth
+      : new CapabilityHealthRegistry(typeof opts.now === 'function' ? { now: opts.now } : {});
+  const hookSecret =
+    asText(opts.hookSecret).trim() !== '' ? asText(opts.hookSecret).trim() : randomHexSecret();
+  const hostConfirmationSecret =
+    asText(opts.hostConfirmationSecret).trim() || asText(process.env[HOST_SECRET_ENV]).trim() || '';
+
+  const dialogueAllowRoots = parseAllowRoots(process.env[ALLOW_ROOTS_ENV]);
+  const workspacePolicy =
+    opts.workspacePolicy instanceof WorkspacePolicy
+      ? opts.workspacePolicy
+      : new WorkspacePolicy({
+          bootId,
+          execRoots: configuredWorkspaces.map((root) => ({ root, source: 'host' })),
+          dialogueRoots: dialogueAllowRoots.map((root) => ({ root, source: 'dialogue-only' })),
+        });
+  if (workspacePolicy.bootId !== bootId) {
+    throw new TypeError('workspacePolicy.bootId must equal the server bootId');
+  }
+
+  // BridgeStore historically had no dialogue-root surface. Keep the grant in
+  // the store view too (without registering it as a workspace/exec root).
+  const storeDialogueRoots = [];
+  if (typeof store.listDialogueRoots !== 'function') {
+    store.listDialogueRoots = () => storeDialogueRoots.slice();
+  }
+  function addDialogueWorkspaceRoot(root) {
+    const value = asText(root).trim();
+    if (value === '') return false;
+    try {
+      workspacePolicy.addDialogueRoot({ root: value, source: 'dialogue-only' });
+    } catch {
+      /* policy ignores malformed roots */
+    }
+    if (typeof store.registerDialogueRoot === 'function') {
+      try {
+        store.registerDialogueRoot(value, { source: 'dialogue-only' });
+      } catch {
+        /* store view is best-effort */
+      }
+    }
+    if (!storeDialogueRoots.some((item) => sameWorkspaceKey(item, value))) {
+      storeDialogueRoots.push(value);
+    }
+    return true;
+  }
+
+  function syncWorkspacePolicyRoots() {
+    for (const root of configuredWorkspaces) workspacePolicy.addExecRoot({ root, source: 'host' });
+    let stored = [];
+    try {
+      stored = typeof store.listWorkspaces === 'function' ? store.listWorkspaces() : [];
+    } catch {
+      stored = [];
+    }
+    for (const root of stored) {
+      if (asText(root).trim() === '') continue;
+      try {
+        workspacePolicy.addExecRoot({ root, source: 'host' });
+      } catch {
+        /* ignore malformed store roots */
+      }
+    }
+    for (const root of loadReadonlyWorkspaceRoots()) {
+      if (asText(root).trim() === '') continue;
+      try {
+        workspacePolicy.addReadonlyRoot({ root, source: 'host' });
+      } catch {
+        /* ignore malformed readonly roots */
+      }
+    }
+    for (const root of parseAllowRoots(process.env[ALLOW_ROOTS_ENV])) {
+      try {
+        workspacePolicy.addDialogueRoot({ root, source: 'dialogue-only' });
+      } catch {
+        /* ignore */
+      }
+    }
+    for (const root of storeDialogueRoots) {
+      try {
+        workspacePolicy.addDialogueRoot({ root, source: 'dialogue-only' });
+      } catch {
+        /* ignore */
+      }
+    }
+    if (typeof store.listDialogueRoots === 'function') {
+      try {
+        for (const root of store.listDialogueRoots()) {
+          if (asText(root).trim() === '') continue;
+          workspacePolicy.addDialogueRoot({ root, source: 'dialogue-only' });
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+    if (typeof store.listReadonlyRoots === 'function') {
+      try {
+        for (const root of store.listReadonlyRoots()) {
+          if (asText(root).trim() === '') continue;
+          workspacePolicy.addReadonlyRoot({ root, source: 'host' });
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  syncWorkspacePolicyRoots();
+
+  function workspacePolicyCaller(caller) {
+    const source = caller && typeof caller === 'object' ? caller : {};
+    return {
+      bootId: asText(source.bootId).trim() || bootId,
+      clientId: asText(source.clientId).trim() || 'agy',
+      callerSessionId: asText(source.callerSessionId).trim(),
+    };
+  }
+
+  /** 所有路径权限统一经 WorkspacePolicy；拒绝一律映射为 HTTP 403。 */
+  function authorizeWorkspacePolicy(permission, input = {}) {
+    syncWorkspacePolicyRoots();
+    const verdict = workspacePolicy.authorizePath({
+      permission,
+      ...(input && typeof input === 'object' ? input : {}),
+    });
+    if (verdict && verdict.ok === true) return verdict;
+    const code = asText(verdict && verdict.code) || WORKSPACE_POLICY_CODES.PERMISSION_DENIED;
+    return {
+      ...(verdict && typeof verdict === 'object' ? verdict : {}),
+      ok: false,
+      status: 403,
+      httpStatus: 403,
+      code,
+      error: asText(verdict && (verdict.error || verdict.reason)) || code,
+      recoverable:
+        typeof verdict?.recoverable === 'boolean' ? verdict.recoverable : true,
+    };
+  }
+
+  function callerFromRequest(ctx, body = null) {
+    const source = body && typeof body === 'object' && !Array.isArray(body) ? body : ctx.body || {};
+    const headers = ctx.headers || {};
+    const raw =
+      asText(source.callerSessionId).trim() ||
+      asText(source.caller_session_id).trim() ||
+      asText(source.conversationId).trim() ||
+      asText(headers['x-bridge-caller-session']).trim() ||
+      asText(headers['x-dsh-caller-session-id']).trim() ||
+      asText(headers['x-dsh-conversation-id']).trim();
+    return {
+      bootId,
+      clientId: ctx.clientId,
+      callerSessionId: raw,
+    };
+  }
+
+  function requireCallerSession(ctx, body = null) {
+    const caller = callerFromRequest(ctx, body);
+    if (caller.callerSessionId === '') {
+      return {
+        ok: false,
+        outcome: {
+          status: 403,
+          body: {
+            ok: false,
+            code: 'CALLER_SESSION_REQUIRED',
+            error: 'callerSessionId is required',
+            recoverable: false,
+            httpStatus: 403,
+          },
+        },
+      };
+    }
+    return { ok: true, caller };
+  }
+
+  function currentReadLeaseRoots(caller) {
+    const roots = [];
+    const seen = new Set();
+    const push = (root) => {
+      const value = asText(root).trim();
+      if (value === '') return;
+      const key = sameWorkspaceKey(value, value) ? value : value;
+      const norm = typeof store.normalizeWorkspaceKey === 'function'
+        ? store.normalizeWorkspaceKey(value)
+        : value.toLowerCase();
+      if (seen.has(norm)) return;
+      seen.add(norm);
+      roots.push(value);
+    };
+    try {
+      for (const entry of workspacePolicy._roots.exec) push(entry.root);
+      for (const entry of workspacePolicy._roots.readonly) push(entry.root);
+      for (const lease of workspacePolicy.leases.values()) {
+        if (!lease || lease.bootId !== bootId || lease.policyVersion !== workspacePolicy.policyVersion) continue;
+        if (lease.expiresAt <= Date.now()) continue;
+        if (lease.clientId !== caller.clientId || lease.callerSessionId !== caller.callerSessionId) continue;
+        if (lease.type !== 'read' && lease.type !== 'exec') continue;
+        push(lease.workspaceRoot);
+      }
+    } catch {
+      /* a malformed policy store degrades to no read roots */
+    }
+    return roots;
+  }
+
+  function currentCwdFrom(options) {
+    const source = options && typeof options === 'object' ? options : {};
+    return (
+      asText(source.cwd).trim() ||
+      asText(source.currentWorkspace).trim() ||
+      asText(source.workspaceRoot).trim()
+    );
+  }
+
+  function getBridgeHealth(options = {}) {
+    const optsSource = options && typeof options === 'object' ? options : {};
+    const cwd = currentCwdFrom(optsSource);
+    let workspaceAuthorized = false;
+    if (cwd !== '') {
+      const verdict = authorizeWorkspacePolicy('read', {
+        cwd,
+        targetPath: cwd,
+        caller: optsSource.caller || { bootId, clientId: 'agy', callerSessionId: 'health' },
+      });
+      workspaceAuthorized = verdict.ok === true;
+    }
+    return buildBridgeHealth({
+      registry: capabilityHealth,
+      reachable: true,
+      authenticated: optsSource.authenticated === true,
+      bootId,
+      readonlyAvailable: true,
+      execAvailable: typeof engine?.exec === 'function',
+      workspaceAuthorized,
+      supportedTools: [
+        'bridge_status',
+        'bridge_plan_chunks',
+        'bridge_usage_report',
+        'bridge_inbox_reply',
+      ],
+      policyVersion: workspacePolicy.policyVersion,
+      now: Date.now(),
+    });
+  }
+
+  function seedInitialCapability(name, status, details = {}) {
+    const current = typeof capabilityHealth.get === 'function' ? capabilityHealth.get(name) : null;
+    if (
+      current &&
+      (current.status !== 'unavailable' ||
+        (Number(current.consecutiveFailures) || 0) > 0 ||
+        (Number(current.circuitOpenUntil) || 0) > 0)
+    ) {
+      return;
+    }
+    if (status === 'ready') {
+      capabilityHealth.markReady(name, details);
+    } else if (status === 'degraded') {
+      capabilityHealth.markDegraded(name, { ...details, countFailure: false });
+    }
+  }
+
+  for (const name of ['Transport', 'Auth', 'WorkspacePolicy', 'Health', 'ReadonlyIO', 'Session', 'Exec']) {
+    seedInitialCapability(name, 'ready');
+  }
+  if (codexDriver || agyDriver) {
+    seedInitialCapability('Drivers', 'ready');
+  } else {
+    seedInitialCapability('Drivers', 'degraded', { error: 'no peer drivers attached' });
+  }
+  // Zero-I/O native check only at boot to avoid blocking startup on slow/unreachable PATH mounts.
+  let nativeZstdAvailable = false;
+  let nativeZstdReason = 'zstd decoder unavailable';
+  try {
+    const zstdCap = detectZstdCapability({ disableCli: true });
+    if (zstdCap && zstdCap.available) {
+      nativeZstdAvailable = true;
+      seedInitialCapability('Zstd', 'ready');
+    } else {
+      nativeZstdReason = (zstdCap && zstdCap.reasonCode) || nativeZstdReason;
+      seedInitialCapability('Zstd', 'degraded', { error: nativeZstdReason });
+    }
+  } catch (error) {
+    nativeZstdReason = error instanceof Error ? error.message : String(error);
+    seedInitialCapability('Zstd', 'degraded', { error: nativeZstdReason });
+  }
+  if (dialogueLibrary) {
+    if (nativeZstdAvailable && typeof dialogueLibrary.getHealthSnapshot === 'function') {
+      try {
+        const dlHealth = dialogueLibrary.getHealthSnapshot();
+        if (dlHealth && (dlHealth.degraded === true || dlHealth.status !== 'ready')) {
+          seedInitialCapability('DialogueLibrary', 'degraded', {
+            error: dlHealth.reasonCode || dlHealth.code || 'dialogue library degraded',
+          });
+        } else {
+          seedInitialCapability('DialogueLibrary', 'ready');
+        }
+      } catch (error) {
+        seedInitialCapability('DialogueLibrary', 'degraded', {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    } else if (!nativeZstdAvailable) {
+      seedInitialCapability('DialogueLibrary', 'degraded', { error: nativeZstdReason });
+    } else {
+      seedInitialCapability('DialogueLibrary', 'ready');
+    }
+  } else {
+    seedInitialCapability('DialogueLibrary', 'degraded', { error: 'dialogue library unavailable' });
+  }
+  if (deltaLedger) {
+    const sqlHealth =
+      typeof deltaLedger.getHealthSnapshot === 'function' ? deltaLedger.getHealthSnapshot() : null;
+    const isSqlDegraded = sqlHealth
+      ? sqlHealth.degraded === true || sqlHealth.ready === false || sqlHealth.status !== 'ready'
+      : Boolean(deltaLedger._degraded);
+    if (isSqlDegraded) {
+      seedInitialCapability('SQLite', 'degraded', {
+        error:
+          (sqlHealth && (sqlHealth.lastError || sqlHealth.code)) ||
+          (deltaLedger._degraded && deltaLedger._degraded.message) ||
+          'sqlite ledger degraded',
+      });
+    } else {
+      seedInitialCapability('SQLite', 'ready');
+    }
+  } else {
+    seedInitialCapability('SQLite', 'degraded', { error: 'sqlite ledger unavailable' });
+  }
+  if (ledger) {
+    seedInitialCapability('Ledger', 'ready');
+  } else {
+    seedInitialCapability('Ledger', 'degraded', { error: 'ledger unavailable' });
+  }
+  seedInitialCapability('Economy', 'ready');
+  seedInitialCapability('ProgressUI', 'ready');
+
+  const healthFile =
+    asText(opts.healthFile).trim() !== ''
+      ? path.resolve(asText(opts.healthFile).trim())
+      : asText(process.env[HEALTH_FILE_ENV]).trim() !== ''
+        ? path.resolve(asText(process.env[HEALTH_FILE_ENV]).trim())
+        : discoveryDir !== ''
+          ? path.join(discoveryDir, 'bridge-health.json')
+          : '';
+  let healthFileWritten = false;
+  let healthOwnershipLost = false;
+  let healthRefreshTimer = null;
+  let serverClosed = false;
+  function writeHealthSnapshot(extra = {}, { initial = false } = {}) {
+    if (serverClosed || healthOwnershipLost || healthFile === '') return null;
+    // Non-initial refreshes must only proceed if this instance has already established ownership.
+    if (!initial && !healthFileWritten) return null;
+    const snapshot = getBridgeHealth({ ...(extra && typeof extra === 'object' ? extra : {}) });
+    try {
+      const healthDir = path.dirname(healthFile);
+      withDiscoveryOwnershipLock(healthDir, () => {
+        if (serverClosed || healthOwnershipLost) return;
+        if (!initial) {
+          // Positively verify ownership before every refresh; abort on any mismatch or read error.
+          let existing = null;
+          try {
+            existing = JSON.parse(fs.readFileSync(healthFile, 'utf8'));
+          } catch {
+            return;
+          }
+          if (!existing || typeof existing !== 'object' || existing.bootId !== bootId) {
+            healthOwnershipLost = true;
+            if (healthRefreshTimer) {
+              clearInterval(healthRefreshTimer);
+              healthRefreshTimer = null;
+            }
+            return;
+          }
+        }
+        writeJsonAtomic(healthFile, snapshot);
+        healthFileWritten = true;
+      });
+    } catch {
+      /* health snapshot failure must never take the bridge down */
+    }
+    return snapshot;
+  }
+
   /** Resolve the caller's credential to an exact `{ clientId, scope }`. */
   function resolveCredential(token) {
     if (token === '') return null;
@@ -560,7 +1207,11 @@ export async function startUnifiedBridgeServer(options = {}) {
     } catch {
       /* a disposed store simply contributes no roots */
     }
-    for (const root of parseAllowRoots(process.env[ALLOW_ROOTS_ENV])) push(root);
+    try {
+      for (const root of workspacePolicy.listExecRoots()) push(root);
+    } catch {
+      /* policy roots degrade to configured/store roots */
+    }
     return roots;
   }
 
@@ -590,6 +1241,11 @@ export async function startUnifiedBridgeServer(options = {}) {
       persisted = [];
     }
     for (const root of persisted) push(root);
+    try {
+      for (const root of workspacePolicy.listReadonlyRoots()) push(root);
+    } catch {
+      /* ignore */
+    }
     return roots;
   }
 
@@ -726,13 +1382,18 @@ export async function startUnifiedBridgeServer(options = {}) {
     if (value === '' || typeof store.registerWorkspace !== 'function') return '';
     try {
       const registered = store.registerWorkspace(value);
-      return asText(registered).trim() || value;
+      const finalRoot = asText(registered).trim() || value;
+      syncWorkspacePolicyRoots();
+      return finalRoot;
     } catch {
       return '';
     }
   }
 
   async function adoptWorkspaceForExec(requested) {
+    // Only the host workspace registry may authorize a root not yet loaded in
+    // bridge memory. Project markers and configured allow lists are never an
+    // implicit registration/execution grant (P0-B).
     if (hostAdapter && typeof hostAdapter.ensureWorkspace === 'function') {
       let hostHit = null;
       try {
@@ -744,11 +1405,6 @@ export async function startUnifiedBridgeServer(options = {}) {
         const registered = registerAdoptedWorkspace(hostHit.workspaceRoot);
         if (registered !== '') return registered;
       }
-    }
-    const resolved = resolveLocalProjectCandidate(requested);
-    if (resolved === '') return '';
-    if (matchesConfiguredAllowRoot(resolved) || hasProjectMarker(resolved)) {
-      return registerAdoptedWorkspace(resolved);
     }
     return '';
   }
@@ -768,29 +1424,39 @@ export async function startUnifiedBridgeServer(options = {}) {
     if (!driver || typeof driver.probe !== 'function') {
       return { available: false, provider, reason: 'PEER_UNAVAILABLE' };
     }
-    try {
-      const result = await driver.probe();
-      const normalized = result && typeof result === 'object' ? result : {};
-      return {
-        available: normalized.available === true,
-        provider,
-        binPath: asText(normalized.binPath),
-        version: asText(normalized.version),
-        ...(normalized.reason ? { reason: asText(normalized.reason) } : {}),
-      };
-    } catch (error) {
+    const timeoutMsRaw = Number(opts.driverProbeTimeoutMs);
+    const timeoutMs = Number.isFinite(timeoutMsRaw) && timeoutMsRaw > 0 ? Math.floor(timeoutMsRaw) : 1500;
+    const probed = await withTimeoutProbe(() => driver.probe(), timeoutMs);
+    if (!probed.ok) {
       return {
         available: false,
         provider,
-        reason: `PROBE_FAILED: ${error && error.message ? error.message : String(error)}`,
+        reason:
+          probed.code === 'PROBE_TIMEOUT'
+            ? 'PROBE_TIMEOUT'
+            : `PROBE_FAILED: ${probed.error && probed.error.message ? probed.error.message : String(probed.error)}`,
       };
     }
+    const result = probed.value;
+    const normalized = result && typeof result === 'object' ? result : {};
+    return {
+      available: normalized.available === true,
+      provider,
+      binPath: asText(normalized.binPath),
+      version: asText(normalized.version),
+      ...(normalized.reason ? { reason: asText(normalized.reason) } : {}),
+    };
   }
 
   // ---- route handlers ----------------------------------------------------
   // Every handler returns `{ status, body }`; the dispatcher owns transport.
 
   async function handleStatus(ctx) {
+    try {
+      writeHealthSnapshot({});
+    } catch {
+      /* health snapshot refresh is non-fatal */
+    }
     const live = checkPluginCodeFreshness({ pluginRoot });
     const [agy, codex] = await Promise.all([
       probeDriver(agyDriver, 'agy'),
@@ -1011,8 +1677,10 @@ export async function startUnifiedBridgeServer(options = {}) {
   function handleContext(ctx) {
     const payload = withCallerClient(ctx.method === 'GET' ? ctx.query : ctx.body, ctx.clientId);
     const result = store.getContext(payload);
+    const denied =
+      result && result.ok === false && asText(result.code) === 'SESSION_CLIENT_MISMATCH';
     return {
-      status: result && result.ok === false ? 400 : 200,
+      status: denied ? 403 : result && result.ok === false ? 400 : 200,
       body: slimCompactContext(result, payload),
     };
   }
@@ -1077,73 +1745,109 @@ export async function startUnifiedBridgeServer(options = {}) {
     }
   }
 
+  const QUOTE_CHALLENGE_HINT =
+    'Confirm this session workspace access in the host UI. Never pass grantToken, challengeId or confirmationId from the model; only the trusted host channel may confirm.';
+
   async function handleQuote(ctx) {
     const payload = withCallerClient(ctx.body, ctx.clientId);
     const dialogueRequest = dialogueResolver ? buildDialogueQuoteRequest(payload) : null;
 
     if (dialogueRequest !== null) {
-      // The server's own workspace registry is authoritative: a caller can
-      // never widen the scope by inventing a `workspaceRoot`.
-      const grantToken = asText(payload.grantToken).trim();
-      const grantMode = asText(payload.grantMode).trim().toLowerCase();
-
-      if (grantToken !== '') {
-        const entry = quoteGrantTokens.get(grantToken);
-        const now = Date.now();
-        const validMode = grantMode === 'once' || grantMode === 'workspace';
-        const validEntry =
-          entry !== undefined &&
-          entry.expiresAt > now &&
-          entry.sessionId === dialogueRequest.sessionId;
-        if (!validMode || !validEntry) {
+      // 客户端/模型提交的任何兑换字段都无效：确认只能发生在可信宿主通道。
+      for (const field of ['grantToken', 'challengeId', 'confirmationId']) {
+        if (asText(payload[field]).trim() !== '') {
           return {
             status: 403,
             body: {
               ok: false,
               code: 'QUOTE_GRANT_INVALID',
-              error: 'quote grant token is invalid, expired, or does not match sessionId',
+              error: `${field} can only be redeemed by the trusted host UI, never by the client`,
+              recoverable: false,
             },
           };
         }
-        // Single use: consume before doing any work.
-        quoteGrantTokens.delete(grantToken);
-        if (grantMode === 'workspace') {
-          store.registerWorkspace(entry.workspaceRoot);
-        }
-        const allowedWorkspaces =
-          grantMode === 'workspace'
-            ? currentWorkspaceRoots()
-            : [...currentWorkspaceRoots(), entry.workspaceRoot];
-        const result = await dialogueResolver.quoteSessionDialogue({
-          ...dialogueRequest,
-          allowedWorkspaces,
-        });
-        return { status: quoteStatus(result), body: result };
       }
 
-      const result = await dialogueResolver.quoteSessionDialogue({
-        ...dialogueRequest,
-        allowedWorkspaces: currentWorkspaceRoots(),
-      });
+      const callerSessionId =
+        asText(payload.callerSessionId).trim() ||
+        asText(ctx.headers['x-bridge-caller-session']).trim() ||
+        asText(ctx.headers['x-dsh-caller-session-id']).trim();
+      const providerRaw = asText(payload.provider).trim().toLowerCase();
+      let dialogueGrant = null;
+      if (callerSessionId !== '' && dialogueRequest.sessionId !== '') {
+        const grant = workspacePolicy.authorizeUserIntentSession({
+          caller: { bootId, clientId: ctx.clientId, callerSessionId },
+          targetSessionId: dialogueRequest.sessionId,
+          view: dialogueRequest.view,
+        });
+        if (grant.ok === true) dialogueGrant = grant;
+      }
+
+      syncWorkspacePolicyRoots();
+      const allowedWorkspaces = [];
+      const seenRoots = new Set();
+      const pushAllowed = (root) => {
+        const value = asText(root).trim();
+        if (value === '') return;
+        if (seenRoots.has(value.toLowerCase())) return;
+        seenRoots.add(value.toLowerCase());
+        allowedWorkspaces.push(value);
+      };
+      for (const root of currentWorkspaceRoots()) pushAllowed(root);
+      for (const root of workspacePolicy.listDialogueRoots()) pushAllowed(root);
+
+      const requestForResolver = dialogueGrant
+        ? { ...dialogueRequest, workspaceRoot: '' }
+        : { ...dialogueRequest, allowedWorkspaces };
+      if (dialogueGrant) delete requestForResolver.allowedWorkspaces;
+
+      const result = await dialogueResolver.quoteSessionDialogue(requestForResolver);
+      if (result && result.ok === true && dialogueGrant) {
+        return {
+          status: 200,
+          body: {
+            ...result,
+            accessMode: 'user-intent-session-grant',
+            dialogueGrant: {
+              grantId: dialogueGrant.grantId,
+              scope: dialogueGrant.scope,
+              view: dialogueGrant.view,
+              readonlyView: true,
+              canReadFiles: false,
+              canExec: false,
+            },
+          },
+        };
+      }
       if (
         result?.ok === false &&
         result?.code === 'WORKSPACE_SCOPE_DENIED' &&
         typeof result.sessionWorkspaceRoot === 'string' &&
         result.sessionWorkspaceRoot.trim() !== ''
       ) {
-        const token = issueQuoteGrantToken(
-          dialogueRequest.sessionId,
-          result.sessionWorkspaceRoot.trim(),
-        );
+        const sessionWorkspaceRoot = result.sessionWorkspaceRoot.trim();
+        const challenge = workspacePolicy.issueChallenge({
+          bootId,
+          clientId: ctx.clientId,
+          callerSessionId: callerSessionId || 'anonymous',
+          permission: 'dialogue',
+          scope: WORKSPACE_POLICY_SCOPES.DIALOGUE_SESSION_ONLY,
+          meta: {
+            surface: 'quote',
+            sessionId: dialogueRequest.sessionId,
+            workspaceRoot: sessionWorkspaceRoot,
+            view: dialogueRequest.view,
+            provider: providerRaw || 'auto',
+          },
+        });
         return {
-          status: quoteStatus(result),
+          status: 403,
           body: {
             ...result,
-            grantToken: token,
-            grantExpiresInSec: 300,
+            ...(challenge.ok === true ? { challengeId: challenge.challengeId } : {}),
             actionRequired: 'CONFIRM_IN_HOST_UI',
             grantModes: ['once', 'workspace'],
-            hint: QUOTE_GRANT_HINT,
+            hint: QUOTE_CHALLENGE_HINT,
           },
         };
       }
@@ -1151,7 +1855,376 @@ export async function startUnifiedBridgeServer(options = {}) {
     }
 
     const result = store.quoteSession(payload);
-    return { status: result && result.ok === false ? 400 : 200, body: result };
+    let status = 200;
+    if (result && result.ok === false) {
+      if (result.code === 'SESSION_WORKSPACE_MISMATCH') status = 403;
+      else if (result.code === 'SESSION_NOT_FOUND') status = 404;
+      else status = 400;
+    }
+    return { status, body: result };
+  }
+
+  /** 收集所有启用 provider 的会话候选 ID（目录名与文件 basename），用于 >=8 位前缀解析。 */
+  function collectSessionCandidates() {
+    const roots = [];
+    for (const value of [
+      opts.agyBrainRoot,
+      opts.dshSessionsRoot,
+      opts.codexSessionsRoot,
+      process.env.DSH_BRIDGE_DSH_HOME,
+    ]) {
+      const text = asText(value).trim();
+      if (text !== '') roots.push(path.resolve(text));
+    }
+    const candidates = [];
+    const seen = new Set();
+    const add = (raw) => {
+      let name = asText(raw).trim();
+      if (name === '') return;
+      name = name.replace(/\.(?:jsonl|json|zst|zstd|md)$/i, '');
+      if (name.length < 8 || !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(name)) return;
+      const key = name.toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      candidates.push(name);
+    };
+    const walk = (dir, depth) => {
+      if (depth > 7) return;
+      let entries;
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (!entry) continue;
+        const name = asText(entry.name);
+        if (name === '' || name === '.' || name === '..') continue;
+        if (entry.isDirectory()) {
+          add(name);
+          if (name === '.system_generated' || name === 'node_modules' || name === '.git') continue;
+          walk(path.join(dir, name), depth + 1);
+        } else if (entry.isFile()) {
+          add(name);
+        }
+      }
+    };
+    for (const root of roots) walk(root, 0);
+    return candidates;
+  }
+
+  const HOOK_SOURCE_BY_CLIENT = Object.freeze({
+    agy: 'agy-pre-invocation',
+    codex: 'codex-user-prompt',
+  });
+
+  function verifyHookChannel(ctx) {
+    const provided = asText(ctx.headers['x-bridge-hook-secret']).trim();
+    const digestEqual =
+      provided !== '' && safeEqualDigest(sha256Digest(provided), sha256Digest(hookSecret));
+    if (!digestEqual) {
+      return {
+        ok: false,
+        outcome: {
+          status: 403,
+          body: {
+            ok: false,
+            code: 'HOOK_CHANNEL_UNTRUSTED',
+            error: 'intent-grant requires the local trusted hook credential',
+            recoverable: false,
+            httpStatus: 403,
+          },
+        },
+      };
+    }
+    const source = asText(ctx.headers['x-bridge-hook-source']).trim();
+    const expectedSource = HOOK_SOURCE_BY_CLIENT[ctx.clientId] || '';
+    if (source === '' || expectedSource === '' || source !== expectedSource) {
+      return {
+        ok: false,
+        outcome: {
+          status: 403,
+          body: {
+            ok: false,
+            code: 'HOOK_SOURCE_INVALID',
+            error: `hook source must be ${expectedSource || 'a known local hook'}`,
+            recoverable: false,
+            httpStatus: 403,
+          },
+        },
+      };
+    }
+    return { ok: true };
+  }
+
+  async function handleIntentGrant(ctx) {
+    const hook = verifyHookChannel(ctx);
+    if (!hook.ok) return hook.outcome;
+    const body = ctx.body && typeof ctx.body === 'object' && !Array.isArray(ctx.body) ? ctx.body : {};
+    const callerSessionId =
+      asText(body.callerSessionId).trim() ||
+      asText(body.caller_session_id).trim() ||
+      asText(body.conversationId).trim();
+    if (callerSessionId === '') {
+      return {
+        status: 403,
+        body: {
+          ok: false,
+          code: 'SESSION_ID_PREFIX_INVALID',
+          error: 'callerSessionId is required',
+          recoverable: true,
+          httpStatus: 403,
+        },
+      };
+    }
+    const rawTargets = Array.isArray(body.targetSessionIds)
+      ? body.targetSessionIds
+      : Array.isArray(body.targetSessionIdsOrPrefixes)
+        ? body.targetSessionIdsOrPrefixes
+        : body.targetSessionId
+          ? [body.targetSessionId]
+          : [];
+    const targets = rawTargets.map((item) => asText(item).trim()).filter((item) => item !== '');
+    if (targets.length === 0) {
+      return {
+        status: 403,
+        body: {
+          ok: false,
+          code: 'SESSION_ID_PREFIX_INVALID',
+          error: 'targetSessionIds must contain at least one session id or prefix',
+          recoverable: true,
+          httpStatus: 403,
+        },
+      };
+    }
+    const candidates = collectSessionCandidates();
+    if (Array.isArray(body.candidates)) {
+      for (const item of body.candidates) {
+        const value = asText(item).trim();
+        if (value !== '' && !candidates.some((c) => c.toLowerCase() === value.toLowerCase())) {
+          candidates.push(value);
+        }
+      }
+    }
+    const granted = [];
+    const rejected = [];
+    for (const target of targets) {
+      const grant = workspacePolicy.issueUserIntentSessionGrant({
+        bootId,
+        clientId: ctx.clientId,
+        callerSessionId,
+        requestedTarget: target,
+        candidates,
+        scope: WORKSPACE_POLICY_SCOPES.DIALOGUE_SESSION_ONLY,
+      });
+      if (grant.ok === true) {
+        granted.push({
+          targetSessionId: grant.grant.targetSessionId,
+          grantId: grant.grant.grantId,
+          scope: grant.grant.scope,
+          expiresAt: grant.grant.expiresAt,
+        });
+      } else {
+        rejected.push({
+          target,
+          code: grant.code,
+          error: grant.error,
+          ...(grant.candidates ? { candidates: grant.candidates } : {}),
+        });
+      }
+    }
+    if (rejected.length > 0) {
+      return {
+        status: 403,
+        body: {
+          ok: false,
+          code: rejected[0].code,
+          error: rejected[0].error,
+          granted,
+          rejected,
+          httpStatus: 403,
+        },
+      };
+    }
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        scope: WORKSPACE_POLICY_SCOPES.DIALOGUE_SESSION_ONLY,
+        granted,
+        grantIds: granted.map((item) => item.grantId),
+        source: asText(ctx.headers['x-bridge-hook-source']).trim(),
+        bootId,
+      },
+    };
+  }
+
+  function verifyHostConfirmationSecret(ctx) {
+    const provided = asText(ctx.headers['x-bridge-host-secret']).trim();
+    if (hostConfirmationSecret === '' || provided === '') return false;
+    return safeEqualDigest(sha256Digest(provided), sha256Digest(hostConfirmationSecret));
+  }
+
+  async function handleChallengeConfirm(ctx) {
+    if (!verifyHostConfirmationSecret(ctx)) {
+      return {
+        status: 403,
+        body: {
+          ok: false,
+          code: WORKSPACE_POLICY_CODES.CHALLENGE_UNTRUSTED_CHANNEL,
+          error: 'only the trusted host channel may confirm a workspace challenge',
+          recoverable: false,
+          httpStatus: 403,
+        },
+      };
+    }
+    const body = ctx.body && typeof ctx.body === 'object' && !Array.isArray(ctx.body) ? ctx.body : {};
+    const challengeId = asText(body.challengeId).trim();
+    const pending = challengeId === '' ? null : workspacePolicy.challenges.get(challengeId) || null;
+    const decision = asText(body.decision).trim().toLowerCase() || 'allow';
+    const confirmed = workspacePolicy.confirmChallenge(challengeId, {
+      channel: workspacePolicy.trustedHostChannel,
+      verified: true,
+      decision,
+      actor: 'host-ui',
+    });
+    if (confirmed.ok !== true) {
+      return {
+        status: 403,
+        body: {
+          ok: false,
+          code: confirmed.code || WORKSPACE_POLICY_CODES.CHALLENGE_NOT_FOUND,
+          error: confirmed.error || confirmed.reason || 'challenge confirmation failed',
+          recoverable: confirmed.recoverable === true,
+          httpStatus: 403,
+        },
+      };
+    }
+    if (decision === 'deny') {
+      return { status: 200, body: { ok: true, decision: 'deny', consumed: true, challengeId } };
+    }
+    const permission = asText(pending?.permission || confirmed.permission || 'dialogue');
+    if (permission === 'exec') {
+      const lease = workspacePolicy.issueSessionExecLease({
+        bootId,
+        clientId: pending?.clientId || '',
+        callerSessionId: pending?.callerSessionId || '',
+        confirmationId: confirmed.confirmationId,
+      });
+      if (lease.ok !== true) {
+        return {
+          status: 403,
+          body: {
+            ok: false,
+            code: lease.code || WORKSPACE_POLICY_CODES.LEASE_SCOPE_DENIED,
+            error: lease.error || 'exec lease issuance failed',
+            recoverable: lease.recoverable === true,
+            httpStatus: 403,
+          },
+        };
+      }
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          decision: 'allow',
+          permission: 'exec',
+          scope: lease.lease.scope,
+          leaseId: lease.lease.leaseId,
+          workspaceRoot: lease.lease.workspaceRoot,
+          expiresAt: lease.lease.expiresAt,
+        },
+      };
+    }
+
+    const grantMode = asText(body.grantMode).trim().toLowerCase() || 'workspace';
+    if (grantMode !== 'once' && grantMode !== 'workspace') {
+      return {
+        status: 403,
+        body: {
+          ok: false,
+          code: WORKSPACE_POLICY_CODES.CHALLENGE_INVALID_DECISION,
+          error: 'grantMode must be once or workspace',
+          recoverable: false,
+          httpStatus: 403,
+        },
+      };
+    }
+    const meta = pending?.meta && typeof pending.meta === 'object' ? pending.meta : {};
+    const sessionId = asText(meta.sessionId).trim();
+    const workspaceRoot = asText(meta.workspaceRoot).trim();
+    if (grantMode === 'once') {
+      if (sessionId === '') {
+        return {
+          status: 403,
+          body: {
+            ok: false,
+            code: WORKSPACE_POLICY_CODES.SESSION_ID_PREFIX_INVALID,
+            error: 'challenge has no target session id',
+            recoverable: false,
+            httpStatus: 403,
+          },
+        };
+      }
+      const grant = workspacePolicy.issueUserIntentSessionGrant({
+        bootId,
+        clientId: pending?.clientId || '',
+        callerSessionId: pending?.callerSessionId || '',
+        targetSessionId: sessionId,
+        candidates: [...collectSessionCandidates(), sessionId],
+        scope: WORKSPACE_POLICY_SCOPES.DIALOGUE_SESSION_ONLY,
+      });
+      if (grant.ok !== true) {
+        return {
+          status: 403,
+          body: {
+            ok: false,
+            code: grant.code || WORKSPACE_POLICY_CODES.GRANT_SCOPE_DENIED,
+            error: grant.error || 'session grant issuance failed',
+            recoverable: grant.recoverable === true,
+            httpStatus: 403,
+          },
+        };
+      }
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          decision: 'allow',
+          permission: 'dialogue',
+          grantMode: 'once',
+          grantId: grant.grant.grantId,
+          targetSessionId: grant.grant.targetSessionId,
+          scope: grant.grant.scope,
+          expiresAt: grant.grant.expiresAt,
+        },
+      };
+    }
+    if (workspaceRoot === '') {
+      return {
+        status: 403,
+        body: {
+          ok: false,
+          code: WORKSPACE_POLICY_CODES.CHALLENGE_NOT_FOUND,
+          error: 'challenge has no workspace root',
+          recoverable: false,
+          httpStatus: 403,
+        },
+      };
+    }
+    addDialogueWorkspaceRoot(workspaceRoot);
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        decision: 'allow',
+        permission: 'dialogue',
+        grantMode: 'workspace',
+        dialogueRoot: true,
+        workspaceRoot,
+        scope: WORKSPACE_POLICY_SCOPES.DIALOGUE_SESSION_ONLY,
+      },
+    };
   }
 
   /**
@@ -1463,6 +2536,8 @@ export async function startUnifiedBridgeServer(options = {}) {
    */
   async function handleDispatchChunks(ctx) {
     const body = ctx.body && typeof ctx.body === 'object' ? ctx.body : {};
+    const identity = requireCallerSession(ctx, body);
+    if (!identity.ok) return identity.outcome;
     const contract =
       body.contract && typeof body.contract === 'object' && !Array.isArray(body.contract)
         ? body.contract
@@ -1486,6 +2561,37 @@ export async function startUnifiedBridgeServer(options = {}) {
       if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
       const id = asText(raw.chunkId).trim();
       if (id !== '' && !rawById.has(id)) rawById.set(id, raw);
+    }
+
+    // Every chunk directory is authorized before any session is created.
+    syncWorkspacePolicyRoots();
+    for (const raw of rawChunks) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      const chunkCwd = asText(raw.cwd ?? body.cwd).trim();
+      const chunkRoot = asText(raw.workspaceRoot ?? body.workspaceRoot).trim();
+      const target = chunkCwd || chunkRoot;
+      if (target === '') continue;
+      const verdict = authorizeWorkspacePolicy('exec', {
+        cwd: chunkCwd || undefined,
+        workspaceRoot: chunkRoot || undefined,
+        targetPath: target,
+        caller: identity.caller,
+      });
+      if (verdict.ok !== true) {
+        return {
+          status: 403,
+          body: {
+            ...verdict,
+            ok: false,
+            code: asText(verdict.code) || 'PATH_OUTSIDE_WORKSPACE',
+            recoverable: true,
+            error: asText(verdict.error || verdict.reason) || 'chunk directory is outside the workspace',
+            dispatched: [],
+            targets: [],
+            ...(Array.isArray(verdict.field) ? {} : {}),
+          },
+        };
+      }
     }
 
     const wave0 = Array.isArray(plan.waves[0]) ? plan.waves[0] : [];
@@ -2076,6 +3182,7 @@ export async function startUnifiedBridgeServer(options = {}) {
       metadata: {
         source: 'bridge_peer_async',
         clientId: ctx.clientId,
+        callerSessionId: callerFromRequest(ctx, body).callerSessionId,
         action,
         sandboxMode: 'read-only',
         approvalPolicy: 'never',
@@ -2163,6 +3270,43 @@ export async function startUnifiedBridgeServer(options = {}) {
    * @param {'agy'|'codex'} provider
    * @returns {{status: number, body: object}}
    */
+  function peerJobOwnershipDenied(ctx, jobId, provider, caller) {
+    let found = null;
+    try {
+      found = jobRuntime.getJob(jobId, { includePrompt: false });
+    } catch {
+      found = null;
+    }
+    if (!found || found.ok !== true) return null;
+    const record = found.job && typeof found.job === 'object' ? found.job : found;
+    const metadata =
+      record.metadata && typeof record.metadata === 'object'
+        ? record.metadata
+        : found.metadata && typeof found.metadata === 'object'
+          ? found.metadata
+          : {};
+    const ownerClient = asText(metadata.clientId).trim();
+    const ownerSession = asText(metadata.callerSessionId).trim();
+    const clientMismatch =
+      ownerClient !== '' && ownerClient.toLowerCase() !== asText(caller.clientId).trim().toLowerCase();
+    const sessionMismatch =
+      ownerSession !== '' && ownerSession !== asText(caller.callerSessionId).trim();
+    if (!clientMismatch && !sessionMismatch) return null;
+    return {
+      status: 403,
+      body: {
+        ok: false,
+        code: 'JOB_OWNERSHIP_DENIED',
+        provider,
+        jobId,
+        ...(ownerClient !== '' ? { owner: ownerClient } : {}),
+        recoverable: false,
+        httpStatus: 403,
+        error: `job ${jobId} belongs to another client or session`,
+      },
+    };
+  }
+
   function handlePeerJobStatus(ctx, provider) {
     const body = ctx.body && typeof ctx.body === 'object' ? ctx.body : {};
     const jobId = asText(body.jobId).trim();
@@ -2172,6 +3316,10 @@ export async function startUnifiedBridgeServer(options = {}) {
         body: { ok: false, code: 'JOB_ID_REQUIRED', provider, error: 'jobId is required' },
       };
     }
+    const identity = requireCallerSession(ctx, body);
+    if (!identity.ok) return identity.outcome;
+    const ownerDenied = peerJobOwnershipDenied(ctx, jobId, provider, identity.caller);
+    if (ownerDenied) return ownerDenied;
 
     const found = jobRuntime.getJob(jobId, { includePrompt: false });
     if (found && found.ok === true) {
@@ -2235,6 +3383,10 @@ export async function startUnifiedBridgeServer(options = {}) {
         body: { ok: false, code: 'JOB_ID_REQUIRED', provider, error: 'jobId is required' },
       };
     }
+    const identity = requireCallerSession(ctx, body);
+    if (!identity.ok) return identity.outcome;
+    const ownerDenied = peerJobOwnershipDenied(ctx, jobId, provider, identity.caller);
+    if (ownerDenied) return ownerDenied;
 
     const caller = asText(body.caller).trim() || ctx.clientId || 'dsh';
     const requestedWaitMs =
@@ -2356,6 +3508,8 @@ export async function startUnifiedBridgeServer(options = {}) {
         body: { ok: false, code: 'TEXT_REQUIRED', provider, jobId, error: 'text is required' },
       };
     }
+    const steerIdentity = requireCallerSession(ctx, body);
+    if (!steerIdentity.ok) return steerIdentity.outcome;
 
     // Active-job table: existence, provider/action, ownership and status.
     let active = null;
@@ -2415,8 +3569,17 @@ export async function startUnifiedBridgeServer(options = {}) {
         },
       };
     }
-    const owner = asText(active.clientId || active.owner || active.ownerClientId).trim();
-    if (owner !== '' && asText(ctx.clientId).trim() !== '' && owner !== asText(ctx.clientId).trim()) {
+    const activeMeta =
+      active.metadata && typeof active.metadata === 'object' ? active.metadata : {};
+    const owner = asText(
+      active.clientId || active.owner || active.ownerClientId || activeMeta.clientId,
+    ).trim();
+    const ownerSession = asText(activeMeta.callerSessionId).trim();
+    const stealByClient =
+      owner !== '' && asText(ctx.clientId).trim() !== '' && owner !== asText(ctx.clientId).trim();
+    const stealBySession =
+      ownerSession !== '' && ownerSession !== asText(steerIdentity.caller.callerSessionId).trim();
+    if (stealByClient || stealBySession) {
       return {
         status: 403,
         body: {
@@ -2425,7 +3588,7 @@ export async function startUnifiedBridgeServer(options = {}) {
           provider,
           jobId,
           owner,
-          error: `job ${jobId} belongs to client ${owner}`,
+          error: `job ${jobId} belongs to another client or session`,
         },
       };
     }
@@ -2526,6 +3689,10 @@ export async function startUnifiedBridgeServer(options = {}) {
         body: { ok: false, code: 'JOB_ID_REQUIRED', provider, error: 'jobId is required' },
       };
     }
+    const identity = requireCallerSession(ctx, body);
+    if (!identity.ok) return identity.outcome;
+    const ownerDenied = peerJobOwnershipDenied(ctx, jobId, provider, identity.caller);
+    if (ownerDenied) return ownerDenied;
 
     const result = jobRuntime.cancelJob(jobId, {
       reason: asText(body.reason).trim() || `${provider}_peer_cancel`,
@@ -2564,6 +3731,10 @@ export async function startUnifiedBridgeServer(options = {}) {
         },
       };
     }
+
+    const identity = requireCallerSession(ctx, ctx.body);
+    if (!identity.ok) return identity.outcome;
+    const peerCaller = identity.caller;
 
     const driver = provider === 'codex' ? codexDriver : agyDriver;
     if (!driver || typeof driver[action] !== 'function') {
@@ -2642,53 +3813,119 @@ export async function startUnifiedBridgeServer(options = {}) {
     delete forwarded.addDirs;
     delete forwarded.ignoreUserConfig;
     delete forwarded.engine;
-    if (provider === 'codex' && action === 'consult') {
+
+    const requestedCwd = asText(forwarded.cwd).trim();
+    const requestedWorkspace = asText(forwarded.workspaceRoot).trim();
+    const requestedTarget = requestedCwd || requestedWorkspace;
+    const sameRootKey = (a, b) =>
+      store.normalizeWorkspaceKey(a) === store.normalizeWorkspaceKey(b);
+    if (requestedCwd !== '' && requestedWorkspace !== '' && !sameRootKey(requestedCwd, requestedWorkspace)) {
+      return {
+        status: 403,
+        body: {
+          ok: false,
+          code: 'WORKSPACE_NOT_ALLOWED',
+          provider,
+          error: 'cwd and workspaceRoot must point to the same workspace',
+        },
+      };
+    }
+
+    syncWorkspacePolicyRoots();
+    let policyReadOk = false;
+    let hostReadRoot = '';
+    if (requestedTarget !== '') {
+      const verdict = authorizeWorkspacePolicy('read', {
+        cwd: requestedCwd || undefined,
+        workspaceRoot: requestedWorkspace || undefined,
+        targetPath: requestedTarget,
+        caller: peerCaller,
+      });
+      policyReadOk = verdict.ok === true;
+      if (!policyReadOk) {
+        if (
+          path.isAbsolute(requestedTarget) &&
+          !isSensitiveCredentialPath(requestedTarget) &&
+          !isUncPath(requestedTarget) &&
+          hostAdapter &&
+          typeof hostAdapter.ensureWorkspace === 'function'
+        ) {
+          let hit = null;
+          try {
+            hit = await hostAdapter.ensureWorkspace(requestedTarget, { autoRegister: false });
+          } catch {
+            hit = null;
+          }
+          if (
+            hit &&
+            hit.source === 'host' &&
+            asText(hit.workspaceRoot).trim() !== '' &&
+            sameRootKey(hit.workspaceRoot, requestedTarget)
+          ) {
+            hostReadRoot = asText(hit.workspaceRoot).trim();
+          }
+        }
+        if (hostReadRoot === '') {
+          return {
+            status: 403,
+            body: {
+              ok: false,
+              code: 'WORKSPACE_NOT_ALLOWED',
+              provider,
+              error:
+                'Use a registered workspace root or omit cwd for a text-only consultation.',
+            },
+          };
+        }
+      }
+    }
+
+    if (provider === 'codex') {
       // Never trust forged internal flags from the request body.
       delete forwarded._isolatedTextConsult;
       delete forwarded._trustedNonGitConsult;
-      const cwd = asText(forwarded.cwd).trim();
       const hasFiles = Array.isArray(forwarded.files)
         ? forwarded.files.length > 0
         : forwarded.files !== undefined && forwarded.files !== null;
       const hasThreadId = asText(forwarded.threadId).trim() !== '';
-      if (cwd === '' && !hasFiles && !hasThreadId) {
+      if (requestedTarget !== '') {
+        forwarded.cwd = policyReadOk ? requestedTarget : hostReadRoot;
+        if (hostReadRoot !== '') forwarded.workspaceRoot = hostReadRoot;
+        if (hostReadRoot !== '' || !policyReadOk) forwarded._trustedNonGitConsult = true;
+      } else if (!hasFiles && !hasThreadId) {
         // Text-only consults run in an isolated empty dir with --skip-git-repo-check.
         isolatedCodexRoot ??= fs.mkdtempSync(path.join(os.tmpdir(), 'tri-codex-'));
         forwarded.cwd = isolatedCodexRoot;
         forwarded._isolatedTextConsult = true;
-      } else if (cwd !== '' && path.isAbsolute(cwd) && !hasThreadId &&
-          !isSensitiveCredentialPath(cwd) && !isUncPath(cwd)) {
-        // A real local project root (host-registered, configured allow root, or
-        // carrying project markers) may be used for this read-only consult
-        // without registering it or widening the exec boundary.
-        const resolved = resolveLocalProjectCandidate(cwd);
+      } else {
         const roots = currentWorkspaceRoots();
-        const registered = roots.some(root => sameWorkspaceKey(root, cwd) ||
-          (resolved !== '' && sameWorkspaceKey(root, resolved)));
-        let isGitRepo = false;
-        try {
-          isGitRepo = detectGitWorktree(resolved !== '' ? resolved : cwd)?.isGitRepo === true;
-        } catch {
-          isGitRepo = false;
-        }
-        if (!registered && !isGitRepo) {
-          let hostHit = false;
-          if (hostAdapter && typeof hostAdapter.ensureWorkspace === 'function') {
-            try {
-              const hit = await hostAdapter.ensureWorkspace(cwd, { autoRegister: false });
-              hostHit = hit?.source === 'host' &&
-                asText(hit.workspaceRoot).trim() !== '' &&
-                sameWorkspaceKey(hit.workspaceRoot, cwd);
-            } catch {
-              hostHit = false;
+        let fallback = roots[0] || '';
+        if (fallback === '' && hostAdapter && typeof hostAdapter.ensureWorkspace === 'function' && discoveryDir !== '') {
+          try {
+            const hit = await hostAdapter.ensureWorkspace(discoveryDir, { autoRegister: false });
+            if (hit?.source === 'host' && asText(hit.workspaceRoot).trim() !== '') {
+              fallback = asText(hit.workspaceRoot).trim();
             }
+          } catch {
+            /* fall through */
           }
-          const localHit = resolved !== '' &&
-            (matchesConfiguredAllowRoot(resolved) || hasProjectMarker(resolved));
-          if (hostHit || localHit) forwarded._trustedNonGitConsult = true;
         }
+        if (fallback === '') {
+          return {
+            status: 403,
+            body: {
+              ok: false,
+              code: 'WORKSPACE_NOT_ALLOWED',
+              provider,
+              error: 'no read-authorized workspace is available for this consult',
+            },
+          };
+        }
+        forwarded.cwd = fallback;
+        forwarded._trustedNonGitConsult = true;
       }
     }
+
     if (provider === 'agy') {
       if (action === 'review' && (forwarded.requirementText || forwarded.diffText)) {
         forwarded.prompt = [
@@ -2697,39 +3934,41 @@ export async function startUnifiedBridgeServer(options = {}) {
           forwarded.diffText && 'Diff:\n' + asText(forwarded.diffText),
         ].filter(Boolean).join('\n\n');
       }
-      const cwd = asText(forwarded.cwd).trim();
-      const alias = asText(forwarded.workspaceRoot).trim();
-      const requested = cwd || alias;
-      const roots = currentWorkspaceRoots();
-      const sameRoot = (a, b) => store.normalizeWorkspaceKey(a) === store.normalizeWorkspaceKey(b);
-      let root = requested ? roots.find(candidate => sameRoot(candidate, requested)) : roots[0];
-      if (!root && requested && path.isAbsolute(requested)) {
-        // A cold or partially warm store may not yet have seen lifecycle events for another DSH project.
-        // Only an exact host registry match counts. Never register a consult as an exec root.
-        const hit = await hostAdapter?.ensureWorkspace?.(requested, { autoRegister: false });
-        if (hit?.source === 'host' && hit.workspaceRoot && sameRoot(hit.workspaceRoot, requested)) {
-          root = hit.workspaceRoot;
-        }
-        // A real local project directory may be used as the read-only root for
-        // this one consult even when the store has not registered it yet. This
-        // must NEVER call store.registerWorkspace(): a consult may not widen the
-        // exec boundary.
-        if (!root && (!cwd || !alias || sameRoot(cwd, alias))) {
-          const resolved = resolveLocalProjectCandidate(requested);
-          if (resolved !== '' && (matchesConfiguredAllowRoot(resolved) || hasProjectMarker(resolved))) {
-            root = resolved;
+      let root = '';
+      if (requestedTarget !== '') {
+        root = policyReadOk ? requestedTarget : hostReadRoot;
+      } else {
+        const roots = currentWorkspaceRoots();
+        const hasReadInputs =
+          (Array.isArray(forwarded.files) && forwarded.files.length > 0) ||
+          (forwarded.files !== undefined && forwarded.files !== null && !Array.isArray(forwarded.files)) ||
+          asText(forwarded.conversationId).trim() !== '';
+        if (!hasReadInputs && (action === 'consult' || asText(forwarded.prompt).trim() || action === 'review')) {
+          isolatedAgyRoot ??= fs.mkdtempSync(path.join(os.tmpdir(), 'tri-agy-'));
+          root = isolatedAgyRoot;
+        } else if (roots.length > 0) {
+          root = roots[0];
+        } else if (hostAdapter && typeof hostAdapter.ensureWorkspace === 'function' && discoveryDir !== '') {
+          try {
+            const hit = await hostAdapter.ensureWorkspace(discoveryDir, { autoRegister: false });
+            if (hit?.source === 'host' && asText(hit.workspaceRoot).trim() !== '') {
+              root = asText(hit.workspaceRoot).trim();
+            }
+          } catch {
+            root = '';
           }
         }
       }
-      if (!roots.length && !requested && !forwarded.files?.length && !forwarded.conversationId &&
-          (action === 'consult' || asText(forwarded.prompt).trim())) {
-        // Text-only peer turns need a cwd even before DSH opens its first session.
-        isolatedAgyRoot ??= fs.mkdtempSync(path.join(os.tmpdir(), 'tri-agy-'));
-        root = isolatedAgyRoot;
-      }
-      if (!root || (cwd && alias && !sameRoot(cwd, alias))) {
-        return { status: 403, body: { ok: false, code: 'WORKSPACE_NOT_ALLOWED', provider,
-          error: 'Use a registered workspace root or omit cwd for a text-only consultation.' } };
+      if (root === '') {
+        return {
+          status: 403,
+          body: {
+            ok: false,
+            code: 'WORKSPACE_NOT_ALLOWED',
+            provider,
+            error: 'Use a registered workspace root or omit cwd for a text-only consultation.',
+          },
+        };
       }
       forwarded.cwd = root;
       forwarded.workspaceRoot = root;
@@ -2786,7 +4025,146 @@ export async function startUnifiedBridgeServer(options = {}) {
     return asText(ctx.body.execTicket).trim();
   }
 
+  /** Exec job ownership: clientId + callerSessionId, recorded at async submit. */
+  const execJobOwners = new Map();
+
+  function rememberExecJobOwner(jobId, caller) {
+    const id = asText(jobId).trim();
+    if (id === '') return;
+    execJobOwners.set(id, {
+      clientId: asText(caller?.clientId).trim(),
+      callerSessionId: asText(caller?.callerSessionId).trim(),
+    });
+    while (execJobOwners.size > 4096) {
+      const first = execJobOwners.keys().next().value;
+      if (first === undefined) break;
+      execJobOwners.delete(first);
+    }
+  }
+
+  function checkExecJobOwner(jobId, caller, provider = 'dsh') {
+    const owner = execJobOwners.get(asText(jobId).trim());
+    if (!owner) return null;
+    const clientMismatch =
+      asText(owner.clientId).trim() !== '' &&
+      asText(owner.clientId).trim().toLowerCase() !== asText(caller?.clientId).trim().toLowerCase();
+    const sessionMismatch =
+      asText(owner.callerSessionId).trim() !== '' &&
+      asText(owner.callerSessionId).trim() !== asText(caller?.callerSessionId).trim();
+    if (!clientMismatch && !sessionMismatch) return null;
+    return {
+      status: 403,
+      body: {
+        ok: false,
+        code: 'JOB_OWNERSHIP_DENIED',
+        provider,
+        jobId: asText(jobId).trim(),
+        owner: owner.clientId,
+        recoverable: false,
+        httpStatus: 403,
+        error: `job ${jobId} belongs to another client or session`,
+      },
+    };
+  }
+
+  function execPolicyFailure(verdict, requestedRoot) {
+    const originalCode = asText(verdict && verdict.code) || 'WORKSPACE_NOT_ALLOWED';
+    const credential = originalCode === 'CREDENTIAL_PATH_DENIED';
+    const workspaceDenied =
+      originalCode === 'WORKSPACE_UNREGISTERED' ||
+      originalCode === 'PATH_OUTSIDE_WORKSPACE' ||
+      originalCode === 'CROSS_DRIVE_DENIED' ||
+      originalCode === 'WORKSPACE_SCOPE_MISMATCH' ||
+      originalCode === 'INVALID_PATH';
+    const code = workspaceDenied ? 'WORKSPACE_NOT_ALLOWED' : originalCode;
+    const body = {
+      ...(verdict && typeof verdict === 'object' ? verdict : {}),
+      ok: false,
+      code,
+      policyCode: originalCode,
+      recoverable: credential ? false : true,
+      httpStatus: 403,
+      error:
+        code === 'WORKSPACE_NOT_ALLOWED'
+          ? 'workspace is not registered/authorized; use a registered workspace root or confirm in the host UI'
+          : asText(verdict && (verdict.error || verdict.reason)) || code,
+    };
+    if (code === 'WORKSPACE_NOT_ALLOWED' && hostConfirmationSecret !== '') {
+      const candidateRoot = asText(requestedRoot).trim();
+      if (candidateRoot !== '' && path.isAbsolute(candidateRoot)) {
+        const challengeInput = {
+          bootId,
+          clientId: ctxClientIdHolder.value,
+          callerSessionId: ctxCallerHolder.value,
+          permission: 'exec',
+          scope: WORKSPACE_POLICY_SCOPES.SESSION_EXEC,
+          workspaceRoot: path.resolve(candidateRoot),
+          meta: { surface: 'exec', workspaceRoot: path.resolve(candidateRoot) },
+        };
+        const challenge = workspacePolicy.issueChallenge(challengeInput);
+        if (challenge.ok === true) {
+          body.challengeId = challenge.challengeId;
+          body.actionRequired = 'CONFIRM_IN_HOST_UI';
+          body.permission = 'exec';
+          body.workspaceRoot = challenge.workspaceRoot;
+          body.grantModes = [];
+          body.hint = 'Confirm this session exec access in the host UI.';
+        }
+      }
+    }
+    return { status: 403, body };
+  }
+
+  // Small per-request holders let execPolicyFailure attach challenge identity
+  // without threading ctx/caller through every call site.
+  const ctxClientIdHolder = { value: '' };
+  const ctxCallerHolder = { value: '' };
+
+  async function handleExecStatus(ctx) {
+    const identity = requireCallerSession(ctx);
+    if (!identity.ok) return identity.outcome;
+    const caller = identity.caller;
+    const body = ctx.body && typeof ctx.body === 'object' && !Array.isArray(ctx.body) ? ctx.body : {};
+    const jobId = asText(body.jobId).trim();
+    if (jobId === '') {
+      return {
+        status: 400,
+        body: { ok: false, code: 'EXEC_JOB_ID_REQUIRED', jobId: null, error: 'jobId is required' },
+      };
+    }
+    const denied = checkExecJobOwner(jobId, caller, 'dsh');
+    if (denied) return denied;
+    const result = await engine.exec({
+      jobId,
+      ...(body.waitTimeoutMs !== undefined && body.waitTimeoutMs !== null
+        ? { waitTimeoutMs: body.waitTimeoutMs }
+        : {}),
+      ...(asText(body.action).trim() !== '' ? { action: asText(body.action).trim() } : {}),
+    });
+    if (result && result.ok === false && result.code === 'EXEC_JOB_NOT_FOUND') {
+      return { status: 404, body: result };
+    }
+    if (!result || result.ok !== true) {
+      const code = asText(result && result.code) || 'EXEC_STATUS_FAILED';
+      return {
+        status: 400,
+        body: { ...(result && typeof result === 'object' ? result : {}), ok: false, code, jobId },
+      };
+    }
+    return { status: 200, body: { ...result, ok: true, jobId } };
+  }
+
   async function handleExec(ctx) {
+    const body = ctx.body && typeof ctx.body === 'object' && !Array.isArray(ctx.body) ? ctx.body : {};
+    const identity = requireCallerSession(ctx, body);
+    if (!identity.ok) return identity.outcome;
+    const caller = identity.caller;
+
+    // Read-only status lookup: never consumes a ticket and never needs exec policy.
+    if (asText(body.jobId).trim() !== '') {
+      return handleExecStatus(ctx);
+    }
+
     if (requireServerTicket) {
       const verdict = ticketManager.verifyAndConsume(readExecTicket(ctx), { scope: 'exec' });
       if (!verdict || verdict.ok !== true) {
@@ -2796,35 +4174,85 @@ export async function startUnifiedBridgeServer(options = {}) {
             ok: false,
             code: 'EXEC_TICKET_REQUIRED',
             error: asText(verdict && verdict.reason) || 'a valid one-shot exec ticket is required',
+            recoverable: true,
+            httpStatus: 403,
           },
         };
       }
     }
 
-    const body = ctx.body && typeof ctx.body === 'object' && !Array.isArray(ctx.body) ? ctx.body : {};
-    const roots = currentWorkspaceRoots();
-    const requestedWorkspace = asText(body.workspaceRoot).trim() || asText(body.cwd).trim();
-    if (
-      requestedWorkspace !== '' &&
-      path.isAbsolute(requestedWorkspace) &&
-      !isUncPath(requestedWorkspace) &&
-      !isSensitiveCredentialPath(requestedWorkspace) &&
-      !roots.some((root) => sameWorkspaceKey(root, requestedWorkspace))
-    ) {
-      const adopted = await adoptWorkspaceForExec(requestedWorkspace);
-      if (adopted !== '' && !roots.some((root) => sameWorkspaceKey(root, adopted))) {
-        roots.push(adopted);
+    const requestedCwd = asText(body.cwd).trim();
+    const requestedWorkspaceRoot = asText(body.workspaceRoot).trim();
+    const requestedRoot = requestedWorkspaceRoot || requestedCwd;
+    if (requestedRoot !== '') {
+      // Host registry adoption runs before policy evaluation; markers never do.
+      syncWorkspacePolicyRoots();
+      const authorizableCwd = requestedCwd || requestedWorkspaceRoot;
+      const probePath = body.file
+        ? path.isAbsolute(asText(body.file).trim())
+          ? asText(body.file).trim()
+          : path.resolve(authorizableCwd || '.', asText(body.file).trim())
+        : authorizableCwd;
+      const preliminary = workspacePolicy.authorizePath({
+        permission: 'exec',
+        cwd: requestedCwd || undefined,
+        workspaceRoot: requestedWorkspaceRoot || undefined,
+        targetPath: probePath,
+        caller,
+      });
+      if (preliminary.ok !== true && !isSensitiveCredentialPath(requestedRoot) && !isUncPath(requestedRoot)) {
+        const adopted = await adoptWorkspaceForExec(requestedRoot);
+        if (adopted !== '') syncWorkspacePolicyRoots();
       }
+    } else if (!configuredWorkspaces.length) {
+      // No workspace requested and none configured: derive a host workspace if
+      // the host registry knows the bridge's own root.
+      syncWorkspacePolicyRoots();
     }
-    if (roots.length === 0) {
-      return {
-        status: 403,
-        body: {
-          ok: false,
-          code: 'WORKSPACE_NOT_ALLOWED',
-          error: 'no workspace is registered or configured on this bridge',
-        },
-      };
+
+    const targetPath = body.file
+      ? path.isAbsolute(asText(body.file).trim())
+        ? asText(body.file).trim()
+        : path.resolve(requestedCwd || requestedWorkspaceRoot || '.', asText(body.file).trim())
+      : requestedCwd || requestedWorkspaceRoot;
+    const policyVerdict = authorizeWorkspacePolicy('exec', {
+      cwd: requestedCwd || undefined,
+      workspaceRoot: requestedWorkspaceRoot || undefined,
+      targetPath: targetPath || undefined,
+      caller,
+    });
+    if (policyVerdict.ok !== true) {
+      ctxClientIdHolder.value = ctx.clientId;
+      ctxCallerHolder.value = caller.callerSessionId;
+      return execPolicyFailure(policyVerdict, requestedRoot || targetPath);
+    }
+
+    const roots = [];
+    const seenRoots = new Set();
+    const pushRoot = (root) => {
+      const value = asText(root).trim();
+      if (value === '') return;
+      const key = typeof store.normalizeWorkspaceKey === 'function'
+        ? store.normalizeWorkspaceKey(value)
+        : value.toLowerCase();
+      if (seenRoots.has(key)) return;
+      seenRoots.add(key);
+      roots.push(value);
+    };
+    for (const root of currentWorkspaceRoots()) pushRoot(root);
+    for (const lease of workspacePolicy.leases.values()) {
+      if (!lease || lease.type !== 'exec' || lease.bootId !== bootId) continue;
+      if (lease.expiresAt <= Date.now()) continue;
+      if (lease.clientId !== caller.clientId || lease.callerSessionId !== caller.callerSessionId) continue;
+      pushRoot(lease.workspaceRoot);
+    }
+
+    if (typeof engine.setAllowedWorkspaces === 'function') {
+      try {
+        engine.setAllowedWorkspaces(roots);
+      } catch {
+        /* keep the engine's existing roots if the setter rejects a malformed list */
+      }
     }
 
     const request = {
@@ -2839,27 +4267,21 @@ export async function startUnifiedBridgeServer(options = {}) {
       maxOutputChars: body.maxOutputChars,
       env: body.env,
       taskId: body.taskId,
-      // Async exec: submit returns a jobId immediately; jobId claims status/result
-      // (optionally waiting waitTimeoutMs). Sync callers leave both unset.
       ...(body.async === true ? { async: true } : {}),
-      ...(asText(body.jobId).trim() !== '' ? { jobId: asText(body.jobId).trim() } : {}),
       ...(body.waitTimeoutMs !== undefined && body.waitTimeoutMs !== null
         ? { waitTimeoutMs: body.waitTimeoutMs }
         : {}),
       ...(asText(body.action).trim() !== '' ? { action: asText(body.action).trim() } : {}),
-      // The caller can never widen the boundary: roots come from the server.
       allowedWorkspaces: roots,
     };
 
     const result = await engine.exec(request);
-    // Async exec claim: an unknown jobId is 404, while a valid job handle is 200
-    // (including still-running or a command that exited non-zero).
+    if (body.async === true && result && result.ok === true && asText(result.jobId).trim() !== '') {
+      rememberExecJobOwner(result.jobId, caller);
+    }
     if (result && result.ok === false && result.code === 'EXEC_JOB_NOT_FOUND') {
       return { status: 404, body: result };
     }
-    // A child that actually started and exited non-zero is a command result,
-    // not a bridge/executor failure: return HTTP 200 with commandFailed: true so
-    // callers can tell "the command ran and failed" from "the bridge refused".
     if (
       result &&
       result.ok === false &&
@@ -2868,6 +4290,31 @@ export async function startUnifiedBridgeServer(options = {}) {
       result.timedOut !== true
     ) {
       return { status: 200, body: { ...result, commandFailed: true } };
+    }
+    if (result && result.ok === false) {
+      const code = asText(result.code);
+      if (
+        code === 'CREDENTIAL_PATH_DENIED' ||
+        code === 'WORKSPACE_NOT_ALLOWED' ||
+        code === 'PATH_OUTSIDE_WORKSPACE' ||
+        code === 'UNC_PATH_DENIED' ||
+        code === 'CROSS_DRIVE_DENIED' ||
+        code === 'DEVICE_PATH_DENIED' ||
+        code === 'SENSITIVE_PATH_DENIED'
+      ) {
+        const credential = code === 'CREDENTIAL_PATH_DENIED';
+        return {
+          status: 403,
+          body: {
+            ...result,
+            ok: false,
+            code: credential ? 'CREDENTIAL_PATH_DENIED' : 'WORKSPACE_NOT_ALLOWED',
+            ...(code !== 'CREDENTIAL_PATH_DENIED' ? { policyCode: code } : {}),
+            recoverable: !credential,
+            httpStatus: 403,
+          },
+        };
+      }
     }
     return { status: result && result.ok === true ? 200 : 400, body: result };
   }
@@ -2907,6 +4354,33 @@ export async function startUnifiedBridgeServer(options = {}) {
 
   async function handleSessionCreate(ctx) {
     const body = ctx.body && typeof ctx.body === 'object' ? ctx.body : {};
+    const identity = requireCallerSession(ctx, body);
+    if (!identity.ok) return identity.outcome;
+    const requestedCwd = asText(body.cwd).trim();
+    const requestedWorkspaceRoot = asText(body.workspaceRoot).trim();
+    const requestedRoot = requestedWorkspaceRoot || requestedCwd;
+    if (requestedRoot !== '') {
+      syncWorkspacePolicyRoots();
+      const verdict = authorizeWorkspacePolicy('exec', {
+        cwd: requestedCwd || undefined,
+        workspaceRoot: requestedWorkspaceRoot || undefined,
+        targetPath: requestedRoot,
+        caller: identity.caller,
+      });
+      if (verdict.ok !== true) {
+        return {
+          status: 403,
+          body: {
+            ok: false,
+            code: 'WORKSPACE_NOT_ALLOWED',
+            policyCode: asText(verdict.code),
+            recoverable: true,
+            httpStatus: 403,
+            error: 'workspace is not registered/authorized; register it explicitly before creating a session',
+          },
+        };
+      }
+    }
     const payload = {
       cwd: body.cwd,
       workspaceRoot: body.workspaceRoot,
@@ -3039,7 +4513,16 @@ export async function startUnifiedBridgeServer(options = {}) {
   }
 
   async function handleSessionSend(ctx) {
-    const body = ctx.body;
+    const body = ctx.body && typeof ctx.body === 'object' ? ctx.body : {};
+    const identity = requireCallerSession(ctx, body);
+    if (!identity.ok) return identity.outcome;
+    const target = store.getSession(body.sessionId);
+    if (target && target.clientId !== ctx.clientId) {
+      return {
+        status: 403,
+        body: { ok: false, code: 'SESSION_CLIENT_MISMATCH', error: 'session belongs to another client' },
+      };
+    }
     // P0-1 alias ladder, strictly text > message > prompt: `prompt` is the
     // deprecated spelling kept for older AGY prompts, never the preferred one.
     const text = body.text ?? body.message ?? body.prompt;
@@ -3056,11 +4539,16 @@ export async function startUnifiedBridgeServer(options = {}) {
   }
 
   async function handleSessionCancel(ctx) {
-    const body = ctx.body;
+    const body = ctx.body && typeof ctx.body === 'object' ? ctx.body : {};
+    const identity = requireCallerSession(ctx, body);
+    if (!identity.ok) return identity.outcome;
     const payload = { sessionId: body.sessionId, reason: body.reason, turnId: body.turnId };
     const target = store.getSession(body.sessionId);
     if (target && target.clientId !== ctx.clientId) {
-      return {status:403, body:{ok:false, code:'SESSION_CLIENT_MISMATCH'}};
+      return {
+        status: 403,
+        body: { ok: false, code: 'SESSION_CLIENT_MISMATCH', error: 'session belongs to another client' },
+      };
     }
     let result;
     if (hostAdapter && typeof hostAdapter.cancelTurn === 'function') {
@@ -3074,12 +4562,65 @@ export async function startUnifiedBridgeServer(options = {}) {
   }
 
   // Chunk A: read-scope hard-locked read-only file I/O (never exec, never writes).
-  function handleReadonlyReadBatch(ctx) {
-    return readonlyReadBatch(ctx.body, { allowedRoots: currentReadonlyWorkspaceRoots() });
+  function readonlyOptions(ctx, body, allowedRoots) {
+    const optsOut = { allowedRoots };
+    const explicit = asText(body.workspaceRoot).trim() || asText(body.cwd).trim();
+    if (explicit !== '') {
+      syncWorkspacePolicyRoots();
+      const verdict = workspacePolicy.authorizePath({
+        permission: 'read',
+        targetPath: explicit,
+        cwd: asText(body.cwd).trim() || undefined,
+        workspaceRoot: asText(body.workspaceRoot).trim() || undefined,
+        caller: callerFromRequest(ctx, body),
+      });
+      if (verdict.ok === true) optsOut.defaultCwd = explicit;
+    }
+    return optsOut;
   }
 
-  function handleReadonlySearch(ctx) {
-    return readonlySearch(ctx.body, { allowedRoots: currentReadonlyWorkspaceRoots() });
+  async function handleReadonlyReadBatch(ctx) {
+    const body = ctx.body && typeof ctx.body === 'object' ? ctx.body : {};
+    const identity = requireCallerSession(ctx, body);
+    if (!identity.ok) return identity.outcome;
+    syncWorkspacePolicyRoots();
+    const roots = [];
+    const seen = new Set();
+    const push = (root) => {
+      const value = asText(root).trim();
+      if (value === '') return;
+      const key = typeof store.normalizeWorkspaceKey === 'function'
+        ? store.normalizeWorkspaceKey(value)
+        : value.toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      roots.push(value);
+    };
+    for (const root of currentReadonlyWorkspaceRoots()) push(root);
+    for (const root of currentReadLeaseRoots(identity.caller)) push(root);
+    return readonlyReadBatch(body, readonlyOptions(ctx, body, roots));
+  }
+
+  async function handleReadonlySearch(ctx) {
+    const body = ctx.body && typeof ctx.body === 'object' ? ctx.body : {};
+    const identity = requireCallerSession(ctx, body);
+    if (!identity.ok) return identity.outcome;
+    syncWorkspacePolicyRoots();
+    const roots = [];
+    const seen = new Set();
+    const push = (root) => {
+      const value = asText(root).trim();
+      if (value === '') return;
+      const key = typeof store.normalizeWorkspaceKey === 'function'
+        ? store.normalizeWorkspaceKey(value)
+        : value.toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      roots.push(value);
+    };
+    for (const root of currentReadonlyWorkspaceRoots()) push(root);
+    for (const root of currentReadLeaseRoots(identity.caller)) push(root);
+    return readonlySearch(body, readonlyOptions(ctx, body, roots));
   }
 
   /** @param {unknown} fn @param {unknown} fallback */
@@ -3137,6 +4678,8 @@ export async function startUnifiedBridgeServer(options = {}) {
   define('POST', '/bridge/chunks/dispatch', 'exec', handleDispatchChunks);
 
   define('POST', '/bridge/exec', 'exec', handleExec);
+  define('POST', EXEC_STATUS_PATH, 'read', handleExecStatus);
+  define('POST', '/v1/dialogue/intent-grant', 'read', handleIntentGrant);
   define('POST', '/bridge/session/create', 'exec', handleSessionCreate);
   define('POST', '/bridge/session/send', 'exec', handleSessionSend);
   define('POST', '/bridge/session/cancel', 'exec', handleSessionCancel);
@@ -3178,6 +4721,27 @@ export async function startUnifiedBridgeServer(options = {}) {
           body: { ok: false, code: 'FORBIDDEN_ORIGIN', error: `non-loopback Origin: ${originRaw}` },
         };
       }
+    }
+
+    // 1b) Credential-free health snapshot and host-only challenge confirmation.
+    if (ctx.method === 'GET' && ctx.pathname === '/v1/health') {
+      const headerCwd = asText(ctx.headers['x-dsh-current-workspace']).trim();
+      const cwd =
+        asText(ctx.query.cwd).trim() ||
+        asText(ctx.query.currentWorkspace).trim() ||
+        asText(ctx.query.workspaceRoot).trim() ||
+        headerCwd;
+      const credentialProbe = resolveCredential(ctx.token);
+      return {
+        status: 200,
+        body: getBridgeHealth({
+          cwd,
+          authenticated: credentialProbe !== null,
+        }),
+      };
+    }
+    if (ctx.method === 'POST' && ctx.pathname === '/v1/workspace/challenge/confirm') {
+      return handleChallengeConfirm(ctx);
     }
 
     // 2) Credential -> exact (clientId, scope). No key means no route at all.
@@ -3352,26 +4916,50 @@ export async function startUnifiedBridgeServer(options = {}) {
   /** @type {Record<string, string>} */
   const discoveryFiles = {};
   if (discoveryDir !== '') {
-    fs.mkdirSync(discoveryDir, { recursive: true });
-    for (const clientId of CLIENT_IDS) {
-      const target = path.join(discoveryDir, DISCOVERY_FILENAMES[clientId]);
-      const record = clients[clientId];
-      writeJsonAtomic(target, {
-        clientId,
-        bootId,
-        buildId,
-        host: boundHost,
-        port: boundPort,
-        url,
-        pid,
-        startedAt,
-        requireServerTicket,
-        readSecret: record.readSecret,
-        consultSecret: record.consultSecret,
-        execSecret: record.execSecret,
-      });
-      discoveryFiles[clientId] = target;
-    }
+    withDiscoveryOwnershipLock(discoveryDir, () => {
+      for (const clientId of CLIENT_IDS) {
+        const target = path.join(discoveryDir, DISCOVERY_FILENAMES[clientId]);
+        const record = clients[clientId];
+        writeJsonAtomic(target, {
+          clientId,
+          bootId,
+          buildId,
+          host: boundHost,
+          port: boundPort,
+          url,
+          pid,
+          startedAt,
+          requireServerTicket,
+          readSecret: record.readSecret,
+          consultSecret: record.consultSecret,
+          execSecret: record.execSecret,
+          hookSecret,
+        });
+        discoveryFiles[clientId] = target;
+      }
+    });
+  }
+
+  // Startup health snapshot is credential-free and written atomically.
+  try {
+    writeHealthSnapshot({}, { initial: true });
+  } catch {
+    /* health snapshot failure is non-fatal */
+  }
+  const rawRefreshInterval = Number(opts.healthRefreshIntervalMs);
+  const healthRefreshIntervalMs =
+    Number.isInteger(rawRefreshInterval) && rawRefreshInterval >= 1_000 && rawRefreshInterval <= 14_000
+      ? rawRefreshInterval
+      : 10_000;
+  if (healthFile !== '') {
+    healthRefreshTimer = setInterval(() => {
+      try {
+        writeHealthSnapshot({});
+      } catch {
+        /* health snapshot refresh is non-fatal */
+      }
+    }, healthRefreshIntervalMs);
+    healthRefreshTimer.unref?.();
   }
 
   const handle = {
@@ -3403,6 +4991,10 @@ export async function startUnifiedBridgeServer(options = {}) {
     store,
     ledger,
     deltaLedger,
+    workspacePolicy,
+    capabilityHealth,
+    healthFile,
+    getBridgeHealth,
     /** P0-E/P0-F shared async Job kernel; `dsh-tools.mjs` reuses this instance. */
     jobRuntime,
     jobReconcile,
@@ -3421,6 +5013,11 @@ export async function startUnifiedBridgeServer(options = {}) {
     async close() {
       if (closed) return { ok: true, alreadyClosed: true };
       closed = true;
+      serverClosed = true;
+      if (healthRefreshTimer) {
+        clearInterval(healthRefreshTimer);
+        healthRefreshTimer = null;
+      }
 
       // Every non-terminal Job belongs to this process; cancel it and release
       // the session/thread locks before the transport goes away.
@@ -3448,12 +5045,23 @@ export async function startUnifiedBridgeServer(options = {}) {
       if (isolatedCodexRoot) {
         try { fs.rmdirSync(isolatedCodexRoot); } catch { /* leave non-empty or busy directories alone */ }
       }
+      const unlinkIfOwned = (file) => {
+        withDiscoveryOwnershipLock(path.dirname(file), () => {
+          try {
+            const existing = JSON.parse(fs.readFileSync(file, 'utf8'));
+            if (existing && typeof existing === 'object' && existing.bootId === bootId) {
+              fs.unlinkSync(file);
+            }
+          } catch {
+            /* the file may already be gone, invalid, or owned by a newer instance */
+          }
+        });
+      };
       for (const file of Object.values(discoveryFiles)) {
-        try {
-          fs.unlinkSync(file);
-        } catch {
-          /* the file may already be gone */
-        }
+        unlinkIfOwned(file);
+      }
+      if (healthFileWritten && healthFile !== '') {
+        unlinkIfOwned(healthFile);
       }
       // Wave 3: release the dialogue sweep timer and let an in-flight sync round
       // settle. `dispose()` stops the timer synchronously, so the leak is closed

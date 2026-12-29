@@ -60,6 +60,7 @@ import {
   resolveEffectiveRoots,
 } from './dialogue-workspace-policy.mjs';
 import { detectZstdCapability } from './zstd-decoder.mjs';
+import { createL2WorkerSupervisor } from './l2-worker-supervisor.mjs';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -889,6 +890,61 @@ export function createDialogueLibrary(options = {}) {
   const searchBackend = cfg.searchBackend && cfg.searchBackend !== null ? cfg.searchBackend : null;
   const now = typeof cfg.now === 'function' ? cfg.now : () => Date.now();
 
+  // -------------------------------------------------------------------------
+  // L2 fault isolation: supervised operations + zstd degraded state tracking
+  // -------------------------------------------------------------------------
+  const l2Config = toOptions(cfg.l2);
+  const injectedExecutor =
+    cfg.l2Executor !== undefined
+      ? cfg.l2Executor
+      : cfg.taskExecutor !== undefined
+        ? cfg.taskExecutor
+        : l2Config.executor;
+  const inProcessExecutor = {
+    execute(task, context) {
+      if (typeof task !== 'function') {
+        return Promise.reject(new TypeError('DialogueLibrary L2 task must be a function'));
+      }
+      return Promise.resolve().then(() => task(context));
+    },
+  };
+  const l2TimeoutRaw = cfg.l2TimeoutMs ?? l2Config.timeoutMs;
+  const l2MaxRestartsRaw = cfg.l2MaxRestarts ?? l2Config.maxRestarts;
+  const l2BackoffRaw = cfg.l2BackoffMs ?? l2Config.backoffMs;
+  const l2CooldownRaw = cfg.l2CooldownMs ?? l2Config.cooldownMs;
+  const l2BackoffMs =
+    asNumberOrNull(l2BackoffRaw) !== null && Number(l2BackoffRaw) >= 0
+      ? Math.trunc(Number(l2BackoffRaw))
+      : 100;
+  const l2CooldownMs =
+    asNumberOrNull(l2CooldownRaw) !== null && Number(l2CooldownRaw) >= 0
+      ? Math.trunc(Number(l2CooldownRaw))
+      : undefined;
+  const l2Supervisor = createL2WorkerSupervisor({
+    name: 'DialogueLibrary',
+    timeoutMs: asPositiveInt(l2TimeoutRaw) ?? 30_000,
+    maxRestarts: asPositiveInt(l2MaxRestartsRaw) ?? 3,
+    backoffMs: l2BackoffMs,
+    ...(l2CooldownMs === undefined ? {} : { cooldownMs: l2CooldownMs }),
+    autoProbe: cfg.l2AutoProbe !== false,
+    executor: injectedExecutor !== undefined ? injectedExecutor : inProcessExecutor,
+    onDegraded: typeof cfg.onL2Degraded === 'function' ? cfg.onL2Degraded : l2Config.onDegraded,
+    onRecovered: typeof cfg.onL2Recovered === 'function' ? cfg.onL2Recovered : l2Config.onRecovered,
+  });
+  const zstdBackoffRaw = cfg.zstdBackoffMs;
+  const zstdSupervisor = createL2WorkerSupervisor({
+    name: 'Zstd',
+    timeoutMs: asPositiveInt(cfg.zstdTimeoutMs ?? zstdOptions.timeoutMs) ?? 30_000,
+    maxRestarts: asPositiveInt(cfg.zstdMaxRestarts) ?? 3,
+    backoffMs:
+      asNumberOrNull(zstdBackoffRaw) !== null && Number(zstdBackoffRaw) >= 0
+        ? Math.trunc(Number(zstdBackoffRaw))
+        : 100,
+    autoProbe: false,
+    executor: inProcessExecutor,
+  });
+  let lastZstdAvailable = null;
+
   /** @type {{ discoverAll: Function }} */
   const registry =
     cfg.registry && typeof cfg.registry === 'object' && typeof cfg.registry.discoverAll === 'function'
@@ -977,7 +1033,7 @@ export function createDialogueLibrary(options = {}) {
    * }} [opts]
    * @returns {Promise<Record<string, any>>}
    */
-  async function sync(opts = {}) {
+  async function syncInternal(opts = {}) {
     const syncOpts = toOptions(opts);
     const force = syncOpts.force === true;
     const dryRun = syncOpts.dryRun === true;
@@ -986,7 +1042,7 @@ export function createDialogueLibrary(options = {}) {
     const signal = syncOpts.signal instanceof AbortSignal || syncOpts.signal ? syncOpts.signal : undefined;
     const onProgress = typeof syncOpts.onProgress === 'function' ? syncOpts.onProgress : null;
 
-    const capability = detectCapability();
+    const capability = trackZstdCapability(detectCapability());
     const indexBefore = await readIndex({ archiveRoot, product });
     // A schema bump (v1 -> v2 added multi-root attribution) makes every stored
     // entry stale: force one re-export/rescan so AGY sessions get their full
@@ -1170,6 +1226,7 @@ export function createDialogueLibrary(options = {}) {
       if (truncatedByLimit || sinceMs !== null) {
         // No removal was planned either way; keep the contract explicit.
       }
+      finalizeZstdHealth(capability, stats);
       return {
         ok: true,
         product,
@@ -1330,6 +1387,7 @@ export function createDialogueLibrary(options = {}) {
 
     void outcomes;
 
+    finalizeZstdHealth(capability, stats);
     return {
       ok: true,
       product,
@@ -1342,6 +1400,45 @@ export function createDialogueLibrary(options = {}) {
       byProvider,
       errors,
       indexRevision: indexAfter.revision,
+    };
+  }
+
+  async function sync(opts = {}) {
+    const syncOpts = toOptions(opts);
+    const outcome = await l2Supervisor.run(async () => syncInternal(syncOpts));
+    if (outcome.ok === true) return outcome.result;
+    const capability = detectCapability();
+    return {
+      ok: false,
+      degraded: true,
+      code: outcome.code || 'L2_WORKER_TIMEOUT',
+      retryable: outcome.retryable !== false,
+      product,
+      startedAt: isoNow(now),
+      finishedAt: isoNow(now),
+      durationMs: 0,
+      complete: false,
+      dryRun: syncOpts.dryRun === true,
+      stats: {
+        discovered: 0,
+        decoded: 0,
+        exported: 0,
+        searchable: 0,
+        degraded: capability.available ? 0 : 1,
+        skipped: 0,
+        removed: 0,
+        errors: 1,
+      },
+      byProvider: {},
+      errors: [
+        {
+          provider: null,
+          code: outcome.code || 'L2_WORKER_TIMEOUT',
+          message: outcome.message || 'Dialogue library sync failed in the L2 worker.',
+        },
+      ],
+      indexRevision: null,
+      supervisor: publicSupervisorSnapshot(l2Supervisor.getHealthSnapshot()),
     };
   }
 
@@ -1581,7 +1678,7 @@ export function createDialogueLibrary(options = {}) {
     const opts = toOptions(statusOptions);
     const { context: policyContext, summary: policy } = resolvePolicy(opts);
     const index = await readIndex({ archiveRoot, product });
-    const capability = detectCapability();
+    const capability = trackZstdCapability(detectCapability());
 
     const { allowedEntries } = filterAllowedSessions(indexEntries(index), policyContext);
 
@@ -1622,8 +1719,203 @@ export function createDialogueLibrary(options = {}) {
           mode: capability.mode,
           reasonCode: capability.reasonCode,
         },
+        l2: {
+          dialogueLibrary: publicSupervisorSnapshot(l2Supervisor.getHealthSnapshot()),
+          zstd: publicSupervisorSnapshot(zstdSupervisor.getHealthSnapshot()),
+        },
       },
       policy,
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // L2 health tracking & graceful degradation helpers
+  // -------------------------------------------------------------------------
+
+  function publicSupervisorSnapshot(snapshot) {
+    if (!snapshot || typeof snapshot !== 'object') return snapshot;
+    const copy = { ...snapshot };
+    if (typeof copy.lastError === 'string' && copy.lastError !== '') {
+      const text = copy.lastError;
+      const hasPath =
+        (archiveRoot !== '' && text.includes(archiveRoot)) ||
+        /[A-Za-z]:[\\/]/.test(text) ||
+        /(?:^|[\s'" (])\/(?:home|Users|tmp|var|etc)\//.test(text);
+      if (hasPath) copy.lastError = 'L2 error detail redacted';
+    }
+    return copy;
+  }
+
+  function trackZstdCapability(capability) {
+    const available = capability && capability.available === true;
+    if (!available) {
+      if (lastZstdAvailable !== false) {
+        lastZstdAvailable = false;
+        zstdSupervisor.recordFailure(
+          {
+            code:
+              capability && capability.reasonCode
+                ? capability.reasonCode
+                : 'ZSTD_DECODER_UNAVAILABLE',
+            message: 'zstd decoder unavailable',
+          },
+          { circuitOpen: true },
+        );
+      }
+      return capability;
+    }
+    if (lastZstdAvailable !== true) {
+      lastZstdAvailable = true;
+      zstdSupervisor.recordSuccess();
+    }
+    return capability;
+  }
+
+  function finalizeZstdHealth(capability, stats) {
+    if (!capability || capability.available !== true) return;
+    const degradedCount =
+      stats && Number.isFinite(Number(stats.degraded)) ? Number(stats.degraded) : 0;
+    lastZstdAvailable = true;
+    if (degradedCount > 0) {
+      zstdSupervisor.recordFailure(
+        { code: 'ZSTD_DECODE_FAILED', message: 'zstd decode degraded during dialogue sync' },
+        { circuitOpen: true },
+      );
+    } else {
+      zstdSupervisor.recordSuccess();
+    }
+  }
+
+  function safePolicySummary(opts) {
+    try {
+      return resolvePolicy(toOptions(opts)).summary;
+    } catch {
+      return null;
+    }
+  }
+
+  function degradedBase(failure) {
+    const record = toOptions(failure);
+    const code = asText(record.code) || 'L2_WORKER_TIMEOUT';
+    return {
+      ok: false,
+      degraded: true,
+      code,
+      reasonCode: code,
+      retryable: record.retryable !== false,
+      message: asText(record.message) || 'L2 operation degraded',
+      supervisor: publicSupervisorSnapshot(l2Supervisor.getHealthSnapshot()),
+    };
+  }
+
+  function degradedListResult(failure, opts) {
+    return {
+      ...degradedBase(failure),
+      items: [],
+      total: 0,
+      byProvider: {},
+      indexedAt: null,
+      nextCursor: null,
+      truncated: false,
+      policy: safePolicySummary(opts),
+    };
+  }
+
+  function degradedSearchResult(failure, request) {
+    const req = toOptions(request);
+    return {
+      ...degradedBase(failure),
+      query: asText(req.query),
+      view: 'search',
+      hits: [],
+      nextCursor: null,
+      partial: false,
+      truncated: false,
+      stopReason: null,
+      scannedSessions: 0,
+      scannedBytes: 0,
+      matchedTotal: 0,
+      policy: safePolicySummary(req),
+    };
+  }
+
+  function degradedStatusResult(failure, opts) {
+    const capability = trackZstdCapability(detectCapability());
+    return {
+      ...degradedBase(failure),
+      product,
+      indexedAt: null,
+      revision: null,
+      total: 0,
+      byProvider: {},
+      byStatus: {},
+      searchableCount: 0,
+      degradedCount: 0,
+      capabilities: {
+        zstd: {
+          available: capability.available,
+          mode: capability.mode,
+          reasonCode: capability.reasonCode,
+        },
+        l2: {
+          dialogueLibrary: publicSupervisorSnapshot(l2Supervisor.getHealthSnapshot()),
+          zstd: publicSupervisorSnapshot(zstdSupervisor.getHealthSnapshot()),
+        },
+      },
+      policy: safePolicySummary(opts),
+    };
+  }
+
+  function degradedHostSummaryResult(failure, opts) {
+    return {
+      ...degradedBase(failure),
+      total: 0,
+      byProvider: {},
+      recent: [],
+      indexedAt: null,
+      truncated: false,
+      policy: safePolicySummary(opts),
+    };
+  }
+
+  async function runLibraryOperation(task, fallbackFactory) {
+    const outcome = await l2Supervisor.run(task);
+    if (outcome.ok === true) return outcome.result;
+    return fallbackFactory(outcome);
+  }
+
+  function getHealthSnapshot() {
+    const capability = trackZstdCapability(detectCapability());
+    const l2 = l2Supervisor.getHealthSnapshot();
+    const zs = zstdSupervisor.getHealthSnapshot();
+    const degraded = l2.degraded === true || zs.degraded === true || capability.available !== true;
+    const code = degraded
+      ? l2.degraded
+        ? l2.lastErrorCode || 'L2_WORKER_DEGRADED'
+        : zs.degraded
+          ? zs.lastErrorCode || 'ZSTD_DECODER_UNAVAILABLE'
+          : capability.reasonCode || 'ZSTD_DECODER_UNAVAILABLE'
+      : null;
+    return {
+      name: 'DialogueLibrary',
+      tier: 'L2',
+      ok: !degraded,
+      status: degraded ? 'degraded' : 'ready',
+      degraded,
+      code,
+      reasonCode: code,
+      retryable: degraded,
+      product,
+      zstd: {
+        available: capability.available,
+        mode: capability.mode,
+        reasonCode: capability.reasonCode,
+      },
+      supervisors: {
+        dialogueLibrary: publicSupervisorSnapshot(l2),
+        zstd: publicSupervisorSnapshot(zs),
+      },
+      updatedAt: Math.max(Number(l2.updatedAt) || 0, Number(zs.updatedAt) || 0),
     };
   }
 
@@ -1677,16 +1969,31 @@ export function createDialogueLibrary(options = {}) {
       return sync(opts);
     },
     async list(opts) {
-      return list(opts);
+      return runLibraryOperation(
+        () => list(opts),
+        (failure) => degradedListResult(failure, opts),
+      );
     },
     async search(request) {
-      return search(request);
+      return runLibraryOperation(
+        () => search(request),
+        (failure) => degradedSearchResult(failure, request),
+      );
     },
     async status(opts) {
-      return status(opts);
+      return runLibraryOperation(
+        () => status(opts),
+        (failure) => degradedStatusResult(failure, opts),
+      );
     },
     async getHostSessionsSummary(opts) {
-      return getHostSessionsSummary(opts);
+      return runLibraryOperation(
+        () => getHostSessionsSummary(opts),
+        (failure) => degradedHostSummaryResult(failure, opts),
+      );
+    },
+    getHealthSnapshot() {
+      return getHealthSnapshot();
     },
   });
 }

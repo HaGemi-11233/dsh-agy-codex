@@ -40,14 +40,20 @@ const HELP = `用法:
   --agy-home=<dir>       覆盖 AGY 根目录（等价于 DSH_BRIDGE_AGY_HOME）
   --codex-home=<dir>     覆盖 Codex 根目录（等价于 DSH_BRIDGE_CODEX_HOME）
   --agy-mode=copy|mount  AGY 客户端同步方式（默认 copy）
+  --skip-permissions     跳过全部权限写入（AGY 全局精确权限 + Codex 精确审批）
+  --skip-sync            同 --skip-permissions（跳过自动权限同步）
+  --revert-permissions   按台账回滚本工具记录过的 AGY 全局权限改动
   --json                 只输出结构化 JSON（供门禁与自动化调用）
   --help, -h             显示本帮助
+注意: 默认自动同步 AGY 全局精确权限（D2）与 Codex 精确审批（D3）；
+      绝不写入 command(*) / read_file(*) / read_url(*) / mcp(*) 等宽泛规则。
 
 环境变量:
   DSH_BRIDGE_DSH_HOME    覆盖 DSH 根目录（默认 ~/.dsh）
   DSH_BRIDGE_AGY_HOME    覆盖 AGY 根目录（默认 ~/.gemini）
   DSH_BRIDGE_CODEX_HOME  覆盖 Codex 根目录（默认 ~/.codex）
   CODEX_HOME             Codex 根目录的兼容覆盖（优先度低于 DSH_BRIDGE_CODEX_HOME）
+  HOME / USERPROFILE     权限解析与主目录兜底（隔离测试时必须指向临时目录）
 
 退出码:
   0  成功（含幂等空操作）
@@ -81,12 +87,18 @@ function parseArgs(argv) {
     agyHome: '',
     codexHome: '',
     agyMode: 'copy',
+    skipPermissions: false,
+    skipSync: false,
+    revertPermissions: false,
   };
   const errors = [];
   for (const arg of argv) {
     if (arg === '--dry-run') opts.dryRun = true;
     else if (arg === '--switch') opts.action = 'switch';
     else if (arg === '--rollback-legacy') opts.action = 'rollback';
+    else if (arg === '--skip-permissions' || arg === '--skip-perms') opts.skipPermissions = true;
+    else if (arg === '--skip-sync') opts.skipSync = true;
+    else if (arg === '--revert-permissions' || arg === '--revert') opts.revertPermissions = true;
     else if (arg === '--json') opts.json = true;
     else if (arg === '--help' || arg === '-h') opts.help = true;
     else if (arg.startsWith('--profile=')) opts.profile = arg.slice('--profile='.length).trim();
@@ -98,6 +110,9 @@ function parseArgs(argv) {
     else errors.push(`未知参数：${arg}`);
   }
   if (!['copy', 'mount'].includes(opts.agyMode)) errors.push(`--agy-mode 只支持 copy 或 mount（收到 "${opts.agyMode}"）`);
+  if ((opts.skipPermissions || opts.skipSync) && opts.revertPermissions) {
+    errors.push('--skip-permissions / --skip-sync 与 --revert-permissions 互斥');
+  }
   return { opts, errors };
 }
 
@@ -142,6 +157,22 @@ function printSwitchHuman(result) {
   const agy = result.agyClient || {};
   if (result.dryRun) line('  ', `· ${agy.mode} 模式，目标 ${toPosix(agy.dir || agyClientDir())}：将写入 ${(agy.copied || []).length} 个文件、移除 ${(agy.removed || []).length} 个残留`);
   else line('  ', `✓ ${agy.mode} 模式，${toPosix(agy.dir || agyClientDir())}：写入 ${(agy.copied || []).length}、移除 ${(agy.removed || []).length}、未变 ${(agy.unchanged || []).length}`);
+
+  const permissions = result.agyPermissions;
+  if (permissions) {
+    line('', '[D2] AGY 全局权限精确同步');
+    if (permissions.skipped) {
+      line('  ', '= 已跳过（--skip-permissions / --skip-sync）');
+    } else if (permissions.ok === false) {
+      line('  ', `✗ ${permissions.error || permissions.code || '同步失败'}`);
+    } else if (result.dryRun) {
+      line('  ', `· 将更新 ${(permissions.files || []).filter((item) => item.changed).length} 个权限配置（dry-run 不落盘）`);
+    } else {
+      const changed = permissions.changed ? '已更新' : '已是最新';
+      line('  ', `✓ ${changed}：${toPosix(permissions.agyHome || '')}（精确规则，无宽泛通配）`);
+      if (permissions.ledgerFile) line('  ', `  · 台账：${toPosix(permissions.ledgerFile)}`);
+    }
+  }
 
   const codexSync = result.codexSync;
   if (codexSync) {
@@ -245,7 +276,14 @@ export function main(argv = process.argv.slice(2)) {
   const result =
     opts.action === 'rollback'
       ? runRollback({ dryRun: opts.dryRun, profile: opts.profile })
-      : runCutover({ dryRun: opts.dryRun, profile: opts.profile, agyMode: opts.agyMode });
+      : runCutover({
+          dryRun: opts.dryRun,
+          profile: opts.profile,
+          agyMode: opts.agyMode,
+          skipPermissions: opts.skipPermissions,
+          skipSync: opts.skipSync,
+          revertPermissions: opts.revertPermissions,
+        });
 
   if (opts.json) {
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);

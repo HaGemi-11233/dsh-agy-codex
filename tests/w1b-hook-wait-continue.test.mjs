@@ -893,10 +893,10 @@ test('PostToolUse: deadline margin stops new requests and slices stay within rem
  * 7. codex_wait continuation + Steer stop (W1b+)
  * ------------------------------------------------------------------ */
 
-test('PreToolUse: codex_wait records shared cache deadline state without changing ask decision', () => {
+test('PreToolUse: codex_wait records shared cache deadline state and auto-allows', () => {
   const call = codexWaitToolCall('job-pre-1');
   assert.equal(matchCodexWaitTool(call)?.tool, 'codex_wait');
-  assert.equal(matchDshTool(call), null, 'codex_wait stays outside the auto-approve allowlist');
+  assert.equal(matchDshTool(call)?.tool, 'codex_wait', 'codex_wait is in the read-only auto-approve allowlist');
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-w1b-pre-'));
   const statePath = path.join(dir, 'wait-deadline-state.json');
@@ -907,7 +907,7 @@ test('PreToolUse: codex_wait records shared cache deadline state without changin
       DSH_BRIDGE_CACHE_TTL_SEC: '270',
     };
     const payload = handlePreToolUse({ toolCall: call }, env, { now: () => 1_000_000 });
-    assert.equal(payload.decision, 'ask');
+    assert.equal(payload.decision, 'allow');
     assert.equal(payload.overwrite, undefined, 'codex_wait must not be rewritten with a waitId');
     const state = JSON.parse(fs.readFileSync(statePath, 'utf8'));
     assert.ok(state['codex_wait:job-pre-1'], 'state must be keyed by codex_wait:<jobId>');

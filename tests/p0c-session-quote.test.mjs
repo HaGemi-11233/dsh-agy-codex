@@ -46,6 +46,11 @@ const ENV_KEYS = [
   'DSH_BRIDGE_CODEX_HOME',
   'DSH_BRIDGE_DSH_HOME',
   'DSH_BRIDGE_DIALOGUE_ALLOW_ROOTS',
+  'DSH_BRIDGE_ALLOWED_WORKSPACES',
+  'DSH_BRIDGE_READONLY_WORKSPACES_FILE',
+  'HOME',
+  'USERPROFILE',
+  'CODEX_HOME',
 ];
 /** @type {Record<string, string|undefined>} */
 const savedEnv = {};
@@ -53,6 +58,17 @@ const savedEnv = {};
 before(() => {
   for (const key of ENV_KEYS) savedEnv[key] = process.env[key];
   // Belt and braces: even a bug must not reach a real home directory.
+  const isolatedHome = path.join(sandboxRoot, 'home');
+  fs.mkdirSync(isolatedHome, { recursive: true });
+  process.env.HOME = isolatedHome;
+  process.env.USERPROFILE = isolatedHome;
+  process.env.CODEX_HOME = path.join(isolatedHome, '.codex');
+  process.env.DSH_BRIDGE_AGY_HOME = path.join(isolatedHome, '.gemini', 'antigravity');
+  process.env.DSH_BRIDGE_CODEX_HOME = process.env.CODEX_HOME;
+  process.env.DSH_BRIDGE_DSH_HOME = path.join(isolatedHome, '.dsh');
+  delete process.env.DSH_BRIDGE_DIALOGUE_ALLOW_ROOTS;
+  delete process.env.DSH_BRIDGE_ALLOWED_WORKSPACES;
+  delete process.env.DSH_BRIDGE_READONLY_WORKSPACES_FILE;
   process.env.DSH_BRIDGE_ARCHIVE_DIR = path.join(sandboxRoot, 'archive-env');
 });
 
@@ -746,13 +762,14 @@ test('POST /bridge/quote keeps the legacy response and serves view: "dialogue"',
     assert.equal(typeof legacy.json.maxBytes, 'number');
     assert.equal(legacy.json.view, undefined, 'a legacy call must not gain a view field');
 
-    // Legacy cross-workspace refusal is unchanged.
+    // Cross-workspace refusal is a workspace-boundary denial: HTTP 403 + code.
     const legacyDenied = await requestJson(quoteUrl, {
       method: 'POST',
       headers: auth,
       body: { sessionId: session.sessionId, workspaceRoot: path.join(sandbox, 'other') },
     });
-    assert.equal(legacyDenied.status, 400);
+    assert.equal(legacyDenied.status, 403, legacyDenied.text);
+    assert.equal(legacyDenied.json.ok, false);
     assert.equal(legacyDenied.json.code, 'SESSION_WORKSPACE_MISMATCH');
 
     // --- New path: explicit view + provider over the same Session ID.
@@ -857,11 +874,12 @@ test('POST /bridge/quote keeps the legacy response and serves view: "dialogue"',
 // 7b. Cross-workspace quote grant: host confirmation, once / workspace modes
 // ---------------------------------------------------------------------------
 
-test('POST /bridge/quote issues a single-use grant token; once and workspace modes behave distinctly', async () => {
+test('POST /bridge/quote requires host-confirmed challenge; once and workspace modes only widen dialogue, never exec', async () => {
   const layout = newLayout('quote-grant');
   const wsC = path.join(layout.root, 'ws-c');
   fs.mkdirSync(wsC, { recursive: true });
   const discoveryDir = path.join(layout.root, 'discovery');
+  const hostSecret = 'p0c-host-confirmation-secret';
 
   const store = new BridgeStore({ dialogueArchiveRoot: layout.archiveRoot, dialogueExport: true });
   const agyB = 'srv-grant-agy-b';
@@ -874,6 +892,7 @@ test('POST /bridge/quote issues a single-use grant token; once and workspace mod
     port: 0,
     discoveryDir,
     allowedWorkspaces: [layout.wsA],
+    hostConfirmationSecret: hostSecret,
     store,
     dialogueArchiveRoot: layout.archiveRoot,
     agyBrainRoot: layout.agyBrainRoot,
@@ -885,62 +904,106 @@ test('POST /bridge/quote issues a single-use grant token; once and workspace mod
     const client = readJson(path.join(discoveryDir, 'dsh-agy-client.json'));
     const auth = { authorization: `Bearer ${client.readSecret}` };
     const quoteUrl = `${server.url}/bridge/quote`;
-    const bodyB = { sessionId: agyB, provider: 'auto', view: 'dialogue' };
+    const confirmUrl = `${server.url}/v1/workspace/challenge/confirm`;
+    const callerSessionId = 'p0c-grant-caller';
+    const bodyB = { sessionId: agyB, provider: 'auto', view: 'dialogue', callerSessionId };
 
-    // (a) Cross-workspace refusal advertises the host-UI confirmation contract.
+    // (a) Cross-workspace refusal issues a host challenge, never a redeemable token.
     const denied = await requestJson(quoteUrl, { method: 'POST', headers: auth, body: bodyB });
     assert.equal(denied.status, 403, denied.text);
     assert.equal(denied.json.ok, false);
     assert.equal(denied.json.code, 'WORKSPACE_SCOPE_DENIED');
     assert.equal(samePath(denied.json.sessionWorkspaceRoot, layout.wsB), true);
     assert.equal(denied.json.actionRequired, 'CONFIRM_IN_HOST_UI');
-    assert.equal(denied.json.grantExpiresInSec, 300);
     assert.deepEqual(denied.json.grantModes, ['once', 'workspace']);
-    assert.equal(typeof denied.json.grantToken, 'string');
-    assert.match(denied.json.grantToken, /^[0-9a-f]{32}$/);
-    assert.match(denied.json.hint, /Never pass grantToken without explicit user approval/);
+    assert.equal(typeof denied.json.challengeId, 'string');
+    assert.ok(denied.json.challengeId.length > 8);
+    assert.equal(denied.json.grantToken, undefined, 'the model must never receive a redeemable grantToken');
+    assert.match(String(denied.json.hint), /host UI/i);
 
-    // (b) once: succeeds, does not register the workspace, token is single-use.
-    const onceToken = denied.json.grantToken;
-    const once = await requestJson(quoteUrl, {
+    // The model cannot redeem the challenge through quote fields either.
+    for (const field of ['grantToken', 'challengeId', 'confirmationId']) {
+      const redeem = await requestJson(quoteUrl, {
+        method: 'POST',
+        headers: auth,
+        body: { ...bodyB, [field]: denied.json.challengeId },
+      });
+      assert.equal(redeem.status, 403, `${field}: ${redeem.text}`);
+      assert.equal(redeem.json.code, 'QUOTE_GRANT_INVALID');
+    }
+
+    // Model/client secrets are not the trusted host channel.
+    const untrusted = await requestJson(confirmUrl, {
       method: 'POST',
       headers: auth,
-      body: { ...bodyB, grantToken: onceToken, grantMode: 'once' },
+      body: { challengeId: denied.json.challengeId, decision: 'allow', grantMode: 'workspace' },
     });
+    assert.equal(untrusted.status, 403, untrusted.text);
+    assert.equal(untrusted.json.code, 'CHALLENGE_UNTRUSTED_CHANNEL');
+
+    // (b) once: host confirmation grants only this caller/session dialogue view.
+    const onceConfirm = await requestJson(confirmUrl, {
+      method: 'POST',
+      headers: { 'x-bridge-host-secret': hostSecret },
+      body: { challengeId: denied.json.challengeId, decision: 'allow', grantMode: 'once' },
+    });
+    assert.equal(onceConfirm.status, 200, onceConfirm.text);
+    assert.equal(onceConfirm.json.ok, true);
+    assert.equal(onceConfirm.json.grantMode, 'once');
+    assert.equal(onceConfirm.json.permission, 'dialogue');
+
+    const once = await requestJson(quoteUrl, { method: 'POST', headers: auth, body: bodyB });
     assert.equal(once.status, 200, once.text);
     assert.equal(once.json.ok, true);
     assert.match(once.json.text, /跨区B问题/);
     assert.equal(store.hasWorkspace(layout.wsB), false, 'once must not widen the registry');
-
-    const replay = await requestJson(quoteUrl, {
-      method: 'POST',
-      headers: auth,
-      body: { ...bodyB, grantToken: onceToken, grantMode: 'once' },
-    });
-    assert.equal(replay.status, 403, replay.text);
-    assert.equal(replay.json.ok, false);
-    assert.equal(replay.json.code, 'QUOTE_GRANT_INVALID');
     assert.equal(
-      replay.json.error,
-      'quote grant token is invalid, expired, or does not match sessionId',
+      server.workspacePolicy.listExecRoots().some((root) => samePath(root, layout.wsB)),
+      false,
+      'once must never write execRoots',
     );
 
-    // (c) workspace: succeeds, hot-registers the root, later tokenless read is 200.
-    const bodyC = { sessionId: agyC, provider: 'auto', view: 'dialogue' };
+    const replay = await requestJson(confirmUrl, {
+      method: 'POST',
+      headers: { 'x-bridge-host-secret': hostSecret },
+      body: { challengeId: denied.json.challengeId, decision: 'allow', grantMode: 'once' },
+    });
+    assert.equal(replay.status, 403, replay.text);
+
+    // (c) workspace: host confirmation adds only a dialogue root, never exec.
+    const bodyC = { sessionId: agyC, provider: 'auto', view: 'dialogue', callerSessionId };
     const deniedC = await requestJson(quoteUrl, { method: 'POST', headers: auth, body: bodyC });
     assert.equal(deniedC.status, 403, deniedC.text);
     assert.equal(deniedC.json.code, 'WORKSPACE_SCOPE_DENIED');
-    assert.equal(typeof deniedC.json.grantToken, 'string');
+    assert.equal(typeof deniedC.json.challengeId, 'string');
+    assert.equal(deniedC.json.grantToken, undefined);
 
-    const registered = await requestJson(quoteUrl, {
+    const workspaceConfirm = await requestJson(confirmUrl, {
       method: 'POST',
-      headers: auth,
-      body: { ...bodyC, grantToken: deniedC.json.grantToken, grantMode: 'workspace' },
+      headers: { 'x-bridge-host-secret': hostSecret },
+      body: { challengeId: deniedC.json.challengeId, decision: 'allow', grantMode: 'workspace' },
     });
-    assert.equal(registered.status, 200, registered.text);
-    assert.equal(registered.json.ok, true);
-    assert.match(registered.json.text, /跨区C问题/);
-    assert.equal(store.hasWorkspace(wsC), true, 'workspace mode must hot-register the root');
+    assert.equal(workspaceConfirm.status, 200, workspaceConfirm.text);
+    assert.equal(workspaceConfirm.json.ok, true);
+    assert.equal(workspaceConfirm.json.grantMode, 'workspace');
+    assert.equal(workspaceConfirm.json.dialogueRoot, true);
+
+    assert.equal(
+      server.workspacePolicy.listDialogueRoots().some((root) => samePath(root, wsC)),
+      true,
+      'workspace grant must add the root to dialogueRoots',
+    );
+    assert.equal(
+      server.workspacePolicy.listExecRoots().some((root) => samePath(root, wsC)),
+      false,
+      'workspace grant must never add the root to execRoots',
+    );
+    assert.equal(store.hasWorkspace(wsC), false, 'dialogue root must not enter the exec workspace set');
+    assert.equal(
+      store.listDialogueRoots().some((root) => samePath(root, wsC)),
+      true,
+      'workspace grant must persist as dialogue-only',
+    );
 
     const tokenless = await requestJson(quoteUrl, { method: 'POST', headers: auth, body: bodyC });
     assert.equal(tokenless.status, 200, tokenless.text);

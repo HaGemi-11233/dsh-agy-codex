@@ -778,19 +778,120 @@ function isReallyInsideRoots(roots, real) {
   return roots.some((root) => isWithin(real, root.real));
 }
 
+/** @param {...unknown} values */
+function firstTextOption(...values) {
+  for (const value of values) {
+    const text = asText(value).trim();
+    if (text !== '') return text;
+  }
+  return '';
+}
+
+/** @param {unknown} value */
+function rootOptionList(value) {
+  if (Array.isArray(value)) {
+    return value.map((entry) => asText(entry).trim()).filter((entry) => entry !== '');
+  }
+  const single = asText(value).trim();
+  return single === '' ? [] : [single];
+}
+
+/** @param {string} left @param {string} right */
+function sameFsRealPath(left, right) {
+  if (left === '' || right === '') return false;
+  return process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right;
+}
+
+/** @param {string} candidate @param {{resolved:string, real:string}[]} roots */
+function matchAllowedRoot(candidate, roots) {
+  let resolved;
+  try {
+    resolved = path.resolve(candidate);
+  } catch {
+    return null;
+  }
+  const real = realpathOrEmpty(resolved);
+  for (const root of roots) {
+    if ((real !== '' && sameFsRealPath(real, root.real)) || sameFsRealPath(resolved, root.resolved)) {
+      return root;
+    }
+  }
+  return null;
+}
+
 /**
- * Resolve and validate `cwd` (defaults to the first allowed root).
+ * Pick the default workspace when the request omits `cwd`. Default selection
+ * is deliberately separate from the authorized root set:
+ *   2. caller-verified current workspace (`defaultCwd` / `currentWorkspace`)
+ *   3. explicit default workspace if it maps to exactly one allowed root
+ *      (`execRoots` / `primaryRoots`)
+ *   4. the single allowed root only when the channel has exactly one root
+ *   5. otherwise CWD_REQUIRED -- never blindly pick roots[0]
+ *
+ * @param {unknown} options
+ * @param {{resolved:string, real:string}[]} roots
+ */
+function selectDefaultCwd(options, roots) {
+  const opts = isPlainObject(options) ? options : {};
+  const callerWorkspace = firstTextOption(opts.defaultCwd, opts.currentWorkspace);
+  if (callerWorkspace !== '') return { ok: true, base: callerWorkspace };
+  for (const key of ['execRoots', 'primaryRoots']) {
+    const configured = rootOptionList(opts[key]);
+    if (configured.length === 0) continue;
+    const matched = [];
+    for (const candidate of configured) {
+      const root = matchAllowedRoot(candidate, roots);
+      if (root && !matched.includes(root)) matched.push(root);
+    }
+    if (matched.length === 1) return { ok: true, base: matched[0].real };
+    if (matched.length > 1) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'CWD_REQUIRED',
+        error: 'multiple workspace roots are available and no unique default cwd was configured; pass an explicit cwd',
+      };
+    }
+  }
+  if (roots.length === 1) return { ok: true, base: roots[0].real };
+  return {
+    ok: false,
+    status: 400,
+    code: 'CWD_REQUIRED',
+    error: 'multiple workspace roots are available; pass an explicit cwd',
+  };
+}
+
+/**
+ * Resolve and validate `cwd`. When omitted, only a caller-verified default
+ * workspace (or a single allowed root) is inferred; multiple roots without a
+ * default return CWD_REQUIRED.
  *
  * @param {unknown} rawCwd
  * @param {{resolved:string, real:string}[]} roots
  * @param {string} [home]
+ * @param {unknown} [options]
  */
-function resolveCwd(rawCwd, roots, home) {
+function resolveCwd(rawCwd, roots, home, options = {}) {
   const raw = asText(rawCwd).trim();
   let base;
-  if (raw === '') base = roots[0].real;
-  else if (path.isAbsolute(raw)) base = raw;
-  else base = path.resolve(roots[0].real, raw);
+  if (raw === '') {
+    const selected = selectDefaultCwd(options, roots);
+    if (!selected.ok) return failure(selected.status, selected.code, selected.error);
+    if (!path.isAbsolute(selected.base)) {
+      return failure(400, 'INVALID_PATH', 'default cwd must be an absolute path');
+    }
+    base = selected.base;
+  } else if (path.isAbsolute(raw)) {
+    base = raw;
+  } else {
+    const selected = selectDefaultCwd(options, roots);
+    if (!selected.ok) return failure(selected.status, selected.code, selected.error);
+    if (!path.isAbsolute(selected.base)) {
+      return failure(400, 'INVALID_PATH', 'default cwd must be an absolute path');
+    }
+    base = path.resolve(selected.base, raw);
+  }
 
   if (isUncPath(base) || isReadonlySensitivePath(base, home)) {
     return failure(403, 'SENSITIVE_PATH_DENIED', 'cwd touches a protected path');
@@ -943,16 +1044,17 @@ function fitReadResult(result, cap) {
  * POST /bridge/readonly/read-batch handler core.
  *
  * @param {unknown} payload
- * @param {{allowedRoots?: unknown, home?: string}} [options]
+ * @param {{allowedRoots?: unknown, home?: string, defaultCwd?: string, currentWorkspace?: string, execRoots?: unknown, primaryRoots?: unknown}} [options]
  */
 export function readonlyReadBatch(payload, options = {}) {
-  const home = options.home;
-  const roots = prepareRoots(options.allowedRoots, home);
+  const safeOptions = isPlainObject(options) ? options : {};
+  const home = safeOptions.home;
+  const roots = prepareRoots(safeOptions.allowedRoots, home);
   if (roots.length === 0) {
     return { status: 403, body: { ok: false, code: 'NO_WORKSPACE', error: 'no workspace is registered or configured on this bridge' } };
   }
   const body = isPlainObject(payload) ? payload : {};
-  const cwdResult = resolveCwd(body.cwd, roots, home);
+  const cwdResult = resolveCwd(body.cwd, roots, home, safeOptions);
   if (!cwdResult.ok) return cwdResult.response;
 
   const rawItems = Array.isArray(body.items) ? body.items : [];
@@ -1208,7 +1310,7 @@ function buildSearchTimeoutResult(compiled) {
  * is returned.
  *
  * @param {unknown} payload
- * @param {{allowedRoots?: unknown, home?: string, maxScanBytes?: number, maxFiles?: number, maxDurationMs?: number}} [options]
+ * @param {{allowedRoots?: unknown, home?: string, defaultCwd?: string, currentWorkspace?: string, execRoots?: unknown, primaryRoots?: unknown, maxScanBytes?: number, maxFiles?: number, maxDurationMs?: number}} [options]
  */
 export async function readonlySearch(payload, options = {}) {
   const safeOptions = isPlainObject(options) ? options : {};
@@ -1218,7 +1320,7 @@ export async function readonlySearch(payload, options = {}) {
     return { status: 403, body: { ok: false, code: 'NO_WORKSPACE', error: 'no workspace is registered or configured on this bridge' } };
   }
   const body = isPlainObject(payload) ? payload : {};
-  const cwdResult = resolveCwd(body.cwd, roots, home);
+  const cwdResult = resolveCwd(body.cwd, roots, home, safeOptions);
   if (!cwdResult.ok) return cwdResult.response;
 
   const rawQueries = Array.isArray(body.queries) ? body.queries : [];

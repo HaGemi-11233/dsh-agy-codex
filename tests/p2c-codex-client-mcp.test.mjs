@@ -2,15 +2,16 @@
  * P2-C: thin Codex MCP client for the unified DSH x AGY x Codex bridge.
  *
  * Exercises the real stdio process against a real in-memory bridge server:
- *   1. initialize + tools/list advertise the full 22-tool catalogue, over both
+ *   1. initialize + tools/list advertise the full 23-tool catalogue, over both
  *      NDJSON and Content-Length framing.
  *   2. tri_status authenticates with the read secret and reports clientId=codex.
  *   3. Zero-hop agy_consult round-trips; hopDepth=1 is refused server-side with
  *      403 RECURSIVE_CONSULT_DENIED before the driver is reached.
  *   4. A tampered consultSecret (read key) is refused with 403 INSUFFICIENT_SCOPE;
  *      a missing discovery file fails closed without leaking secrets.
- *   5. .mcp.json keeps default_tools_approval_mode=approve and the exec tools
- *      explicitly at prompt; marketplace.json points at ./clients/codex-plugin.
+ *   5. .mcp.json uses the exact approval list (default prompt, safe tools
+ *      approve, exec/destructive tools prompt); marketplace.json points at
+ *      ./clients/codex-plugin.
  *   6. The client ships no hardcoded local absolute paths, no dsh-plugin imports,
  *      and only Node.js built-in modules.
  *
@@ -28,6 +29,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { startUnifiedBridgeServer } from '../dsh-plugin/lib/core/bridge-server.mjs';
+import { listAllToolNames, listCodexAutoAllowTools } from '../dsh-plugin/lib/core/tool-catalog.mjs';
 import { CodexDriver } from '../dsh-plugin/lib/drivers/codex/codex-driver.mjs';
 import { isWaitRoute, resolveWaitTimeoutMs, waitOptions, clampWaitSegmentMs, WAIT_SEGMENT_MAX_MS } from '../clients/codex-plugin/bin/lib/wait-timeout.mjs';
 import { resolveWaitTimeoutMs as agyResolveWaitTimeoutMs } from '../clients/agy-plugin/bin/lib/bridge-client.mjs';
@@ -64,6 +66,7 @@ const EXPECTED_TOOLS = [
   'dsh_dialogue_sync',
   'dsh_dispatch_chunks',
   'dsh_exec',
+  'dsh_exec_status',
   'dsh_notify',
   'dsh_quote_session',
   'dsh_read_batch',
@@ -129,6 +132,8 @@ async function harness() {
     agyDriver: recordingDriver('agy', calls),
     codexDriver: recordingDriver('codex', []),
   });
+  // Align with the host: the workspace is also registered in the store.
+  server.store.registerWorkspace(workspace);
 
   const codexDiscoveryFile = path.join(sandbox, 'discovery', 'dsh-codex-client.json');
   const discovery = readJson(codexDiscoveryFile);
@@ -156,7 +161,17 @@ after(async () => {
 function startClient(extraEnv = {}) {
   const child = spawn(process.execPath, [CLIENT_BIN], {
     cwd: ROOT,
-    env: { ...process.env, ...extraEnv },
+    env: {
+      ...process.env,
+      // Force the client to exercise its process-stable callerSessionId fallback.
+      ANTIGRAVITY_CONVERSATION_ID: '',
+      DSH_CALLER_SESSION_ID: '',
+      DSH_BRIDGE_CALLER_SESSION_ID: '',
+      CODEX_THREAD_ID: '',
+      CODEX_SESSION_ID: '',
+      CODEX_CONVERSATION_ID: '',
+      ...extraEnv,
+    },
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
   });
@@ -362,10 +377,10 @@ function parseErrorResult(result) {
 }
 
 /* ------------------------------------------------------------------ *
- * 1. Handshake: 22 tools, both framings
+ * 1. Handshake: 23 tools, both framings
  * ------------------------------------------------------------------ */
 
-test('initialize and tools/list advertise all 22 tools over both framings', async () => {
+test('initialize and tools/list advertise all 23 tools over both framings', async () => {
   const h = await harness();
   const client = startClient({ DSH_CODEX_CLIENT_FILE: h.codexDiscoveryFile });
 
@@ -382,7 +397,7 @@ test('initialize and tools/list advertise all 22 tools over both framings', asyn
 
     const listed = await client.request('tools/list', {});
     const names = listed.message.result.tools.map((tool) => tool.name).sort();
-    assert.equal(names.length, 22, `expected 22 tools, got ${names.length}: ${names.join(', ')}`);
+    assert.equal(names.length, 23, `expected ${EXPECTED_TOOLS.length} tools, got ${names.length}: ${names.join(', ')}`);
     assert.deepEqual(names, [...EXPECTED_TOOLS].sort());
 
     for (const tool of listed.message.result.tools) {
@@ -565,7 +580,7 @@ test('manifests keep the approval ladder and point at the client package', () =>
   const entry = mcp.mcpServers.tri_bridge;
   assert.ok(entry, 'the server entry must be named tri_bridge');
 
-  assert.equal(entry.default_tools_approval_mode, 'approve');
+  assert.equal(entry.default_tools_approval_mode, 'prompt');
   assert.equal(entry.command, 'node');
   assert.deepEqual(entry.args, ['./bin/tri-codex-mcp.mjs']);
   assert.equal(
@@ -576,7 +591,17 @@ test('manifests keep the approval ladder and point at the client package', () =>
   assert.ok(Array.isArray(entry.env_vars) && entry.env_vars.includes('DSH_CODEX_CLIENT_FILE'));
   assert.ok(entry.env_vars.includes('DSH_BRIDGE_DSH_HOME'));
 
-  assert.deepEqual(Object.keys(entry.tools).sort(), [...EXEC_TOOLS].sort());
+  assert.deepEqual(Object.keys(entry.tools).sort(), [...listAllToolNames()].sort());
+  const autoAllow = new Set(listCodexAutoAllowTools());
+  for (const toolName of listAllToolNames()) {
+    assert.equal(
+      entry.tools[toolName].approval_mode,
+      autoAllow.has(toolName) ? 'approve' : 'prompt',
+      `${toolName} approval_mode must follow the exact catalog allow list`,
+    );
+  }
+  assert.equal(entry.tools.dsh_exec_status.approval_mode, 'approve');
+  assert.equal(entry.tools.dsh_exec.approval_mode, 'prompt');
   for (const toolName of EXEC_TOOLS) {
     assert.equal(entry.tools[toolName].approval_mode, 'prompt', `${toolName} must prompt on every call`);
   }
@@ -974,6 +999,27 @@ async function startDialogueMockBridge() {
       }
       if (url.pathname === '/bridge/quote') {
         send(200, buildDialogueQuote(body));
+        return;
+      }
+      if (url.pathname === '/v1/exec/status') {
+        if (typeof body?.jobId === 'string' && body.jobId !== '') {
+          send(200, {
+            ok: true,
+            async: true,
+            jobId: body.jobId,
+            execJobId: body.jobId,
+            status: 'completed',
+            taskStatus: 'completed',
+            settled: true,
+            exitCode: 0,
+            failed: false,
+            failureSummary: '',
+            logPath: '.dsh/jobs/job-exec-1/exec.log',
+            resultPath: '.dsh/jobs/job-exec-1/exec-result.json',
+          });
+          return;
+        }
+        send(400, { ok: false, code: 'JOB_ID_REQUIRED', error: 'jobId is required' });
         return;
       }
       if (url.pathname === '/bridge/exec') {
@@ -1514,8 +1560,8 @@ test('dsh_exec async submit and jobId claim forward async/jobId/waitTimeoutMs an
     assert.equal(claimed.body.logPath, '.dsh/jobs/job-exec-1/exec.log');
     assert.equal(claimed.body.failureSummary, '');
     const claimCall = calls.at(-1);
-    assert.equal(claimCall.pathname, '/bridge/exec');
-    assert.equal(claimCall.secret, DIALOGUE_SECRETS.exec);
+    assert.equal(claimCall.pathname, '/v1/exec/status');
+    assert.equal(claimCall.secret, DIALOGUE_SECRETS.read);
     assert.equal(claimCall.body.jobId, 'job-exec-1');
     assert.equal(claimCall.body.waitTimeoutMs, 1500);
   });

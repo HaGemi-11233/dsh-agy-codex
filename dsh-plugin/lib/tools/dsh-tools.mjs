@@ -455,7 +455,15 @@ async function postCodexSteer(serverHandle, secret, payload) {
   try {
     response = await fetch(`${baseUrl.replace(/\/+$/, '')}/bridge/peer/codex/steer`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${secret}` },
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${secret}`,
+        'x-bridge-caller-session': asText(
+          serverHandle?.callerSessionId ||
+            serverHandle?.jobRuntime?.getActiveJob?.(payload.jobId)?.metadata?.callerSessionId ||
+            'dsh',
+        ).trim() || 'dsh',
+      },
       body: JSON.stringify({ jobId: payload.jobId, text: payload.text }),
       signal: AbortSignal.timeout(15_000),
     });

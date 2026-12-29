@@ -32,6 +32,7 @@ import { randomUUID } from 'node:crypto';
 import { appendFileSync, mkdirSync, renameSync, statSync } from 'node:fs';
 import { dirname } from 'node:path';
 import path from 'node:path';
+import { resolveCanonicalPath } from './workspace-policy.mjs';
 
 // ---------------------------------------------------------------------------
 // Caps and limits
@@ -431,8 +432,14 @@ export class BridgeStore {
   constructor(options = {}) {
     const opts = options && typeof options === 'object' ? options : {};
 
-    /** @type {Set<string>} registered workspace roots (display form, insertion-ordered) */
+    /** @type {Set<string>} registered exec workspace roots (display form, insertion-ordered) */
     this.workspaces = new Set();
+    /** @type {Set<string>} dialogue-only roots (never exec) */
+    this.dialogueRoots = new Set();
+    /** @type {Set<string>} read-only roots (never exec) */
+    this.readonlyRoots = new Set();
+    /** @type {Map<string, { root: string, source: string, scope: string, grantedAt: string }>} canonical key -> grant */
+    this.workspaceGrants = new Map();
     /** @type {Map<string, object>} sessionId -> live session record */
     this.sessions = new Map();
     /** @type {Map<string, string>} composite session key -> sessionId */
@@ -517,7 +524,9 @@ export class BridgeStore {
 
     const allowed = Array.isArray(opts.allowedWorkspaces) ? opts.allowedWorkspaces : [];
     for (const root of allowed) {
-      if (typeof root === 'string' && root.trim() !== '') this.registerWorkspace(root);
+      if (typeof root === 'string' && root.trim() !== '') {
+        this.registerWorkspace(root, { source: 'host', scope: 'exec' });
+      }
     }
   }
 
@@ -568,7 +577,13 @@ export class BridgeStore {
   normalizeWorkspaceKey(workspaceRoot) {
     const raw = asText(workspaceRoot).trim();
     if (raw === '') return '';
-    const resolved = resolveRoot(raw);
+    let resolved = resolveRoot(raw);
+    try {
+      const canonical = resolveCanonicalPath(raw);
+      if (canonical.ok && canonical.canonicalPath) resolved = canonical.canonicalPath;
+    } catch {
+      /* fall back to the lexical resolution */
+    }
     let key = resolved.replace(/\\/g, '/').replace(/\/{2,}/g, '/');
     if (/^[A-Za-z]:$/.test(key)) key = `${key}/`;
     key = key.replace(/\/+$/, '');
@@ -576,22 +591,122 @@ export class BridgeStore {
     return process.platform === 'win32' ? key.toLowerCase() : key;
   }
 
-  /**
-   * Register a workspace root. Idempotent.
-   * @param {string} workspaceRoot
-   * @returns {string} the normalised absolute root (display form)
-   */
-  registerWorkspace(workspaceRoot) {
-    const raw = asText(workspaceRoot).trim();
-    if (raw === '') throw new TypeError('registerWorkspace requires a non-empty workspaceRoot');
-    const resolved = resolveRoot(raw);
-    this.workspaces.add(resolved);
-    return resolved;
+  #findRoot(set, resolvedRoot) {
+    const wanted = this.normalizeWorkspaceKey(resolvedRoot);
+    for (const existing of set) {
+      if (this.normalizeWorkspaceKey(existing) === wanted) return existing;
+    }
+    return '';
   }
 
-  /** @returns {string[]} registered roots in display form */
+  #rememberGrant(root, source, scope) {
+    const key = this.normalizeWorkspaceKey(root);
+    if (key === '') return;
+    this.workspaceGrants.set(key, {
+      root,
+      source: asText(source).trim() || 'host',
+      scope,
+      grantedAt: new Date().toISOString(),
+    });
+  }
+
+  /**
+   * Register an exec-eligible workspace root. Idempotent.
+   * Dialogue-only / readonly requests are routed to their own non-exec views.
+   * @param {string} workspaceRoot
+   * @param {{ source?: string, scope?: string }} [options]
+   * @returns {string} the normalised absolute root (display form)
+   */
+  registerWorkspace(workspaceRoot, options = {}) {
+    const raw = asText(workspaceRoot).trim();
+    if (raw === '') throw new TypeError('registerWorkspace requires a non-empty workspaceRoot');
+    const opts = options && typeof options === 'object' ? options : {};
+    const sourceRaw = asText(opts.source).trim().toLowerCase();
+    const scopeRaw = asText(opts.scope).trim().toLowerCase();
+    const resolved = resolveRoot(raw);
+    if (
+      sourceRaw === 'dialogue-only' ||
+      sourceRaw === 'dialogue' ||
+      scopeRaw === 'dialogue' ||
+      scopeRaw === 'dialogue-only'
+    ) {
+      return this.registerDialogueRoot(resolved, opts);
+    }
+    if (
+      scopeRaw === 'readonly' ||
+      scopeRaw === 'read-only' ||
+      sourceRaw === 'readonly' ||
+      sourceRaw === 'read-only'
+    ) {
+      return this.registerReadonlyRoot(resolved, opts);
+    }
+    const existing = this.#findRoot(this.workspaces, resolved);
+    const displayRoot = existing !== '' ? existing : resolved;
+    if (existing === '') this.workspaces.add(displayRoot);
+    this.#rememberGrant(displayRoot, sourceRaw === '' ? 'host' : sourceRaw, 'exec');
+    return displayRoot;
+  }
+
+  /** Register a dialogue-only root (never exec). Idempotent. */
+  registerDialogueRoot(workspaceRoot, options = {}) {
+    const raw = asText(workspaceRoot).trim();
+    if (raw === '') throw new TypeError('registerDialogueRoot requires a non-empty workspaceRoot');
+    const opts = options && typeof options === 'object' ? options : {};
+    const sourceRaw = asText(opts.source).trim().toLowerCase();
+    const source = sourceRaw === '' || sourceRaw === 'dialogue' ? 'dialogue-only' : sourceRaw;
+    const resolved = resolveRoot(raw);
+    const existing = this.#findRoot(this.dialogueRoots, resolved);
+    const displayRoot = existing !== '' ? existing : resolved;
+    if (existing === '') this.dialogueRoots.add(displayRoot);
+    this.#rememberGrant(displayRoot, source, 'dialogue');
+    return displayRoot;
+  }
+
+  /** Register a read-only root (never exec). Idempotent. */
+  registerReadonlyRoot(workspaceRoot, options = {}) {
+    const raw = asText(workspaceRoot).trim();
+    if (raw === '') throw new TypeError('registerReadonlyRoot requires a non-empty workspaceRoot');
+    const opts = options && typeof options === 'object' ? options : {};
+    const sourceRaw = asText(opts.source).trim().toLowerCase();
+    const source = sourceRaw === '' || sourceRaw === 'readonly' || sourceRaw === 'read-only' ? 'host' : sourceRaw;
+    const resolved = resolveRoot(raw);
+    const existing = this.#findRoot(this.readonlyRoots, resolved);
+    const displayRoot = existing !== '' ? existing : resolved;
+    if (existing === '') this.readonlyRoots.add(displayRoot);
+    this.#rememberGrant(displayRoot, source, 'readonly');
+    return displayRoot;
+  }
+
+  /** @returns {string[]} registered exec roots in display form */
   listWorkspaces() {
     return [...this.workspaces];
+  }
+
+  /** @returns {string[]} registered exec roots in display form */
+  listExecRoots() {
+    return [...this.workspaces];
+  }
+
+  /** @returns {string[]} dialogue-only roots */
+  listDialogueRoots() {
+    return [...this.dialogueRoots];
+  }
+
+  /** @returns {string[]} read-only roots */
+  listReadonlyRoots() {
+    return [...this.readonlyRoots];
+  }
+
+  /** @returns {object[]} workspace grant records */
+  listWorkspaceGrants() {
+    return [...this.workspaceGrants.values()];
+  }
+
+  /** @returns {object|null} */
+  getWorkspaceGrant(workspaceRoot) {
+    const raw = asText(workspaceRoot).trim();
+    if (raw === '') return null;
+    return this.workspaceGrants.get(this.normalizeWorkspaceKey(raw)) || null;
   }
 
   /** @returns {boolean} */
@@ -736,7 +851,7 @@ export class BridgeStore {
       };
     }
 
-    const workspaceRoot = this.registerWorkspace(rawRoot);
+    const workspaceRoot = resolveRoot(rawRoot);
     const workspaceKey = this.normalizeWorkspaceKey(workspaceRoot);
     const clientId = normalizeClientId(opts.clientId);
     const threadOrConvId = normalizeThreadOrConvId(opts.threadOrConvId);
@@ -2694,6 +2809,9 @@ export class BridgeStore {
     this.approvals.clear();
     this.inbox = [];
     this.workspaces.clear();
+    this.dialogueRoots.clear();
+    this.readonlyRoots.clear();
+    this.workspaceGrants.clear();
   }
 }
 

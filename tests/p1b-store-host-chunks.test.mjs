@@ -603,6 +603,10 @@ test('createHostAdapter drives the Cordis services and never calls agent.inject'
   assert.equal(adapter instanceof DshHostAdapter, true);
   assert.equal(adapter.hasHostSessionApi(), true);
 
+  // Wave P0: createSession never implicitly registers a workspace root.
+  assert.equal(store.hasWorkspace(wsA), false, 'fixture must start unregistered');
+  store.registerWorkspace(wsA, { source: 'host' });
+
   const created = await adapter.createSession({
     cwd: wsA,
     clientId: 'agy',
@@ -706,6 +710,10 @@ test('createHostAdapter degrades to the in-memory store without host services', 
   assert.equal(adapter.getService('sessionController'), null);
   assert.equal(adapter.ensureWorkspace('').ok, false);
 
+  // Wave P0: explicit registration is the only path into the workspace set.
+  assert.equal(store.hasWorkspace(wsA), false, 'fixture must start unregistered');
+  store.registerWorkspace(wsA, { source: 'host' });
+
   const created = await adapter.createSession({
     cwd: wsA,
     clientId: 'codex',
@@ -757,6 +765,27 @@ test('createHostAdapter degrades to the in-memory store without host services', 
   const missingSend = await adapter.sendMessage({ sessionId: 'session-missing', text: 'x' });
   assert.equal(missingSend.ok, false);
   assert.equal(missingSend.code, 'SESSION_NOT_FOUND');
+});
+
+test('createSession never implicitly registers an unregistered workspace root', async (t) => {
+  const store = freshStore(t);
+  const adapter = createHostAdapter(null, store);
+  t.after(() => adapter.dispose());
+
+  assert.equal(store.hasWorkspace(wsA), false);
+  const created = await adapter.createSession({
+    cwd: wsA,
+    clientId: 'codex',
+    threadOrConvId: 'conv-unregistered',
+  });
+  assert.equal(created.ok, true);
+  assert.equal(store.hasWorkspace(wsA), false, 'createSession must not add an exec root');
+  assert.deepEqual(store.listWorkspaces(), []);
+  assert.equal(store.getWorkspaceGrant(wsA), null, 'no implicit grant may be recorded');
+
+  // Explicit registration is the only way the root enters the workspace set.
+  store.registerWorkspace(wsA, { source: 'user-explicit' });
+  assert.equal(store.hasWorkspace(wsA), true);
 });
 
 // ---------------------------------------------------------------------------

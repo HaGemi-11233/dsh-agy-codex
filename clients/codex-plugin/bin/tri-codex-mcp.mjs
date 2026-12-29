@@ -27,14 +27,16 @@
  * the Codex side before any of them runs.
  */
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { clampWaitSegmentMs, isWaitRoute, waitOptions, WAIT_SEGMENT_MAX_MS } from './lib/wait-timeout.mjs';
 import { compactResponse, isVerboseResponse } from './lib/sparse-response.mjs';
+import { getMcpAnnotations } from './lib/tool-catalog.mjs';
 import {
   AUTO_CONTINUE_TOTAL_BUDGET_CAP_MS,
   CLIENT_WAIT_MAX_EXTRA_ATTEMPTS,
@@ -509,7 +511,7 @@ const TOOLS = [
     timeoutMs: EXEC_TIMEOUT_MS,
     title: 'Run a workspace-scoped command in DSH',
     description:
-      'Run workspace command (exec secret + approval); merge build + test + git diff --stat for a single approval; async returns jobId; result keeps logPath.',
+      'Run workspace command (exec); merge build+test+git diff --stat for single approval; async returns jobId+logPath. Poll: dsh_exec_status.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -526,6 +528,26 @@ const TOOLS = [
         waitTimeoutMs: { type: 'number', description: 'Claim wait (ms).' },
         taskId: { type: 'string', description: 'Bridge task id.' },
         execTicket: { type: 'string', description: 'Tier-B one-shot ticket.' },
+      },
+    },
+  },
+  {
+    name: 'dsh_exec_status',
+    scope: 'read',
+    method: 'POST',
+    route: '/v1/exec/status',
+    timeoutMs: READ_TIMEOUT_MS,
+    title: 'Read async exec job status',
+    description:
+      'Read-only exec job status/claim (read secret, zero ticket/approval): pass jobId; optional waitTimeoutMs or action="wait". Prefer this over dsh_exec for polling.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['jobId'],
+      properties: {
+        jobId: { type: 'string', description: 'Async exec job id returned by dsh_exec(async:true).' },
+        waitTimeoutMs: { type: 'number', description: 'Optional bounded wait (ms).' },
+        action: { type: 'string', description: 'Optional: status (default) | wait.' },
       },
     },
   },
@@ -783,11 +805,66 @@ function normalizeLoopback(host) {
   return normalized;
 }
 
-function loadDiscovery() {
+let discoveryCache = new Map();
+const requestInflight = new Map();
+const requestCompleted = new Map();
+const HOT_RESTART_DEDUPE_TTL_MS = 30_000;
+const HOT_RESTART_DEDUPE_MAX = 200;
+let lastBootId = '';
+let lastReconnect = null;
+
+function statSignature(stat) {
+  return `${stat.mtimeMs}:${stat.size}`;
+}
+
+function discoveryTopologyKey(discovery) {
+  if (!discovery) return '';
+  return [
+    discovery.baseUrl || '',
+    discovery.bootId || '',
+    discovery.readSecret || '',
+    discovery.consultSecret || '',
+    discovery.execSecret || '',
+  ].join('|');
+}
+
+function hotRestartTopologyChanged(previous, current) {
+  return Boolean(previous && current && discoveryTopologyKey(previous) !== discoveryTopologyKey(current));
+}
+
+function clearBootScopedState() {
+  // In-flight promises stay registered so duplicate requests at the restart
+  // instant coalesce with the request already performing self-healing.
+  requestCompleted.clear();
+}
+
+function noteHotRestart(previous, current) {
+  lastReconnect = {
+    reconnected: true,
+    previousBootId: previous?.bootId || '',
+    currentBootId: current?.bootId || '',
+    at: Date.now(),
+  };
+  return lastReconnect;
+}
+
+function observeDiscoveryChange(previous, current) {
+  if (!hotRestartTopologyChanged(previous, current)) return null;
+  clearBootScopedState();
+  return noteHotRestart(previous, current);
+}
+
+function readDiscoveryFresh() {
   const file = discoveryFilePath();
   let raw;
+  let stat = null;
   try {
     raw = fs.readFileSync(file, 'utf8');
+    try {
+      stat = fs.statSync(file);
+    } catch {
+      stat = null;
+    }
   } catch (error) {
     throw new Error(`BRIDGE_DISCOVERY_MISSING: ${file} (${error && error.code ? error.code : 'read error'})`);
   }
@@ -825,16 +902,74 @@ function loadDiscovery() {
   const readSecret = typeof parsed.readSecret === 'string' ? parsed.readSecret : '';
   const consultSecret = typeof parsed.consultSecret === 'string' ? parsed.consultSecret : '';
   const execSecret = typeof parsed.execSecret === 'string' ? parsed.execSecret : '';
+  const bootId =
+    typeof parsed.bootId === 'string' && parsed.bootId.trim() !== ''
+      ? parsed.bootId.trim()
+      : typeof parsed.instanceId === 'string'
+        ? parsed.instanceId.trim()
+        : '';
 
   return {
     file,
     baseUrl,
+    bootId,
+    mtimeMs: stat ? stat.mtimeMs : 0,
+    signature: stat ? statSignature(stat) : '',
     clientId: typeof parsed.clientId === 'string' ? parsed.clientId : '',
     requireServerTicket: parsed.requireServerTicket === true,
     readSecret,
     consultSecret,
     execSecret,
   };
+}
+
+/**
+ * Return the cached discovery; `{ force: true }` discards it and re-reads the
+ * file. Normal requests never pay a stat+read until a failure proves the
+ * bridge restarted or the credential went stale.
+ */
+function loadDiscovery(options = {}) {
+  const force = options && options.force === true;
+  const file = discoveryFilePath();
+  const existing = discoveryCache.get(file);
+  if (!force && existing) return existing.discovery;
+
+  const fresh = readDiscoveryFresh();
+  if (existing) observeDiscoveryChange(existing.discovery, fresh);
+  discoveryCache.set(file, {
+    discovery: fresh,
+    mtimeMs: fresh.mtimeMs,
+    signature: fresh.signature,
+    bootId: fresh.bootId,
+  });
+  if (fresh.bootId) lastBootId = fresh.bootId;
+  return fresh;
+}
+
+/** Test/diagnostic view: no secrets are exposed. */
+export function getBridgeHotRestartState() {
+  const file = discoveryFilePath();
+  const cached = discoveryCache.get(file);
+  return {
+    file,
+    cached: Boolean(cached),
+    bootId: cached?.bootId || '',
+    lastBootId,
+    mtimeMs: cached?.mtimeMs ?? null,
+    signature: cached?.signature || '',
+    lastReconnect: lastReconnect ? { ...lastReconnect } : null,
+    inflight: requestInflight.size,
+    completed: requestCompleted.size,
+  };
+}
+
+/** Test isolation helper: clear cached discovery and dedupe windows. */
+export function resetBridgeHotRestartState() {
+  discoveryCache = new Map();
+  requestInflight.clear();
+  requestCompleted.clear();
+  lastBootId = '';
+  lastReconnect = null;
 }
 
 /**
@@ -859,7 +994,35 @@ function secretForScope(discovery, scope) {
  * ------------------------------------------------------------------ */
 
 /**
- * @param {string} baseUrl
+ * Stable per-process fallback identity: generated once when the MCP process
+ * starts and reused for its lifetime so R4 caller checks and job ownership
+ * stay coherent even when the host provides no session env.
+ */
+const PROCESS_CALLER_SESSION_ID = `mcp-codex-${process.pid}-${randomUUID().slice(0, 8)}`;
+
+/**
+ * Trusted caller session identity from the Codex host environment. Never read
+ * from tool arguments; when no host identity exists, fall back to this MCP
+ * process's stable session id instead of sending an empty value.
+ *
+ * @param {Record<string, string | undefined>} [env]
+ */
+function callerSessionId(env = process.env) {
+  for (const key of [
+    'CODEX_THREAD_ID',
+    'CODEX_SESSION_ID',
+    'CODEX_CONVERSATION_ID',
+    'DSH_CALLER_SESSION_ID',
+    'DSH_BRIDGE_CALLER_SESSION_ID',
+  ]) {
+    const value = typeof env?.[key] === 'string' ? env[key].trim() : '';
+    if (value !== '') return value;
+  }
+  return PROCESS_CALLER_SESSION_ID;
+}
+
+/**
+ * @param {ReturnType<typeof loadDiscovery>} discovery
  * @param {'GET'|'POST'} method
  * @param {string} routePath
  * @param {string} secret
@@ -867,7 +1030,8 @@ function secretForScope(discovery, scope) {
  * @param {number} timeoutMs
  * @returns {Promise<{status: number, text: string}>}
  */
-function requestBridge(baseUrl, method, routePath, secret, payload, timeoutMs) {
+function sendDiscoveryRequest(discovery, method, routePath, secret, payload, timeoutMs) {
+  const baseUrl = discovery.baseUrl;
   return new Promise((resolve, reject) => {
     let target;
     try {
@@ -889,6 +1053,7 @@ function requestBridge(baseUrl, method, routePath, secret, payload, timeoutMs) {
           accept: 'application/json',
           'x-bridge-secret': secret,
           'x-dsh-bridge-client': BRIDGE_CLIENT_HEADER,
+          'x-bridge-caller-session': callerSessionId(process.env),
           ...(body ? { 'content-type': 'application/json', 'content-length': body.length } : {}),
         },
       },
@@ -914,6 +1079,224 @@ function requestBridge(baseUrl, method, routePath, secret, payload, timeoutMs) {
     request.on('close', () => clearTimeout(timer));
     request.end(body ?? undefined);
   });
+}
+
+function isReconnectNetworkFailure(error) {
+  const codes = [error?.code, error?.cause?.code].filter(Boolean);
+  if (codes.some((code) => ['ECONNREFUSED', 'ECONNRESET', 'EPIPE', 'ECONNABORTED', 'EHOSTUNREACH', 'ENETUNREACH'].includes(code))) {
+    return true;
+  }
+  return /socket hang up/i.test(String(error?.message || ''));
+}
+
+function isSafeBridgeRequest(scope, method, routePath) {
+  if (method === 'GET' || method === 'HEAD') return true;
+  if (scope === 'read') return true;
+  const pathname = String(routePath).split('?')[0];
+  if (scope === 'consult' && /^\/bridge\/peer\/[^/]+\/(?:status|wait)$/.test(pathname)) return true;
+  if (pathname === '/v1/exec/status') return true;
+  return false;
+}
+
+function requestIdOfPayload(payload) {
+  return payload && typeof payload === 'object' && !Array.isArray(payload) && typeof payload.requestId === 'string'
+    ? payload.requestId.trim()
+    : '';
+}
+
+function hotRestartBodyDigest(method, payload) {
+  if (method === 'GET' || method === 'HEAD' || payload === undefined) return '';
+  let text;
+  try {
+    text = JSON.stringify(payload);
+  } catch {
+    text = String(payload);
+  }
+  return createHash('sha1').update(String(text)).digest('hex');
+}
+
+function attachHotRestartMetadata(value, info) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+  for (const [key, fieldValue] of Object.entries(info)) {
+    try {
+      Object.defineProperty(value, key, {
+        value: fieldValue,
+        enumerable: false,
+        configurable: true,
+        writable: true,
+      });
+    } catch {
+      /* state still records the reconnect */
+    }
+  }
+  return value;
+}
+
+function buildUnsafeHotRestartError(previous, current, routePath, original) {
+  const previousBootId = previous?.bootId || '';
+  const currentBootId = current?.bootId || '';
+  const message =
+    `Bridge restarted (boot ${previousBootId || 'unknown'} -> ${currentBootId || 'unknown'}); ` +
+    `refusing to resend non-idempotent request ${routePath} without a requestId`;
+  const error = new Error(message);
+  error.code = 'BRIDGE_RECONNECTED_UNSAFE_RETRY';
+  error.reconnected = true;
+  error.retryable = true;
+  error.previousBootId = previousBootId;
+  error.currentBootId = currentBootId;
+  error.route = routePath;
+  error.status = original?.status;
+  error.body = {
+    ok: false,
+    code: 'BRIDGE_RECONNECTED_UNSAFE_RETRY',
+    error: message,
+    reconnected: true,
+    retryable: true,
+    previousBootId,
+    currentBootId,
+    route: routePath,
+    ...(original?.status ? { status: original.status } : {}),
+  };
+  return error;
+}
+
+async function performBridgeRequest(scope, method, routePath, payload, timeoutMs, requestId) {
+  const idempotent = requestId !== '' || isSafeBridgeRequest(scope, method, routePath);
+  const discovery = loadDiscovery();
+  const secret = secretForScope(discovery, scope);
+
+  let response;
+  try {
+    response = await sendDiscoveryRequest(discovery, method, routePath, secret, payload, timeoutMs);
+  } catch (error) {
+    if (!isReconnectNetworkFailure(error)) throw error;
+    return retryAfterHotRestart(
+      discovery,
+      scope,
+      method,
+      routePath,
+      payload,
+      timeoutMs,
+      requestId,
+      idempotent,
+      error,
+    );
+  }
+
+  if (response.status !== 401) return response;
+  return retryAfterHotRestart(
+    discovery,
+    scope,
+    method,
+    routePath,
+    payload,
+    timeoutMs,
+    requestId,
+    idempotent,
+    { status: 401 },
+    response,
+  );
+}
+
+async function retryAfterHotRestart(
+  discovery,
+  scope,
+  method,
+  routePath,
+  payload,
+  timeoutMs,
+  requestId,
+  idempotent,
+  originalError,
+  originalResponse = null,
+) {
+  let fresh;
+  try {
+    fresh = loadDiscovery({ force: true });
+  } catch {
+    if (originalResponse) return originalResponse;
+    throw originalError;
+  }
+  if (!hotRestartTopologyChanged(discovery, fresh)) {
+    if (originalResponse) return originalResponse;
+    throw originalError;
+  }
+
+  const info = {
+    reconnected: true,
+    previousBootId: discovery.bootId || '',
+    currentBootId: fresh.bootId || '',
+  };
+  if (!idempotent) {
+    throw buildUnsafeHotRestartError(discovery, fresh, routePath, originalError);
+  }
+
+  try {
+    const retried = await sendDiscoveryRequest(
+      fresh,
+      method,
+      routePath,
+      secretForScope(fresh, scope),
+      payload,
+      timeoutMs,
+    );
+    return attachHotRestartMetadata(retried, info);
+  } catch (retryError) {
+    if (retryError && typeof retryError === 'object') {
+      retryError.reconnected = true;
+      retryError.previousBootId = info.previousBootId;
+      retryError.currentBootId = info.currentBootId;
+    }
+    throw retryError;
+  }
+}
+
+async function requestBridge(scope, method, routePath, payload, timeoutMs) {
+  const requestId = requestIdOfPayload(payload);
+  const idempotent = requestId !== '' || isSafeBridgeRequest(scope, method, routePath);
+  const file = discoveryFilePath();
+  const digest = hotRestartBodyDigest(method, payload);
+  let dedupeKey = '';
+  if (requestId !== '') {
+    dedupeKey = `rid|${file}|${requestId}|${method}|${routePath}|${digest}`;
+  } else if (idempotent) {
+    dedupeKey = `safe|${file}|${method}|${routePath}|${digest}`;
+  }
+
+  if (dedupeKey !== '') {
+    const active = requestInflight.get(dedupeKey);
+    if (active) return active;
+    if (requestId !== '') {
+      const cached = requestCompleted.get(dedupeKey);
+      if (cached) {
+        if (Date.now() - cached.at <= HOT_RESTART_DEDUPE_TTL_MS) return cached.value;
+        requestCompleted.delete(dedupeKey);
+      }
+    }
+  }
+
+  const task = performBridgeRequest(scope, method, routePath, payload, timeoutMs, requestId);
+  if (dedupeKey !== '') {
+    requestInflight.set(dedupeKey, task);
+    const cleanup = () => {
+      if (requestInflight.get(dedupeKey) === task) requestInflight.delete(dedupeKey);
+    };
+    task.then(cleanup, cleanup);
+    if (requestId !== '') {
+      task.then(
+        (value) => {
+          requestCompleted.set(dedupeKey, { at: Date.now(), value });
+          while (requestCompleted.size > HOT_RESTART_DEDUPE_MAX) {
+            const oldest = requestCompleted.keys().next().value;
+            if (oldest === undefined) break;
+            requestCompleted.delete(oldest);
+          }
+        },
+        () => {},
+      );
+    }
+  }
+  return task;
 }
 
 /** @param {unknown} text */
@@ -978,10 +1361,9 @@ function compactQuotePayload(payload, options = {}) {
  * @returns {Promise<{status: number, text: string}>}
  */
 async function requestWaitWithAutoContinue(
-  baseUrl,
+  scope,
   method,
   routePath,
-  secret,
   initialPayload,
   initialTimeoutMs,
 ) {
@@ -1007,7 +1389,7 @@ async function requestWaitWithAutoContinue(
     );
     let response;
     try {
-      response = await requestBridge(baseUrl, method, routePath, secret, payload, requestTimeoutMs);
+      response = await requestBridge(scope, method, routePath, payload, requestTimeoutMs);
     } catch (error) {
       // 首轮失败按原样抛给调用方；续等轮失败则保留已经拿到的消息，绝不丢。
       if (rounds.length === 0) throw error;
@@ -1284,10 +1666,9 @@ function mergeCreateSessionContinueResult(createPayload, waitRounds) {
  * @returns {Promise<{status: number, text: string}>}
  */
 async function requestJobWaitWithAutoContinue(
-  baseUrl,
+  scope,
   method,
   routePath,
-  secret,
   initialPayload,
   totalBudgetMs,
   initialTimeoutMs,
@@ -1319,7 +1700,7 @@ async function requestJobWaitWithAutoContinue(
           );
     let response;
     try {
-      response = await requestBridge(baseUrl, method, routePath, secret, payload, requestTimeoutMs);
+      response = await requestBridge(scope, method, routePath, payload, requestTimeoutMs);
     } catch (error) {
       if (rounds.length === 0) throw error;
       break;
@@ -1391,10 +1772,9 @@ async function requestJobWaitWithAutoContinue(
  * @returns {Promise<{status: number, text: string}>}
  */
 async function requestCreateSessionWithAutoContinue(
-  baseUrl,
+  scope,
   method,
   routePath,
-  secret,
   initialPayload,
   totalBudgetMs,
   initialTimeoutMs,
@@ -1406,10 +1786,9 @@ async function requestCreateSessionWithAutoContinue(
   );
   const originalDeadlineAt = startedAt + budgetMs;
   const firstResponse = await requestBridge(
-    baseUrl,
+    scope,
     method,
     routePath,
-    secret,
     initialPayload,
     initialTimeoutMs,
   );
@@ -1462,10 +1841,9 @@ async function requestCreateSessionWithAutoContinue(
     let response;
     try {
       response = await requestBridge(
-        baseUrl,
+        scope,
         'POST',
         '/bridge/wait',
-        secret,
         waitPayload,
         requestTimeoutMs,
       );
@@ -1536,9 +1914,9 @@ async function callTool(name, args) {
     return textResult(error && error.message ? error.message : String(error), true);
   }
 
-  let secret;
+  let scope = spec.scope;
   try {
-    secret = secretForScope(discovery, spec.scope);
+    secretForScope(discovery, scope);
   } catch (error) {
     return textResult(error && error.message ? error.message : String(error), true);
   }
@@ -1577,6 +1955,22 @@ async function callTool(name, args) {
 
   const isPeerConsultTool = name === 'agy_consult' || name === 'agy_review';
   const hasJobHandle = typeof callArgs.jobId === 'string' && callArgs.jobId.trim() !== '';
+  const isPureExecJobLookup =
+    name === 'dsh_exec' &&
+    hasJobHandle &&
+    !callArgs.command &&
+    !callArgs.file;
+  if (isPureExecJobLookup) {
+    // 向后兼容：dsh_exec({ jobId }) 是纯只读查询，改走 read 域 status 端点，
+    // 不消耗票据/审批（新调用应优先使用 dsh_exec_status）。
+    routePath = '/v1/exec/status';
+    method = 'POST';
+    const lookup = { jobId: callArgs.jobId.trim() };
+    if (callArgs.waitTimeoutMs !== undefined) lookup.waitTimeoutMs = callArgs.waitTimeoutMs;
+    if (typeof callArgs.action === 'string' && callArgs.action.trim() !== '') lookup.action = callArgs.action.trim();
+    callArgs = lookup;
+    scope = 'read';
+  }
   const hasNewTurnInput = [
     callArgs.prompt,
     callArgs.question,
@@ -1620,7 +2014,13 @@ async function callTool(name, args) {
   let timeoutMs = spec.timeoutMs;
   let autoContinueWaitBudgetMs = 0;
   let autoContinueKind = '';
-  if (isPureJobLookup || isAsyncPeerCall) {
+  if (name === 'dsh_exec_status' || isPureExecJobLookup) {
+    const waitMs = Number(callArgs.waitTimeoutMs);
+    timeoutMs =
+      Number.isFinite(waitMs) && waitMs > 0
+        ? Math.min(BRIDGE_HTTP_TIMEOUT_CAP_MS, Math.floor(waitMs) + BRIDGE_HTTP_TIMEOUT_MARGIN_MS)
+        : READ_TIMEOUT_MS;
+  } else if (isPureJobLookup || isAsyncPeerCall) {
     timeoutMs = READ_TIMEOUT_MS;
   } else if (isPeerConsultTool && Number.isFinite(Number(callArgs.timeoutSec)) && Number(callArgs.timeoutSec) > 0) {
     timeoutMs = Math.min(
@@ -1688,19 +2088,17 @@ async function callTool(name, args) {
     const autoContinue = isAutoContinueEnabled();
     if ((routePath === '/bridge/wait' || routePath === '/bridge/wait-batch') && autoContinue) {
       response = await requestWaitWithAutoContinue(
-        discovery.baseUrl,
+        scope,
         method,
         routePath,
-        secret,
         payload,
         timeoutMs,
       );
     } else if (autoContinueKind === 'agy_wait' && autoContinueWaitBudgetMs > 0 && autoContinue) {
       response = await requestJobWaitWithAutoContinue(
-        discovery.baseUrl,
+        scope,
         method,
         routePath,
-        secret,
         payload,
         autoContinueWaitBudgetMs,
         timeoutMs,
@@ -1711,18 +2109,30 @@ async function callTool(name, args) {
       autoContinue
     ) {
       response = await requestCreateSessionWithAutoContinue(
-        discovery.baseUrl,
+        scope,
         method,
         routePath,
-        secret,
         payload,
         autoContinueWaitBudgetMs,
         timeoutMs,
       );
     } else {
-      response = await requestBridge(discovery.baseUrl, method, routePath, secret, payload, timeoutMs);
+      response = await requestBridge(scope, method, routePath, payload, timeoutMs);
     }
   } catch (error) {
+    if (error && error.code === 'BRIDGE_RECONNECTED_UNSAFE_RETRY') {
+      const structured = {
+        ok: false,
+        code: 'BRIDGE_RECONNECTED_UNSAFE_RETRY',
+        error: error.message || String(error),
+        reconnected: true,
+        retryable: true,
+        previousBootId: error.previousBootId || '',
+        currentBootId: error.currentBootId || '',
+        route: error.route || routePath,
+      };
+      return textResult(`BRIDGE_RECONNECTED_UNSAFE_RETRY\n${JSON.stringify(structured)}`, true);
+    }
     return textResult(`BRIDGE_UNREACHABLE: ${error && error.message ? error.message : String(error)}`, true);
   }
 
@@ -1870,6 +2280,7 @@ function publicTool(tool) {
     title: tool.title,
     description: tool.description,
     inputSchema: tool.inputSchema,
+    annotations: getMcpAnnotations(tool.name),
   };
 }
 
@@ -1880,7 +2291,7 @@ function handleInitialize(params) {
     capabilities: { tools: { listChanged: false }, logging: {} },
     serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
     instructions:
-      'Unified DSH x Antigravity x Codex bridge client. Read tools (dsh_context, dsh_quote_session, dsh_wait, dsh_notify, dsh_ask, dsh_approve, tri_status, dsh_read_batch, dsh_search) use the read secret and never prompt. ' +
+      'Unified DSH x Antigravity x Codex bridge client. Read tools (dsh_context, dsh_quote_session, dsh_wait, dsh_notify, dsh_ask, dsh_approve, tri_status, dsh_read_batch, dsh_search, dsh_exec_status) use the read secret and never prompt. ' +
       'agy_consult, agy_review and bridge_plan_chunks use the consult secret and are zero-hop: hopDepth must be 0. ' +
       'dsh_exec, dsh_create_session, dsh_send_message, dsh_cancel_turn, dsh_dialogue_sync and dsh_dispatch_chunks use the exec secret and prompt for approval on every call.',
   };
@@ -2057,4 +2468,16 @@ function start() {
   );
 }
 
-start();
+export { callTool };
+
+function isMainModule() {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return path.resolve(entry).toLowerCase() === fileURLToPath(import.meta.url).toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+if (isMainModule()) start();

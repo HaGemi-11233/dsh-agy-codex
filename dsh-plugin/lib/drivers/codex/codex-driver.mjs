@@ -27,6 +27,7 @@
  */
 import { spawnSync as nodeSpawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 
@@ -1014,6 +1015,8 @@ export class CodexDriver {
     handoffPool,
     allowedWorkspaces = [],
     isRegisteredWorkspace,
+    checkReadAccess,
+    workspacePolicy,
     allowColdReadOnlyConsult = false,
     env,
     hotWindowSec = 300,
@@ -1057,6 +1060,11 @@ export class CodexDriver {
       typeof allowColdReadOnlyConsult === 'function' || allowColdReadOnlyConsult === true
         ? allowColdReadOnlyConsult
         : false;
+    this.checkReadAccess = typeof checkReadAccess === 'function' ? checkReadAccess : null;
+    this.workspacePolicy =
+      workspacePolicy && (typeof workspacePolicy === 'function' || typeof workspacePolicy === 'object')
+        ? workspacePolicy
+        : null;
     this.env = env;
     this.hotWindowSec = Number.isFinite(Number(hotWindowSec)) && Number(hotWindowSec) >= 0 ? Number(hotWindowSec) : 300;
     this.maxTurnsPerThread =
@@ -2114,19 +2122,88 @@ export class CodexDriver {
    * @param {string} target
    * @returns {boolean}
    */
-  _isRegisteredWorkspace(target) {
-    if (typeof this.isRegisteredWorkspace === 'function') {
-      try {
-        return Boolean(this.isRegisteredWorkspace(target));
-      } catch {
-        return false;
+  _workspacePolicyAllows(target) {
+    if (!this.workspacePolicy) return false;
+    try {
+      if (typeof this.workspacePolicy === 'function') {
+        return this.workspacePolicy(target) === true;
       }
+      if (typeof this.workspacePolicy.authorizePath === 'function') {
+        const decision = this.workspacePolicy.authorizePath({
+          permission: 'read',
+          targetPath: target,
+          cwd: target,
+        });
+        return Boolean(decision && decision.ok === true);
+      }
+    } catch {
+      /* fail closed */
     }
-    if (this.isRegisteredWorkspace === true) return true;
+    return false;
+  }
+
+  _isRegisteredWorkspace(target) {
+    let configured = false;
+    if (this.workspacePolicy) {
+      configured = true;
+      if (this._workspacePolicyAllows(target)) return true;
+    }
+    if (typeof this.isRegisteredWorkspace === 'function') {
+      configured = true;
+      try {
+        if (Boolean(this.isRegisteredWorkspace(target))) return true;
+      } catch {
+        /* a throwing registry stays fail-closed */
+      }
+    } else if (this.isRegisteredWorkspace === true) {
+      configured = true;
+      return true;
+    }
     if (this.allowedWorkspaces.length > 0) {
-      return this.allowedWorkspaces.some((root) => isWithinPath(target, root));
+      configured = true;
+      if (this.allowedWorkspaces.some((root) => isWithinPath(target, root))) return true;
     }
-    return true;
+    return configured ? false : true;
+  }
+
+  _checkReadAccess(target) {
+    if (typeof this.checkReadAccess !== 'function') {
+      return { attempted: false, allowed: false, code: '', error: '' };
+    }
+    try {
+      const result = this.checkReadAccess(target);
+      if (result === true) return { attempted: true, allowed: true, code: '', error: '' };
+      if (result && typeof result === 'object') {
+        if (result.allowed === true || result.ok === true) {
+          return { attempted: true, allowed: true, code: '', error: '' };
+        }
+        if (result.allowed === false || result.ok === false) {
+          return {
+            attempted: true,
+            allowed: false,
+            code: String(result.code || '').trim(),
+            error: String(result.error || result.reason || '').trim(),
+          };
+        }
+      }
+    } catch {
+      /* fail closed */
+    }
+    return { attempted: true, allowed: false, code: '', error: '' };
+  }
+
+  _isIsolatedTextConsultDir(target) {
+    try {
+      const realTarget = fs.realpathSync(target);
+      if (!fs.statSync(realTarget).isDirectory()) return false;
+      const realTmp = fs.realpathSync(os.tmpdir());
+      const normalize = (value) => (process.platform === 'win32' ? value.toLowerCase() : value);
+      if (normalize(path.dirname(realTarget)) !== normalize(realTmp)) return false;
+      if (!/^tri-codex-/.test(path.basename(realTarget))) return false;
+      return fs.readdirSync(realTarget).length === 0;
+    } catch {
+      return false;
+    }
   }
 
   _allowColdReadOnlyConsult() {
@@ -2198,8 +2275,6 @@ export class CodexDriver {
       return { ok: false, code: 'SENSITIVE_PATH_DENIED', error: `${sensitiveReason}: ${target}` };
     }
 
-    const registered = this._isRegisteredWorkspace(target);
-
     let detection = null;
     try {
       detection = detectGitWorktree(target);
@@ -2207,29 +2282,12 @@ export class CodexDriver {
       detection = null;
     }
     const isGitRepo = Boolean(detection && detection.isGitRepo === true);
-    if (isGitRepo) {
-      if (!registered) {
-        const coldReadOnlyAllowed =
-          peerReadOnlyGate === true &&
-          sandboxMode === 'read-only' &&
-          !resume &&
-          !hasThreadId &&
-          this._allowColdReadOnlyConsult();
-        if (coldReadOnlyAllowed) {
-          return { ok: true, isGitRepo: true, skipGitRepoCheck: false };
-        }
-        return {
-          ok: false,
-          code: 'WORKSPACE_OUT_OF_SCOPE',
-          error: `workspace is not registered: ${target}`,
-          hint:
-            'Register this workspace root in DSH first (workspace registry / settings) and retry; ' +
-            'a peer turn never auto-registers a root, and a git repository path is not a substitute for registration.',
-        };
-      }
+    const nativeReview = review === true || mode === 'native_review' || mode === 'codex_review';
+    const registered = this._isRegisteredWorkspace(target);
+
+    if (isGitRepo && registered) {
       return { ok: true, isGitRepo: true, skipGitRepoCheck: false };
     }
-    const nativeReview = review === true || mode === 'native_review' || mode === 'codex_review';
     if (nativeReview) {
       return {
         ok: false,
@@ -2250,28 +2308,54 @@ export class CodexDriver {
           'write modes and native review always require a git repository and are never relaxed.',
       };
     }
-    if (!registered) {
-      const nonGitConsultAllowed =
-        peerReadOnlyGate === true &&
-        sandboxMode === 'read-only' &&
-        !nativeReview &&
-        !resume &&
-        !hasThreadId &&
-        (isolatedTextConsult === true || trustedNonGitConsult === true);
-      if (nonGitConsultAllowed) {
-        return { ok: true, isGitRepo: false, skipGitRepoCheck: true };
+    if (registered) {
+      return { ok: true, isGitRepo, skipGitRepoCheck: !isGitRepo };
+    }
+
+    const coldConsult = peerReadOnlyGate === true && !resume && !hasThreadId;
+    if (coldConsult) {
+      const access = this._checkReadAccess(target);
+      if (access.allowed) {
+        return { ok: true, isGitRepo, skipGitRepoCheck: !isGitRepo };
       }
+      if (access.attempted && access.code !== '') {
+        const code = access.code === 'WORKSPACE_UNREGISTERED' ? 'WORKSPACE_OUT_OF_SCOPE' : access.code;
+        return {
+          ok: false,
+          code,
+          error: access.error || `workspace read access denied: ${target}`,
+          hint:
+            'Register this workspace root in DSH first (workspace registry / settings) and retry; ' +
+            'a peer turn never auto-registers a root, and a git repository path is not a substitute for registration.',
+        };
+      }
+      if (!isGitRepo) {
+        const isolated =
+          (isolatedTextConsult === true || trustedNonGitConsult === true) &&
+          this._isIsolatedTextConsultDir(target);
+        if (isolated) {
+          return { ok: true, isGitRepo: false, skipGitRepoCheck: true };
+        }
+      }
+    }
+    if (isGitRepo) {
       return {
         ok: false,
-        code: 'WORKSPACE_NOT_GIT_REPO',
-        error: `workspace is not registered and is not a git repository: ${target}`,
+        code: 'WORKSPACE_OUT_OF_SCOPE',
+        error: `workspace is not registered: ${target}`,
         hint:
-          'Pick one: (a) register this workspace root in DSH and retry a read-only turn, or ' +
-          '(b) pass a path inside a git repository (git init / git clone). Registration is never automatic.',
+          'Register this workspace root in DSH first (workspace registry / settings) and retry; ' +
+          'a peer turn never auto-registers a root, and a git repository path is not a substitute for registration.',
       };
     }
-    // Read-only cold start or resume inside a registered umbrella (non-git) workspace.
-    return { ok: true, isGitRepo: false, skipGitRepoCheck: true };
+    return {
+      ok: false,
+      code: 'WORKSPACE_OUT_OF_SCOPE',
+      error: `workspace is not registered and is not a git repository: ${target}`,
+      hint:
+        'Register this workspace root in DSH first (workspace registry / settings) and retry a read-only turn; ' +
+        'a peer turn never auto-registers a root, and a non-git directory is not a substitute for registration.',
+    };
   }
 
   /**

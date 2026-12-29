@@ -1020,10 +1020,17 @@ test('async peer Job 未传 timeoutSec 时 driver 收到执行预算 900s，而�
   const secret = discovery.consultSecret;
 
   const post = async (route, body) => {
+    const payload = body && typeof body === 'object' ? body : {};
+    const headers = { 'content-type': 'application/json', authorization: `Bearer ${secret}` };
+    // R4 requires a non-empty caller identity on peer routes; default it in the
+    // trusted header and let an explicit body callerSessionId override it.
+    if (!Object.prototype.hasOwnProperty.call(payload, 'callerSessionId')) {
+      headers['x-bridge-caller-session'] = 'p0ef-job-runtime-caller';
+    }
     const response = await fetch(`${server.url}${route}`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${secret}` },
-      body: JSON.stringify(body ?? {}),
+      headers,
+      body: JSON.stringify(payload),
       signal: AbortSignal.timeout(30_000),
     });
     const text = await response.text();

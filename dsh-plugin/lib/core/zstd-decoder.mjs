@@ -92,6 +92,8 @@ export function createZstdError(code, message, details) {
   error.reasonCode = normalizedCode;
   error.status = meta.status;
   error.retryable = meta.retryable;
+  error.ok = false;
+  error.degraded = meta.status === 'degraded' || meta.retryable === true;
   if (details && typeof details === 'object') {
     error.details = { ...details };
     if (details.cause !== undefined) error.cause = details.cause;
@@ -482,11 +484,14 @@ export async function openZstdStream(filePath, options = {}) {
         `Decompressing ${target} exceeded the ${timeoutMs} ms timeout.`,
         { filePath: target, timeoutMs, pid: state.pid },
       );
-      void close();
+      void Promise.resolve(close()).catch(() => {});
     }, timeoutMs);
     if (typeof state.timer.unref === 'function') state.timer.unref();
   }
 
+  // A stream that errors before a consumer attaches must not become an
+  // uncaught 'error' event on the main process.
+  if (stream && typeof stream.on === 'function') stream.on('error', () => {});
   stream.mode = state.mode;
   stream.bin = state.bin;
   stream.pid = state.pid;
@@ -532,6 +537,10 @@ function openNativeStream(target, opts, state) {
   let decompressor;
   try {
     decompressor = runtime.createZstdDecompress(opts.zstdOptions);
+    // Never let an unconsumed decoder stream crash the host process.
+    if (decompressor && typeof decompressor.on === 'function') {
+      decompressor.on('error', () => {});
+    }
   } catch (error) {
     try {
       readStream.destroy();
@@ -928,6 +937,134 @@ export async function* splitLines(chunks, maxLineBytes = ZSTD_LIMITS.maxLineByte
     if (carry[end - 1] === 0x0d) end -= 1;
     if (end > limit) throw createLineTooLargeError(limit);
     yield carry.toString('utf8', 0, end);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Safe (non-throwing) L2 boundary APIs
+// ---------------------------------------------------------------------------
+
+/**
+ * Normalize any decoder failure into the stable L2 degraded result contract.
+ *
+ * Missing decoder, timeout and decoder crash all map to
+ * `{ ok: false, degraded: true, code: 'ZSTD_DECODER_UNAVAILABLE', retryable: true }`;
+ * the original reason code is preserved in `reasonCode` for diagnostics.
+ *
+ * @param {unknown} error
+ * @param {Record<string, unknown>} [extra]
+ */
+export function toZstdFailureResult(error, extra = {}) {
+  const record =
+    error && typeof error === 'object' ? /** @type {Record<string, any>} */ (error) : {};
+  const originalCode =
+    typeof record.code === 'string' && record.code !== ''
+      ? record.code
+      : typeof record.reasonCode === 'string' && record.reasonCode !== ''
+        ? record.reasonCode
+        : ZSTD_REASON_CODES.DECODER_UNAVAILABLE;
+  return {
+    ok: false,
+    degraded: true,
+    code: ZSTD_REASON_CODES.DECODER_UNAVAILABLE,
+    reasonCode: originalCode,
+    retryable: true,
+    status: 'degraded',
+    detail: messageOf(error),
+    ...(extra && typeof extra === 'object' ? extra : {}),
+  };
+}
+
+/**
+ * Non-throwing variant of `openZstdStream`.
+ *
+ * @param {string} filePath
+ * @param {Record<string, any>} [options]
+ */
+export async function openZstdStreamSafe(filePath, options = {}) {
+  try {
+    const stream = await openZstdStream(filePath, options);
+    return {
+      ok: true,
+      degraded: false,
+      stream,
+      mode: stream.mode ?? null,
+      pid: stream.pid ?? null,
+    };
+  } catch (error) {
+    return toZstdFailureResult(error, {
+      filePath: asNonEmptyString(filePath) || String(filePath ?? ''),
+    });
+  }
+}
+
+/** Alias for callers that prefer `tryOpenZstdStream`. */
+export const tryOpenZstdStream = openZstdStreamSafe;
+
+/**
+ * Decode a whole zstd source to UTF-8 text without ever throwing.
+ *
+ * @param {string} filePath
+ * @param {Record<string, any>} [options]
+ */
+export async function decodeZstdSourceResult(filePath, options = {}) {
+  const target = asNonEmptyString(filePath);
+  if (target === '') {
+    return toZstdFailureResult(
+      createZstdError(
+        ZSTD_REASON_CODES.DECODE_FAILED,
+        'decodeZstdSourceResult requires a non-empty source path.',
+      ),
+      { filePath: '' },
+    );
+  }
+  try {
+    const chunks = [];
+    let bytes = 0;
+    for await (const chunk of readZstdChunks(target, options)) {
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      chunks.push(buffer);
+      bytes += buffer.length;
+    }
+    return {
+      ok: true,
+      degraded: false,
+      text: Buffer.concat(chunks).toString('utf8'),
+      bytes,
+      filePath: target,
+    };
+  } catch (error) {
+    return toZstdFailureResult(error, { filePath: target });
+  }
+}
+
+/** Aliases for the safe whole-source decode entrypoint. */
+export const decodeZstdSource = decodeZstdSourceResult;
+export const readZstdSourceSafe = decodeZstdSourceResult;
+
+/**
+ * Decode a zstd source to lines without ever throwing.
+ *
+ * @param {string} filePath
+ * @param {Record<string, any>} [options]
+ */
+export async function readZstdLinesSafe(filePath, options = {}) {
+  const target = asNonEmptyString(filePath);
+  if (target === '') {
+    return toZstdFailureResult(
+      createZstdError(
+        ZSTD_REASON_CODES.DECODE_FAILED,
+        'readZstdLinesSafe requires a non-empty source path.',
+      ),
+      { filePath: '' },
+    );
+  }
+  try {
+    const lines = [];
+    for await (const line of readZstdLines(target, options)) lines.push(line);
+    return { ok: true, degraded: false, lines, lineCount: lines.length, filePath: target };
+  } catch (error) {
+    return toZstdFailureResult(error, { filePath: target });
   }
 }
 

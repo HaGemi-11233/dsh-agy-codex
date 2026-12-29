@@ -45,6 +45,7 @@ async function postDispatch(server, secret, body) {
     headers: {
       authorization: `Bearer ${secret}`,
       'content-type': 'application/json',
+      'x-bridge-caller-session': 'p2d-dispatch-test-session',
     },
     body: JSON.stringify(body),
   });

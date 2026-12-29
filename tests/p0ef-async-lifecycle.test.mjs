@@ -40,6 +40,7 @@ const AGY_CLIENT = path.join(ROOT, 'clients', 'agy-plugin', 'bin', 'tri-agy-mcp.
 const CODEX_CLIENT = path.join(ROOT, 'clients', 'codex-plugin', 'bin', 'tri-codex-mcp.mjs');
 
 const MIN_WAIT_MS = 1_000;
+const DEFAULT_CALLER_SESSION_ID = 'p0ef-async-lifecycle-caller';
 
 /* ------------------------------------------------------------------ *
  * Harness
@@ -133,10 +134,18 @@ async function startHarness() {
   server.store.registerWorkspace(workspace);
 
   const post = async (route, secret, body) => {
+    const payload = body && typeof body === 'object' ? body : {};
+    const headers = { 'content-type': 'application/json', authorization: `Bearer ${secret}` };
+    // R4 requires a caller identity on exec/session/peer routes. Default it in
+    // the trusted header so strict body schemas stay untouched; an explicit
+    // body callerSessionId still wins for isolation/ownership tests.
+    if (!Object.prototype.hasOwnProperty.call(payload, 'callerSessionId')) {
+      headers['x-bridge-caller-session'] = DEFAULT_CALLER_SESSION_ID;
+    }
     const response = await fetch(`${server.url}${route}`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${secret}` },
-      body: JSON.stringify(body ?? {}),
+      headers,
+      body: JSON.stringify(payload),
       signal: AbortSignal.timeout(30_000),
     });
     const text = await response.text();

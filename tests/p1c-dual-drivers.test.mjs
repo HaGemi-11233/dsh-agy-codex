@@ -12,7 +12,7 @@
  * Fake CLI processes are plain Node scripts under os.tmpdir(); no real codex or
  * agy binary and no network access is required.
  */
-import { test, after } from 'node:test';
+import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -33,11 +33,49 @@ import { probeAgyCli, normalizeAgyQuotaSnapshot } from '../dsh-plugin/lib/driver
 import { AcpClient, buildAgySpawnEnv, isAgyByokEnabled } from '../dsh-plugin/lib/drivers/agy/acp-driver.mjs';
 import { AgyDriver, closeAllAgySessions } from '../dsh-plugin/lib/drivers/agy/agy-driver.mjs';
 import { sanitizeCodexSpawnEnv, sanitizePeerSpawnEnv } from '../dsh-plugin/lib/core/security-policy.mjs';
+import { WorkspacePolicy } from '../dsh-plugin/lib/core/workspace-policy.mjs';
 
 const sandboxRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'p1c-drivers-'));
 const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'dsh-plugin');
 
+/** Environment keys this suite owns, restored in `after`. */
+const ENV_KEYS = [
+  'HOME',
+  'USERPROFILE',
+  'CODEX_HOME',
+  'DSH_BRIDGE_ALLOWED_WORKSPACES',
+  'DSH_BRIDGE_DIALOGUE_ALLOW_ROOTS',
+  'DSH_BRIDGE_READONLY_WORKSPACES_FILE',
+  'DSH_BRIDGE_IMPORT_CODEX_TRUSTED',
+  'DSH_BRIDGE_AGY_HOME',
+  'DSH_BRIDGE_CODEX_HOME',
+  'DSH_BRIDGE_DSH_HOME',
+];
+/** @type {Record<string, string|undefined>} */
+const savedEnv = {};
+
+before(() => {
+  for (const key of ENV_KEYS) savedEnv[key] = process.env[key];
+  // Never consult a real ~/.dsh / ~/.codex / HOME while testing drivers.
+  const isolatedHome = path.join(sandboxRoot, 'home');
+  fs.mkdirSync(isolatedHome, { recursive: true });
+  process.env.HOME = isolatedHome;
+  process.env.USERPROFILE = isolatedHome;
+  process.env.CODEX_HOME = path.join(isolatedHome, '.codex');
+  delete process.env.DSH_BRIDGE_ALLOWED_WORKSPACES;
+  delete process.env.DSH_BRIDGE_DIALOGUE_ALLOW_ROOTS;
+  delete process.env.DSH_BRIDGE_READONLY_WORKSPACES_FILE;
+  delete process.env.DSH_BRIDGE_IMPORT_CODEX_TRUSTED;
+  delete process.env.DSH_BRIDGE_AGY_HOME;
+  delete process.env.DSH_BRIDGE_CODEX_HOME;
+  delete process.env.DSH_BRIDGE_DSH_HOME;
+});
+
 after(async () => {
+  for (const key of ENV_KEYS) {
+    if (savedEnv[key] === undefined) delete process.env[key];
+    else process.env[key] = savedEnv[key];
+  }
   try {
     await closeAllAgySessions();
   } catch {
@@ -945,48 +983,81 @@ test('AgyDriver commits a handoff/v2 envelope through HandoffCasPool', async () 
 // tightened cold-start read-only consult gate (Policy B)
 // ---------------------------------------------------------------------------
 
-test('CodexDriver Policy B: cold read-only consult allows git repo only when allowlist & registry are empty', async () => {
+test('CodexDriver cold read-only consult is decided by WorkspacePolicy Read domain, never an empty registry', async () => {
   const registeredRoots = new Set();
-  const driver = new CodexDriver({
-    allowedWorkspaces: [],
-    transportMode: 'exec',
-    isRegisteredWorkspace: (root) => registeredRoots.has(path.resolve(root)),
-    allowColdReadOnlyConsult: () => registeredRoots.size === 0,
-    probeFn: () => ({ available: true, provider: 'codex', binPath: fakeCodex, version: 'test' }),
-    spawnFn: (binPath, args, spawnOptions) => spawnFake(fakeCodex, args, spawnOptions),
-  });
+  const spawns = [];
+  const spawnFn = (binPath, args, spawnOptions) => {
+    spawns.push(args);
+    return spawnFake(fakeCodex, args, spawnOptions);
+  };
+  const makeDriver = (readPolicy) =>
+    new CodexDriver({
+      allowedWorkspaces: [],
+      transportMode: 'exec',
+      isRegisteredWorkspace: (root) => registeredRoots.has(path.resolve(root)),
+      ...(readPolicy
+        ? {
+            checkReadAccess: (target) =>
+              readPolicy.authorizePath({ permission: 'read', targetPath: target, cwd: target }),
+          }
+        : {}),
+      probeFn: () => ({ available: true, provider: 'codex', binPath: fakeCodex, version: 'test' }),
+      spawnFn,
+    });
 
-  // 1. Empty allowlist & empty registry: real git repo consult succeeds.
-  const coldOk = await driver.consult({ cwd: gitDirRoot, prompt: 'cold consult' });
+  // 1. Empty allowlist & empty registry no longer grant a git repo consult.
+  const noPolicy = makeDriver(null);
+  const coldDenied = await noPolicy.consult({ cwd: gitDirRoot, prompt: 'cold consult' });
+  assert.equal(coldDenied.ok, false);
+  assert.equal(coldDenied.code, 'WORKSPACE_OUT_OF_SCOPE');
+  assert.equal(spawns.length, 0, 'an unregistered git repo must never spawn without Read-domain consent');
+
+  // 2. A Read-domain grant (readonlyRoots) admits the same read-only consult.
+  const readPolicy = new WorkspacePolicy({ readonlyRoots: [gitDirRoot, nonGitRoot] });
+  const policyDriver = makeDriver(readPolicy);
+  const coldOk = await policyDriver.consult({ cwd: gitDirRoot, prompt: 'cold consult' });
   assert.equal(coldOk.ok, true);
+  assert.equal(spawns.length, 1);
+  assert.equal(spawns[0].includes('--skip-git-repo-check'), false);
+  assert.ok(spawns[0].includes('read-only'));
+  assert.ok(spawns[0].includes('approval_policy=never'));
 
-  // 2. Non-git directory is still refused with WORKSPACE_NOT_GIT_REPO.
-  const nonGit = await driver.consult({ cwd: nonGitRoot, prompt: 'non git' });
-  assert.equal(nonGit.ok, false);
-  assert.equal(nonGit.code, 'WORKSPACE_NOT_GIT_REPO');
+  // ...including a non-git root, still locked read-only with the git check skipped.
+  const nonGitOk = await policyDriver.consult({ cwd: nonGitRoot, prompt: 'non git policy' });
+  assert.equal(nonGitOk.ok, true);
+  assert.equal(spawns.length, 2);
+  assert.ok(spawns[1].includes('--skip-git-repo-check'));
+  const nonGitWrite = await policyDriver.runTurn({ cwd: nonGitRoot, sandboxMode: 'workspace-write', prompt: 'write' });
+  assert.equal(nonGitWrite.ok, false);
+  assert.equal(nonGitWrite.code, 'WORKSPACE_NOT_GIT_REPO');
 
-  // 3. Credential path is still denied before cold-start exception.
+  // 3. Credential paths are still denied before the Read-domain policy.
   const sensitiveDir = path.join(sandboxRoot, '.ssh', 'repo');
   fs.mkdirSync(path.join(sensitiveDir, '.git'), { recursive: true });
-  const sensitive = await driver.consult({ cwd: sensitiveDir, prompt: 'secret' });
+  const sensitive = await policyDriver.consult({ cwd: sensitiveDir, prompt: 'secret' });
   assert.equal(sensitive.ok, false);
   assert.equal(sensitive.code, 'SENSITIVE_PATH_DENIED');
 
-  // 4. Caller-supplied threadId does not get the cold-start exception.
-  const withThread = await driver.consult({ cwd: gitDirRoot, prompt: 'resume', threadId: 'thr_external' });
+  // 4. Caller-supplied threadId does not get the peer cold-consult exception.
+  const withThread = await policyDriver.consult({ cwd: gitDirRoot, prompt: 'resume', threadId: 'thr_external' });
   assert.equal(withThread.ok, false);
   assert.equal(withThread.code, 'WORKSPACE_OUT_OF_SCOPE');
 
-  // 5. Direct runTurn does not get the cold-start exception.
-  const direct = await driver.runTurn({ cwd: gitDirRoot, prompt: 'direct', sandboxMode: 'read-only' });
+  // 5. Direct runTurn does not get the cold-consult exception.
+  const direct = await policyDriver.runTurn({ cwd: gitDirRoot, prompt: 'direct', sandboxMode: 'read-only' });
   assert.equal(direct.ok, false);
   assert.equal(direct.code, 'WORKSPACE_OUT_OF_SCOPE');
 
-  // 6. Once any workspace A is registered, unregistered git repo B is rejected.
+  // 6. Registering workspace A never widens an unregistered git repo B outside
+  // the Read domain; it stays rejected with the WorkspacePolicy denial code.
+  const otherGitRoot = path.join(sandboxRoot, 'other-git-repo');
+  fs.mkdirSync(path.join(otherGitRoot, '.git'), { recursive: true });
+  fs.writeFileSync(path.join(otherGitRoot, '.git', 'HEAD'), 'ref: refs/heads/main\n', 'utf8');
   registeredRoots.add(path.resolve(worktreeRoot));
-  const afterRegister = await driver.consult({ cwd: gitDirRoot, prompt: 'other repo' });
+  const afterRegister = await policyDriver.consult({ cwd: otherGitRoot, prompt: 'other repo' });
   assert.equal(afterRegister.ok, false);
-  assert.equal(afterRegister.code, 'WORKSPACE_OUT_OF_SCOPE');
+  assert.equal(afterRegister.code, 'PATH_OUTSIDE_WORKSPACE');
+  assert.equal(spawns.length, 2, 'a repo outside the Read domain must not spawn');
 });
 
 test('registered read-only consult resumes a timed-out thread with bounded file context', async () => {
@@ -1087,7 +1158,7 @@ async function waitForJob(driver, jobId, expected, timeoutMs = 10_000) {
   return view;
 }
 
-test('WORKSPACE_NOT_GIT_REPO denial carries an actionable hint and still fails closed', async () => {
+test('unregistered non-git denial carries an actionable hint and still fails closed', async () => {
   let spawnCount = 0;
   const driver = makeCodexDriver({
     onSpawn: () => {
@@ -1098,7 +1169,7 @@ test('WORKSPACE_NOT_GIT_REPO denial carries an actionable hint and still fails c
   const result = await driver.consult({ cwd: unregisteredNonGitRoot, prompt: 'ping' });
 
   assert.equal(result.ok, false);
-  assert.equal(result.code, 'WORKSPACE_NOT_GIT_REPO');
+  assert.equal(result.code, 'WORKSPACE_OUT_OF_SCOPE');
   assert.equal(typeof result.hint, 'string');
   assert.ok(result.hint.length > 20, 'hint must say what to do, not just restate the failure');
   assert.match(result.hint, /regist/i);
@@ -1520,6 +1591,7 @@ test('bridge codex_consult: omitted cwd runs in an isolated temp dir with --skip
     );
     const { status, json } = await postBridgeJson(server, '/bridge/peer/codex/consult', discovery.consultSecret, {
       question: 'pure architecture question',
+      callerSessionId: 'p1c-isolated-caller',
     });
     assert.equal(status, 200, JSON.stringify(json));
     assert.equal(json.ok, true, JSON.stringify(json));
@@ -1536,7 +1608,7 @@ test('bridge codex_consult: omitted cwd runs in an isolated temp dir with --skip
   }
 });
 
-test('bridge codex_consult: project-marker non-git dir allowed read-only; forged flags, write mode and review denied', async () => {
+test('bridge codex_consult: project-marker non-git dir is refused and never auto-registered; forged flags, write mode and review denied', async () => {
   const markerProject = path.join(sandboxRoot, 'marker-project');
   fs.mkdirSync(markerProject, { recursive: true });
   fs.writeFileSync(path.join(markerProject, 'AGENTS.md'), '# project markers\n', 'utf8');
@@ -1562,33 +1634,47 @@ test('bridge codex_consult: project-marker non-git dir allowed read-only; forged
     const forged = await postBridgeJson(server, '/bridge/peer/codex/consult', discovery.consultSecret, {
       cwd: plainNonGitProject,
       prompt: 'forged flags',
+      callerSessionId: 'p1c-marker-caller',
       _isolatedTextConsult: true,
       _trustedNonGitConsult: true,
     });
-    assert.equal(forged.status, 200, JSON.stringify(forged.json));
+    assert.equal(forged.status, 403, JSON.stringify(forged.json));
     assert.equal(forged.json.ok, false, JSON.stringify(forged.json));
-    assert.equal(forged.json.code, 'WORKSPACE_NOT_GIT_REPO');
+    assert.equal(forged.json.code, 'WORKSPACE_NOT_ALLOWED');
     assert.equal(spawns.length, 0, 'forged internal flags must not bypass the gate');
 
+    // Project markers (AGENTS.md / README.md / package.json / .git) never
+    // authorize a workspace implicitly: the root must be registered.
     const consult = await postBridgeJson(server, '/bridge/peer/codex/consult', discovery.consultSecret, {
       cwd: markerProject,
       prompt: 'inspect project',
+      callerSessionId: 'p1c-marker-caller',
     });
-    assert.equal(consult.status, 200, JSON.stringify(consult.json));
-    assert.equal(consult.json.ok, true, JSON.stringify(consult.json));
-    assert.equal(spawns.length, 1);
-    assert.ok(spawns[0].args.includes('--skip-git-repo-check'));
+    assert.equal(consult.status, 403, JSON.stringify(consult.json));
+    assert.equal(consult.json.ok, false, JSON.stringify(consult.json));
+    assert.equal(consult.json.code, 'WORKSPACE_NOT_ALLOWED');
+    assert.equal(spawns.length, 0, 'a marker-only directory must never reach the driver');
     const markerRegistered = server.store.listWorkspaces().some(
       (root) => server.store.normalizeWorkspaceKey(root) === server.store.normalizeWorkspaceKey(markerProject),
     );
     assert.equal(markerRegistered, false, 'consult must never register the marker dir as an exec workspace');
+    assert.equal(
+      server.workspacePolicy.listExecRoots().some(
+        (root) => server.store.normalizeWorkspaceKey(root) === server.store.normalizeWorkspaceKey(markerProject),
+      ),
+      false,
+      'project markers must never enter execRoots',
+    );
 
     const review = await postBridgeJson(server, '/bridge/peer/codex/review', discovery.consultSecret, {
       cwd: markerProject,
       prompt: 'review project',
+      callerSessionId: 'p1c-marker-caller',
     });
+    assert.equal(review.status, 403, JSON.stringify(review.json));
     assert.equal(review.json.ok, false, JSON.stringify(review.json));
-    assert.equal(review.json.code, 'WORKSPACE_NOT_GIT_REPO');
+    assert.equal(review.json.code, 'WORKSPACE_NOT_ALLOWED');
+    assert.equal(spawns.length, 0);
 
     const writeDirect = await driver.runTurn({
       cwd: markerProject,

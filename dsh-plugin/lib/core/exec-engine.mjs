@@ -27,6 +27,7 @@ import {
 } from './security-policy.mjs';
 import { scanInlineSource } from './inline-source-scan.mjs';
 import { getSharedRuntime, isTerminalStatus, resolveJobsRoot } from './job-runtime.mjs';
+import { WorkspacePolicy } from './workspace-policy.mjs';
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 const MAX_TIMEOUT_MS = 600_000;
@@ -726,6 +727,7 @@ export class ExecEngine {
   constructor(options = {}) {
     const opts = options && typeof options === 'object' ? options : {};
     this.allowedWorkspaces = normalizeRoots(opts.allowedWorkspaces);
+    this.policy = new WorkspacePolicy({ execRoots: this.allowedWorkspaces });
     this.defaultTimeoutMs = clampInt(opts.defaultTimeoutMs, DEFAULT_TIMEOUT_MS, MIN_TIMEOUT_MS, MAX_TIMEOUT_MS);
     this.jobsRoot = resolveJobsRoot(opts.jobsRoot);
     this.jobRuntime =
@@ -740,17 +742,61 @@ export class ExecEngine {
     return this.jobRuntime;
   }
 
-  _resolveRoots(req) {
-    const requestRoots = normalizeRoots(req.allowedWorkspaces);
-    let roots = requestRoots.length > 0 ? requestRoots : this.allowedWorkspaces.slice();
+  _resolveRoots(_req) {
+    return this.policy.listExecRoots();
+  }
+
+  /**
+   * 统一授权：只能使用实例级显式登记的 exec 根；请求自带的 cwd /
+   * workspaceRoot / allowedWorkspaces 一律不能自我授权。
+   *
+   * @param {Record<string, any>} req
+   * @returns {object}
+   */
+  _authorizeExecRequest(req) {
+    const roots = this.policy.listExecRoots();
     if (roots.length === 0) {
-      const fallbackRoot =
-        (typeof req.workspaceRoot === 'string' && req.workspaceRoot.trim()) ||
-        (typeof req.cwd === 'string' && req.cwd.trim()) ||
-        process.cwd();
-      roots = [String(fallbackRoot).trim()];
+      const reason = 'no exec workspace root is registered';
+      return { ok: false, code: 'WORKSPACE_UNREGISTERED', reason, error: reason, httpStatus: 403, recoverable: true };
     }
-    return roots;
+    const requestedWorkspaceRoot =
+      typeof req.workspaceRoot === 'string' && req.workspaceRoot.trim() !== '' ? req.workspaceRoot.trim() : '';
+    const requestedCwd =
+      typeof req.cwd === 'string' && req.cwd.trim() !== ''
+        ? req.cwd.trim()
+        : requestedWorkspaceRoot !== ''
+          ? requestedWorkspaceRoot
+          : roots[0];
+    if (requestedCwd === '') {
+      const reason = 'cwd or workspaceRoot is required';
+      return { ok: false, code: 'WORKSPACE_REQUIRED', reason, error: reason, httpStatus: 403, recoverable: true };
+    }
+    const decision = this.policy.authorizePath({
+      permission: 'exec',
+      targetPath: requestedCwd,
+      cwd: requestedCwd,
+      ...(requestedWorkspaceRoot !== '' ? { workspaceRoot: requestedWorkspaceRoot } : {}),
+    });
+    if (decision.ok) {
+      return {
+        ok: true,
+        cwd: decision.canonicalPath,
+        workspaceRoot: decision.workspaceRoot,
+        roots,
+      };
+    }
+    let code = decision.code;
+    if (code === 'WORKSPACE_SCOPE_MISMATCH') code = 'PATH_OUTSIDE_WORKSPACE';
+    const reason = decision.error || decision.reason || code;
+    return {
+      ok: false,
+      code,
+      reason,
+      error: reason,
+      httpStatus: decision.httpStatus || 403,
+      recoverable: decision.recoverable === true,
+      field: decision.field,
+    };
   }
 
   /**
@@ -759,7 +805,8 @@ export class ExecEngine {
    */
   setAllowedWorkspaces(roots) {
     this.allowedWorkspaces = normalizeRoots(roots);
-    return this.allowedWorkspaces.slice();
+    this.policy = new WorkspacePolicy({ execRoots: this.allowedWorkspaces });
+    return this.policy.listExecRoots();
   }
 
   /**
@@ -804,14 +851,18 @@ export class ExecEngine {
       ...extra,
     });
 
-    // ---- 根目录：请求级覆盖 > 实例级；都没有则退到请求自己的工作区。 ----
-    const roots = this._resolveRoots(req);
-
-    const cwdInput =
-      typeof req.cwd === 'string' && req.cwd.trim() !== '' ? req.cwd.trim() : roots[0];
-    const cwdCheck = assertWorkspaceScopedPath(cwdInput, roots);
-    if (!cwdCheck.ok) return fail(cwdCheck.code, cwdCheck.reason);
-    const resolvedCwd = cwdCheck.resolvedPath;
+    // ---- 统一 WorkspacePolicy：未授权时绝不回退到请求 cwd / process.cwd() ----
+    const auth = this._authorizeExecRequest(req);
+    if (!auth.ok) {
+      const denied = fail(auth.code, auth.reason, {
+        httpStatus: auth.httpStatus,
+        recoverable: auth.recoverable,
+      });
+      if (auth.field) denied.field = auth.field;
+      return denied;
+    }
+    const roots = auth.roots;
+    const resolvedCwd = auth.cwd;
 
     // ---- file：优先按工作区脚本校验；跨盘/工作区外时仅放行受信任的系统可执行文件 ----
     const fileInput = typeof req.file === 'string' ? req.file.trim() : '';
@@ -1176,15 +1227,20 @@ export class ExecEngine {
   submitExecAsync(request = {}) {
     const req = request && typeof request === 'object' ? request : {};
     const startedAtMs = Date.now();
-    const roots = this._resolveRoots(req);
-    if (roots.length === 0) {
+    const auth = this._authorizeExecRequest(req);
+    if (!auth.ok) {
       return {
         ok: false,
-        code: 'WORKSPACE_NOT_ALLOWED',
+        code: auth.code,
         exitCode: null,
-        reason: 'no workspace root is available for async exec',
+        reason: auth.reason,
+        error: auth.reason,
+        httpStatus: auth.httpStatus,
+        recoverable: auth.recoverable,
+        elapsedMs: Date.now() - startedAtMs,
       };
     }
+    const roots = auth.roots;
     const runtime = this._runtime();
     const jobsRoot = runtime.jobsRoot || this.jobsRoot;
     const timeoutMs = clampInt(

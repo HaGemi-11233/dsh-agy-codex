@@ -27,6 +27,7 @@ import { SqliteDeltaLedger, isSqliteAvailable } from './lib/core/sqlite-ledger.m
 import { ExecEngine } from './lib/core/exec-engine.mjs';
 import { createHostAdapter } from './lib/core/dsh-host-adapter.mjs';
 import { startUnifiedBridgeServer, SERVICE_NAME } from './lib/core/bridge-server.mjs';
+import { CapabilityHealthRegistry } from './lib/core/capability-health.mjs';
 import { probeDrivers, registerUnifiedDshTools } from './lib/tools/dsh-tools.mjs';
 import { CodexDriver, HandoffCasPool } from './lib/drivers/codex/codex-driver.mjs';
 import { AgyDriver, closeAllAgySessions } from './lib/drivers/agy/agy-driver.mjs';
@@ -174,6 +175,7 @@ function normalizeConfig(rawConfig, ctx = null) {
     allowedWorkspaces: workspaces,
     ledgerPath: asText(cfg.ledgerPath).trim() || undefined,
     deltaLedgerPath,
+    healthFile: asText(cfg.healthFile).trim() || undefined,
     codexCompensateUserConfig,
     codexHome,
     peerTools: cfg.peerTools !== false,
@@ -378,6 +380,7 @@ function injectPromptContext(ctx, store, options = {}) {
 async function bootPlugin(ctx, config) {
   const store = new BridgeStore({ allowedWorkspaces: config.allowedWorkspaces });
   const ledger = new UnifiedLedger(config.ledgerPath ? { ledgerPath: config.ledgerPath } : {});
+  const capabilityHealth = new CapabilityHealthRegistry();
   let deltaLedger = null;
   if (isSqliteAvailable()) {
     try {
@@ -386,11 +389,14 @@ async function bootPlugin(ctx, config) {
       );
     } catch (error) {
       deltaLedger = null;
+      capabilityHealth.recordFailure('SQLite', error);
       warn(
         ctx,
         `dsh-agy-codex: delta ledger unavailable: ${asText(error && error.message) || String(error)}`,
       );
     }
+  } else {
+    capabilityHealth.markDegraded('SQLite', { error: 'sqlite unavailable' });
   }
   const engine = new ExecEngine({ allowedWorkspaces: config.allowedWorkspaces });
   const handoffPool = new HandoffCasPool();
@@ -420,6 +426,7 @@ async function bootPlugin(ctx, config) {
     discoveryDir: config.discoveryDir,
     requireServerTicket: config.requireServerTicket,
     allowedWorkspaces: config.allowedWorkspaces,
+    ...(config.healthFile ? { healthFile: config.healthFile } : {}),
     store,
     ledger,
     engine,
@@ -427,6 +434,7 @@ async function bootPlugin(ctx, config) {
     codexDriver,
     agyDriver,
     deltaLedger,
+    capabilityHealth,
   });
 
   // Probes are computed once so the inject callback can mount synchronously.
@@ -581,6 +589,22 @@ async function bootPlugin(ctx, config) {
     codexDriver,
     agyDriver,
     server: serverHandle,
+    capabilityHealth: serverHandle.capabilityHealth || capabilityHealth,
+    workspacePolicy: serverHandle.workspacePolicy,
+    healthFile: serverHandle.healthFile,
+    getBridgeHealth(options = {}) {
+      if (typeof serverHandle.getBridgeHealth === 'function') {
+        return serverHandle.getBridgeHealth({
+          authenticated: true,
+          ...(options && typeof options === 'object' ? options : {}),
+        });
+      }
+      return capabilityHealth.bridgeHealth({
+        authenticated: true,
+        bootId: serverHandle.bootId,
+        reachable: true,
+      });
+    },
     get tools() {
       return (
         toolsHolder.handle || {

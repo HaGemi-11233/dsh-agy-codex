@@ -5,7 +5,7 @@
  *   1. 0 运行时外部依赖：客户端所有 import 只能是 `node:` 内置或客户端目录内的相对路径。
  *   2. 无缝接管命名：plugin.json name=dsh-bridge / version=0.99.1，mcp_config 指向 tri-agy-mcp.mjs。
  *   3. 三域密钥自动路由：read / consult / exec 各自命中正确路由，越域 403。
- *   4. stdio JSON-RPC：initialize + tools/list（22 个工具）+ NDJSON / Content-Length 双帧兼容。
+ *   4. stdio JSON-RPC：initialize + tools/list（23 个工具）+ NDJSON / Content-Length 双帧兼容。
  *   5. zero-hop：codex_consult 正常往返；hopDepth:1 被服务端 403 RECURSIVE_CONSULT_DENIED。
  *   6. MCP App：resources/list 与 resources/read 能读出 ui/cli-sessions.html。
  *
@@ -30,7 +30,7 @@ const CLIENT_ROOT = path.join(REPO_ROOT, 'clients', 'agy-plugin');
 const CLIENT_BIN = path.join(CLIENT_ROOT, 'bin', 'tri-agy-mcp.mjs');
 const APP_URI = 'ui://dsh-bridge/cli-sessions.html';
 
-/** 契约枚举：9 read + 7 consult + 6 exec = 22 个工具。 */
+/** 契约枚举：9 read + 7 consult + 6 exec = 23 个工具。 */
 const EXPECTED_TOOLS = [
   // read
   'tri_status',
@@ -41,6 +41,7 @@ const EXPECTED_TOOLS = [
   'dsh_approve',
   'dsh_quote_session',
   'dsh_cli_sessions',
+  'dsh_exec_status',
   // read（对话库：列表 / 检索 / 状态）
   'dsh_dialogue_library',
   // consult（零 DSH LLM 跳数）
@@ -246,6 +247,8 @@ before(async () => {
     allowedWorkspaces: [workspace],
     codexDriver,
   });
+  // Align with the host: the workspace is also registered in the store.
+  server.store.registerWorkspace(workspace);
 
   const discoveryFile = server.discoveryFiles.agy;
   assert.ok(discoveryFile, 'the bridge must publish the agy discovery file when discoveryDir is set');
@@ -258,6 +261,10 @@ before(async () => {
       // 最高优先级：显式发现文件（测试隔离，绝不读真实 ~/.dsh）。
       DSH_AGY_CLIENT_FILE: discoveryFile,
       DSH_BRIDGE_DSH_HOME: '',
+      // Force the client to exercise its process-stable callerSessionId fallback.
+      ANTIGRAVITY_CONVERSATION_ID: '',
+      DSH_CALLER_SESSION_ID: '',
+      DSH_BRIDGE_CALLER_SESSION_ID: '',
     },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
@@ -315,7 +322,7 @@ test('initialize handshake identifies the thin client and echoes the protocol ve
  * 2. 工具表
  * ------------------------------------------------------------------ */
 
-test('tools/list exposes exactly the 22 contract tools with object schemas', async () => {
+test('tools/list exposes exactly the 23 contract tools with object schemas', async () => {
   const response = await fixture.client.request('tools/list', {});
   const tools = response.result?.tools;
   assert.ok(Array.isArray(tools), 'tools/list must return an array');

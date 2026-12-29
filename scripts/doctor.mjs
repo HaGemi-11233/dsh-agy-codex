@@ -40,6 +40,11 @@ import {
   ExecTicketManager,
 } from '../dsh-plugin/lib/core/security-policy.mjs';
 import { probeCodexCli } from '../dsh-plugin/lib/drivers/codex/codex-bin.mjs';
+import {
+  TOOL_CATALOG,
+  listAgyAutoAllowTools,
+  listCodexAutoAllowTools,
+} from '../dsh-plugin/lib/core/tool-catalog.mjs';
 import { probeAgyCli } from '../dsh-plugin/lib/drivers/agy/usage-probe.mjs';
 import {
   BRIDGE_VERSION,
@@ -50,6 +55,7 @@ import {
   codexClientCacheDir,
   codexUserHooksPath,
   dshHome,
+  inspectCodexPermissions,
   managedPreToolGuardCommand,
   managedPreToolGuardPath,
   toPosix,
@@ -142,9 +148,12 @@ function requestJson(url, options = {}) {
   });
 }
 
-/** @param {object} discovery */
-function authHeaders(secret) {
-  return { authorization: `Bearer ${secret}` };
+/** @param {string} secret @param {string} [callerSessionId] */
+function authHeaders(secret, callerSessionId = 'doctor-self-check') {
+  return {
+    authorization: `Bearer ${secret}`,
+    'x-bridge-caller-session': callerSessionId,
+  };
 }
 
 /** @param {string} file */
@@ -678,15 +687,18 @@ async function checkLoopbackZeroHop() {
       headers: authHeaders(agyFile.execSecret),
       body: { command: process.execPath, args: ['--version'], cwd: path.join(os.homedir(), '.dsh') },
     });
-    assert.equal(escaped.status, 400, 'a ~/.dsh cwd must be refused');
+    assert.equal(escaped.status, 403, 'a ~/.dsh cwd must be refused');
     assert.equal(escaped.json.ok, false, 'a ~/.dsh cwd must not execute');
+    assert.equal(escaped.json.code, 'CREDENTIAL_PATH_DENIED', 'a ~/.dsh cwd must report CREDENTIAL_PATH_DENIED');
 
     const outside = await requestJson(`${tierA.url}/bridge/exec`, {
       method: 'POST',
       headers: authHeaders(agyFile.execSecret),
       body: { command: process.execPath, args: ['--version'], cwd: os.tmpdir() === workspace ? path.dirname(workspace) : os.tmpdir() },
     });
-    assert.equal(outside.status, 400, 'a cwd outside every registered workspace must be refused');
+    assert.equal(outside.status, 403, 'a cwd outside every registered workspace must be refused');
+    assert.equal(outside.json.ok, false, 'a cwd outside every registered workspace must not execute');
+    assert.equal(outside.json.code, 'WORKSPACE_NOT_ALLOWED', 'an outside cwd must report WORKSPACE_NOT_ALLOWED');
 
     // --- tier B: a ticket is mandatory, one-shot and boot-bound ---
     const ticketFile = readJsonFile(path.join(tierTicket, 'dsh-codex-client.json'));
@@ -988,7 +1000,7 @@ async function checkCodexClientManifest() {
   const mcp = readJsonFile(mcpFile);
   const server = mcp && mcp.mcpServers ? mcp.mcpServers.tri_bridge : null;
   assert.ok(server, '.mcp.json must declare mcpServers.tri_bridge');
-  assert.equal(server.default_tools_approval_mode, 'approve', 'default_tools_approval_mode must be approve');
+  assert.equal(server.default_tools_approval_mode, 'prompt', 'default_tools_approval_mode must be prompt (exact allow list)');
 
   const execTools = [
     'dsh_exec',
@@ -999,6 +1011,16 @@ async function checkCodexClientManifest() {
     'dsh_dispatch_chunks',
   ];
   const tools = server.tools && typeof server.tools === 'object' ? server.tools : {};
+  const autoAllow = new Set(listCodexAutoAllowTools());
+  for (const spec of TOOL_CATALOG) {
+    assert.ok(tools[spec.name], `.mcp.json must declare ${spec.name}`);
+    assert.equal(
+      tools[spec.name].approval_mode,
+      autoAllow.has(spec.name) ? 'approve' : 'prompt',
+      `${spec.name} must follow the exact catalog allow list`,
+    );
+  }
+  assert.equal(tools.dsh_exec_status.approval_mode, 'approve', 'dsh_exec_status must be auto-approved');
   for (const name of execTools) {
     assert.ok(tools[name], `.mcp.json must declare ${name}`);
     assert.equal(tools[name].approval_mode, 'prompt', `${name} must keep approval_mode=prompt`);
@@ -1051,7 +1073,7 @@ async function checkCodexClientManifest() {
   );
 
   return {
-    detail: `marketplace → ./clients/codex-plugin + ./clients/codex-economy-plugin; both ${BRIDGE_VERSION}; 6 exec prompts intact; dsh-economy zero-MCP`,
+    detail: `marketplace → ./clients/codex-plugin + ./clients/codex-economy-plugin; both ${BRIDGE_VERSION}; exact approval list (${autoAllow.size} approve / ${TOOL_CATALOG.length - autoAllow.size} prompt); dsh-economy zero-MCP`,
     evidence: `${marketplaceFile}; ${mcpFile}; ${economyPluginFile}`,
   };
 }
@@ -1462,6 +1484,624 @@ async function checkStdioE2EHandshake() {
 }
 
 /* ------------------------------------------------------------------ *
+ * Wave P2-C: permission-conflict one-click diagnosis + health matrix
+ * ------------------------------------------------------------------ */
+
+const AGY_PERMISSION_FIX_COMMAND = 'node scripts/apply-global-permissions.mjs --acknowledge';
+const CODEX_PERMISSION_FIX_COMMAND = 'node scripts/upgrade.mjs';
+const AGY_BROAD_ALLOW_RULES = Object.freeze([
+  'command(*)',
+  'read_file(*)',
+  'read_url(*)',
+  'mcp(*)',
+]);
+const CAPABILITY_MATRIX_TIERS = Object.freeze({
+  L0: Object.freeze(['Transport', 'Auth', 'WorkspacePolicy', 'Health']),
+  L1: Object.freeze(['ReadonlyIO', 'Session', 'Exec', 'Drivers']),
+  L2: Object.freeze(['Dialogue', 'SQLite', 'Zstd', 'Ledger', 'UI']),
+});
+const CAPABILITY_NAME_ALIASES = Object.freeze({
+  Dialogue: Object.freeze(['Dialogue', 'DialogueLibrary']),
+  UI: Object.freeze(['UI', 'ProgressUI']),
+});
+const CAPABILITY_STATUS_RANK = Object.freeze({ ok: 1, degraded: 2, unknown: 3, offline: 4, stale: 5 });
+const HEALTH_FILE_ENV_NAME = 'DSH_BRIDGE_HEALTH_FILE';
+
+function doctorText(value) {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function doctorResolveHomeRoots(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const env = opts.env && typeof opts.env === 'object' ? opts.env : process.env;
+  const explicitHome = [
+    opts.homeDir,
+    env.DSH_BRIDGE_HOME,
+    env.HOME,
+    env.USERPROFILE,
+  ].map(doctorText).find(Boolean) || '';
+  const homeDir = explicitHome ? path.resolve(explicitHome) : os.homedir();
+  const explicitAgy = doctorText(opts.agyHome);
+  const envAgy = doctorText(env.DSH_BRIDGE_AGY_HOME);
+  const agyHome = explicitAgy
+    ? path.resolve(explicitAgy)
+    : envAgy
+      ? path.resolve(envAgy)
+      : path.join(homeDir, '.gemini');
+  return { homeDir, agyHome, env };
+}
+
+function doctorReadJsonObject(file) {
+  if (!fs.existsSync(file)) return { exists: false, ok: true, value: null, error: '' };
+  try {
+    const value = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      return { exists: true, ok: false, value: null, error: '顶层 JSON 必须是对象' };
+    }
+    return { exists: true, ok: true, value, error: '' };
+  } catch (error) {
+    return {
+      exists: true,
+      ok: false,
+      value: null,
+      error: error && error.message ? String(error.message) : String(error),
+    };
+  }
+}
+
+function doctorExtractAgyAllowRules(data, targetKey) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    return { rules: null, shapeError: '顶层必须是 JSON 对象' };
+  }
+  let allow;
+  let scopeLabel;
+  if (targetKey === 'desktop') {
+    const userSettings = data.userSettings;
+    if (userSettings !== undefined && (!userSettings || typeof userSettings !== 'object' || Array.isArray(userSettings))) {
+      return { rules: null, shapeError: 'userSettings 必须是对象' };
+    }
+    const grants = userSettings ? userSettings.globalPermissionGrants : undefined;
+    if (grants !== undefined && (!grants || typeof grants !== 'object' || Array.isArray(grants))) {
+      return { rules: null, shapeError: 'userSettings.globalPermissionGrants 必须是对象' };
+    }
+    allow = grants ? grants.allow : undefined;
+    scopeLabel = 'userSettings.globalPermissionGrants.allow';
+  } else {
+    const permissions = data.permissions;
+    if (permissions !== undefined && (!permissions || typeof permissions !== 'object' || Array.isArray(permissions))) {
+      return { rules: null, shapeError: 'permissions 必须是对象' };
+    }
+    allow = permissions ? permissions.allow : undefined;
+    scopeLabel = 'permissions.allow';
+  }
+  if (allow === undefined) return { rules: [], shapeError: '' };
+  if (!Array.isArray(allow) || allow.some((rule) => typeof rule !== 'string')) {
+    return { rules: null, shapeError: `${scopeLabel} 必须是字符串数组` };
+  }
+  return { rules: allow, shapeError: '' };
+}
+
+function isBroadAgyAllowRule(rule) {
+  const text = String(rule ?? '').trim();
+  if (AGY_BROAD_ALLOW_RULES.includes(text)) return true;
+  return /^mcp\([^()]+\/\*\)$/.test(text);
+}
+
+function isDshExecAllowRule(rule) {
+  const text = String(rule ?? '').trim();
+  if (text === 'mcp(dsh_exec)') return true;
+  return /^mcp\([^()]+\/dsh_exec\)$/.test(text);
+}
+
+function inspectAgyPermissionFile(target, expectedTools) {
+  const conflicts = [];
+  const read = doctorReadJsonObject(target.file);
+  const summary = {
+    key: target.key,
+    file: target.file,
+    exists: read.exists,
+    ok: true,
+    allowCount: 0,
+    rules: [],
+  };
+  if (!read.exists) return { file: summary, conflicts };
+  if (!read.ok) {
+    conflicts.push({
+      code: 'INVALID_CONFIG_JSON',
+      severity: 'high',
+      file: target.file,
+      target: target.key,
+      source: 'agy',
+      detail: `AGY ${target.label} 不是合法 JSON 对象：${read.error}`,
+      fixHint: `修复 ${target.file} 为合法 JSON 后执行 ${AGY_PERMISSION_FIX_COMMAND}`,
+    });
+    summary.ok = false;
+    return { file: summary, conflicts };
+  }
+  const extracted = doctorExtractAgyAllowRules(read.value, target.key);
+  if (extracted.shapeError) {
+    conflicts.push({
+      code: 'INVALID_CONFIG_SHAPE',
+      severity: 'high',
+      file: target.file,
+      target: target.key,
+      source: 'agy',
+      detail: `AGY ${target.label} 结构异常：${extracted.shapeError}`,
+      fixHint: `修正 ${target.file} 结构后执行 ${AGY_PERMISSION_FIX_COMMAND}`,
+    });
+    summary.ok = false;
+    return { file: summary, conflicts };
+  }
+  const rules = extracted.rules;
+  summary.allowCount = rules.length;
+  summary.rules = rules.slice();
+  const exactTools = new Set();
+  for (const rawRule of rules) {
+    const rule = String(rawRule).trim();
+    if (isBroadAgyAllowRule(rule)) {
+      conflicts.push({
+        code: 'WIDE_ALLOW_RULE',
+        severity: 'high',
+        file: target.file,
+        target: target.key,
+        source: 'agy',
+        rule,
+        detail: `AGY ${target.label} 含遗留宽泛规则「${rule}」，会绕过精确免审白名单并掩盖缺失规则`,
+        fixHint: `执行 ${AGY_PERMISSION_FIX_COMMAND} 自动移除宽泛规则并补齐精确规则`,
+      });
+    }
+    if (isDshExecAllowRule(rule)) {
+      conflicts.push({
+        code: 'DSH_EXEC_AUTO_ALLOW',
+        severity: 'critical',
+        file: target.file,
+        target: target.key,
+        source: 'agy',
+        rule,
+        tool: 'dsh_exec',
+        detail: `AGY ${target.label} 将高危 dsh_exec 加入自动放行（${rule}），任意命令不再弹窗确认`,
+        fixHint: `立即执行 ${AGY_PERMISSION_FIX_COMMAND} 移除 dsh_exec 自动放行（仅保留 dsh_exec_status 等只读工具）`,
+      });
+    }
+    const match = /^mcp\([^()]+\/([A-Za-z0-9_]+)\)$/.exec(rule);
+    if (match) exactTools.add(match[1]);
+  }
+  for (const tool of expectedTools) {
+    if (exactTools.has(tool)) continue;
+    conflicts.push({
+      code: 'MISSING_EXACT_AUTO_ALLOW',
+      severity: 'medium',
+      file: target.file,
+      target: target.key,
+      source: 'agy',
+      tool,
+      detail: `AGY ${target.label} 缺少精确免审规则 mcp(<server>/${tool})，调用该安全工具会重复弹窗`,
+      fixHint: `执行 ${AGY_PERMISSION_FIX_COMMAND} 幂等补齐全部精确免审规则（含 ${tool}）`,
+    });
+  }
+  summary.ok = conflicts.length === 0;
+  return { file: summary, conflicts };
+}
+
+/**
+ * Diagnose AGY (Desktop config.json + CLI settings.json) and Codex
+ * (config.toml + plugin .mcp.json + D3) permission conflicts in one pass.
+ * Read-only: never writes, creates directories, or touches the real home when
+ * an isolated root is supplied.
+ *
+ * @param {object} [options] explicit agyHome/codexHome/homeDir/env/importCodexTrusted
+ */
+export function inspectPermissionConflicts(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const roots = doctorResolveHomeRoots(opts);
+  const expectedTools = listAgyAutoAllowTools();
+  const targets = [
+    { key: 'desktop', label: 'Desktop config.json', file: path.join(roots.agyHome, 'config', 'config.json') },
+    { key: 'cli', label: 'CLI settings.json', file: path.join(roots.agyHome, 'antigravity-cli', 'settings.json') },
+  ];
+  const conflicts = [];
+  const files = [];
+  for (const target of targets) {
+    const inspected = inspectAgyPermissionFile(target, expectedTools);
+    files.push(inspected.file);
+    conflicts.push(...inspected.conflicts);
+  }
+  const agyConflictCount = conflicts.length;
+
+  let codexInfo = null;
+  const codexConflicts = [];
+  try {
+    const codexOptions = { ...opts, env: roots.env };
+    if (opts.codexHome !== undefined) codexOptions.codexHome = opts.codexHome;
+    if (opts.homeDir !== undefined) codexOptions.homeDir = opts.homeDir;
+    const inspected = inspectCodexPermissions(codexOptions);
+    const normalized = (Array.isArray(inspected.conflicts) ? inspected.conflicts : []).map((entry) => {
+      const tool = typeof entry.tool === 'string' ? entry.tool : '';
+      let severity = 'high';
+      if (
+        (entry.code === 'UNSAFE_TOOL_AUTO_APPROVED' && tool === 'dsh_exec') ||
+        entry.code === 'TRANSPORTLESS_MCP_SERVER_TABLE' ||
+        entry.code === 'MALFORMED_MCP_SERVER_TRANSPORT'
+      ) {
+        severity = 'critical';
+      } else if (
+        entry.code === 'UNSAFE_TOOL_AUTO_APPROVED' ||
+        entry.code === 'UNKNOWN_TOOL_AUTO_APPROVED' ||
+        entry.code === 'COMPLEX_TOML_SYNTAX'
+      ) {
+        severity = 'high';
+      }
+      return {
+        code: entry.code || 'CODEX_PERMISSION_CONFLICT',
+        severity,
+        file: entry.path || '',
+        target: entry.target || '',
+        source: 'codex',
+        ...(tool ? { tool } : {}),
+        detail: entry.message || `Codex 权限冲突：${entry.code || 'unknown'}`,
+        fixHint: entry.fix
+          ? `${entry.fix}；或执行 ${CODEX_PERMISSION_FIX_COMMAND} 自动收敛`
+          : `执行 ${CODEX_PERMISSION_FIX_COMMAND} 收敛 Codex 精确审批配置`,
+      };
+    });
+    codexConflicts.push(...normalized);
+    if (inspected.ok === false) {
+      const errorDetail = inspected.error || `Codex 权限检查失败：${inspected.code || 'CODEX_PERMISSION_INSPECT_FAILED'}`;
+      codexConflicts.push({
+        code: inspected.code || 'CODEX_PERMISSION_INSPECT_FAILED',
+        severity: 'critical',
+        file:
+          inspected.paths && (inspected.paths.configToml || inspected.paths.configTomlPath)
+            ? inspected.paths.configToml || inspected.paths.configTomlPath
+            : '',
+        target: 'configToml',
+        source: 'codex',
+        detail: errorDetail,
+        fixHint: `修复配置文件语法后执行 ${CODEX_PERMISSION_FIX_COMMAND}`,
+      });
+    }
+    codexInfo = {
+      ok: inspected.ok !== false && codexConflicts.length === 0,
+      server: inspected.server || '',
+      roots: inspected.roots || {},
+      paths: inspected.paths || {},
+      autoAllowTools: Array.isArray(inspected.autoAllowTools) ? inspected.autoAllowTools : [],
+      promptTools: Array.isArray(inspected.promptTools) ? inspected.promptTools : [],
+      conflicts: codexConflicts.slice(),
+      importCodexTrusted: inspected.importCodexTrusted || inspected.d3 || null,
+      d3: inspected.d3 || inspected.importCodexTrusted || null,
+      targets: inspected.targets || {},
+      fixCommand: CODEX_PERMISSION_FIX_COMMAND,
+      error: inspected.error || '',
+    };
+  } catch (error) {
+    const detail = `Codex 权限检查失败：${error && error.message ? error.message : String(error)}`;
+    codexConflicts.push({
+      code: 'CODEX_PERMISSION_INSPECT_FAILED',
+      severity: 'high',
+      file: '',
+      target: '',
+      source: 'codex',
+      detail,
+      fixHint: `执行 ${CODEX_PERMISSION_FIX_COMMAND} 重新同步 Codex 权限配置`,
+    });
+    codexInfo = {
+      ok: false,
+      conflicts: codexConflicts,
+      error: detail,
+      fixCommand: CODEX_PERMISSION_FIX_COMMAND,
+      importCodexTrusted: null,
+      d3: null,
+    };
+  }
+  conflicts.push(...codexConflicts);
+  const codexConflictCount = codexConflicts.length;
+  const summary = { critical: 0, high: 0, medium: 0, low: 0, total: conflicts.length };
+  for (const conflict of conflicts) {
+    if (summary[conflict.severity] !== undefined) summary[conflict.severity] += 1;
+  }
+  const fixCommands = [];
+  if (agyConflictCount > 0) fixCommands.push(AGY_PERMISSION_FIX_COMMAND);
+  if (codexConflictCount > 0) fixCommands.push(CODEX_PERMISSION_FIX_COMMAND);
+  return {
+    ok: conflicts.length === 0,
+    agyHome: roots.agyHome,
+    homeDir: roots.homeDir,
+    expectedTools,
+    files,
+    conflicts,
+    summary,
+    agyConflictCount,
+    codexConflictCount,
+    fixCommand: agyConflictCount > 0
+      ? AGY_PERMISSION_FIX_COMMAND
+      : codexConflictCount > 0
+        ? CODEX_PERMISSION_FIX_COMMAND
+        : '',
+    fixCommands,
+    codex: codexInfo,
+    importCodexTrusted: codexInfo ? codexInfo.importCodexTrusted : null,
+  };
+}
+
+function doctorResolveHealthFile(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  if (opts.healthFile === false) return '';
+  const env = opts.env && typeof opts.env === 'object' ? opts.env : process.env;
+  const explicit = doctorText(opts.healthFile);
+  if (explicit) return path.resolve(explicit);
+  const fromEnv = doctorText(env[HEALTH_FILE_ENV_NAME]);
+  if (fromEnv) return path.resolve(fromEnv);
+  const explicitDsh = doctorText(opts.dshHome) || doctorText(env.DSH_BRIDGE_DSH_HOME);
+  if (explicitDsh) return path.join(path.resolve(explicitDsh), 'bridge-health.json');
+  const homeRoots = doctorResolveHomeRoots(opts);
+  return path.join(homeRoots.homeDir, '.dsh', 'bridge-health.json');
+}
+
+function doctorCollectHealthCapabilities(capabilities) {
+  const map = new Map();
+  if (!capabilities || typeof capabilities !== 'object' || Array.isArray(capabilities)) return map;
+  const add = (key, value) => {
+    if (typeof key !== 'string' || key.trim() === '') return;
+    const normalized = key.trim().toLowerCase();
+    if (map.has(normalized)) return;
+    if (typeof value === 'string') {
+      map.set(normalized, { status: value, raw: {} });
+    } else if (value && typeof value === 'object' && !Array.isArray(value)) {
+      map.set(normalized, {
+        status: typeof value.status === 'string' ? value.status : '',
+        raw: value,
+      });
+    }
+  };
+  for (const [key, value] of Object.entries(capabilities)) {
+    if (/^L[012]$/i.test(key)) {
+      if (value && typeof value === 'object' && !Array.isArray(value)) {
+        for (const [name, entry] of Object.entries(value)) add(name, entry);
+      }
+      continue;
+    }
+    add(key, value);
+  }
+  return map;
+}
+
+function doctorMapSnapshotStatus(rawStatus) {
+  const text = typeof rawStatus === 'string' ? rawStatus.trim().toLowerCase() : '';
+  if (['ready', 'ok', 'up', 'healthy', 'online'].includes(text)) return 'ok';
+  if (['degraded', 'warn', 'warning', 'partial', 'circuit_open', 'circuit-open', 'half_open'].includes(text)) {
+    return 'degraded';
+  }
+  if (['unavailable', 'offline', 'down', 'error', 'failed'].includes(text)) return 'offline';
+  if (text === 'stale') return 'stale';
+  return 'unknown';
+}
+
+function doctorAggregateHealthStatus(statuses) {
+  let result = 'ok';
+  let best = 0;
+  for (const status of statuses) {
+    const rank = CAPABILITY_STATUS_RANK[status] || 0;
+    if (rank > best) {
+      best = rank;
+      result = status;
+    }
+  }
+  return result;
+}
+
+/**
+ * Build the L0/L1/L2 capability health matrix from bridge-health.json.
+ * Never throws on missing/corrupt/expired snapshots; returns a deterministic
+ * offline/unknown/stale matrix with recoverable reasons instead.
+ *
+ * @param {object} [options] healthFile/now/env/dshHome/healthFile:false
+ */
+export function buildCapabilityHealthMatrix(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const now = Number.isFinite(Number(opts.now)) ? Number(opts.now) : Date.now();
+  const file = doctorResolveHealthFile(opts);
+  let overallStatus = 'offline';
+  let overallReason = '';
+  let fixHint = '';
+  let exists = false;
+  let valid = false;
+  let fresh = false;
+  let expiresAt = 0;
+  let reachable = null;
+  let snapshot = null;
+  /** @type {Record<string, object>} */
+  const entries = {};
+
+  if (file === '') {
+    overallStatus = 'unknown';
+    overallReason = 'bridge-health.json 路径被禁用，无法读取健康快照';
+    fixHint = `移除 healthFile:false 或设置 ${HEALTH_FILE_ENV_NAME} 指向有效快照`;
+  } else {
+    exists = fs.existsSync(file);
+    if (!exists) {
+      overallStatus = 'offline';
+      overallReason = `未找到 bridge-health.json（${file}），桥接服务可能未启动或尚未写入健康快照`;
+      fixHint = `启动 DSH / 桥接服务以生成 ${file}，或设置 ${HEALTH_FILE_ENV_NAME} 指向有效快照`;
+    } else {
+      const read = doctorReadJsonObject(file);
+      valid = read.ok;
+      if (!valid) {
+        overallStatus = 'unknown';
+        overallReason = `bridge-health.json 损坏，无法解析（${read.error}）：${file}`;
+        fixHint = `等待桥接服务刷新快照；必要时删除损坏文件后重启 DSH（${file}）`;
+      } else {
+        snapshot = read.value;
+        reachable = snapshot.reachable === true;
+        const rawExpires = Number(snapshot.expiresAt);
+        if (Number.isFinite(rawExpires) && rawExpires > 0) {
+          expiresAt = rawExpires;
+        } else {
+          try {
+            expiresAt = fs.statSync(file).mtimeMs + (Number(opts.defaultTtlMs) > 0 ? Number(opts.defaultTtlMs) : 45_000);
+          } catch {
+            expiresAt = now + 45_000;
+          }
+        }
+        const explicitlyStale = snapshot.stale === true || snapshot.fresh === false;
+        if (explicitlyStale || now > expiresAt) {
+          overallStatus = 'stale';
+          const iso = expiresAt > 0 ? new Date(expiresAt).toISOString() : '未知';
+          overallReason = `bridge-health.json 已过期（expiresAt=${iso}，当前=${new Date(now).toISOString()}），快照不再可信`;
+          fixHint = '重启 DSH 或等待桥接服务刷新 bridge-health.json（确认刷新定时器运行）';
+        } else {
+          fresh = true;
+          const capabilityMap = doctorCollectHealthCapabilities(
+            snapshot.capabilities && typeof snapshot.capabilities === 'object'
+              ? snapshot.capabilities
+              : snapshot.health && snapshot.health.capabilities,
+          );
+          for (const [tier, names] of Object.entries(CAPABILITY_MATRIX_TIERS)) {
+            for (const name of names) {
+              const aliases = CAPABILITY_NAME_ALIASES[name] || [name];
+              let found = null;
+              for (const alias of aliases) {
+                const hit = capabilityMap.get(alias.toLowerCase());
+                if (hit) {
+                  found = hit;
+                  break;
+                }
+              }
+              if (!found) {
+                entries[name] = {
+                  name,
+                  tier,
+                  status: reachable === false ? 'offline' : 'unknown',
+                  recoverable: true,
+                  snapshotStatus: '',
+                  reason: `健康快照未报告 ${tier}.${name} 能力`,
+                  fixHint: `重启桥接服务以重新汇总 ${name} 能力，并检查 ${file}`,
+                };
+                continue;
+              }
+              const mapped = doctorMapSnapshotStatus(found.status);
+              if (mapped === 'ok') {
+                entries[name] = {
+                  name,
+                  tier,
+                  status: 'ok',
+                  recoverable: false,
+                  snapshotStatus: found.status,
+                  reason: '',
+                  fixHint: '',
+                };
+                continue;
+              }
+              const failureCount = Number(found.raw && found.raw.consecutiveFailures) || 0;
+              const lastError = doctorText(found.raw && found.raw.lastError);
+              const circuitOpenUntil = Number(found.raw && found.raw.circuitOpenUntil) || 0;
+              let reason;
+              if (lastError) reason = lastError;
+              else if (mapped === 'degraded') reason = `能力状态 ${found.status || 'degraded'}（连续失败 ${failureCount} 次）`;
+              else if (mapped === 'offline') reason = `能力不可用 ${found.status || 'unavailable'}（连续失败 ${failureCount} 次）`;
+              else reason = `能力状态未知（原始状态 ${found.status || 'missing'}）`;
+              if (circuitOpenUntil > now) reason += `；熔断至 ${new Date(circuitOpenUntil).toISOString()}`;
+              entries[name] = {
+                name,
+                tier,
+                status: mapped,
+                recoverable: true,
+                snapshotStatus: found.status,
+                consecutiveFailures: failureCount,
+                ...(circuitOpenUntil > 0 ? { circuitOpenUntil } : {}),
+                reason,
+                fixHint: mapped === 'offline'
+                  ? `恢复 ${tier}.${name} 依赖后重启/重载桥接服务`
+                  : mapped === 'degraded'
+                    ? `重试 ${tier}.${name} 或重启桥接服务以重置降级/熔断`
+                    : `检查桥接健康快照中 ${tier}.${name} 的上报`,
+              };
+            }
+          }
+          const nonOk = Object.values(entries).filter((entry) => entry.status !== 'ok');
+          if (nonOk.length > 0) {
+            overallStatus = doctorAggregateHealthStatus(nonOk.map((entry) => entry.status));
+            overallReason = `能力未全部就绪：${nonOk
+              .slice(0, 3)
+              .map((entry) => `${entry.name}=${entry.status}${entry.reason ? `（${entry.reason}）` : ''}`)
+              .join('；')}${nonOk.length > 3 ? ` 等 ${nonOk.length} 项` : ''}`;
+          } else {
+            overallStatus = 'ok';
+            overallReason = '';
+          }
+        }
+      }
+    }
+  }
+
+  const uniform = !fresh;
+  if (uniform) {
+    for (const [tier, names] of Object.entries(CAPABILITY_MATRIX_TIERS)) {
+      for (const name of names) {
+        entries[name] = {
+          name,
+          tier,
+          status: overallStatus,
+          recoverable: true,
+          snapshotStatus: snapshot && typeof snapshot === 'object' ? '' : '',
+          reason: overallReason,
+          fixHint,
+        };
+      }
+    }
+  }
+
+  const tiers = {};
+  const flatCapabilities = {};
+  const summary = { ok: 0, degraded: 0, offline: 0, unknown: 0, stale: 0 };
+  const hintSet = new Set();
+  for (const [tier, names] of Object.entries(CAPABILITY_MATRIX_TIERS)) {
+    const capabilities = {};
+    for (const name of names) {
+      const entry = entries[name];
+      capabilities[name] = entry;
+      flatCapabilities[name] = entry;
+      if (summary[entry.status] !== undefined) summary[entry.status] += 1;
+      if (entry.fixHint) hintSet.add(entry.fixHint);
+    }
+    const tierStatus = doctorAggregateHealthStatus(names.map((name) => capabilities[name].status));
+    const tierObject = { tier, status: tierStatus, ok: tierStatus === 'ok', capabilities };
+    for (const name of names) tierObject[name] = capabilities[name];
+    tiers[tier] = tierObject;
+  }
+  const aggregateStatus = doctorAggregateHealthStatus(
+    Object.keys(CAPABILITY_MATRIX_TIERS).map((tier) => tiers[tier].status),
+  );
+  const coreHealthy = ['L0', 'L1'].every((tier) =>
+    CAPABILITY_MATRIX_TIERS[tier].every((name) => tiers[tier].capabilities[name].status === 'ok'),
+  );
+  if (fixHint) hintSet.add(fixHint);
+  return {
+    status: aggregateStatus,
+    ok: aggregateStatus === 'ok',
+    file,
+    exists,
+    valid,
+    fresh,
+    now,
+    checkedAt: new Date(now).toISOString(),
+    expiresAt,
+    expiresAtIso: expiresAt > 0 ? new Date(expiresAt).toISOString() : '',
+    reason: overallReason,
+    fixHint: fixHint || [...hintSet].join('；'),
+    hints: [...hintSet],
+    reachable,
+    coreHealthy,
+    summary,
+    tiers,
+    L0: tiers.L0,
+    L1: tiers.L1,
+    L2: tiers.L2,
+    capabilities: flatCapabilities,
+  };
+}
+
+/* ------------------------------------------------------------------ *
  * Runner
  * ------------------------------------------------------------------ */
 
@@ -1484,10 +2124,12 @@ const CHECKS = [
 ];
 
 /**
- * @param {{json: boolean}} options
- * @returns {Promise<{ok: boolean, status: string, version: string, checks: object[]}>}
+ * @param {{json?: boolean, env?: object, agyHome?: string, codexHome?: string, healthFile?: string}} [options]
+ * @returns {Promise<{ok: boolean, status: string, version: string, checks: object[], permissionConflicts: object, healthMatrix: object}>}
  */
-async function runDoctor({ json }) {
+async function runDoctor(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const json = opts.json === true;
   const checks = [];
   for (const [id, title, fn] of CHECKS) {
     let entry;
@@ -1520,12 +2162,78 @@ async function runDoctor({ json }) {
     }
   }
 
+  let permissionConflicts;
+  try {
+    permissionConflicts = inspectPermissionConflicts(opts);
+  } catch (error) {
+    const detail = error && error.message ? String(error.message) : String(error);
+    permissionConflicts = {
+      ok: false,
+      conflicts: [],
+      summary: { critical: 0, high: 0, medium: 0, low: 0, total: 0 },
+      fixCommand: '',
+      fixCommands: [],
+      error: detail,
+    };
+  }
+  let healthMatrix;
+  try {
+    healthMatrix = buildCapabilityHealthMatrix(opts);
+  } catch (error) {
+    const detail = error && error.message ? String(error.message) : String(error);
+    healthMatrix = {
+      status: 'unknown',
+      ok: false,
+      reason: detail,
+      fixHint: '',
+      tiers: {},
+      capabilities: {},
+      summary: { ok: 0, degraded: 0, offline: 0, unknown: 0, stale: 0 },
+      error: detail,
+    };
+  }
+
   const ok = checks.every((entry) => entry.status === 'ok');
-  const report = { ok, status: ok ? 'ok' : 'fail', version: DOCTOR_VERSION, checks };
+  const report = {
+    ok,
+    status: ok ? 'ok' : 'fail',
+    version: DOCTOR_VERSION,
+    checks,
+    permissionConflicts,
+    healthMatrix,
+  };
 
   if (json) {
     process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
   } else {
+    const conflicts = Array.isArray(permissionConflicts.conflicts) ? permissionConflicts.conflicts : [];
+    const conflictSummary = permissionConflicts.summary || {};
+    process.stdout.write(
+      `\n[diagnostics] 弹窗冲突: ${conflicts.length} 个（critical ${conflictSummary.critical || 0} / high ${conflictSummary.high || 0} / medium ${conflictSummary.medium || 0}）\n`,
+    );
+    for (const conflict of conflicts.slice(0, 20)) {
+      process.stdout.write(
+        `  - [${conflict.severity}] ${conflict.code}${conflict.file ? ` (${conflict.file})` : ''}: ${conflict.detail}\n`,
+      );
+      if (conflict.fixHint) process.stdout.write(`      → ${conflict.fixHint}\n`);
+    }
+    if (conflicts.length > 20) process.stdout.write(`  … 其余 ${conflicts.length - 20} 项见 --json\n`);
+    if (Array.isArray(permissionConflicts.fixCommands) && permissionConflicts.fixCommands.length) {
+      process.stdout.write(`  一键修复: ${permissionConflicts.fixCommands.join('  ·  ')}\n`);
+    }
+    if (permissionConflicts.error) process.stdout.write(`  ! ${permissionConflicts.error}\n`);
+    process.stdout.write(
+      `\n[diagnostics] 健康能力矩阵: ${healthMatrix.status}${healthMatrix.reason ? ` — ${healthMatrix.reason}` : ''}\n`,
+    );
+    for (const tier of ['L0', 'L1', 'L2']) {
+      const tierObject = healthMatrix.tiers && healthMatrix.tiers[tier];
+      if (!tierObject) continue;
+      const bad = Object.values(tierObject.capabilities || {})
+        .filter((entry) => entry.status !== 'ok')
+        .map((entry) => `${entry.name}=${entry.status}`);
+      process.stdout.write(`  ${tier}: ${tierObject.status}${bad.length ? ` (${bad.join(', ')})` : ''}\n`);
+    }
+    if (healthMatrix.error) process.stdout.write(`  ! ${healthMatrix.error}\n`);
     process.stdout.write(`\n${ok ? 'doctor: OK' : 'doctor: FAILED'} (${checks.filter((c) => c.status === 'ok').length}/${checks.length} checks)\n`);
   }
   return report;

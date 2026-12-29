@@ -28,8 +28,8 @@ import {
   DEFAULT_MAX_READ_BYTES,
   DEFAULT_MAX_READS_PER_TURN,
   GUARD_REASON,
-  evaluatePreToolGuard,
-  handleRawInput,
+  evaluatePreToolGuard as evaluatePreToolGuardRaw,
+  handleRawInput as handleRawInputRaw,
   isGuardDisabled,
 } from '../clients/codex-economy-plugin/bin/pre-tool-guard.mjs';
 
@@ -43,6 +43,22 @@ function makeTempDir() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-economy-guard-test-'));
   tempDirs.push(dir);
   return dir;
+}
+
+// Tests must never read, mutate or delete the real ~/.dsh/bridge-health.json.
+const ISOLATED_DISCOVERY_DIR = makeTempDir();
+const HEALTH_ISOLATION = Object.freeze({
+  skipDefaultHealthFile: true,
+  healthFile: false,
+  discoveryDir: ISOLATED_DISCOVERY_DIR,
+});
+
+function evaluatePreToolGuard(payload, options = {}) {
+  return evaluatePreToolGuardRaw(payload, { ...HEALTH_ISOLATION, ...(options || {}) });
+}
+
+function handleRawInput(rawInput, options = {}) {
+  return handleRawInputRaw(rawInput, { ...HEALTH_ISOLATION, ...(options || {}) });
 }
 
 before(() => {
@@ -265,6 +281,9 @@ import { evaluatePreToolGuard } from ${JSON.stringify(guardUrl)};
 const options = {
   env: { DSH_ECONOMY_MAX_READS_PER_TURN: '100000' },
   stateFile: ${JSON.stringify(stateFile)},
+  skipDefaultHealthFile: true,
+  healthFile: false,
+  discoveryDir: ${JSON.stringify(ISOLATED_DISCOVERY_DIR)},
 };
 for (let i = 0; i < ${iterations}; i += 1) {
   evaluatePreToolGuard(

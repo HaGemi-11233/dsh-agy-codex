@@ -1,5 +1,16 @@
 {
   "hooks": {
-    "PreToolUse": []
+    "PreToolUse": [],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./bin/user-prompt-intent.mjs",
+            "timeout": 3
+          }
+        ]
+      }
+    ]
   }
 }

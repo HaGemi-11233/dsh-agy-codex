@@ -3,10 +3,11 @@
  * AGY PreToolUse hook（dsh-bridge 三端薄客户端）。
  *
  * 五件事，互不干扰：
- *   A. 安全放行：只自动放行本桥的 DSH 工具（15 个）；`dsh_dispatch_chunks` 属已知 exec
- *      工具但保持宿主审批（`decision:"ask"`），其余工具一律 `decision:"ask"`，
- *      交回宿主自己的 Allow / "Always Allow" 缓存判定。空 `{}` 会被 AGY 当成拒绝，
- *      所以非本桥工具必须显式输出 `ask`。
+ *   A. 安全放行：免审自动放行集直接由单一真源 `./lib/tool-catalog.mjs` 的
+ *      `listAgyAutoAllowTools()` 动态生成（含只读 `dsh_exec_status`，绝不含 `dsh_exec`）；
+ *      `dsh_dispatch_chunks` 属已知 exec 工具但保持宿主审批（`decision:"ask"`），
+ *      其余工具一律 `decision:"ask"`，交回宿主自己的 Allow / "Always Allow" 缓存判定。
+ *      空 `{}` 会被 AGY 当成拒绝，所以非本桥工具必须显式输出 `ask`。
  *   B. 预算前置交接：发起下一次工具调用前读轮次/预算计数器，越过软阈值就把
  *      「先落盘 runId 状态、未决验收项、原文契约指针」注入 `reason`，越过硬阈值
  *      升级为 handoff-required。只改提示文本，绝不影响安全判定。
@@ -49,27 +50,14 @@ import {
   readContextWatermarkConfig,
   resolveProviderCacheTtlSec,
 } from './lib/economy-core.mjs';
+import { listAgyAutoAllowTools } from './lib/tool-catalog.mjs';
 
 export { readContextWatermarkConfig };
 
-/** 本桥自动放行的 15 个工具（与 tri-agy-mcp.mjs 的 TOOLS 对应）。 */
-const ALLOWED_DSH_TOOLS = new Set([
-  'tri_status',
-  'dsh_context',
-  'dsh_wait',
-  'dsh_notify',
-  'dsh_ask',
-  'dsh_approve',
-  'dsh_quote_session',
-  'dsh_cli_sessions',
-  'codex_consult',
-  'codex_review',
-  'bridge_plan_chunks',
-  'dsh_exec',
-  'dsh_create_session',
-  'dsh_send_message',
-  'dsh_cancel_turn',
-]);
+/** 本桥自动免审放行集：由单一真源 tool-catalog.mjs 动态生成，禁止手工维护副本。 */
+export const ALLOWED_DSH_TOOLS = new Set(listAgyAutoAllowTools());
+// 高危执行工具 dsh_exec 任何情况下都不得进入自动放行集。
+ALLOWED_DSH_TOOLS.delete('dsh_exec');
 
 /** 已知但必须由宿主审批的本桥工具：不进入自动放行白名单。 */
 const APPROVAL_REQUIRED_DSH_TOOLS = new Set(['dsh_dispatch_chunks']);
@@ -1141,6 +1129,25 @@ export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
   }
   if (circuitTriggered) {
     payload.reason += `\n${circuit.reason}`;
+  }
+
+  // W1b：codex_wait 进入免审放行集后仍需记录共享绝对 cacheDeadlineAt，
+  // 供 PostToolUse 无思考续等（不注入 waitId、不改写参数）。
+  if (matched.tool === 'codex_wait' && isWaitContinueHookEnabled(env)) {
+    const effective = effectiveWaitArgs(safeInput.toolCall, matched).inner;
+    const jobId = isNonEmptyString(effective.jobId) ? effective.jobId.trim() : '';
+    if (jobId !== '') {
+      recordWaitDeadlineState(
+        `${CODEX_WAIT_STATE_PREFIX}${jobId}`,
+        {
+          cacheDeadlineAt: resolveCacheDeadlineAt(safeInput.toolCall, matched, env, safeNowMs),
+          startedAt: safeNowMs,
+          toolName: 'codex_wait',
+        },
+        env,
+        deps,
+      );
+    }
   }
 
   // W1b：为本桥 dsh_wait（以及 waitTimeoutSec>0 的 dsh_create_session）注入唯一 waitId；

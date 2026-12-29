@@ -6,7 +6,7 @@
  * 接缝（全部是宿主公开 seam，不修改 harness 契约）：
  * 1. `systemPrompt.section` —— 一段建议性过程纪律；默认静态以保住前缀缓存。
  * 2. `agent/pre-step` —— 确定性提醒：统计连续静默步数，按被无视次数升级文案，
- *    连续被无视到 `maxConsecutiveMisses` 后熔断暂停。
+ *    连续被无视到 `maxConsecutiveMisses` 后进入冷却，再按低频恢复节奏提醒。
  * 3. `tools/pre-execute` —— 可选 P2 硬闸（默认关闭）：拦下静默步的工具调用，
  *    按步原子、每回合最多 `maxPerTurn` 次。
  *
@@ -31,6 +31,7 @@ import { isRealUserMessage, scanSurface, summarizeRecentTools } from './surface.
 import {
   findForbiddenProhibition,
   hardSystemLine,
+  recoveryReminderText,
   reminderText,
   toolBlockReason,
   wrapSystemReminder,
@@ -367,15 +368,20 @@ export function registerProgressRules(ctx, rawConfig = {}) {
       const scan = scanSurface(session);
       const step = Number(payload?.step);
 
-      // 回合边界：循环判定「本回合第一步」或 surface 上出现新的真实用户消息。边界步不提醒。
+      // 回合边界只看 surface 上真正新增的真实用户消息。宿主注入（time-context /
+      // runtime-context / skill-catalog / agent-instructions / progress-rules）
+      // 会被 scanSurface 跳过，不会在这里触发 flushTurn 清零计数。
       const newRealUser = scan.latestUser !== null
         && isRealUserMessage(scan.latestUser)
         && scan.latestUser.seq !== state.lastUserSeq;
-      if (!(step > 1) || newRealUser) {
-        if (newRealUser) state.lastUserSeq = scan.latestUser.seq;
+      if (newRealUser) {
+        state.lastUserSeq = scan.latestUser.seq;
         flushTurn(ctx, registry, state, config);
         return decision;
       }
+      // 同一真实回合内的重入（例如再次以 step <= 1 进入）：跳过本步提醒，
+      // 但绝不能再次 flushTurn 把已累计的静默/熔断计数清零。
+      if (!(step > 1)) return decision;
 
       if (scan.latestAssistant !== null) observeAssistant(state, scan.latestAssistant, config);
 
@@ -386,6 +392,7 @@ export function registerProgressRules(ctx, rawConfig = {}) {
         // 没有文案可注入：计数器保持诚实，但保持静默。
         state.silentRun = 0;
         state.awaitingCompliance = true;
+        if (state.coolingDown === true) state.cooldownRecovered = true;
         return decision;
       }
 
@@ -397,7 +404,9 @@ export function registerProgressRules(ctx, rawConfig = {}) {
         })
         : '';
       const text = wrapSystemReminder(
-        reminderText({ level: gate.level, config, silentRun: gate.silentRun, summary }),
+        gate.recovery === true
+          ? recoveryReminderText({ config, silentRun: gate.silentRun, summary })
+          : reminderText({ level: gate.level, config, silentRun: gate.silentRun, summary }),
         { mode: config.wrapSystemReminder, streak: state.streak },
       );
       const message = {
@@ -414,10 +423,16 @@ export function registerProgressRules(ctx, rawConfig = {}) {
         const proceed = typeof next === 'function' ? next : async () => ({ kind: 'allow' });
         const session = exec?.agent?.session;
         if (session === undefined || session === null) return proceed();
+        // 取消/中止路径不参与硬闸判定，直接放行。
+        if (exec?.signal?.aborted === true) return proceed();
         const state = registry.forSession(session);
         const current = scanSurface(session).latestAssistant;
         const stepKey = String(current?.seq ?? 'unknown-step');
-        const verdict = decideToolBlock(state, { stepKey, hasText: current?.hasText === true }, config);
+        const verdict = decideToolBlock(
+          state,
+          { stepKey, hasText: current?.hasText === true, toolName: exec?.name },
+          config,
+        );
         if (verdict.deny === false) return proceed();
         return { kind: 'deny', reason: toolBlockReason(exec?.name) };
       });

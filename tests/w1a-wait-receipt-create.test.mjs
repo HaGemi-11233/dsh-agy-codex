@@ -41,6 +41,7 @@ function requestJson(url, options = {}) {
   const payload = opts.body === undefined ? null : Buffer.from(JSON.stringify(opts.body), 'utf8');
   const headers = {
     accept: 'application/json',
+    'x-bridge-caller-session': 'w1a-test-session',
     ...(payload ? { 'content-type': 'application/json', 'content-length': String(payload.length) } : {}),
     ...(opts.headers || {}),
   };

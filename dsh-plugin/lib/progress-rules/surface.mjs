@@ -130,20 +130,24 @@ export function describeUser(event) {
 }
 
 /**
- * 是否为真实用户回合边界。我们自己的通知 `source.kind = progress-rules`
- * （另有 runtime-context / time-context 注入）不能被当成人类用户，因此只有不同 kind 才重置。
+ * 是否为真实用户回合边界。
+ *
+ * 严格白名单：只有 `source.kind === 'user'` 的人类消息才算。宿主注入的
+ * `time-context`、`runtime-context`、`skill-catalog`、`agent-instructions`、
+ * 本插件 `progress-rules` 通知等一律排除。
  * @param {{kind?:string}|null} user - 已投影的用户消息。
  * @returns {boolean} 是否开启新回合。
  */
 export function isRealUserMessage(user) {
-  return user !== null && user !== undefined && user.kind !== NOTICE_SOURCE_KIND;
+  return user?.kind === 'user';
 }
 
 /**
  * 从 surface 最新节点向前扫描。
  *
- * 返回最新助手消息（P2 的原子 step 锚点）、最新用户消息（回合边界），以及最多
- * `maxSilentAssistants` 条「带工具调用但没有正文」的尾部助手消息（S1 摘要输入）。
+ * 返回最新助手消息（P2 的原子 step 锚点）、最近一条真实用户消息（回合边界，
+ * 会跳过宿主注入向前回溯），以及最多 `maxSilentAssistants` 条「带工具调用但没有
+ * 正文」的尾部助手消息（S1 摘要输入，同样跨过所有宿主注入）。
  *
  * @param {object} session - agent 会话。
  * @param {{ maxNodes?: number, maxSilentAssistants?: number }} options - 扫描边界。
@@ -166,7 +170,9 @@ export function scanSurface(session, { maxNodes = DEFAULT_MAX_NODES, maxSilentAs
       latestAssistant = describeAssistant(event);
       latestAssistantIndex = index;
     } else if (latestUser === null && event.type === 'user/message') {
-      latestUser = describeUser(event);
+      const described = describeUser(event);
+      // 最新一条可能是宿主注入，必须继续向前找到真正的用户回合边界。
+      if (isRealUserMessage(described)) latestUser = described;
     }
     if (latestAssistant !== null && latestUser !== null) break;
   }
@@ -179,8 +185,8 @@ export function scanSurface(session, { maxNodes = DEFAULT_MAX_NODES, maxSilentAs
       const event = readEvent(session, nodes[index]);
       if (event === null) continue;
       if (event.type === 'user/message') {
-        // 我们自己的通知会夹在静默步之间，不能截断摘要；真实用户消息才表示上一回合结束。
-        if (describeUser(event).kind === NOTICE_SOURCE_KIND) continue;
+        // 所有非真实用户注入都会夹在静默步之间，不能截断摘要；真实用户消息才表示上一回合结束。
+        if (!isRealUserMessage(describeUser(event))) continue;
         break;
       }
       if (event.type !== 'assistant/message') continue;

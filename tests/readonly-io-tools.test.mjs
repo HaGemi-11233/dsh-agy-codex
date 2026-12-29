@@ -21,9 +21,34 @@ import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 
 import { startUnifiedBridgeServer } from '../dsh-plugin/lib/core/bridge-server.mjs';
-import { analyzeRegexSafety, readonlySearch } from '../dsh-plugin/lib/core/readonly-io.mjs';
+import {
+  analyzeRegexSafety,
+  readonlyReadBatch,
+  readonlySearch,
+} from '../dsh-plugin/lib/core/readonly-io.mjs';
 
 const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'dsh-plugin');
+
+// Strict environment isolation: never read the host ~/.codex, ~/.dsh or
+// readonly persistence file. Every path points inside a throwaway temp tree.
+const TEST_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-agy-codex-readonly-env-'));
+const TEST_HOME = path.join(TEST_ROOT, 'home');
+const TEST_CODEX_HOME = path.join(TEST_ROOT, 'codex-home');
+const TEST_READONLY_FILE = path.join(TEST_ROOT, 'readonly-workspaces.json');
+fs.mkdirSync(TEST_HOME, { recursive: true });
+fs.mkdirSync(TEST_CODEX_HOME, { recursive: true });
+const ISOLATED_ENV = {
+  HOME: TEST_HOME,
+  USERPROFILE: TEST_HOME,
+  CODEX_HOME: TEST_CODEX_HOME,
+  DSH_BRIDGE_READONLY_WORKSPACES_FILE: TEST_READONLY_FILE,
+};
+/** @type {Map<string, string|undefined>} */
+const SAVED_ENV = new Map();
+for (const [key, value] of Object.entries(ISOLATED_ENV)) {
+  SAVED_ENV.set(key, process.env[key]);
+  process.env[key] = value;
+}
 
 /** @param {string} url @param {{method?: string, headers?: Record<string,string>, body?: unknown}} [options] */
 function requestJson(url, options = {}) {
@@ -33,6 +58,7 @@ function requestJson(url, options = {}) {
   const payload = opts.body === undefined ? null : Buffer.from(JSON.stringify(opts.body), 'utf8');
   const headers = {
     accept: 'application/json',
+    'x-bridge-caller-session': 'readonly-io-test-session',
     ...(payload ? { 'content-type': 'application/json', 'content-length': String(payload.length) } : {}),
     ...(opts.headers || {}),
   };
@@ -151,10 +177,19 @@ async function harness() {
 }
 
 after(async () => {
-  if (!H) return;
-  await H.server.close();
-  fs.rmSync(H.sandbox, { recursive: true, force: true });
-  H = null;
+  try {
+    if (H) {
+      await H.server.close();
+      fs.rmSync(H.sandbox, { recursive: true, force: true });
+      H = null;
+    }
+  } finally {
+    for (const [key, value] of SAVED_ENV) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    fs.rmSync(TEST_ROOT, { recursive: true, force: true });
+  }
 });
 
 test('read-scope auth: readSecret alone reaches both readonly routes without execSecret or a ticket', async () => {
@@ -649,4 +684,87 @@ test('search worker: UNSAFE_REGEX is still rejected on the main thread before wo
   assert.equal(viaHttp.status, 400);
   assert.equal(viaHttp.json.ok, false);
   assert.equal(viaHttp.json.code, 'UNSAFE_REGEX');
+});
+
+test('default cwd: multi-root never gets hijacked by a trusted project root', async () => {
+  const h = await harness();
+  assert.equal(process.env.CODEX_HOME, TEST_CODEX_HOME);
+  assert.equal(process.env.HOME, TEST_HOME);
+  assert.equal(process.env.USERPROFILE, TEST_HOME);
+  assert.equal(process.env.DSH_BRIDGE_READONLY_WORKSPACES_FILE, TEST_READONLY_FILE);
+
+  const trusted = path.join(h.sandbox, 'codex-trusted-project');
+  fs.mkdirSync(trusted, { recursive: true });
+  fs.writeFileSync(path.join(trusted, 'trusted.txt'), 'TRUSTED_SECRET\n', 'utf8');
+  const allowedRoots = [trusted, h.workspace];
+
+  // No explicit cwd + multiple roots + no verified default => structured error.
+  const batchNoDefault = readonlyReadBatch(
+    { items: [{ path: 'docs.md' }] },
+    { allowedRoots },
+  );
+  assert.equal(batchNoDefault.status, 400);
+  assert.equal(batchNoDefault.body.ok, false);
+  assert.equal(batchNoDefault.body.code, 'CWD_REQUIRED');
+  assert.match(batchNoDefault.body.error, /explicit cwd/i);
+
+  const searchNoDefault = await readonlySearch(
+    { queries: [{ pattern: 'NEEDLE_B' }] },
+    { allowedRoots },
+  );
+  assert.equal(searchNoDefault.status, 400);
+  assert.equal(searchNoDefault.body.ok, false);
+  assert.equal(searchNoDefault.body.code, 'CWD_REQUIRED');
+
+  // Caller-verified current workspace wins over any other authorized root.
+  for (const option of [
+    { defaultCwd: h.workspace },
+    { currentWorkspace: h.workspace },
+    { execRoots: [trusted, h.workspace] },
+    { primaryRoots: [h.workspace] },
+  ]) {
+    const effective =
+      'execRoots' in option
+        ? { allowedRoots, primaryRoots: [h.workspace], ...option }
+        : { allowedRoots, ...option };
+    const res = readonlyReadBatch(
+      { items: [{ path: 'docs.md' }] },
+      effective,
+    );
+    if ('execRoots' in option) {
+      // Multiple explicit execRoots are ambiguous; on their own they must not
+      // pick roots[0]. The unique primaryRoots fallback is not consulted when
+      // execRoots itself is ambiguous.
+      assert.equal(res.status, 400);
+      assert.equal(res.body.code, 'CWD_REQUIRED');
+      continue;
+    }
+    assert.equal(res.status, 200, `expected success for ${JSON.stringify(Object.keys(option))}`);
+    assert.equal(res.body.ok, true);
+    assert.match(res.body.items[0].content, /NEEDLE_B/);
+  }
+
+  const batchExecUnique = readonlyReadBatch(
+    { items: [{ path: 'docs.md' }] },
+    { allowedRoots, execRoots: [h.workspace] },
+  );
+  assert.equal(batchExecUnique.status, 200);
+  assert.equal(batchExecUnique.body.ok, true);
+  assert.match(batchExecUnique.body.items[0].content, /NEEDLE_B/);
+
+  const searchDefault = await readonlySearch(
+    { queries: [{ pattern: 'NEEDLE_B' }] },
+    { allowedRoots, primaryRoots: [h.workspace] },
+  );
+  assert.equal(searchDefault.status, 200);
+  assert.equal(searchDefault.body.ok, true);
+  assert.ok(searchDefault.body.totalMatches >= 1);
+
+  // A caller default outside every authorized root fails closed.
+  const outsideDefault = readonlyReadBatch(
+    { items: [{ path: 'docs.md' }] },
+    { allowedRoots, defaultCwd: h.sandbox },
+  );
+  assert.equal(outsideDefault.status, 403);
+  assert.equal(outsideDefault.body.code, 'PATH_OUTSIDE_WORKSPACE');
 });

@@ -95,6 +95,22 @@ export function reminderText({ level, config, silentRun, summary = '' }) {
 }
 
 /**
+ * 冷却期后的低频简短恢复提醒。
+ *
+ * 与常规分级提醒不同：不随 streak 升级，只重申「先补可见正文，再继续调用工具」，
+ * 用于在熔断冷却后保持低频存在感而不是永久静默。
+ *
+ * @param {{ config?: object, silentRun?: number, summary?: string }} [input]
+ * @returns {string} 简短提醒文案。
+ */
+export function recoveryReminderText({ config, silentRun = 0, summary = '' } = {}) {
+  const suffix = config?.dynamicContext === true ? contextSuffix({ silentRun, summary }) : '';
+  return '（过程纪律简要提醒）你已连续多步只调用工具而未补充面向用户的可见正文。'
+    + '请先用 1–2 句可见正文（不要只写在 thinking/reasoning 里）说明当前进展与下一步，'
+    + `再继续调用工具推进原任务。${suffix}`;
+}
+
+/**
  * 可选地把提醒包进 `<system-reminder>`。
  *
  * 宿主只包裹 `role === 'system'` 的消息，因此 `user` 通知原样透传、不会被二次包裹；

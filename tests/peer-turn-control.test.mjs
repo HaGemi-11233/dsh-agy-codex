@@ -31,6 +31,7 @@ import { registerUnifiedDshTools } from '../dsh-plugin/lib/tools/dsh-tools.mjs';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PLUGIN_ROOT = path.join(ROOT, 'dsh-plugin');
 const AGY_CLIENT = path.join(ROOT, 'clients', 'agy-plugin', 'bin', 'tri-agy-mcp.mjs');
+const DEFAULT_CALLER_SESSION_ID = 'peer-turn-control-caller';
 
 /** @type {string[]} */
 const sandboxes = [];
@@ -119,10 +120,17 @@ async function startHarness(t, { codexDriver, makeCodexDriver } = {}) {
   server.store.registerWorkspace(workspace);
 
   const post = async (route, secret, body) => {
+    const payload = body && typeof body === 'object' ? body : {};
+    const headers = { 'content-type': 'application/json', authorization: `Bearer ${secret}` };
+    // R4 requires a non-empty caller identity on peer routes; default it in the
+    // trusted header so steer keeps rejecting stray body keys as designed.
+    if (!Object.prototype.hasOwnProperty.call(payload, 'callerSessionId')) {
+      headers['x-bridge-caller-session'] = DEFAULT_CALLER_SESSION_ID;
+    }
     const response = await fetch(`${server.url}${route}`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${secret}` },
-      body: JSON.stringify(body ?? {}),
+      headers,
+      body: JSON.stringify(payload),
       signal: AbortSignal.timeout(15_000),
     });
     const text = await response.text();
@@ -161,7 +169,14 @@ function submitActiveJob(server, workspace, { clientId = 'codex', action = 'cons
     action,
     workspaceRoot: workspace,
     prompt: 'steerable consult',
-    metadata: { source: 'bridge_peer_async', clientId, action, sandboxMode: 'read-only', approvalPolicy: 'never' },
+    metadata: {
+      source: 'bridge_peer_async',
+      clientId,
+      callerSessionId: DEFAULT_CALLER_SESSION_ID,
+      action,
+      sandboxMode: 'read-only',
+      approvalPolicy: 'never',
+    },
     run: (jobCtx) => {
       if (handle) jobCtx.registerHandle(handle);
       if (typeof register === 'function') register(jobCtx);

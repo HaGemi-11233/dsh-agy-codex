@@ -59,6 +59,16 @@
       "sourceDir": "dsh-plugin/lib/progress-rules",
       "peerDir": "dsh-plugin/lib/progress-rules",
       "pattern": "*"
+    },
+    {
+      "id": "circuit-breaker",
+      "source": "clients/agy-plugin/bin/lib/circuit-breaker.mjs",
+      "peer": "agy-plugin/bin/lib/circuit-breaker.mjs"
+    },
+    {
+      "id": "l2-worker-supervisor",
+      "source": "dsh-plugin/lib/core/l2-worker-supervisor.mjs",
+      "peer": "dsh-plugin/lib/l2-worker-supervisor.mjs"
     }
   ],
   "projection": [
@@ -94,6 +104,45 @@
         "stripArrayValues": {
           "SOURCE_PROVIDERS": ["codex"]
         }
+      }
+    },
+    {
+      "id": "apply-global-permissions",
+      "source": "scripts/apply-global-permissions.mjs",
+      "peer": "scripts/apply-global-permissions.mjs",
+      "projection": "inline-source-scan-policy-import",
+      "options": {
+        "ignoreComments": true,
+        "importAliases": {
+          "../dsh-plugin/lib/core/tool-catalog.mjs": "../dsh-plugin/lib/tool-catalog.mjs"
+        }
+      }
+    },
+    {
+      "id": "workspace-policy",
+      "source": "dsh-plugin/lib/core/workspace-policy.mjs",
+      "peer": "dsh-plugin/lib/workspace-policy.mjs",
+      "projection": "inline-source-scan-policy-import",
+      "options": {
+        "ignoreComments": true,
+        "importAliases": {
+          "./permission-policy.mjs": "./security-policy.mjs"
+        },
+        "tokenReplacements": [
+          ["(?:dsh-agy-client|dsh-codex-client)", "dsh-agy-client"],
+          ["rawSource === 'codex-trusted' || ", ""],
+          ["lowerBase === 'codex' || ", ""],
+          ["lowerBase === 'code'", "lowerBase === 'doc'"]
+        ]
+      }
+    },
+    {
+      "id": "capability-health",
+      "source": "dsh-plugin/lib/core/capability-health.mjs",
+      "peer": "dsh-plugin/lib/capability-health.mjs",
+      "projection": "inline-source-scan-policy-import",
+      "options": {
+        "ignoreComments": true
       }
     },
     {
@@ -160,6 +209,35 @@
     }
   ],
   "contract": [
+    {
+      "id": "tool-catalog",
+      "source": "dsh-plugin/lib/core/tool-catalog.mjs",
+      "peer": "dsh-plugin/lib/tool-catalog.mjs",
+      "contract": "tool-catalog-dual-precision",
+      "requirements": {
+        "source": [
+          { "id": "getToolSpec", "pattern": "export function getToolSpec" },
+          { "id": "getMcpAnnotations", "pattern": "export function getMcpAnnotations" },
+          { "id": "listAgyAutoAllowTools", "pattern": "export function listAgyAutoAllowTools" },
+          { "id": "listCodexAutoAllowTools", "pattern": "export function listCodexAutoAllowTools" },
+          { "id": "listAllToolNames", "pattern": "export function listAllToolNames" },
+          { "id": "buildExactAgyPermissionAllowList", "pattern": "export function buildExactAgyPermissionAllowList" },
+          { "id": "buildSensitiveDenyRules", "pattern": "export function buildSensitiveDenyRules" },
+          { "id": "dsh_exec_status", "pattern": "'dsh_exec_status'" },
+          { "id": "dsh_exec", "pattern": "'dsh_exec'" }
+        ],
+        "peer": [
+          { "id": "getToolSpec", "pattern": "export function getToolSpec" },
+          { "id": "getMcpAnnotations", "pattern": "export function getMcpAnnotations" },
+          { "id": "listAgyAutoAllowTools", "pattern": "export function listAgyAutoAllowTools" },
+          { "id": "listAllToolNames", "pattern": "export function listAllToolNames" },
+          { "id": "buildExactAgyPermissionAllowList", "pattern": "export function buildExactAgyPermissionAllowList" },
+          { "id": "buildSensitiveDenyRules", "pattern": "export function buildSensitiveDenyRules" },
+          { "id": "dsh_exec_status", "pattern": "'dsh_exec_status'" },
+          { "id": "dsh_exec", "pattern": "'dsh_exec'" }
+        ]
+      }
+    },
     {
       "id": "doctor",
       "source": "scripts/doctor.mjs",

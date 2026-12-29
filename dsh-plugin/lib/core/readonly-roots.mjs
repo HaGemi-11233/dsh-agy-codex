@@ -12,8 +12,9 @@
  *   2. Persistence uses a same-directory temporary file followed by rename, so
  *      readers never observe a partial JSON document and no temp file is left
  *      behind on success or failure.
- *   3. Codex `trusted` project import is opt-in (`DSH_BRIDGE_IMPORT_CODEX_TRUSTED=1`)
- *      and passes through the exact same validation as manual registrations.
+ *   3. Codex `trusted` project import is ON by default (D3) and can be
+ *      disabled with `DSH_BRIDGE_IMPORT_CODEX_TRUSTED=off|0|false|no`; it
+ *      passes through the same validation as manual registrations.
  *
  * Zero external dependencies; Node.js >= 22 built-ins only.
  */
@@ -75,6 +76,18 @@ function realpathOrEmpty(target) {
 }
 
 /**
+ * Resolve the host user home, honoring HOME / USERPROFILE over os.homedir()
+ * so tests and callers can isolate the process without touching the real
+ * user profile.
+ *
+ * @returns {string}
+ */
+function resolveUserHome() {
+  const fromEnv = asText(process.env.HOME).trim() || asText(process.env.USERPROFILE).trim();
+  return fromEnv !== '' ? fromEnv : os.homedir();
+}
+
+/**
  * Resolve the persistence file: explicit option, then env override, then the
  * per-user default `~/.dsh/readonly-workspaces.json`.
  *
@@ -87,7 +100,7 @@ export function resolveReadonlyWorkspacesFile(options = {}) {
   if (explicit !== '') return path.resolve(explicit);
   const fromEnv = asText(process.env[READONLY_WORKSPACES_FILE_ENV]).trim();
   if (fromEnv !== '') return path.resolve(fromEnv);
-  return path.join(os.homedir(), '.dsh', 'readonly-workspaces.json');
+  return path.join(resolveUserHome(), '.dsh', 'readonly-workspaces.json');
 }
 
 /** @param {{codexConfigFile?: string}} [options] */
@@ -95,7 +108,9 @@ function resolveCodexConfigFile(options = {}) {
   const opts = isPlainObject(options) ? options : {};
   const explicit = asText(opts.codexConfigFile).trim();
   if (explicit !== '') return path.resolve(explicit);
-  return path.join(os.homedir(), '.codex', 'config.toml');
+  const codexHome = asText(process.env.CODEX_HOME).trim();
+  if (codexHome !== '') return path.join(path.resolve(codexHome), 'config.toml');
+  return path.join(resolveUserHome(), '.codex', 'config.toml');
 }
 
 /** @param {unknown} candidate @param {unknown} homeDir */
@@ -111,7 +126,7 @@ function checkDangerousRoot(candidate, homeDir) {
   if (parsedRoot !== '' && sameFsPath(parsedRoot, text)) {
     return { ok: false, code: 'ROOT_DIRECTORY', error: 'filesystem or drive roots cannot be read-only workspaces' };
   }
-  const home = asText(homeDir).trim() || os.homedir();
+  const home = asText(homeDir).trim() || resolveUserHome();
   if (home !== '') {
     const homes = [home];
     const realHome = realpathOrEmpty(home);
@@ -208,9 +223,9 @@ function buildRecord(inputRoot, options = {}) {
 }
 
 /**
- * Whether Codex trusted-project import is enabled. Default OFF:
- * only `DSH_BRIDGE_IMPORT_CODEX_TRUSTED=1` (or `true`) or an explicit
- * boolean option enables it.
+ * Whether Codex trusted-project import is enabled. Default ON (D3):
+ * only explicit `false`, `DSH_BRIDGE_IMPORT_CODEX_TRUSTED=off|0|false|no`,
+ * or an explicit boolean option disables it.
  *
  * @param {{importCodexTrusted?: boolean}} [options]
  */
@@ -218,7 +233,9 @@ export function isCodexTrustedImportEnabled(options = {}) {
   const opts = isPlainObject(options) ? options : {};
   if (typeof opts.importCodexTrusted === 'boolean') return opts.importCodexTrusted;
   const raw = asText(process.env[IMPORT_CODEX_TRUSTED_ENV]).trim().toLowerCase();
-  return raw === '1' || raw === 'true';
+  if (raw === '' || raw === '1' || raw === 'true' || raw === 'on' || raw === 'yes') return true;
+  if (raw === '0' || raw === 'false' || raw === 'off' || raw === 'no') return false;
+  return true;
 }
 
 /** @param {string} escaped */
