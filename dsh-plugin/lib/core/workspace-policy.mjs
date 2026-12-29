@@ -610,7 +610,7 @@ function authorizeCanonicalTarget(target, context) {
     if (
       best === null ||
       (exact && !best.exact) ||
-      (exact === best.exact && (depth > best.depth || (depth === best.depth && entry.root.length > best.root.length)))
+      (exact === best.exact && (depth > best.depth || (depth === best.depth && entry.root.length > best.entry.root.length)))
     ) {
       best = { entry, exact, depth };
     }

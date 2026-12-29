@@ -1132,3 +1132,14 @@ test('BridgeStore createSession 不隐式注册工作区，显式 registerWorksp
   assert.equal(migrationStore.hasWorkspace(dialogueDir), false);
   assert.equal(migrationStore.listDialogueRoots().includes(dialogueDir), true);
 });
+
+test('overlapping exec and readonly roots allow consult at the root and in nested directories', () => {
+  const root = makeSandbox();
+  const nested = mkdirp(path.join(root, 'formal'));
+  const policy = new WorkspacePolicy({ execRoots: [root], readonlyRoots: [root] });
+  for (const cwd of [root, nested]) {
+    const result = policy.authorizePath({ permission: 'read', cwd, targetPath: cwd });
+    assert.equal(result.ok, true);
+    assert.equal(result.matchedRoot, root);
+  }
+});
