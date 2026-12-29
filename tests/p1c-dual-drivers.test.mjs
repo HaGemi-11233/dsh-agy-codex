@@ -1713,3 +1713,19 @@ test('bridge codex_consult: project-marker non-git dir is refused and never auto
     fs.rmSync(bridgeDir, { recursive: true, force: true });
   }
 });
+
+test('AGY launch keeps plug-in logs outside the project while preserving the project file base', async () => {
+  const driver = new AgyDriver({ allowedWorkspaces: [nonGitRoot] });
+  const args = driver._buildArgs('inspect', { cwd: nonGitRoot, files: ['formal/example.md'] });
+  assert.equal(args[args.indexOf('--add-dir') + 1], path.resolve(nonGitRoot));
+  assert.ok(args[args.indexOf('-p') + 1].includes('formal/example.md'));
+  const result = await driver._spawnCli(process.execPath, [
+    '-e', "require('node:fs').mkdirSync('colab-mcp-logs-test'); process.stdout.write(process.cwd())",
+  ], { cwd: nonGitRoot, prompt: 'test', timeoutSec: 8 });
+  assert.equal(result.exitCode, 0, result.stderr);
+  assert.notEqual(result.stdout, nonGitRoot);
+  assert.match(path.basename(result.stdout), /^dsh-agy-launch-/);
+  assert.equal(fs.existsSync(result.stdout), false);
+  assert.equal(fs.existsSync(path.join(nonGitRoot, 'colab-mcp-logs-test')), false);
+  await driver.dispose();
+});

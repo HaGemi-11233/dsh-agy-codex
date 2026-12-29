@@ -15,13 +15,13 @@
  *
  * Zero external dependencies; Node.js >= 22 built-in ESM only.
  */
-import { spawn } from 'node:child_process';
+import path from 'node:path';
 import { createHash } from 'node:crypto';
 
 import { isSensitiveCredentialPath } from '../../core/security-policy.mjs';
 import { normaliseUsage } from '../../core/unified-ledger.mjs';
 
-import { buildAgySpawnEnv, closeAllAcpSessions, runViaAcp } from './acp-driver.mjs';
+import { buildAgySpawnEnv, closeAllAcpSessions, runViaAcp, spawnAgyChild, stopAgyChild } from './acp-driver.mjs';
 import { probeAgyCli } from './usage-probe.mjs';
 
 const DEFAULT_TIMEOUT_SEC = 240;
@@ -242,6 +242,7 @@ export class AgyDriver {
 
     this._probeCache = null;
     this._sessions = new Map();
+    this._children = new Set();
     this.disposed = false;
   }
 
@@ -421,7 +422,7 @@ export class AgyDriver {
       Number.isFinite(Number(options.timeoutSec)) && Number(options.timeoutSec) > 0
         ? Number(options.timeoutSec)
         : this.timeoutSec;
-    const args = this._buildArgs(prompt, { ...options, mode, review });
+    const args = this._buildArgs(prompt, { ...options, mode, review, cwd });
     const onProgress = typeof options.onProgress === 'function' ? options.onProgress : null;
 
     if (typeof options.runnerFn === 'function' || typeof this.runnerFn === 'function') {
@@ -556,10 +557,14 @@ export class AgyDriver {
     }};
     // AGY 1.5.29 ignores plan with --disable-slash-commands. Keep user
     // input inside one quoted line so a leading slash cannot start a command.
-    const request = 'Read-only consultation. Answer the following JSON-encoded request without edits or commands: '
+    const workspace = options.cwd ? path.resolve(options.cwd) : '';
+    const files = Array.isArray(options.files) ? options.files.filter((f) => typeof f === 'string') : [];
+    const context = workspace ? 'Resolve relative files in this project: ' + JSON.stringify({ workspace, files }) + '. ' : '';
+    const request = context + 'Read-only consultation. Answer the following JSON-encoded request without edits or commands: '
       + JSON.stringify(String(prompt));
     const args = ['--mode', 'plan', '--settings', JSON.stringify(settings),
       '-p', request, '--output-format', 'text'];
+    if (workspace) args.push('--add-dir', workspace);
     if (options.model) args.push('--model', String(options.model));
     return args;
   }
@@ -588,8 +593,7 @@ export class AgyDriver {
       };
       let child;
       try {
-        child = spawn(binPath, args, {
-          cwd,
+        child = spawnAgyChild(binPath, args, {
           env: buildAgySpawnEnv(this._baseEnv()),
           windowsHide: true,
           shell: false,
@@ -606,6 +610,8 @@ export class AgyDriver {
         return;
       }
 
+      this._children.add(child);
+      child.once('close', () => this._children.delete(child));
       let stdout = '';
       let stderr = '';
       let timedOut = false;
@@ -616,7 +622,7 @@ export class AgyDriver {
         if (settled || aborted) return;
         aborted = true;
         try {
-          child.kill('SIGTERM');
+          stopAgyChild(child);
         } catch {
           /* ignore */
         }
@@ -633,7 +639,7 @@ export class AgyDriver {
       const timer = setTimeout(() => {
         timedOut = true;
         try {
-          child.kill('SIGTERM');
+          stopAgyChild(child);
         } catch {
           /* ignore */
         }
@@ -796,6 +802,7 @@ export class AgyDriver {
     this.disposed = true;
     this._probeCache = null;
     this._sessions.clear();
+    for (const child of this._children) stopAgyChild(child);
     if (this.engine === 'acp') {
       try {
         await closeAllAcpSessions();

@@ -15,10 +15,36 @@
  * Zero external dependencies; Node.js >= 22 built-in ESM only.
  */
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { killProcessTree } from '../../core/exec-engine.mjs';
 
 import { sanitizePeerSpawnEnv, sanitizeSpawnEnv } from '../../core/security-policy.mjs';
 
 import { evaluateAgyPermissionRequest } from './permission-policy.mjs';
+
+/* AGY plug-ins can write startup logs into the process working directory.
+ * Use a private launch directory. The project is supplied explicitly to AGY. */
+export function spawnAgyChild(binary, args, options) {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-agy-launch-'));
+  const cleanup = () => {
+    try { fs.rmSync(cwd, { recursive: true, force: true }); } catch { /* a closing plug-in may still hold its log */ }
+  };
+  try {
+    const child = spawn(binary, args, { ...options, cwd, windowsHide: true, detached: process.platform !== 'win32' });
+    child.once('close', cleanup);
+    return child;
+  } catch (error) {
+    cleanup();
+    throw error;
+  }
+}
+
+export function stopAgyChild(child) {
+  if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
+  killProcessTree(child.pid);
+}
 
 const PROTOCOL_VERSION = 1;
 const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
@@ -296,7 +322,7 @@ export class AcpClient {
 
     let child;
     try {
-      child = spawn(this.agyBin, args, {
+      child = spawnAgyChild(this.agyBin, args, {
         windowsHide: true,
         stdio: ['pipe', 'pipe', 'pipe'],
         env,
@@ -384,7 +410,7 @@ export class AcpClient {
       /* ignore */
     }
     try {
-      child.kill('SIGTERM');
+      stopAgyChild(child);
     } catch {
       /* ignore */
     }
@@ -611,7 +637,7 @@ export class AcpClient {
       };
       const timer = setTimeout(() => {
         try {
-          child.kill('SIGKILL');
+          stopAgyChild(child);
         } catch {
           /* ignore */
         }
@@ -628,7 +654,7 @@ export class AcpClient {
         /* ignore */
       }
       try {
-        child.kill('SIGTERM');
+        stopAgyChild(child);
       } catch {
         /* ignore */
       }
