@@ -216,13 +216,30 @@ describe('security-policy: credential paths and workspace boundary', () => {
     }
   });
 
+  test('assertWorkspaceScopedPath normalizes directory aliases before appending missing descendants', () => {
+    const root = freshDir('canonical');
+    const alias = path.join(SANDBOX, 'workspace-alias');
+    fs.symlinkSync(root, alias, process.platform === 'win32' ? 'junction' : 'dir');
+    const canonicalRoot = fs.realpathSync.native(root);
+    const expected = path.join(canonicalRoot, 'lib', 'deep');
+
+    for (const [targetRoot, allowedRoot] of [[alias, canonicalRoot], [canonicalRoot, alias]]) {
+      const result = assertWorkspaceScopedPath(path.join(targetRoot, 'lib', 'deep'), [allowedRoot]);
+      assert.equal(result.ok, true);
+      assert.equal(result.resolvedPath, expected);
+      assert.equal(result.workspaceRoot, canonicalRoot);
+    }
+  });
+
   test('assertWorkspaceScopedPath 逐级 fail-closed 且 code 可区分', () => {
     const root = freshDir('ws');
 
     const inside = assertWorkspaceScopedPath(path.join(root, 'lib', 'deep'), [root]);
     assert.equal(inside.ok, true);
-    assert.equal(inside.resolvedPath, path.resolve(root, 'lib', 'deep'));
-    assert.equal(inside.workspaceRoot, path.resolve(root));
+    /* Windows TEMP may use an 8.3 alias. Only the existing root can be realpathed. */
+    const canonicalRoot = fs.realpathSync.native(root);
+    assert.equal(inside.resolvedPath, path.join(canonicalRoot, 'lib', 'deep'));
+    assert.equal(inside.workspaceRoot, canonicalRoot);
 
     assert.equal(assertWorkspaceScopedPath(root, [root]).ok, true);
     assert.equal(assertWorkspaceScopedPath('', [root]).code, 'INVALID_PATH');
