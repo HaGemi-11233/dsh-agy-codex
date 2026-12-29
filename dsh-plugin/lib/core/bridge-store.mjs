@@ -146,10 +146,12 @@ function resolveRoot(input) {
   return stripTrailingSeparators(path.resolve(asText(input).trim()));
 }
 
-/** Comparison form: Windows paths are case-insensitive. */
+/** Comparison form: Windows paths are case-insensitive and canonicalized for 8.3 short paths. */
 function comparableRoot(input) {
   const resolved = resolveRoot(input);
-  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  const canonical = resolveCanonicalPath(resolved);
+  const effective = canonical.ok ? stripTrailingSeparators(canonical.canonicalPath) : resolved;
+  return process.platform === 'win32' ? effective.toLowerCase() : effective;
 }
 
 function isSameWorkspace(left, right) {

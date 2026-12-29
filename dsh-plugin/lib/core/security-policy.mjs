@@ -241,6 +241,38 @@ export function isSensitiveCredentialPath(targetPath, home = os.homedir(), optio
  * @returns {{ ok: true, resolvedPath: string, workspaceRoot: string }
  *          | { ok: false, code: string, reason: string }}
  */
+/**
+ * 规范化真实路径（不存在的叶节点回溯最近真实父目录），使 Windows 8.3 短路径
+ * 与 `realpathSync.native` 展开后的工作区根一致对齐。
+ *
+ * @param {string} resolvedPath
+ * @returns {string}
+ */
+function canonicalizeForScope(resolvedPath) {
+  if (resolvedPath === '') return '';
+  const realpath = typeof fs.realpathSync.native === 'function' ? fs.realpathSync.native : fs.realpathSync;
+  try {
+    return realpath(resolvedPath);
+  } catch {
+    /* 不存在的子路径继续向上回溯最近真实父目录 */
+  }
+  let current = resolvedPath;
+  const tail = [];
+  for (let guard = 0; guard < 256; guard += 1) {
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    tail.push(path.basename(current));
+    current = parent;
+    try {
+      const realAncestor = realpath(current);
+      return path.join(realAncestor, ...tail.slice().reverse());
+    } catch {
+      /* 继续向上回溯 */
+    }
+  }
+  return resolvedPath;
+}
+
 export function assertWorkspaceScopedPath(targetPath, allowedRoots = [], options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   const home = typeof opts.home === 'string' && opts.home !== '' ? opts.home : os.homedir();
@@ -265,7 +297,12 @@ export function assertWorkspaceScopedPath(targetPath, allowedRoots = [], options
     return deny('UNC_PATH_DENIED', `UNC path is not allowed: ${resolvedPath}`);
   }
 
-  if (isSensitiveCredentialPath(expanded, home) || isSensitiveCredentialPath(resolvedPath, home)) {
+  const canonicalTarget = canonicalizeForScope(resolvedPath);
+  if (
+    isSensitiveCredentialPath(expanded, home) ||
+    isSensitiveCredentialPath(resolvedPath, home) ||
+    isSensitiveCredentialPath(canonicalTarget, home)
+  ) {
     return deny('CREDENTIAL_PATH_DENIED', 'path touches a protected credential location');
   }
 
@@ -275,7 +312,7 @@ export function assertWorkspaceScopedPath(targetPath, allowedRoots = [], options
   }
 
   // 跨盘符：目标盘符必须出现在至少一个已允许根上。
-  const targetDrive = windowsDriveLetter(expanded) || windowsDriveLetter(resolvedPath);
+  const targetDrive = windowsDriveLetter(expanded) || windowsDriveLetter(canonicalTarget) || windowsDriveLetter(resolvedPath);
   if (targetDrive !== '') {
     const rootDrives = roots.map((root) => windowsDriveLetter(root)).filter((drive) => drive !== '');
     if (rootDrives.length > 0 && !rootDrives.includes(targetDrive)) {
@@ -286,8 +323,9 @@ export function assertWorkspaceScopedPath(targetPath, allowedRoots = [], options
   for (const root of roots) {
     const resolvedRoot = safeResolve(root);
     if (resolvedRoot === '') continue;
-    if (!isPathWithin(resolvedPath, resolvedRoot)) continue;
-    return { ok: true, resolvedPath, workspaceRoot: resolvedRoot };
+    const canonicalRoot = canonicalizeForScope(resolvedRoot);
+    if (!isPathWithin(canonicalTarget, canonicalRoot)) continue;
+    return { ok: true, resolvedPath: canonicalTarget, workspaceRoot: canonicalRoot };
   }
 
   return deny('PATH_OUTSIDE_WORKSPACE', `path is outside every allowed workspace root: ${resolvedPath}`);

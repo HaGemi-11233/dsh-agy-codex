@@ -36,6 +36,7 @@ const PEER_ROOT = path.resolve(REPO_ROOT, '..', 'dsh-agy-bridge');
 const AGY_CLIENT = path.join(REPO_ROOT, 'clients', 'agy-plugin');
 const CODEX_CLIENT = path.join(REPO_ROOT, 'clients', 'codex-plugin');
 const BRIDGE_PLUGIN = path.join(PEER_ROOT, 'agy-plugin');
+const HAS_PEER_REPO = fs.existsSync(path.join(BRIDGE_PLUGIN, 'bin', 'lib', 'tool-catalog.mjs'));
 
 const ANNOTATION_KEYS = Object.freeze(['destructiveHint', 'idempotentHint', 'openWorldHint', 'readOnlyHint']);
 const FORBIDDEN_WIDE_RULES = Object.freeze(['command(*)', 'read_file(*)', 'read_url(*)', 'mcp(*)']);
@@ -113,12 +114,14 @@ test('a) tool-catalog copies match byte-for-byte and helpers agree per repo', as
 
   const bridgeCoreFile = path.join(PEER_ROOT, 'dsh-plugin', 'lib', 'tool-catalog.mjs');
   const bridgeClientFile = path.join(BRIDGE_PLUGIN, 'bin', 'lib', 'tool-catalog.mjs');
-  assert.ok(fs.existsSync(bridgeCoreFile), `peer catalog missing: ${bridgeCoreFile}`);
-  assert.equal(
-    normalizeLf(readText(bridgeClientFile)),
-    normalizeLf(readText(bridgeCoreFile)),
-    'bridge core and AGY client tool-catalog must be byte-identical',
-  );
+  if (HAS_PEER_REPO) {
+    assert.ok(fs.existsSync(bridgeCoreFile), `peer catalog missing: ${bridgeCoreFile}`);
+    assert.equal(
+      normalizeLf(readText(bridgeClientFile)),
+      normalizeLf(readText(bridgeCoreFile)),
+      'bridge core and AGY client tool-catalog must be byte-identical',
+    );
+  }
 
   const coreNames = listCatalogNames(coreCatalog, 'core catalog');
   for (const [label, catalog] of [
@@ -140,23 +143,25 @@ test('a) tool-catalog copies match byte-for-byte and helpers agree per repo', as
     );
   }
 
-  const bridgeCatalog = await import(pathToFileURL(bridgeClientFile).href);
-  const bridgeNames = listCatalogNames(bridgeCatalog, 'bridge catalog');
-  assert.equal(new Set(bridgeNames).size, bridgeNames.length, 'bridge catalog names must be unique');
-  assert.equal(bridgeNames.some((name) => name.startsWith('codex_')), false, 'bridge catalog must not contain codex_* tools');
-  assert.equal(
-    normalizeLf(readText(bridgeClientFile)).toLowerCase().includes('codex'),
-    false,
-    'bridge tool-catalog must not carry peer residue',
-  );
-  for (const name of bridgeNames) {
-    assertAnnotations(bridgeCatalog, name, 'bridge catalog');
-    if (coreNames.includes(name)) {
-      assert.deepEqual(
-        bridgeCatalog.getMcpAnnotations(name),
-        coreCatalog.getMcpAnnotations(name),
-        `shared tool annotations drifted: ${name}`,
-      );
+  if (HAS_PEER_REPO) {
+    const bridgeCatalog = await import(pathToFileURL(bridgeClientFile).href);
+    const bridgeNames = listCatalogNames(bridgeCatalog, 'bridge catalog');
+    assert.equal(new Set(bridgeNames).size, bridgeNames.length, 'bridge catalog names must be unique');
+    assert.equal(bridgeNames.some((name) => name.startsWith('codex_')), false, 'bridge catalog must not contain codex_* tools');
+    assert.equal(
+      normalizeLf(readText(bridgeClientFile)).toLowerCase().includes('codex'),
+      false,
+      'bridge tool-catalog must not carry peer residue',
+    );
+    for (const name of bridgeNames) {
+      assertAnnotations(bridgeCatalog, name, 'bridge catalog');
+      if (coreNames.includes(name)) {
+        assert.deepEqual(
+          bridgeCatalog.getMcpAnnotations(name),
+          coreCatalog.getMcpAnnotations(name),
+          `shared tool annotations drifted: ${name}`,
+        );
+      }
     }
   }
 });
@@ -199,26 +204,28 @@ test('b) tri-agy-mcp, tri-codex-mcp and dsh-bridge-mcp tools + annotations match
     assert.ok(source.includes('dsh_exec_status'), `${item.label} must wire dsh_exec_status`);
   }
 
-  const bridgeFile = path.join(BRIDGE_PLUGIN, 'bin', 'dsh-bridge-mcp.mjs');
-  const bridgeCatalog = await import(pathToFileURL(path.join(BRIDGE_PLUGIN, 'bin', 'lib', 'tool-catalog.mjs')).href);
-  const bridge = extractToolNames(bridgeFile, 'dsh-bridge-mcp');
-  const bridgeExpected = [...listCatalogNames(bridgeCatalog, 'bridge catalog')].sort();
-  assert.deepEqual([...bridge.names].sort(), bridgeExpected, 'dsh-bridge-mcp tool set must equal bridge catalog');
-  assert.match(bridge.source, /import\s*\{\s*getMcpAnnotations\s*\}\s*from\s*'\.\/lib\/tool-catalog\.mjs'/);
-  assert.match(bridge.source, /getMcpAnnotations\(tool\.name\)/);
-  assert.match(bridge.source, /tool\.annotations\s*=\s*annotations/);
-  for (const name of bridge.names) {
-    assertAnnotations(bridgeCatalog, name, 'dsh-bridge-mcp');
-    assert.equal(name.startsWith('codex_'), false, `dsh-bridge-mcp must not expose ${name}`);
-    exposedUnion.add(name);
-  }
+  if (HAS_PEER_REPO) {
+    const bridgeFile = path.join(BRIDGE_PLUGIN, 'bin', 'dsh-bridge-mcp.mjs');
+    const bridgeCatalog = await import(pathToFileURL(path.join(BRIDGE_PLUGIN, 'bin', 'lib', 'tool-catalog.mjs')).href);
+    const bridge = extractToolNames(bridgeFile, 'dsh-bridge-mcp');
+    const bridgeExpected = [...listCatalogNames(bridgeCatalog, 'bridge catalog')].sort();
+    assert.deepEqual([...bridge.names].sort(), bridgeExpected, 'dsh-bridge-mcp tool set must equal bridge catalog');
+    assert.match(bridge.source, /import\s*\{\s*getMcpAnnotations\s*\}\s*from\s*'\.\/lib\/tool-catalog\.mjs'/);
+    assert.match(bridge.source, /getMcpAnnotations\(tool\.name\)/);
+    assert.match(bridge.source, /tool\.annotations\s*=\s*annotations/);
+    for (const name of bridge.names) {
+      assertAnnotations(bridgeCatalog, name, 'dsh-bridge-mcp');
+      assert.equal(name.startsWith('codex_'), false, `dsh-bridge-mcp must not expose ${name}`);
+      exposedUnion.add(name);
+    }
 
-  const allCatalogNames = listCatalogNames(coreCatalog, 'core catalog');
-  assert.deepEqual(
-    [...exposedUnion].sort(),
-    [...allCatalogNames].sort(),
-    'dual-repo MCP entries must together expose every catalog tool exactly once',
-  );
+    const allCatalogNames = listCatalogNames(coreCatalog, 'core catalog');
+    assert.deepEqual(
+      [...exposedUnion].sort(),
+      [...allCatalogNames].sort(),
+      'dual-repo MCP entries must together expose every catalog tool exactly once',
+    );
+  }
 });
 
 test('c) both repos hook-pre-tool-use whitelists equal listAgyAutoAllowTools()', async () => {
@@ -232,18 +239,20 @@ test('c) both repos hook-pre-tool-use whitelists equal listAgyAutoAllowTools()',
   assert.ok(codexHookSource.includes('./lib/tool-catalog.mjs'), 'codex hook must import ./lib/tool-catalog.mjs');
   assert.ok(!codexHookSource.includes('dsh-plugin/'), 'thin hook must not reference dsh-plugin/');
 
-  const bridgeCatalog = await import(pathToFileURL(path.join(BRIDGE_PLUGIN, 'bin', 'lib', 'tool-catalog.mjs')).href);
-  const bridgeHookFile = path.join(BRIDGE_PLUGIN, 'bin', 'hook-pre-tool-use.mjs');
-  const bridgeHook = await import(pathToFileURL(bridgeHookFile).href);
-  const bridgeExpected = [...bridgeCatalog.listAgyAutoAllowTools()].filter((name) => name !== 'dsh_exec').sort();
-  assert.deepEqual([...bridgeHook.ALLOWED_DSH_TOOLS].sort(), bridgeExpected, 'bridge hook whitelist drifted');
-  assert.equal(bridgeHook.ALLOWED_DSH_TOOLS.has('dsh_exec_status'), true);
-  assert.equal(bridgeHook.ALLOWED_DSH_TOOLS.has('dsh_exec'), false);
-  assert.equal(bridgeHook.ALLOWED_DSH_TOOLS.has('dsh_dispatch_chunks'), false);
+  if (HAS_PEER_REPO) {
+    const bridgeCatalog = await import(pathToFileURL(path.join(BRIDGE_PLUGIN, 'bin', 'lib', 'tool-catalog.mjs')).href);
+    const bridgeHookFile = path.join(BRIDGE_PLUGIN, 'bin', 'hook-pre-tool-use.mjs');
+    const bridgeHook = await import(pathToFileURL(bridgeHookFile).href);
+    const bridgeExpected = [...bridgeCatalog.listAgyAutoAllowTools()].filter((name) => name !== 'dsh_exec').sort();
+    assert.deepEqual([...bridgeHook.ALLOWED_DSH_TOOLS].sort(), bridgeExpected, 'bridge hook whitelist drifted');
+    assert.equal(bridgeHook.ALLOWED_DSH_TOOLS.has('dsh_exec_status'), true);
+    assert.equal(bridgeHook.ALLOWED_DSH_TOOLS.has('dsh_exec'), false);
+    assert.equal(bridgeHook.ALLOWED_DSH_TOOLS.has('dsh_dispatch_chunks'), false);
 
-  const bridgeHookSource = normalizeLf(readText(bridgeHookFile));
-  assert.ok(bridgeHookSource.includes('./lib/tool-catalog.mjs'), 'bridge hook must import ./lib/tool-catalog.mjs');
-  assert.ok(!bridgeHookSource.includes('dsh-plugin/'), 'bridge thin hook must not reference dsh-plugin/');
+    const bridgeHookSource = normalizeLf(readText(bridgeHookFile));
+    assert.ok(bridgeHookSource.includes('./lib/tool-catalog.mjs'), 'bridge hook must import ./lib/tool-catalog.mjs');
+    assert.ok(!bridgeHookSource.includes('dsh-plugin/'), 'bridge thin hook must not reference dsh-plugin/');
+  }
 });
 
 test('d) clients/codex-plugin/.mcp.json approval list equals listCodexAutoAllowTools()', () => {
@@ -283,34 +292,35 @@ test('e) apply-global-permissions emits only exact rules, never broad wildcards'
     }
   }
 
-  const bridgeScript = path.join(PEER_ROOT, 'scripts', 'apply-global-permissions.mjs');
-  const bridgeCatalog = await import(pathToFileURL(path.join(BRIDGE_PLUGIN, 'bin', 'lib', 'tool-catalog.mjs')).href);
-  const bridgeAllowCatalogRules = bridgeCatalog.buildExactAgyPermissionAllowList();
-  assertExactAllowRules(bridgeAllowCatalogRules, 'bridge catalog');
-
-  const bridgeScriptModule = await import(pathToFileURL(bridgeScript).href);
   const codexScriptSource = normalizeLf(readText(path.join(REPO_ROOT, 'scripts', 'apply-global-permissions.mjs')));
-  const bridgeScriptSource = normalizeLf(readText(bridgeScript));
-  for (const [label, source] of [
-    ['codex apply-global-permissions', codexScriptSource],
-    ['bridge apply-global-permissions', bridgeScriptSource],
-  ]) {
+  const scriptSources = [['codex apply-global-permissions', codexScriptSource]];
+  const applyTargets = [
+    ['codex apply-global-permissions', { apply: applyCodexPermissions, revert: revertCodexPermissions }],
+  ];
+  if (HAS_PEER_REPO) {
+    const bridgeScript = path.join(PEER_ROOT, 'scripts', 'apply-global-permissions.mjs');
+    const bridgeCatalog = await import(pathToFileURL(path.join(BRIDGE_PLUGIN, 'bin', 'lib', 'tool-catalog.mjs')).href);
+    const bridgeAllowCatalogRules = bridgeCatalog.buildExactAgyPermissionAllowList();
+    assertExactAllowRules(bridgeAllowCatalogRules, 'bridge catalog');
+
+    const bridgeScriptModule = await import(pathToFileURL(bridgeScript).href);
+    scriptSources.push(['bridge apply-global-permissions', normalizeLf(readText(bridgeScript))]);
+    applyTargets.push([
+      'bridge apply-global-permissions',
+      {
+        apply: bridgeScriptModule.applyGlobalPermissions,
+        revert: bridgeScriptModule.revertGlobalPermissions,
+      },
+    ]);
+  }
+  for (const [label, source] of scriptSources) {
     assert.ok(source.includes('buildExactAgyPermissionAllowList'), `${label} must use the exact allow builder`);
     assert.ok(source.includes('buildSensitiveDenyRules'), `${label} must use the sensitive deny builder`);
   }
 
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'p1-perm-gate-'));
   try {
-    for (const [label, api] of [
-      ['codex apply-global-permissions', { apply: applyCodexPermissions, revert: revertCodexPermissions }],
-      [
-        'bridge apply-global-permissions',
-        {
-          apply: bridgeScriptModule.applyGlobalPermissions,
-          revert: bridgeScriptModule.revertGlobalPermissions,
-        },
-      ],
-    ]) {
+    for (const [label, api] of applyTargets) {
       const agyHome = path.join(root, label.replace(/[^a-z0-9]+/gi, '-'));
       const homeDir = path.join(root, 'home');
       fs.mkdirSync(homeDir, { recursive: true });

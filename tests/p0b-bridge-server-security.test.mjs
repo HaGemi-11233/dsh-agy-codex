@@ -80,7 +80,7 @@ function canonical(target) {
 
 function samePath(left, right) {
   const norm = (value) =>
-    String(value ?? '')
+    String(canonical(value) ?? '')
       .replace(/\\/g, '/')
       .replace(/\/{2,}/g, '/')
       .replace(/\/+$/, '')

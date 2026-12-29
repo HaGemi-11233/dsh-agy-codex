@@ -185,10 +185,19 @@ function readJson(file) {
   return JSON.parse(fs.readFileSync(file, 'utf8'));
 }
 
-/** Compare two workspace roots after case/separator normalization. */
+/** Compare two workspace roots after canonical/case/separator normalization. */
 function samePath(left, right) {
+  const real = (value) => {
+    const text = String(value ?? '').trim();
+    if (!text) return '';
+    try {
+      return typeof fs.realpathSync.native === 'function' ? fs.realpathSync.native(text) : fs.realpathSync(text);
+    } catch {
+      return text;
+    }
+  };
   const norm = (value) =>
-    String(value ?? '')
+    real(value)
       .replace(/\\/g, '/')
       .replace(/\/{2,}/g, '/')
       .replace(/\/+$/, '')

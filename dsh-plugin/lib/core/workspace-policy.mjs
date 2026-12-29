@@ -327,6 +327,36 @@ function safeLstat(target) {
 }
 
 /**
+ * 展开首个 symlink/reparse point 之前的真实父目录前缀，消除 Windows 8.3 短路径
+ * （如 `RUNNER~1`）与 `realpathSync.native` 长路径（如 `runneradmin`）的前缀失配，
+ * 同时保留 symlink 段及后续词法路径以便准确检测逃逸。
+ *
+ * @param {string} lexicalPath
+ */
+function resolveLexicalBeforeSymlink(lexicalPath) {
+  const parsed = path.parse(lexicalPath);
+  if (!parsed.root) return lexicalPath;
+  const rest = lexicalPath.slice(parsed.root.length);
+  const segments = rest.split(/[\\/]+/).filter(Boolean);
+  let current = parsed.root;
+  let lastRealPrefix = '';
+  let tailStartIndex = 0;
+  for (let i = 0; i < segments.length; i += 1) {
+    const next = path.join(current, segments[i]);
+    const lstat = safeLstat(next);
+    if (!lstat || lstat.isSymbolicLink()) break;
+    current = next;
+    lastRealPrefix = next;
+    tailStartIndex = i + 1;
+  }
+  if (lastRealPrefix === '') return lexicalPath;
+  const realPrefix = realpathOrEmpty(lastRealPrefix);
+  if (realPrefix === '') return lexicalPath;
+  const remaining = segments.slice(tailStartIndex);
+  return remaining.length > 0 ? path.join(realPrefix, ...remaining) : realPrefix;
+}
+
+/**
  * 规范化路径：优先 `realpathSync.native`；不存在时回溯最近真实父目录再拼接尾部。
  * 同时保留词法路径用于识别 symlink/junction 逃逸。
  *
@@ -602,8 +632,17 @@ function authorizeCanonicalTarget(target, context) {
     };
   }
 
-  const lexicalInside = candidates.some((entry) => isPathWithinRoot(target.lexicalPath, entry.root));
-  if (lexicalInside && pathComparisonKey(target.lexicalPath) !== pathComparisonKey(target.canonicalPath)) {
+  const lexicalNormalized = resolveLexicalBeforeSymlink(target.lexicalPath);
+  const lexicalInside = candidates.some(
+    (entry) =>
+      isPathWithinRoot(target.lexicalPath, entry.root) ||
+      isPathWithinRoot(lexicalNormalized, entry.root),
+  );
+  if (
+    lexicalInside &&
+    (pathComparisonKey(target.lexicalPath) !== pathComparisonKey(target.canonicalPath) ||
+      pathComparisonKey(lexicalNormalized) !== pathComparisonKey(target.canonicalPath))
+  ) {
     return policyDeny(
       POLICY_CODES.SYMLINK_ESCAPE_DENIED,
       'resolved path escapes the workspace via a symlink or reparse point',

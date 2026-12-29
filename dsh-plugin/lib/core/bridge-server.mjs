@@ -48,6 +48,7 @@ import {
   POLICY_CODES as WORKSPACE_POLICY_CODES,
   POLICY_SCOPES as WORKSPACE_POLICY_SCOPES,
   WorkspacePolicy,
+  resolveCanonicalPath,
   resolveSessionIdReference,
 } from './workspace-policy.mjs';
 import {
@@ -1190,13 +1191,19 @@ export async function startUnifiedBridgeServer(options = {}) {
     return token;
   }
 
+  function workspaceDedupKey(value) {
+    const resolved = resolveCanonicalPath(value);
+    const effective = resolved.ok ? resolved.canonicalPath : value;
+    return process.platform === 'win32' ? effective.toLowerCase() : effective;
+  }
+
   function currentWorkspaceRoots() {
     const roots = [];
     const seen = new Set();
     const push = (root) => {
       const value = asText(root).trim();
       if (value === '') return;
-      const key = process.platform === 'win32' ? value.toLowerCase() : value;
+      const key = workspaceDedupKey(value);
       if (seen.has(key)) return;
       seen.add(key);
       roots.push(value);
@@ -1228,7 +1235,7 @@ export async function startUnifiedBridgeServer(options = {}) {
     const push = (root) => {
       const value = asText(root).trim();
       if (value === '') return;
-      const key = process.platform === 'win32' ? value.toLowerCase() : value;
+      const key = workspaceDedupKey(value);
       if (seen.has(key)) return;
       seen.add(key);
       roots.push(value);

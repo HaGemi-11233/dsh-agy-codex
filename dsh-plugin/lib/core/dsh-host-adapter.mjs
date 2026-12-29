@@ -105,7 +105,9 @@ function resolveRoot(input) {
 function workspaceKeyOf(input) {
   const resolved = resolveRoot(input);
   if (resolved === '') return '';
-  const slashed = resolved.replace(/\\/g, '/').replace(/\/+$/, '') || '/';
+  const canonical = resolveCanonicalPath(resolved);
+  const effective = canonical.ok ? canonical.canonicalPath : resolved;
+  const slashed = effective.replace(/\\/g, '/').replace(/\/+$/, '') || '/';
   return process.platform === 'win32' ? slashed.toLowerCase() : slashed;
 }
 

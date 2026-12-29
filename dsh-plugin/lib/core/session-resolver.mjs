@@ -124,6 +124,14 @@ function toIntegerOrUndefined(value) {
 export function normalizeWorkspacePath(value) {
   let text = asText(value).trim();
   if (text === '') return '';
+  if (path.isAbsolute(text)) {
+    try {
+      const realpath = typeof fs.realpathSync.native === 'function' ? fs.realpathSync.native : fs.realpathSync;
+      text = realpath(text);
+    } catch {
+      /* keep lexical form for non-existent or virtual paths */
+    }
+  }
   text = text.replace(/\\/g, '/');
   text = text.replace(/\/{2,}/g, '/');
   text = text.replace(/\/+$/, '');
@@ -1050,9 +1058,11 @@ function workspaceVerdict(candidate, allowed, claimed) {
   }
   if (restricted) {
     for (const root of roots) {
-      const covered = allowed.some(
-        (allowedRoot) => isPathWithinRoot(root, allowedRoot) || isSameWorkspace(root, allowedRoot),
-      );
+      const normRoot = normalizeWorkspacePath(root) || root;
+      const covered = allowed.some((allowedRoot) => {
+        const normAllowed = normalizeWorkspacePath(allowedRoot) || allowedRoot;
+        return isPathWithinRoot(normRoot, normAllowed) || isSameWorkspace(root, allowedRoot);
+      });
       if (!covered) return { allowed: false, reason: 'NOT_IN_ALLOWED' };
     }
   }
