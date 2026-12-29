@@ -44,6 +44,7 @@ import {
 
 import { atomicWriteFile, resolveSessionLockPath, withSessionLock } from './dialogue-lock.mjs';
 import { normalizeWorkspacePath } from './dialogue-workspace-policy.mjs';
+import { scanAgyWorkspaceMetadata } from './providers/agy-provider.mjs';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -59,7 +60,15 @@ export const SCHEMA_VERSION = 1;
  * `schemaVersion: 1` manifest, while Wave-2 consumers may use this to tell a
  * pre-integration archive from one carrying `sourceFingerprint`/`sourceFormat`.
  */
-export const EXPORTER_VERSION = 1;
+// Revisit stale DSH v4 archives and incomplete AGY workspace metadata.
+export const EXPORTER_VERSION = 3;
+
+/** Bind cached authorization to the host's exact workspace set and step count. */
+export function workspaceSummaryKey(summary) {
+  if (!summary || !Array.isArray(summary.workspaceRoots)) return null;
+  const roots = [...new Set(summary.workspaceRoots.map(root => normalizeWorkspacePath(root)))].sort();
+  return hashText(JSON.stringify([summary.stepCount, roots]));
+}
 
 /** Environment override for the archive root. */
 export const ARCHIVE_DIR_ENV = 'DSH_BRIDGE_ARCHIVE_DIR';
@@ -607,17 +616,28 @@ function resolveSourceIdentity(options, context) {
  *
  * @param {Record<string, any>} descriptor
  * @param {Record<string, any>} [options]
- * @returns {Promise<{ text: string, lineCount: number }>}
+ * @returns {Promise<{ text: string, lineCount: number, scanned: ReturnType<typeof scanAgyWorkspaceMetadata> | null }>}
  */
 async function readSourceText(descriptor, options = {}) {
   const readerOptions = buildSourceReaderOptions(options);
   const lines = [];
+  // Reuse the exact bounded input read for export. Preserve file boundaries
+  // so each transcript's header is interpreted in its original position.
+  const starts = [];
+  if (descriptor.provider === 'agy' && options.metadataComplete === false) {
+    readerOptions.onFileStart = () => starts.push(lines.length);
+  }
   let lineCount = 0;
   for await (const line of readSourceLines(descriptor, readerOptions)) {
     lines.push(line);
     lineCount += 1;
   }
-  return { text: lines.join('\n'), lineCount };
+  const text = lines.join('\n');
+  const scanned = starts.length ? scanAgyWorkspaceMetadata(
+    starts.length === 1 ? [text] : starts.map((start, i) => lines.slice(start, starts[i + 1]).join('\n')),
+    options.hostWorkspaceSummary,
+  ) : null;
+  return { text, lineCount, scanned };
 }
 
 /**
@@ -1100,6 +1120,21 @@ export function extractCodexDialogue(jsonlText) {
  * @returns {Record<string, any> | null}
  */
 function unwrapDshMessage(record) {
+  // v4 also emits host instructions as user/message and private blocks in
+  // assistant/message. Only the public message origin and text are eligible.
+  if (record.type === 'user/message' || record.type === 'assistant/message') {
+    const user = record.type === 'user/message';
+    const message = user ? record.data : record.data?.message;
+    const role = user ? 'user' : 'assistant';
+    if (message?.role !== role || message.source?.kind !== (user ? 'user' : 'model')) return null;
+    const content = Array.isArray(message.content)
+      ? message.content
+          .filter((part) => part?.type === 'text' && typeof part.text === 'string' && part.text !== '')
+          .map((part) => part.text)
+          .join('\n\n')
+      : typeof message.content === 'string' ? message.content : '';
+    return { role, content, seq: record.seq, time: record.time };
+  }
   if (typeof record.role === 'string') return record;
   const nested = toObj(record.message) ?? (typeof record.payload?.role === 'string' ? toObj(record.payload) : null);
   if (nested && typeof nested.role === 'string') return nested;
@@ -1168,6 +1203,7 @@ export function extractDshDialogue(input) {
       continue;
     }
     const turn = { role, content: body, sourceLine: turns.length + 1 };
+    if (Number.isFinite(record.time)) turn.time = record.time;
     const seq = record.seq ?? record.sourceSeq ?? record.index;
     if (Number.isFinite(seq)) turn.sourceSeq = Number(seq);
     const sourceLabel = toStr(record.sourceLabel ?? record.source_label).trim();
@@ -1695,6 +1731,7 @@ export async function exportDialogue(options = {}) {
       manifest &&
       manifest.provider === provider &&
       String(manifest.sessionId) === sessionId &&
+      ((provider !== 'dsh' && provider !== 'agy') || Number(manifest.exporterVersion) === EXPORTER_VERSION) &&
       manifest.complete === true
     ) {
       let match = false;
@@ -1711,11 +1748,15 @@ export async function exportDialogue(options = {}) {
           manifest.sourcePath === sourcePath &&
           manifest.sourceMtimeMs === sourceMtimeMs &&
           manifest.sourceSize === sourceSize;
-        match = fingerprintMatch || legacyMatch;
+        match = fingerprintMatch || (!manifest.sourceFingerprint && legacyMatch);
       } else {
         match = inputHash !== null && manifest.sourceHash === inputHash;
       }
-      if (match && workspaceMetadataMatchesManifest(manifest, options)) {
+      const scanned = provider === 'agy' && options.metadataComplete === false &&
+        manifest.workspaceScanFingerprint === sourceFingerprint && manifest.metadataComplete === true;
+      if (provider === 'agy' && options.metadataComplete === false &&
+          (manifest.workspaceSummaryKey ?? null) !== workspaceSummaryKey(options.hostWorkspaceSummary)) match = false;
+      if (match && workspaceMetadataMatchesManifest(manifest, scanned ? { ...options, metadataComplete: true } : options)) {
         return {
           ok: true,
           reused: true,
@@ -1745,10 +1786,12 @@ export async function exportDialogue(options = {}) {
   /** @type {Record<string, any>} */
   let stats = {};
   let sourceLineCount = 0;
+  let scanned = null;
 
   if (identity.fileBacked && identity.descriptor !== null) {
     try {
       const read = await readSourceText(identity.descriptor, options);
+      scanned = read.scanned;
       text = read.text;
       sourceLineCount = read.lineCount;
     } catch (error) {
@@ -1780,9 +1823,9 @@ export async function exportDialogue(options = {}) {
   const manifest = buildManifest({
     provider,
     sessionId,
-    workspaceRoot: options.workspaceRoot,
-    workspaceRoots: options.workspaceRoots,
-    metadataComplete: options.metadataComplete,
+    workspaceRoot: options.workspaceRoot || scanned?.workspaceRoot,
+    workspaceRoots: scanned ? mergeWorkspaceRoots([options, scanned]) : options.workspaceRoots,
+    metadataComplete: scanned?.metadataComplete ?? options.metadataComplete,
     existingManifest,
     sourcePath,
     sourceMtimeMs,
@@ -1798,6 +1841,8 @@ export async function exportDialogue(options = {}) {
     sourceAvailable,
   });
 
+  if (scanned?.metadataComplete) manifest.workspaceScanFingerprint = sourceFingerprint;
+  if (scanned && options.hostWorkspaceSummary) manifest.workspaceSummaryKey = workspaceSummaryKey(options.hostWorkspaceSummary);
   try {
     await writeSessionArtifacts(paths, rendered.markdown, manifest, options);
   } catch (error) {

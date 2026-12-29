@@ -95,6 +95,7 @@ export const INDEX_ENTRY_FIELDS = Object.freeze([
   'workspaceRoot',
   'workspaceRoots',
   'metadataComplete',
+  'workspaceSummaryKey',
   'turnCount',
   'firstTurnAt',
   'lastTurnAt',
@@ -199,6 +200,7 @@ function sameWorkspaceMetadata(left, right) {
     if (normalizeWorkspacePath(leftRoots[index]) !== normalizeWorkspacePath(rightRoots[index])) return false;
   }
   if ((left.metadataComplete ?? undefined) !== (right.metadataComplete ?? undefined)) return false;
+  if ((left.workspaceSummaryKey ?? null) !== (right.workspaceSummaryKey ?? null)) return false;
   return true;
 }
 
@@ -352,6 +354,7 @@ export function normalizeIndexEntry(raw) {
     workspaceRoot: workspace.workspaceRoot,
     workspaceRoots: workspace.workspaceRoots,
     ...(metadataComplete === undefined ? {} : { metadataComplete }),
+    ...(/^[a-f0-9]{64}$/.test(raw.workspaceSummaryKey ?? '') ? { workspaceSummaryKey: raw.workspaceSummaryKey } : {}),
     turnCount,
     firstTurnAt: asIsoString(raw.firstTurnAt),
     lastTurnAt: asIsoString(raw.lastTurnAt),
@@ -735,6 +738,7 @@ export async function commitIndexDelta(options) {
         if (existing) {
           if (
             existing.sourceFingerprint === entry.sourceFingerprint &&
+            existing.exporterVersion === entry.exporterVersion &&
             existing.status === entry.status &&
             existing.turnCount === entry.turnCount &&
             existing.title === entry.title &&

@@ -20,6 +20,7 @@ import {
   syncCodexPermissions,
   syncCodexPlugins,
 } from '../scripts/lib/tri-install.mjs';
+import { inspectPermissionConflicts } from '../scripts/doctor.mjs';
 import {
   listCodexAutoAllowTools,
   listAllToolNames,
@@ -392,6 +393,7 @@ test('TOML edge cases: dotted-key transport, multiline strings, array tables, de
   writeText(paths.configTomlPath, dottedToml);
   const dottedSync = syncCodexPermissions();
   assert.equal(dottedSync.ok, true, dottedSync.error);
+  assert.ok(dottedSync.conflicts.some((c) => c.code === 'COMPLEX_TOML_SYNTAX'));
   assert.equal(fs.readFileSync(paths.configTomlPath, 'utf8'), dottedToml);
 
   // 2. Multiline string containing [mcp_servers.tri_bridge] must NOT be corrupted
@@ -533,5 +535,81 @@ test('TOML edge cases: dotted-key transport, multiline strings, array tables, de
     assert.equal(res.changed, false);
     assert.ok(res.conflicts.some((c) => c.code === 'COMPLEX_TOML_SYNTAX'));
     assert.equal(fs.readFileSync(paths.configTomlPath, 'utf8'), invalidToolsToml);
+  }
+});
+
+test('doctor flags dotted and inline server definitions without rewriting user settings', (t) => {
+  isolatedEnv(t);
+  const paths = codexPermissionTargetPaths();
+  for (const text of [
+    '[mcp_servers]\ntri_bridge.default_tools_approval_mode = "prompt"\n',
+    'mcp_servers.tri_bridge.tools.dsh_exec.approval_mode = "approve"\n',
+    '[mcp_servers]\n"tri_bridge" = {command="node", default_tools_approval_mode="approve"}\n',
+    'mcp_servers = {tri_bridge={default_tools_approval_mode="prompt"}}\n',
+    'mcp_servers = {other={args=["a,b","}"]}, "tri\\u005fbridge"={command="node"}}\n',
+    "mcp_servers = { other={args=[\n  'value'\n]}, 'tri_bridge'.command='node' }\n",
+  ]) {
+    writeText(paths.configTomlPath, text);
+    const report = inspectPermissionConflicts();
+    assert.equal(report.ok, false, text);
+    assert.ok(report.conflicts.some((c) => c.code === 'COMPLEX_TOML_SYNTAX' && c.target === 'configToml'), text);
+    const synced = syncCodexPermissions();
+    assert.equal(synced.ok, true, synced.error);
+    assert.equal(synced.targets.configToml.changed, false);
+    assert.ok(synced.conflicts.some((c) => !c.fixed && !c.wouldFix && c.code === 'COMPLEX_TOML_SYNTAX'));
+    assert.equal(fs.readFileSync(paths.configTomlPath, 'utf8'), text);
+    assert.equal(fs.existsSync(paths.configTomlBackupPath), false);
+  }
+});
+
+test('unrelated inline servers, strings and comments do not trigger bridge diagnostics', (t) => {
+  isolatedEnv(t);
+  const paths = codexPermissionTargetPaths();
+  const text = [
+    'mcp_servers = {other={args=["},tri_bridge={","[","]"],env={tri_bridge="ok"}}, tri_bridge_alt={command="node"}} # tri_bridge={}',
+    'developer_instructions = """',
+    'mcp_servers = {tri_bridge={}}',
+    '"""',
+    '',
+  ].join('\n');
+  writeText(paths.configTomlPath, text);
+  const target = inspectCodexPermissions().targets.configToml;
+  assert.equal(target.error, null);
+  assert.deepEqual(target.conflicts, []);
+  assert.equal(target.nextText, text);
+});
+
+test('nested array rows stay with their enclosing table during cleanup and approval sync', (t) => {
+  isolatedEnv(t);
+  const paths = codexPermissionTargetPaths();
+  const array = 'custom = [\r\n  ["[", "]"], # ]\r\n  ["key"]\r\n]\r\n';
+  const suffix = '[[hooks.SessionStart]]\r\nmatcher = "*"';
+  const header = '[mcp_servers.tri_bridge]\r\n';
+  writeText(paths.configTomlPath, header + array + suffix);
+  const cleaned = syncCodexPermissions();
+  assert.equal(cleaned.ok, true, cleaned.error);
+  assert.ok(cleaned.conflicts.some((c) => c.code === 'TRANSPORTLESS_MCP_SERVER_TABLE'));
+  assert.equal(fs.readFileSync(paths.configTomlPath, 'utf8'), suffix);
+
+  writeText(paths.configTomlPath, header + array + 'command="node"\r\n' + suffix);
+  const updated = syncCodexPermissions();
+  assert.equal(updated.ok, true, updated.error);
+  const after = fs.readFileSync(paths.configTomlPath, 'utf8');
+  assert.ok(after.includes(header + 'default_tools_approval_mode = "prompt"\r\n' + array + 'command="node"\r\n' + suffix));
+  assert.equal(syncCodexPermissions().changed, false);
+});
+
+test('unbalanced arrays block cleanup before any TOML write', (t) => {
+  isolatedEnv(t);
+  const paths = codexPermissionTargetPaths();
+  for (const text of [
+    '[mcp_servers.tri_bridge]\nargs = [\n["x"]\n[profiles.a]\nmodel = "keep"\n',
+    '[mcp_servers.tri_bridge]\n]\n',
+  ]) {
+    writeText(paths.configTomlPath, text);
+    const result = syncCodexPermissions();
+    assert.equal(result.ok, false);
+    assert.equal(result.targets.configToml.code, 'INVALID_TOML');
+    assert.equal(fs.readFileSync(paths.configTomlPath, 'utf8'), text);
   }
 });

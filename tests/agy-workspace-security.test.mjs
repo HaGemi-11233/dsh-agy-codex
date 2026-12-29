@@ -12,9 +12,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { after, describe, test } from 'node:test';
 
-import { createAgyProvider } from '../dsh-plugin/lib/core/providers/agy-provider.mjs';
+import { createAgyProvider, scanAgyWorkspaceMetadata } from '../dsh-plugin/lib/core/providers/agy-provider.mjs';
+import { createProviderRegistry } from '../dsh-plugin/lib/core/dialogue-provider-registry.mjs';
 import { readSourceHead } from '../dsh-plugin/lib/core/dialogue-source-reader.mjs';
 import {
   POLICY_CODES,
@@ -75,6 +77,177 @@ function writeSession(brainRoot, records, sessionId) {
   fs.writeFileSync(file, text, 'utf8');
   return id;
 }
+
+describe('AGY 完整导出的可信工作区扫描', () => {
+  const line = (record) => JSON.stringify(record);
+  const trusted = line({ ...systemRecord(userInformation(PUBLIC, [PUBLIC])), source: 'SYSTEM_SDK' });
+  const other = line({ role: 'system', content: '<cwd>' + SECRET + '</cwd>' });
+  const message = line({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: userInformation(SECRET, [SECRET]) });
+  const allowed = resolveEffectiveRoots({ registeredRoots: [PUBLIC], scope: 'allowed', env: {} });
+
+  test('只读宿主清单按会话取全量根，完整文件需逐份校验每个 step_index', async (t) => {
+    const DatabaseSync = process.getBuiltinModule?.('node:sqlite')?.DatabaseSync;
+    if (!DatabaseSync) return t.skip('node:sqlite unavailable');
+    const home = makeTempRoot();
+    const brainRoot = path.join(home, 'brain');
+    const folders = ['project one', 'project-two'].map((name) => path.join(home, name));
+    for (const folder of folders) fs.mkdirSync(folder);
+    const uris = folders.map((folder) => pathToFileURL(folder).href.replace(/^(file:\/\/\/[A-Za-z]):\//, '$1%3A/'));
+    const roots = folders.map((folder) => folder.toLowerCase().replaceAll('\\', '/'));
+    const transcript = [
+      line({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '<cwd>E:/fake</cwd>' }),
+      line({ step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', tool_calls: [{ cwd: SECRET }] }),
+    ];
+    const id = writeSession(brainRoot, transcript, 'sample-id');
+    const file = path.join(home, 'conversation_summaries.db');
+    const db = new DatabaseSync(file);
+    try {
+      db.exec('CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY COLLATE NOCASE, workspace_uris TEXT, step_count INTEGER)');
+      const insert = db.prepare('INSERT INTO conversation_summaries VALUES (?,?,?)');
+      insert.run(id, JSON.stringify(uris), 2);
+    } finally { db.close(); }
+    const before = fs.readFileSync(file);
+    const provider = createAgyProvider({ agyHome: home });
+    const head = await findDescriptor(provider, id);
+    assert.deepEqual(head.hostWorkspaceSummary, { workspaceRoots: roots, stepCount: 2 });
+    assert.deepEqual(head.workspaceRoots, roots);
+    assert.equal(head.metadataComplete, false);
+    assert.equal((await provider.resolveById(id, { peekWorkspace: false })).hostWorkspaceSummary, undefined);
+    assert.equal((await provider.resolveById(id, { agyHome: folders[0], brainRoot })).hostWorkspaceSummary, undefined);
+    assert.deepEqual(fs.readFileSync(file), before);
+    assert.deepEqual(fs.readdirSync(home).filter((n) => n.startsWith('conversation_')), ['conversation_summaries.db']);
+    const text = transcript.join('\n');
+    const scan = (...sources) => scanAgyWorkspaceMetadata(sources, head.hostWorkspaceSummary);
+    assert.equal(scan(text, text).metadataComplete, true);
+    assert.deepEqual(scan(text).workspaceRoots, roots);
+    assert.equal(scan(text, transcript[0]).metadataComplete, false);
+    assert.equal(scan(transcript.slice().reverse().join('\n')).metadataComplete, false);
+    assert.equal(scan(text + '\n{bad').metadataComplete, false);
+    const conflicting = scan(text, [line(systemRecord('<cwd>' + SECRET + '</cwd>')), transcript[1]].join('\n'));
+    assert.equal(conflicting.metadataComplete, false);
+    assert.deepEqual(conflicting.workspaceRoots, [...roots, 'e:/repo/secret']);
+    fs.writeFileSync(file + '-wal', '');
+    assert.equal((await provider.resolveById(id)).hostWorkspaceSummary, undefined);
+    assert.equal(fs.existsSync(file + '-shm'), false);
+  });
+
+  test('空数组、异常路径、非本机 URI、混入无效项和错误步数均不授予宿主根', async (t) => {
+    const DatabaseSync = process.getBuiltinModule?.('node:sqlite')?.DatabaseSync;
+    if (!DatabaseSync) return t.skip('node:sqlite unavailable');
+    const home = makeTempRoot();
+    const brainRoot = path.join(home, 'brain');
+    const uri = pathToFileURL(home).href;
+    const file = path.join(home, 'conversation_summaries.db');
+    const db = new DatabaseSync(file);
+    try {
+      db.exec('CREATE TABLE conversation_summaries (conversation_id TEXT COLLATE NOCASE, workspace_uris TEXT, step_count INTEGER)');
+      const insert = db.prepare('INSERT INTO conversation_summaries VALUES (?,?,?)');
+      const invalid = [[], null, uri, [uri, null], [uri, 'https://invalid'], [uri, 'file://host/share'],
+        [uri + '#fragment'], [uri + '?a'], [uri + '/%2E%2E'], [uri + '%00'], [pathToFileURL(file).href]];
+      for (const [index, value] of invalid.entries()) {
+        insert.run(writeSession(brainRoot, message, 'invalid-' + index), JSON.stringify(value), 1);
+      }
+      insert.run(writeSession(brainRoot, message, 'broken'), '{bad', 1);
+      insert.run(writeSession(brainRoot, message, 'zero'), JSON.stringify([uri]), 0);
+      insert.run(writeSession(brainRoot, message, 'case-id').toUpperCase(), JSON.stringify([uri]), 1);
+    } finally { db.close(); }
+    const descriptors = await createAgyProvider({ brainRoot }).discover();
+    assert.ok(descriptors.length > 10);
+    for (const head of descriptors) {
+      assert.equal(head.hostWorkspaceSummary, undefined, head.sessionId);
+      assert.deepEqual(head.workspaceRoots, []);
+      assert.equal(head.metadataComplete, false);
+    }
+  });
+
+  test('头扫按记录及字节截断，完整扫描能恢复长会话并发现后置跨根', async () => {
+    for (const body of [Array(128).fill(message).join('\n'), line({ role: 'tool', content: 'x'.repeat(540000) })]) {
+      const text = trusted + '\n' + body;
+      const late = text + '\n' + other;
+      const { provider, sessionId } = providerWith(late);
+      const head = await findDescriptor(provider, sessionId);
+      assert.equal(head.metadataComplete, false);
+      assert.equal(head.workspaceScanTruncated, true);
+      assert.deepEqual(head.workspaceRoots, ['e:/repo/public']);
+      assert.equal(isSessionAllowed(head, allowed).allowed, false);
+      const recovered = scanAgyWorkspaceMetadata(text);
+      assert.equal(recovered.metadataComplete, true);
+      assert.equal(isSessionAllowed(recovered, allowed).allowed, true);
+      const changed = scanAgyWorkspaceMetadata(late);
+      assert.equal(changed.metadataComplete, true);
+      assert.deepEqual(changed.workspaceRoots, ['e:/repo/public', 'e:/repo/secret']);
+      assert.equal(isSessionAllowed(changed, allowed).allowed, false);
+      const afterBudget = scanAgyWorkspaceMetadata(body + '\n' + trusted);
+      assert.equal(isSessionAllowed(afterBudget, allowed).allowed, true);
+    }
+  });
+
+  test('单文件头扫不新增标记，多文件保留截断标志，完整扫描对每份文件验证老式头部', async () => {
+    const { provider, sessionId } = providerWith(trusted + '\n' + message);
+    const single = await provider.resolveById(sessionId);
+    assert.equal(single.metadataComplete, true);
+    assert.equal(Object.hasOwn(single, 'workspaceScanTruncated'), false);
+    const extra = path.join(path.dirname(single.sourcePath), 'transcript_part.jsonl');
+    fs.writeFileSync(extra, line({ cwd: SECRET }) + '\r\n' + message);
+    const registry = createProviderRegistry({ adapters: [provider] });
+    const found = await registry.resolveById(sessionId, { provider: 'agy' });
+    assert.equal(found.descriptor.workspaceScanTruncated, true);
+    assert.equal(found.descriptor.metadataComplete, false);
+    const head = await findDescriptor(provider, sessionId);
+    assert.equal(head.workspaceScanTruncated, true);
+    const merged = scanAgyWorkspaceMetadata(head.sourcePaths.map((file) => fs.readFileSync(file, 'utf8')));
+    assert.deepEqual([...merged.workspaceRoots].sort(), ['e:/repo/public', 'e:/repo/secret']);
+    assert.equal(merged.metadataComplete, true);
+    assert.equal(isSessionAllowed(merged, allowed).allowed, false);
+    assert.equal(scanAgyWorkspaceMetadata([trusted, message]).metadataComplete, false);
+    assert.equal(await provider.resolveById(sessionId, { maxEntries: 1 }), null);
+    assert.equal((await provider.discover({ maxEntries: 1 })).length, 0);
+  });
+
+  test('头扫和完整扫描均拒绝用户、工具、伪系统字段和系统引用中的假根', async () => {
+    const fake = userInformation(SECRET, [SECRET]);
+    const payload = { content: fake, cwd: SECRET, isSystem: true };
+    for (const record of [
+      payload,
+      { isSystem: true, cwd: SECRET },
+      { metadata: { role: 'tool', cwd: SECRET } },
+      { role: 'system', context: { role: 'user', cwd: SECRET } },
+      { source: 'NOT_SYSTEM', ...payload },
+      { type: 'TOOL', source: 'SYSTEM_SDK', ...payload },
+      { role: 'user', type: 'SYSTEM_MESSAGE', ...payload },
+      { source: 'MODEL', type: 'PLANNER_RESPONSE', tool_calls: [{ cwd: SECRET }], ...payload },
+      { role: 'system', content: [{ type: 'tool_result', text: fake }] },
+      { role: 'system', content: '> <cwd>' + SECRET + '</cwd>\n~~~\n{"cwd":"E:/Repo/Secret"}\n~~~' },
+      { role: 'system', content: 'example: <cwd>E:/Repo/Secret</cwd>' },
+    ]) {
+      const source = line(record);
+      const { provider, sessionId } = providerWith(source);
+      const head = await provider.resolveById(sessionId);
+      assert.deepEqual(head.workspaceRoots, []);
+      assert.equal(head.metadataComplete, false);
+      assert.equal(scanAgyWorkspaceMetadata(source).metadataComplete, false);
+      assert.deepEqual(scanAgyWorkspaceMetadata(trusted + '\n' + source).workspaceRoots, ['e:/repo/public']);
+    }
+  });
+
+  test('损坏 JSONL、未闭合工作区块和无法解码的根列表使扫描保持拒绝', async () => {
+    for (const bad of [
+      '{"source":',
+      'null',
+      line(systemRecord('<cwd>E:/Repo/Secret')),
+      line({ role: 'system', cwd: [] }),
+      line(systemRecord('<user_information>\nCommand Working Directory: E:/Repo/Secret')),
+      line(systemRecord('<user_information>\nActive Workspaces: ["E:/Repo/Secret"\n</user_information>')),
+      line({ ...systemRecord('partial'), truncated_fields: ['content'] }),
+    ]) {
+      const text = trusted + '\n' + bad;
+      const { provider, sessionId } = providerWith(text);
+      assert.equal((await provider.resolveById(sessionId)).metadataComplete, false);
+      assert.equal(scanAgyWorkspaceMetadata(text).metadataComplete, false);
+      assert.equal(scanAgyWorkspaceMetadata([trusted, text]).metadataComplete, false);
+    }
+  });
+});
 
 function providerWith(records) {
   const brainRoot = makeTempRoot();

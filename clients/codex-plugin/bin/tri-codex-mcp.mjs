@@ -566,6 +566,7 @@ const TOOLS = [
       properties: {
         cwd: { type: 'string', description: 'Working dir; pairs with workspaceRoot.' },
         workspaceRoot: { type: 'string', description: 'Workspace root; pairs with cwd.' },
+        registerWorkspaceOnly: { type: 'boolean', description: 'Request confirmation to trust this workspace without starting a session.' },
         sessionId: { type: 'string', description: 'Existing session to bind.' },
         threadOrConvId: { type: 'string', description: 'Host thread id.' },
         requestId: { type: 'string', description: 'Idempotency key.' },
@@ -1076,7 +1077,7 @@ function askWorkspaceTrust(root, context) {
 async function sendDiscoveryRequest(discovery, method, routePath, secret, payload, timeoutMs) {
   const ui = toolContext.getStore();
   const eligible = discovery.registrationSecret && method === 'POST' && !payload?.jobId &&
-    (routePath === '/bridge/exec' || routePath === '/bridge/session/create') &&
+    (routePath === '/bridge/exec' || routePath === '/bridge/session/create' || routePath === '/bridge/workspace/register') &&
     (payload?.cwd || payload?.workspaceRoot);
   if (!eligible) return sendRawRequest(discovery, method, routePath, secret, payload, timeoutMs);
   const auth = { 'x-bridge-registration-secret': discovery.registrationSecret };
@@ -2017,6 +2018,13 @@ async function callTool(name, args) {
 
   let routePath = typeof spec.route === 'function' ? spec.route(callArgs, { verbose }) : spec.route;
   let method = typeof spec.method === 'function' ? spec.method(callArgs) : spec.method;
+
+  // Use a dedicated route so an older bridge cannot mistake registration for
+  // an ordinary session creation. This stays under the exec approval boundary.
+  if (name === 'dsh_create_session' && callArgs.registerWorkspaceOnly === true) {
+    routePath = '/bridge/workspace/register';
+    callArgs = { workspaceRoot: callArgs.workspaceRoot, cwd: callArgs.cwd };
+  }
 
   // `action` 只是路由判别符，桥端三个端点都不认识它；契约外字段一律不下发。
   if (name === 'dsh_dialogue_library') {

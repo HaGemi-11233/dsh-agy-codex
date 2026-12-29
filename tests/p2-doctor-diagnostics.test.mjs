@@ -390,6 +390,66 @@ test('inspectPermissionConflicts 聚合 INVALID_TOML 时整体 ok=false 且计�
   assert.equal(invalidToml.file, path.join(env.codexHome, 'config.toml'));
 });
 
+test('bridge-server 未取得发现文件锁时不得接管独立目录中的健康文件', async (t) => {
+  const { startUnifiedBridgeServer } = await import('../dsh-plugin/lib/core/bridge-server.mjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tri-bridge-health-lock-'));
+  const discoveryDir = path.join(root, 'discovery');
+  const healthFile = path.join(root, 'health', 'bridge-health.json');
+  const lock = path.join(discoveryDir, '.bridge-ownership.lock');
+  const options = { port: 0, discoveryDir, healthFile, registerDefaultHost: false };
+  const owner = await startUnifiedBridgeServer(options);
+  let contender;
+  t.after(async () => {
+    fs.rmSync(lock, { force: true });
+    await contender?.close();
+    await owner.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, at: Date.now() }));
+  contender = await startUnifiedBridgeServer(options);
+  fs.unlinkSync(lock);
+  assert.deepEqual(contender.discoveryFiles, {});
+  const readOwner = () => JSON.parse(fs.readFileSync(healthFile, 'utf8')).bootId;
+  assert.equal(readOwner(), owner.bootId);
+  const response = await fetch(`${contender.url}/bridge/status`, {
+    headers: { Authorization: `Bearer ${contender.clients.agy.readSecret}` },
+  });
+  assert.equal(response.status, 200);
+  assert.equal(readOwner(), owner.bootId);
+  await contender.close();
+  assert.equal(readOwner(), owner.bootId);
+});
+
+test('bridge-server 发现文件已换主时旧实例的定时器与状态查询都停止刷新旧快照', async (t) => {
+  const { startUnifiedBridgeServer } = await import('../dsh-plugin/lib/core/bridge-server.mjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tri-bridge-health-refresh-'));
+  const healthFile = path.join(root, 'bridge-health.json');
+  const server = await startUnifiedBridgeServer({
+    port: 0, discoveryDir: root, healthFile, healthRefreshIntervalMs: 1000, registerDefaultHost: false,
+  });
+  t.after(async () => {
+    await server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  // A successor has published discovery, but its health write has not completed yet.
+  const replaced = server.discoveryFiles.codex;
+  fs.writeFileSync(replaced, JSON.stringify({ bootId: 'next' }));
+  const sentinel = JSON.stringify({ bootId: server.bootId, marker: 'unchanged' });
+  fs.writeFileSync(healthFile, sentinel);
+  await new Promise((resolve) => setTimeout(resolve, 1100));
+  assert.equal(fs.readFileSync(healthFile, 'utf8'), sentinel);
+  const response = await fetch(`${server.url}/bridge/status`, {
+    headers: { Authorization: `Bearer ${server.clients.agy.readSecret}` },
+  });
+  assert.equal(response.status, 200);
+  assert.equal(fs.readFileSync(healthFile, 'utf8'), sentinel);
+  fs.writeFileSync(healthFile, JSON.stringify({ bootId: 'next' }));
+  await server.close();
+  assert.equal(JSON.parse(fs.readFileSync(healthFile, 'utf8')).bootId, 'next');
+  assert.equal(JSON.parse(fs.readFileSync(replaced, 'utf8')).bootId, 'next');
+});
+
 test('bridge-server 多实例关闭遵循 bootId 所有权，不误删新实例或 JSON null 文件', async (t) => {
   const { startUnifiedBridgeServer } = await import('../dsh-plugin/lib/core/bridge-server.mjs');
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tri-bridge-owner-'));

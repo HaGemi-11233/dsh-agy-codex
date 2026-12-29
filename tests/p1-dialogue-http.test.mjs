@@ -32,7 +32,7 @@ import path from 'node:path';
 import { startUnifiedBridgeServer } from '../dsh-plugin/lib/core/bridge-server.mjs';
 import { BridgeStore } from '../dsh-plugin/lib/core/bridge-store.mjs';
 import { createDialogueSyncScheduler } from '../dsh-plugin/lib/core/dialogue-sync-scheduler.mjs';
-import { resolveEffectiveRoots } from '../dsh-plugin/lib/core/dialogue-workspace-policy.mjs';
+import { isSessionAllowed, resolveEffectiveRoots } from '../dsh-plugin/lib/core/dialogue-workspace-policy.mjs';
 
 const VERBOSE_ENV = 'DSH_BRIDGE_VERBOSE_RESPONSE';
 const ALLOW_ROOTS_ENV = 'DSH_BRIDGE_DIALOGUE_ALLOW_ROOTS';
@@ -206,8 +206,7 @@ function createFakeLibrary(options = {}) {
   function visible(request) {
     const resolved = resolveEffectiveRoots({ ...request, env: {} });
     if (resolved.denied === true) return { resolved, rows: [] };
-    const roots = new Set((resolved.effectiveRoots || []).map(pathKey));
-    const rows = entries.filter((entry) => roots.has(pathKey(entry.workspaceRoot)));
+    const rows = entries.filter((entry) => isSessionAllowed(entry, resolved).allowed);
     return { resolved, rows };
   }
 
@@ -389,6 +388,56 @@ async function startBridge(where, options = {}) {
 /* ------------------------------------------------------------------ *
  * 1. Scope isolation
  * ------------------------------------------------------------------ */
+
+test('cold dialogue list/search/status recover only an authoritative host workspace for this request', async (t) => {
+  const { sandbox, workspace } = tempWorkspace('dialogue-cold-');
+  const other = path.join(sandbox, 'other');
+  fs.mkdirSync(other);
+  const { library } = createFakeLibrary({ entries: [
+    entryFor(workspace, 'visible'),
+    entryFor(workspace, 'incomplete', { metadataComplete: false }),
+    entryFor(workspace, 'mixed', { workspaceRoots: [workspace, other] }),
+    entryFor(other, 'other'),
+  ] });
+  const calls = [];
+  let source = 'host';
+  const server = await startUnifiedBridgeServer({
+    port: 0, discoveryDir: discoveryPath(sandbox), dialogueLibrary: library,
+    hostAdapter: {
+      async ensureWorkspace(root, options) {
+        calls.push(options);
+        if (source === 'unavailable') throw new Error('unavailable');
+        return { ok: true, source, workspaceRoot: workspace };
+      },
+    },
+  });
+  t.after(() => server.close());
+  const base = server.url + '/bridge/dialogue-library/';
+  const headers = auth(server.clients.codex.readSecret);
+  const read = (route, body = {}) => requestJson(base + route, {
+    method: 'POST', headers, body: { currentWorkspace: workspace, verbose: true, ...body },
+  });
+  const status = await requestJson(base + 'status?currentWorkspace=' + encodeURIComponent(workspace), { headers });
+  assert.equal(status.json.policy.rootCount, 1, status.text);
+  const list = await read('list');
+  assert.deepEqual(list.json.items.map((item) => item.sessionId), ['visible']);
+  const search = await read('search', { query: 'session' });
+  assert.deepEqual(search.json.hits.map((item) => item.sessionId), ['visible']);
+  assert.equal(calls.length, 3);
+  for (const options of calls) assert.deepEqual(options, { autoRegister: false, awaitRegistry: true });
+  assert.equal(server.store.hasWorkspace(workspace), false);
+  assert.deepEqual(server.workspacePolicy.listExecRoots(), []);
+  assert.equal((await read('list', { callerRoots: [] })).json.policy.denied, true);
+  assert.equal((await read('list', { callerRoots: [other] })).json.policy.denied, true);
+  assert.equal((await read('list', { scope: 'all' })).json.policy.denied, true);
+  // An unrelated registry match, a revoked root and a failed lookup must fail closed.
+  assert.equal((await read('list', { currentWorkspace: other })).json.policy.denied, true);
+  for (source of ['store', 'unavailable']) {
+    const denied = await read('list', { registeredRoots: [workspace], verbose: false });
+    assert.equal(denied.json.policy.denied, true);
+    assert.match(denied.json.hint, /registerWorkspaceOnly/);
+  }
+});
 
 test('read 密钥可读 list/search/status，但 sync 是硬 403 INSUFFICIENT_SCOPE', async () => {
   const where = tempWorkspace('p1-dialogue-http-scope-');

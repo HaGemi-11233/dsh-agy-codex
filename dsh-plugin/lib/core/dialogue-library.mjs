@@ -42,6 +42,7 @@ import fs from 'node:fs';
 
 import {
   EXPORTER_VERSION,
+  workspaceSummaryKey,
   exportDialogue,
   resolveArchiveRoot,
   resolveSessionPaths,
@@ -601,6 +602,12 @@ export function shouldSkipIndexedSource(entry, item, context) {
  * @returns {boolean}
  */
 function workspaceMetadataMatches(entry, item) {
+  if ((entry.workspaceSummaryKey ?? null) !== workspaceSummaryKey(item.hostWorkspaceSummary)) return false;
+  // An unchanged, fully scanned archive can contain more trusted roots than
+  // the bounded discovery head. Never discard any of those additional roots.
+  const scanned = item.provider === 'agy' && item.metadataComplete === false &&
+    entry.metadataComplete === true && !!item.sourceFingerprint &&
+    entry.sourceFingerprint === item.sourceFingerprint;
   const itemRoots = Array.isArray(item.workspaceRoots)
     ? item.workspaceRoots
     : item.workspaceRoot
@@ -614,12 +621,12 @@ function workspaceMetadataMatches(entry, item) {
         : [];
     const itemSet = new Set(itemRoots.map((root) => normalizeWorkspacePath(root) || asText(root)));
     const entrySet = new Set(entryRoots.map((root) => normalizeWorkspacePath(root) || asText(root)));
-    if (itemSet.size !== entrySet.size) return false;
+    if (!scanned && itemSet.size !== entrySet.size) return false;
     for (const root of itemSet) {
       if (!entrySet.has(root)) return false;
     }
   }
-  if (item.metadataComplete !== undefined && entry.metadataComplete !== item.metadataComplete) {
+  if (!scanned && item.metadataComplete !== undefined && entry.metadataComplete !== item.metadataComplete) {
     return false;
   }
   return true;
@@ -691,6 +698,8 @@ function toWorkItem(descriptor, product, enabled) {
   return {
     provider,
     sessionId,
+    ...(provider === 'agy' && descriptor.hostWorkspaceSummary
+      ? { hostWorkspaceSummary: descriptor.hostWorkspaceSummary } : {}),
     sourcePath: sourcePath !== '' ? sourcePath : sourcePaths[0] ?? '',
     sourcePaths,
     sourceFormat: asText(descriptor.sourceFormat).trim() || null,
@@ -820,6 +829,7 @@ function buildEntryFromExport(item, result, now) {
     sourceSize: item.sourceSize,
     sourceFormat: asText(raw.sourceFormat).trim() || item.sourceFormat || '',
     exporterVersion: EXPORTER_VERSION,
+    ...(item.hostWorkspaceSummary ? { workspaceSummaryKey: workspaceSummaryKey(item.hostWorkspaceSummary) } : {}),
     status,
     reasonCode,
     retryable,
@@ -1001,6 +1011,7 @@ export function createDialogueLibrary(options = {}) {
         ? { workspaceRoots: item.workspaceRoots.slice() }
         : {}),
       ...(item.metadataComplete === undefined ? {} : { metadataComplete: item.metadataComplete }),
+      ...(item.hostWorkspaceSummary ? { hostWorkspaceSummary: item.hostWorkspaceSummary } : {}),
       ...(item.sourceFormat !== null ? { sourceFormat: item.sourceFormat } : {}),
       ...(item.sourcePaths.length > 0
         ? { sourcePaths: item.sourcePaths.slice() }
@@ -1291,6 +1302,10 @@ export function createDialogueLibrary(options = {}) {
           };
         }
 
+        if (signal?.aborted) {
+          aborted = true;
+          return null;
+        }
         const { entry, status } = buildEntryFromExport(item, result, now);
 
         stats.decoded += 1;
@@ -1330,6 +1345,7 @@ export function createDialogueLibrary(options = {}) {
     // Only a complete, untruncated, full enumeration may retire a source; a
     // partial scan must never delete what it simply did not look at.
     const removalAllowed =
+      !signal?.aborted &&
       enumerationComplete === true &&
       !truncatedByLimit &&
       sinceMs === null &&
@@ -1405,7 +1421,17 @@ export function createDialogueLibrary(options = {}) {
 
   async function sync(opts = {}) {
     const syncOpts = toOptions(opts);
-    const outcome = await l2Supervisor.run(async () => syncInternal(syncOpts));
+    // A whole-library migration has a different budget from a single lookup.
+    // Explicit operator limits still take precedence. Stop work on timeout.
+    const timeoutMs = asPositiveInt(l2TimeoutRaw) ?? 300_000;
+    const outcome = await l2Supervisor.run(async (context = {}) => {
+      const caller = syncOpts.signal;
+      const worker = context.signal;
+      const signal = worker && caller instanceof AbortSignal && typeof AbortSignal.any === 'function'
+        ? AbortSignal.any([worker, caller])
+        : caller ?? worker;
+      return syncInternal({ ...syncOpts, signal });
+    }, { timeoutMs });
     if (outcome.ok === true) return outcome.result;
     const capability = detectCapability();
     return {

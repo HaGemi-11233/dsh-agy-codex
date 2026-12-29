@@ -33,6 +33,121 @@ function makeTemp(label) {
   return fs.mkdtempSync(path.join(os.tmpdir(), `dsh-root-propagation-${label}-`));
 }
 
+test('AGY cache invalidates when only the host workspace summary changes', async t => {
+  const Database = process.getBuiltinModule?.('node:sqlite')?.DatabaseSync;
+  if (!Database) return t.skip('host workspace summaries require node:sqlite');
+  const { pathToFileURL } = await import('node:url');
+  const archiveRoot = makeTemp('host-summary');
+  const agyHome = path.join(archiveRoot, 'antigravity');
+  const sessionId = 'summary-change';
+  const brain = path.join(agyHome, 'brain');
+  const dir = path.join(brain, sessionId);
+  const primary = path.join(archiveRoot, 'primary');
+  const secondary = path.join(archiveRoot, 'side');
+  for (const target of [dir, primary, secondary]) fs.mkdirSync(target, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'transcript_full.jsonl'), JSON.stringify({
+    step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'summary needle',
+  }));
+  const dbPath = path.join(agyHome, 'conversation_summaries.db');
+  function setRoots(roots, steps) {
+    const db = new Database(dbPath);
+    try {
+      db.exec('CREATE TABLE IF NOT EXISTS conversation_summaries(conversation_id TEXT PRIMARY KEY, workspace_uris TEXT, step_count INTEGER)');
+      db.exec('DELETE FROM conversation_summaries');
+      if (roots) db.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?)').run(
+        sessionId, JSON.stringify(roots.map(root => pathToFileURL(root).href)), steps);
+    } finally {
+      db.close();
+    }
+  }
+  const library = createDialogueLibrary({ archiveRoot, providers: ['agy'], product: 'tri', agyHome });
+  const resolver = createSessionResolver({ archiveRoot, providers: ['agy'], agyBrainRoot: brain });
+  const quote = () => resolver.quoteSessionDialogue({ provider: 'agy', sessionId, allowedWorkspaces: [primary] });
+  const list = async () => (await library.list({ registeredRoots: [primary], currentWorkspace: primary, env: {} })).items.length;
+  await library.sync();
+  assert.equal(await list(), 0);
+  setRoots([primary], 1);
+  assert.equal((await library.sync()).stats.exported, 1);
+  assert.equal(await list(), 1);
+  assert.equal((await quote()).ok, true);
+  assert.equal((await library.sync()).stats.skipped, 1);
+  setRoots([primary], 2);
+  assert.equal((await quote()).ok, false);
+  await library.sync();
+  assert.equal(await list(), 0);
+  setRoots([primary], 1);
+  await library.sync();
+  assert.equal((await quote()).ok, true);
+  setRoots(null);
+  assert.equal((await quote()).ok, false);
+  await library.sync();
+  assert.equal(await list(), 0);
+  setRoots([primary, secondary], 1);
+  await library.sync();
+  assert.equal(await list(), 0);
+  assert.equal((await quote()).ok, false);
+  assert.equal((await resolver.quoteSessionDialogue({
+    provider: 'agy', sessionId, allowedWorkspaces: [primary, secondary],
+  })).ok, true);
+});
+
+test('complete AGY scans repair stale indexes, authorize quotes and retain every late root', async () => {
+  const archiveRoot = makeTemp('full-scan');
+  const agyHome = path.join(archiveRoot, 'agy-home');
+  const brain = path.join(agyHome, 'brain');
+  const sessionId = 'long-scan-audit';
+  const dir = path.join(brain, sessionId);
+  fs.mkdirSync(dir, { recursive: true });
+  const system = root => JSON.stringify({ role: 'system', content: '<cwd>' + root + '</cwd>' });
+  const primary = 'E:/repo/primary';
+  const side = 'E:/repo/secondary';
+  const lines = Array.from({ length: 150 }, () => JSON.stringify({ type: 'PLANNER_RESPONSE', content: '' }));
+  lines.push(system(primary), JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'longneedle <cwd>E:/fake</cwd>' }));
+  const file = path.join(dir, 'transcript_full.jsonl');
+  fs.writeFileSync(file, lines.join('\n'));
+  const library = createDialogueLibrary({ archiveRoot, agyHome, providers: ['agy'], product: 'tri' });
+  const policy = { scope: 'current', currentWorkspace: primary, registeredRoots: [primary], env: {} };
+  const resolver = createSessionResolver({ archiveRoot, providers: ['agy'], agyBrainRoot: brain });
+  const quote = (roots = [primary]) => resolver.quoteSessionDialogue({
+    provider: 'agy', sessionId, allowedWorkspaces: roots, turn: 1,
+  });
+  assert.equal((await quote()).ok, false, 'a partial peek is insufficient');
+  const first = await library.sync();
+  assert.equal(first.stats.exported, 1);
+  assert.equal((await library.list(policy)).items.length, 1);
+  assert.equal((await library.search({ ...policy, query: 'longneedle' })).hits.length, 1);
+  assert.equal((await quote()).ok, true);
+  const indexFile = resolveIndexPaths(archiveRoot, 'tri').indexPath;
+  const prev = JSON.parse(fs.readFileSync(indexFile, 'utf8'));
+  const row = prev.entries['agy:' + sessionId];
+  row.exporterVersion = '1';
+  fs.writeFileSync(indexFile, JSON.stringify(prev));
+  assert.equal((await library.sync()).stats.exported, 1);
+  assert.equal((await library.sync()).stats.skipped, 1, 'version-only updates must persist');
+  fs.appendFileSync(file, '\n' + system(side));
+  assert.equal((await quote()).ok, false, 'a changed source invalidates cached authorization');
+  assert.equal((await library.sync()).stats.exported, 1);
+  assert.equal((await library.list(policy)).items.length, 0);
+  assert.equal((await library.search({ ...policy, query: 'longneedle' })).hits.length, 0);
+  assert.equal((await quote()).ok, false);
+  assert.equal((await quote([primary, side])).ok, true);
+  fs.writeFileSync(path.join(dir, 'transcript.jsonl'), system('E:/repo/third'));
+  assert.equal((await library.sync()).stats.exported, 1);
+  assert.equal((await quote([primary, side])).ok, false);
+  assert.equal((await quote([primary, side, 'E:/repo/third'])).ok, true);
+  fs.appendFileSync(file, '\n{broken');
+  await library.sync();
+  assert.equal((await quote([primary, side, 'E:/repo/third'])).ok, false);
+  const fake = path.join(brain, 'untrusted-only');
+  fs.mkdirSync(fake);
+  fs.writeFileSync(path.join(fake, 'transcript.jsonl'), JSON.stringify({
+    source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<cwd>' + primary + '</cwd>',
+  }));
+  assert.equal((await resolver.quoteSessionDialogue({
+    provider: 'agy', sessionId: 'untrusted-only', allowedWorkspaces: [primary],
+  })).ok, false, 'a user message cannot authorize its own workspace');
+});
+
 function writeAgyTranscript(dir, name, user = 'hello root', assistant = 'hello reply') {
   const sessionDir = path.join(dir, name);
   fs.mkdirSync(sessionDir, { recursive: true });

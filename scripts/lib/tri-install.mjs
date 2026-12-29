@@ -1491,7 +1491,7 @@ export function codexPermissionTargetPaths(options = {}) {
   };
 }
 
-function makePermissionConflict({ target, path, code, tool = null, current, expected, message, fix }) {
+function makePermissionConflict({ target, path, code, tool = null, current, expected, message, fix, wouldFix = true }) {
   const key = tool ? `tools.${tool}.approval_mode` : 'default_tools_approval_mode';
   return {
     target,
@@ -1506,7 +1506,7 @@ function makePermissionConflict({ target, path, code, tool = null, current, expe
       `${target} 中 ${key}=${JSON.stringify(current)} 与精确免审配置冲突（期望 ${JSON.stringify(expected)}）`,
     fix: fix || `将 ${target} 的 ${key} 改为 ${JSON.stringify(expected)}`,
     fixed: false,
-    wouldFix: true,
+    wouldFix,
   };
 }
 
@@ -1896,7 +1896,7 @@ function sameKeyPath(left, right) {
   return Array.isArray(left) && Array.isArray(right) && left.length === right.length && left.every((part, i) => part === right[i]);
 }
 
-function advanceTomlMultilineState(line, initialState) {
+function advanceTomlMultilineState(line, initialState, visitSyntax) {
   let state = initialState; // '' | '"""' | "'''"
   let quote = '';
   let escaped = false;
@@ -1955,6 +1955,8 @@ function advanceTomlMultilineState(line, initialState) {
     }
     if (ch === '"' || ch === "'") {
       quote = ch;
+    } else {
+      visitSyntax?.(ch, i);
     }
   }
   return state;
@@ -1969,9 +1971,16 @@ function parseTomlDocument(text) {
   const sections = [];
   let current = preamble;
   let multilineState = '';
+  // A nested array row such as ["key"] is a value, not a table header.
+  const closers = [];
+  let mismatch = false;
+  function trackDelimiters(ch) {
+    if (ch === '[') closers.push(']');
+    else if (ch === '{') closers.push('}');
+    else if ((ch === ']' || ch === '}') && closers.pop() !== ch) mismatch = true;
+  }
   for (const line of lines) {
-    const wasInMultiline = multilineState !== '';
-    if (!wasInMultiline) {
+    if (!multilineState && closers.length === 0) {
       const header = parseTomlAnyHeader(line);
       if (header) {
         current = { header: line, path: header.path, isArray: header.isArray, lines: [] };
@@ -1980,9 +1989,10 @@ function parseTomlDocument(text) {
       }
     }
     current.lines.push(line);
-    multilineState = advanceTomlMultilineState(line, multilineState);
+    multilineState = advanceTomlMultilineState(line, multilineState, trackDelimiters);
   }
-  return { eol, hadTrailingNewline, unclosedMultiline: multilineState !== '', preamble, sections };
+  const invalidValue = mismatch || closers.length !== 0 || multilineState !== '';
+  return { eol, hadTrailingNewline, invalidValue, preamble, sections };
 }
 
 function serializeTomlDocument(doc) {
@@ -2120,13 +2130,39 @@ function classifyCodexServerTransport(section) {
   return 'valid';
 }
 
-function hasDottedTriBridgeAssignments(doc, serverName = CODEX_MCP_SERVER_NAME) {
+// Match a direct server key in mcp_servers = { ... }, ignoring values, nested
+// tables, quoted punctuation and comments. Arrays can extend over several lines.
+function inlineTableHasKey(lines, start, key) {
+  let depth = 0;
+  let multilineState = '';
+  for (let i = start; i < lines.length; i += 1) {
+    const line = lines[i];
+    let keyStart = 0;
+    let found = false;
+    multilineState = advanceTomlMultilineState(line, multilineState, (ch, pos) => {
+      if (ch === '{' || ch === '[') {
+        depth += 1;
+        if (depth === 1) keyStart = pos + 1;
+      } else if (ch === '}' || ch === ']') {
+        depth -= 1;
+      } else if (depth === 1 && ch === ',') {
+        keyStart = pos + 1;
+      } else if (depth === 1 && ch === '=' && parseTomlKeyPath(line.slice(keyStart, pos))?.[0] === key) {
+        found = true;
+      }
+    });
+    if (found || depth === 0) return found;
+  }
+  return false;
+}
+
+function hasIndirectTriBridgeAssignments(doc, serverName = CODEX_MCP_SERVER_NAME) {
   const containers = [doc.preamble, ...doc.sections];
   for (const container of containers) {
     if (container.path && isTriBridgeDescendantSection(container, serverName)) continue;
     const base = Array.isArray(container.path) ? container.path : [];
     let multilineState = '';
-    for (const line of container.lines) {
+    for (const [index, line] of container.lines.entries()) {
       const wasInMultiline = multilineState !== '';
       if (!wasInMultiline) {
         const assignment = parseTomlAssignment(line);
@@ -2135,6 +2171,8 @@ function hasDottedTriBridgeAssignments(doc, serverName = CODEX_MCP_SERVER_NAME) 
           if (fullPath.length >= 2 && fullPath[0] === 'mcp_servers' && fullPath[1] === serverName) {
             return true;
           }
+          if (sameKeyPath(fullPath, ['mcp_servers']) && assignment.rawValue.startsWith('{') &&
+              inlineTableHasKey(container.lines, index, serverName)) return true;
         }
       }
       multilineState = advanceTomlMultilineState(line, multilineState);
@@ -2152,11 +2190,11 @@ function trimTrailingBlankLines(doc) {
 
 function planCodexTomlPermissions(text, model, target, path) {
   const doc = parseTomlDocument(text);
-  if (doc.unclosedMultiline) {
+  if (doc.invalidValue) {
     return {
       ok: false,
       code: 'INVALID_TOML',
-      error: `无法安全解析 ${path}（检测到未闭合的多行字符串，已保留原文件）`,
+      error: `无法安全解析 ${path}（多行字符串或括号不匹配，已保留原文件）`,
       changed: false,
       nextText: text,
       conflicts: [],
@@ -2167,23 +2205,16 @@ function planCodexTomlPermissions(text, model, target, path) {
   const changes = [];
   const serverPath = ['mcp_servers', CODEX_MCP_SERVER_NAME];
   const serverSection = doc.sections.find((section) => !section.isArray && sameKeyPath(section.path, serverPath)) || null;
-  const hasDottedParent = hasDottedTriBridgeAssignments(doc, CODEX_MCP_SERVER_NAME);
-
-  // If dotted-key assignments define mcp_servers.tri_bridge.* outside an explicit
-  // [mcp_servers.tri_bridge] table (e.g. `[mcp_servers]\ntri_bridge.command = "node"`),
-  // never auto-delete any tri_bridge section — preserve original file safely.
-  if (hasDottedParent && !serverSection) {
-    return { ok: true, changed: false, nextText: text, conflicts: [], changes: [] };
-  }
 
   // Guard complex syntax (array-of-tables, dotted keys, inline tables, multiline approvals)
   // BEFORE any auto-cleanup branch so `[[mcp_servers.tri_bridge]]` is never auto-deleted.
-  if (hasComplexTriBridgeSyntax(doc, CODEX_MCP_SERVER_NAME)) {
+  if (hasIndirectTriBridgeAssignments(doc) || hasComplexTriBridgeSyntax(doc)) {
     conflicts.push(
       makePermissionConflict({
         target,
         path,
         code: 'COMPLEX_TOML_SYNTAX',
+        wouldFix: false,
         current: 'array-of-tables / dotted-key / inline-table / multiline approval value',
         expected: 'standard [mcp_servers.tri_bridge.tools.<name>] tables',
         message: `${target} 中 [${serverPath.join('.')}] 使用了数组表、dotted key、inline table 或多行审批值，已保留原文件避免重复表或破坏语法`,
@@ -2200,6 +2231,7 @@ function planCodexTomlPermissions(text, model, target, path) {
         target,
         path,
         code: 'MALFORMED_MCP_SERVER_TRANSPORT',
+        wouldFix: false,
         current: 'malformed command/url',
         expected: 'non-empty string command or url (mutually exclusive)',
         message: `${target} 中 [${serverPath.join('.')}] 的 command/url 传输配置格式异常，已保留原文件请人工核查`,
@@ -2233,7 +2265,7 @@ function planCodexTomlPermissions(text, model, target, path) {
     trimTrailingBlankLines(doc);
     const nextText = serializeTomlDocument(doc);
     const verified = parseTomlDocument(nextText);
-    if (verified.unclosedMultiline || verified.sections.some((section) => isTriBridgeDescendantSection(section))) {
+    if (verified.invalidValue || verified.sections.some((section) => isTriBridgeDescendantSection(section))) {
       return {
         ok: false,
         code: 'INVALID_TOML_CLEANUP',
@@ -2403,7 +2435,7 @@ function planCodexTomlPermissions(text, model, target, path) {
   const verifiedDefaultVal =
     verifiedDefaultIdx >= 0 ? parseTomlScalar(parseTomlAssignment(verifiedServer.lines[verifiedDefaultIdx]).rawValue) : '';
   const semanticsOk =
-    !verified.unclosedMultiline &&
+    !verified.invalidValue &&
     !structureConflict &&
     verifiedDefaultVal === CODEX_APPROVAL_PROMPT &&
     model.tools.every((item) => {

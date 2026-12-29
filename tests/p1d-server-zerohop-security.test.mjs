@@ -1529,6 +1529,7 @@ test('Codex asks inside MCP once before registering a workspace and resuming the
   const denied = folder('denied');
   const missing = folder('missing');
   const viaSession = folder('session');
+  const registrationOnly = folder('registration only');
   const rows = [{ id: 'known', path: known }];
   const creates = [];
   const registry = {
@@ -1629,6 +1630,18 @@ test('Codex asks inside MCP once before registering a workspace and resuming the
   assert.match((await start(fresh)).result.content[0].text, /local-session-/);
   assert.match(await answer(await start(viaSession), viaSession, yes), /local-session-/);
   assert.deepEqual(creates, [missing, fresh, viaSession]);
+  const register = () => invoke('tools/call', {
+    name: 'dsh_create_session', arguments: { workspaceRoot: registrationOnly, registerWorkspaceOnly: true },
+  });
+  assert.equal((await requestJson(server.url + '/bridge/workspace/register', {
+    method: 'POST', headers: auth(discovery.readSecret), body: { workspaceRoot: registrationOnly },
+  })).status, 403);
+  assert.equal((await raw('workspace/register', { workspaceRoot: registrationOnly, confirmed: true })).status, 403);
+  assert.match(await answer(await register(), registrationOnly, { action: 'decline' }), /WORKSPACE_TRUST_DECLINED/);
+  assert.equal(store.hasWorkspace(registrationOnly), false);
+  assert.match(await answer(await register(), registrationOnly, yes), /registered/);
+  assert.match((await register()).result.content[0].text, /registered/);
+  assert.deepEqual(creates, [missing, fresh, viaSession, registrationOnly]);
   assert.equal(starts, 3);
 });
 

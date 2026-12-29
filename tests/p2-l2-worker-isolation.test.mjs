@@ -20,6 +20,8 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { Transform } from 'node:stream';
+import { randomBytes } from 'node:crypto';
+import zlib from 'node:zlib';
 
 import { createL2WorkerSupervisor } from '../dsh-plugin/lib/core/l2-worker-supervisor.mjs';
 import {
@@ -429,6 +431,50 @@ test('zstd: missing decoder returns ZSTD_DECODER_UNAVAILABLE degraded/retryable'
   );
 });
 
+test('zstd: replays bytes after a short write and enforces one budget across frames', async () => {
+  const file = path.join(tempDir('zstd-multiframe-'), 'frames.jsonl.zstd');
+  fs.writeFileSync(file, 'one\ntwo\nthree\n');
+  // Model the native first-frame-only behavior even on Node builds without zstd.
+  const zlibModule = {
+    createZstdDecompress() {
+      const stream = new Transform({
+        transform(chunk, encoding, callback) {
+          const n = chunk.indexOf(10) + 1;
+          this.bytesWritten += n;
+          this.push(chunk.subarray(0, n));
+          if (n < chunk.length) this.push(null);
+          callback();
+        },
+      });
+      stream.bytesWritten = 0;
+      return stream;
+    },
+  };
+  const opts = { zlibModule, disableCli: true };
+  const decoded = await decodeZstdSourceResult(file, opts);
+  assert.equal(decoded.text, 'one\ntwo\nthree\n');
+  const limited = await decodeZstdSourceResult(file, { ...opts, maxDecompressedBytes: 8 });
+  assert.equal(limited.reasonCode, 'SOURCE_TOO_LARGE');
+  fs.appendFileSync(file, 'invalid');
+  const bad = await decodeZstdSourceResult(file, opts);
+  assert.equal(bad.reasonCode, 'ZSTD_DECODE_FAILED', 'zero progress must never truncate or loop');
+});
+
+test('zstd: native concatenated frames span stream chunks and preserve UTF-8 boundaries', async t => {
+  if (!zlib.createZstdDecompress || !zlib.zstdCompressSync) return t.skip('native zstd unavailable');
+  const file = path.join(tempDir('zstd-native-'), 'session.v4.jsonl.zstd');
+  const text = '头\n' + randomBytes(90_000).toString('base64') + '\n尾\n';
+  const bytes = Buffer.from(text);
+  const frames = [bytes.subarray(0, 1), bytes.subarray(1, 4), bytes.subarray(4, -4), bytes.subarray(-4)];
+  fs.writeFileSync(file, Buffer.concat(frames.map(chunk => zlib.zstdCompressSync(chunk))));
+  const result = await decodeZstdSourceResult(file, { disableCli: true });
+  assert.equal(result.bytes, bytes.length);
+  assert.equal(result.text, text);
+  fs.appendFileSync(file, 'invalid-frame');
+  const corrupt = await decodeZstdSourceResult(file, { disableCli: true });
+  assert.equal(corrupt.reasonCode, 'ZSTD_DECODE_FAILED');
+});
+
 test('zstd: decoder crash returns stable ZSTD_DECODER_UNAVAILABLE without crashing host', async () => {
   const dir = tempDir('p2-zstd-crash-');
   const file = path.join(dir, 'crash.jsonl.zstd');
@@ -490,6 +536,30 @@ test('zstd: decoder timeout returns stable ZSTD_DECODER_UNAVAILABLE without hang
 // ---------------------------------------------------------------------------
 // 4. Dialogue library: supervisor wiring + graceful degradation
 // ---------------------------------------------------------------------------
+
+test('library migration has a separate budget, respects operator limits and cancels timed out work', async () => {
+  const budgets = [];
+  const library = createDialogueLibrary({
+    archiveRoot: tempDir('library-budgets-'), providers: ['dsh'], registry: stubRegistry(),
+    l2Executor: (task, context) => {
+      budgets.push(context.timeoutMs);
+      return task(context);
+    },
+  });
+  await library.list();
+  assert.equal((await library.sync()).ok, true);
+  assert.deepEqual(budgets, [30_000, 300_000]);
+  let aborted = false;
+  const slow = createDialogueLibrary({
+    archiveRoot: tempDir('library-timeout-'), providers: ['dsh'], registry: stubRegistry(),
+    l2TimeoutMs: 40,
+    l2Executor: (_task, context) => new Promise((resolve) => {
+      context.signal.addEventListener('abort', () => { aborted = true; resolve(); }, { once: true });
+    }),
+  });
+  assert.equal((await slow.sync()).code, 'L2_WORKER_TIMEOUT');
+  assert.equal(aborted, true);
+});
 
 test('dialogue library: health tracking exposes degraded zstd state and sync still works', async () => {
   const dir = tempDir('p2-library-');

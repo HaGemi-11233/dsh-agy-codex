@@ -170,7 +170,7 @@ function writeAgySession(root, sessionId, prompt, reply, cwd) {
       type: 'USER_INPUT',
       content: `<USER_REQUEST>${prompt}</USER_REQUEST>\n<ADDITIONAL_METADATA>{"cwd":${JSON.stringify(cwd)}}</ADDITIONAL_METADATA>`,
     },
-    { step_index: 1, source: 'SYSTEM_MESSAGE', type: 'SYSTEM_MESSAGE', content: 'host noise' },
+    { step_index: 1, source: 'SYSTEM_MESSAGE', type: 'SYSTEM_MESSAGE', content: 'host noise', cwd },
     { step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE', content: reply, thinking: 'internal' },
   ];
   fs.writeFileSync(

@@ -576,13 +576,15 @@ function createTimeoutError(filePath, timeoutMs) {
  * }} info
  * @param {{ maxBytes: number, maxLineBytes: number, timeoutMs: number, deadline: number, signal: AbortSignal | null }} limits
  * @param {Record<string, any>} decoderOptions
+ * @param {(index: number) => void} [onFileStart]
  * @returns {AsyncGenerator<Buffer, void, void>}
  */
-async function* readSourceChunks(info, limits, decoderOptions) {
+async function* readSourceChunks(info, limits, decoderOptions, onFileStart) {
   let remainingBytes = limits.maxBytes;
   let lastByte = 0x0a;
 
   for (let fileIndex = 0; fileIndex < info.files.length; fileIndex += 1) {
+    onFileStart?.(fileIndex);
     const file = info.files[fileIndex];
     const hasFollowingFile = fileIndex < info.files.length - 1;
     const timeoutMs = remainingTimeoutMs(limits);
@@ -677,6 +679,7 @@ async function* readSourceChunks(info, limits, decoderOptions) {
  *   execPath?: string,
  *   disableNative?: boolean,
  *   disableCli?: boolean,
+ *   onFileStart?: (index: number) => void,
  * }} [options]
  * @returns {AsyncGenerator<string, void, void>}
  */
@@ -687,7 +690,7 @@ export async function* readSourceLines(descriptor, options = {}) {
   const capability = ensureZstdCapability(info.files, decoderOptions);
   if (capability !== null) decoderOptions.capability = capability;
 
-  const chunks = readSourceChunks(info, limits, decoderOptions);
+  const chunks = readSourceChunks(info, limits, decoderOptions, options.onFileStart);
   for await (const line of splitLines(chunks, limits.maxLineBytes)) {
     if (line.trim() === '') continue;
     yield line;

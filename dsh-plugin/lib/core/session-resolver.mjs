@@ -28,6 +28,7 @@ import {
   DEFAULT_EVIDENCE_MAX_CHARS,
   DEFAULT_SLICE_MAX_CHARS,
   exportDialogue,
+  workspaceSummaryKey,
   extractEvidenceForTurn,
   readDialogueSlice,
   resolveArchiveRoot,
@@ -1695,7 +1696,15 @@ async function describeCandidateAsync(context, provider, sessionId, opts) {
     descriptor && typeof descriptor.metadataComplete === 'boolean' && descriptorHasRoots
       ? { metadataComplete: descriptor.metadataComplete }
       : null;
-  const metadataComplete = resolveMetadataComplete([descriptorMetadata, manifest, storeSession]);
+  // A truncated peek cannot authorize a quote. Reuse a trusted full scan
+  // only for the identical file set and keep the union of all known roots.
+  const partialAgy = provider === 'agy' && descriptor?.metadataComplete === false;
+  const scanned = partialAgy && manifest?.metadataComplete === true &&
+    (manifest.workspaceSummaryKey ?? null) === workspaceSummaryKey(descriptor.hostWorkspaceSummary) &&
+    !!descriptor.sourceFingerprint && manifest.workspaceScanFingerprint === descriptor.sourceFingerprint &&
+    manifest.sourceFingerprint === descriptor.sourceFingerprint;
+  const metadataComplete = partialAgy ? Boolean(scanned)
+    : resolveMetadataComplete([descriptorMetadata, manifest, storeSession]);
 
   const descriptorFormat = asText(descriptor && descriptor.sourceFormat);
   const sourceFormat = descriptorFormat || (primary === '' ? undefined : detectSourceFormat(primary));

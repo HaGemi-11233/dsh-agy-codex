@@ -23,13 +23,15 @@
  * Error shape (all produced by `createZstdError`):
  *   { code, reasonCode, status: 'degraded' | 'error', retryable, details }
  *
- * Imports only Node builtins (fs, path, zlib, child_process) so a read-only
+ * Imports only Node builtins so a read-only
  * bridge surface can load it without any `node_modules` entry.
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { PassThrough } from 'node:stream';
+import { finished } from 'node:stream/promises';
 import { spawn } from 'node:child_process';
 
 // ---------------------------------------------------------------------------
@@ -533,20 +535,17 @@ function openNativeStream(target, opts, state) {
     throw createUnavailableError(target, { mode: 'none' });
   }
 
-  const readStream = fs.createReadStream(target);
+  const output = new PassThrough();
+  function createDecoder() {
+    const decoder = runtime.createZstdDecompress(opts.zstdOptions);
+    decoder.on('error', (error) => output.destroy(error));
+    decoder.pipe(output, { end: false });
+    return decoder;
+  }
   let decompressor;
   try {
-    decompressor = runtime.createZstdDecompress(opts.zstdOptions);
-    // Never let an unconsumed decoder stream crash the host process.
-    if (decompressor && typeof decompressor.on === 'function') {
-      decompressor.on('error', () => {});
-    }
+    decompressor = createDecoder();
   } catch (error) {
-    try {
-      readStream.destroy();
-    } catch (destroyError) {
-      /* ignore */
-    }
     throw createZstdError(
       ZSTD_REASON_CODES.DECODE_FAILED,
       `Cannot create the native zstd decompressor: ${messageOf(error)}`,
@@ -554,29 +553,50 @@ function openNativeStream(target, opts, state) {
     );
   }
 
-  readStream.once('error', (error) => {
-    try {
-      decompressor.destroy(error instanceof Error ? error : new Error(messageOf(error)));
-    } catch (destroyError) {
-      /* ignore */
-    }
+  const readStream = fs.createReadStream(target);
+  output.once('close', () => {
+    readStream.destroy();
+    decompressor.destroy();
   });
-  readStream.pipe(decompressor);
+  async function finishFrame() {
+    const done = finished(decompressor, { cleanup: true });
+    decompressor.end();
+    await done;
+  }
+  async function decodeFrames() {
+    for await (let chunk of readStream) {
+      while (chunk.length && !output.destroyed) {
+        // Some Node builds (including 24.21) end the readable side at the
+        // first frame even when a single write contains more compressed data.
+        // Replay exactly the unconsumed bytes, preserving the outer budgets.
+        const before = decompressor.bytesWritten;
+        await new Promise((resolve, reject) => {
+          decompressor.write(chunk, (error) => error ? reject(error) : resolve());
+        });
+        if (output.destroyed) return;
+        if (before === undefined) break; // injected Transform without zlib counters
+        const consumed = decompressor.bytesWritten - before;
+        if (consumed === chunk.length) break;
+        if (!Number.isSafeInteger(consumed) || consumed <= 0 || consumed > chunk.length) {
+          throw new Error('Invalid zstd decoder input progress');
+        }
+        await finishFrame();
+        if (output.destroyed) return;
+        decompressor = createDecoder();
+        chunk = chunk.subarray(consumed);
+      }
+    }
+    if (output.destroyed) return;
+    await finishFrame();
+    output.end();
+  }
+  void decodeFrames().catch((error) => output.destroy(error));
 
   return {
-    stream: decompressor,
+    stream: output,
     settle: async () => ({ code: 0, signal: null, mode: 'native' }),
     close: async () => {
-      try {
-        decompressor.destroy();
-      } catch (error) {
-        /* ignore */
-      }
-      try {
-        readStream.destroy();
-      } catch (error) {
-        /* ignore */
-      }
+      output.destroy();
     },
   };
 }

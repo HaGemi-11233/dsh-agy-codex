@@ -64,6 +64,51 @@ function newRoot() {
   return dir;
 }
 
+function dshV4Events() {
+  const user = { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '公开问题' }] };
+  const answer = {
+    role: 'assistant', source: { kind: 'model' },
+    content: [
+      { type: 'reasoning', text: 'private' },
+      { type: 'tool-call', text: 'internal command' },
+      { type: 'text', text: '公开回答' },
+    ],
+  };
+  return [
+    { type: 'session', version: 4 },
+    { type: 'agent/inbox/spliced', data: { inserted: [user] } },
+    { type: 'user/message', seq: 7, time: 1700000000000, data: user },
+    { type: 'user/message', seq: 8, data: { ...user, source: { kind: 'runtime-context' } } },
+    { type: 'user/message', seq: 9, data: { ...user, source: { kind: 'unknown' } } },
+    { type: 'tool/result', seq: 10, data: { message: answer } },
+    { type: 'assistant/message', seq: 11, data: { message: { ...answer, content: answer.content.slice(0, 2) } } },
+    { type: 'assistant/message', seq: 12, time: 1700000001000, data: { message: answer } },
+  ];
+}
+
+test('DSH v4 events only expose public text and preserve the envelope sequence', () => {
+  const { turns } = extractDshDialogue(jsonl(dshV4Events()));
+  assert.deepEqual(turns.map(({ role, content, sourceSeq }) => [role, content, sourceSeq]), [
+    ['user', '公开问题', 7], ['assistant', '公开回答', 12],
+  ]);
+});
+
+test('DSH v4 refreshes a v1 empty archive with an unchanged source once', async () => {
+  const archiveRoot = newRoot();
+  const sourcePath = path.join(archiveRoot, 'session.v4.jsonl');
+  fs.writeFileSync(sourcePath, jsonl(dshV4Events()));
+  const request = { provider: 'dsh', sessionId: 'v4-refresh', archiveRoot, sourcePath };
+  const first = await exportDialogue(request);
+  const old = { ...first.manifest, exporterVersion: 1, turnCount: 0, turnOffsets: [] };
+  fs.writeFileSync(first.manifestPath, JSON.stringify(old));
+  fs.writeFileSync(first.dialoguePath, '');
+  const refreshed = await exportDialogue(request);
+  assert.equal(refreshed.turnCount, 2);
+  assert.equal(refreshed.manifest.firstTurnAt, '2023-11-14T22:13:20.000Z');
+  assert.equal(refreshed.manifest.lastTurnAt, '2023-11-14T22:13:21.000Z');
+  assert.equal((await exportDialogue(request)).reused, true);
+});
+
 /** Join JSON records into a JSONL transcript. */
 function jsonl(records) {
   return `${records.map((record) => JSON.stringify(record)).join('\n')}\n`;

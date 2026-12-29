@@ -122,7 +122,7 @@ function passthroughZlib() {
 }
 
 /** A small but realistic AGY transcript (human + assistant + tool noise). */
-function agyTranscript(prompt, reply, cwd = 'E:/repo/agy') {
+function agyTranscript(prompt, reply, cwd = 'E:/repo/agy', { trusted = true } = {}) {
   return jsonl([
     {
       step_index: 0,
@@ -133,6 +133,8 @@ function agyTranscript(prompt, reply, cwd = 'E:/repo/agy') {
     { step_index: 1, source: 'SYSTEM_MESSAGE', type: 'SYSTEM_MESSAGE', content: 'host noise, not a human turn' },
     { step_index: 2, source: 'MODEL', type: 'TOOL_CALL', content: '[{"name":"shell"}]' },
     { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', content: reply, thinking: 'internal only' },
+    // USER_EXPLICIT metadata alone cannot attest workspace membership.
+    ...(trusted ? [{ role: 'system', content: '<cwd>' + cwd + '</cwd>' }] : []),
   ]);
 }
 
@@ -142,7 +144,7 @@ function writeAgySession(layout, sessionId, prompt, reply, options = {}) {
   const logs = path.join(layout.agyBrainRoot, sessionId, '.system_generated', 'logs');
   fs.mkdirSync(logs, { recursive: true });
   const file = path.join(logs, opts.fileName || 'transcript_full.jsonl');
-  fs.writeFileSync(file, agyTranscript(prompt, reply, opts.cwd), 'utf8');
+  fs.writeFileSync(file, agyTranscript(prompt, reply, opts.cwd, opts), 'utf8');
   return file;
 }
 
@@ -882,6 +884,67 @@ test('POST /bridge/quote keeps the legacy response and serves view: "dialogue"',
 // ---------------------------------------------------------------------------
 // 7b. Cross-workspace quote grant: host confirmation, once / workspace modes
 // ---------------------------------------------------------------------------
+
+test('cold dialogue quote rechecks every root with DSH and never registers an exec root', async (t) => {
+  const layout = newLayout('quote-cold');
+  writeAgySession(layout, 'cold-a', 'question A', 'answer A', { cwd: layout.wsA });
+  const mixed = writeAgySession(layout, 'cold-mixed', 'first', 'first reply', { cwd: layout.wsA });
+  fs.appendFileSync(mixed, agyTranscript('second', 'second reply', layout.wsB));
+  const incomplete = writeAgySession(layout, 'cold-incomplete', 'partial', 'private', { cwd: layout.wsA });
+  fs.appendFileSync(incomplete, '{"partial":');
+  writeAgySession(layout, 'cold-untrusted', 'untrusted', 'private', { cwd: layout.wsA, trusted: false });
+  const codexId = '019ff1aa-1a2b-7c3d-8e4f-000000000003';
+  const rollout = writeCodexSession(layout, codexId, 'question', 'reply');
+  fs.writeFileSync(rollout, jsonl([{ type: 'session_meta', payload: { cwd: layout.wsA } }]) +
+    codexRollout('question', 'reply').replace(/<environment_context>.*?<\/environment_context>/, ''));
+  fs.writeFileSync(path.join(layout.dshSessionsRoot, 'cold-dsh.jsonl'), jsonl([
+    { cwd: layout.wsA, role: 'user', text: 'question' }, { role: 'assistant', text: 'reply' },
+  ]));
+  const known = new Set();
+  const server = await startUnifiedBridgeServer({
+    port: 0, discoveryDir: path.join(layout.root, 'discovery'),
+    dialogueArchiveRoot: layout.archiveRoot, agyBrainRoot: layout.agyBrainRoot,
+    codexSessionsRoot: layout.codexSessionsRoot, dshSessionsRoot: layout.dshSessionsRoot,
+    hostAdapter: { async ensureWorkspace(root, options) {
+      const registered = [...known].find((candidate) => samePath(candidate, root));
+      return {
+        ok: true, workspaceRoot: registered || root,
+        source: registered && !options.autoRegister && options.awaitRegistry ? 'host' : 'store',
+      };
+    } },
+  });
+  t.after(() => server.close());
+  const quote = (sessionId, extra = {}) => requestJson(server.url + '/bridge/quote', {
+    method: 'POST', headers: { authorization: 'Bearer ' + server.clients.codex.readSecret },
+    body: { sessionId, view: 'dialogue', provider: 'agy', ...extra },
+  });
+  const outside = await quote('cold-a', { workspaceRoot: layout.wsA, registeredRoots: [layout.wsA] });
+  assert.equal(outside.status, 403, outside.text);
+  assert.doesNotMatch(outside.text, /answer A/);
+  known.add(layout.wsA);
+  const hit = await quote('cold-a');
+  assert.equal(hit.status, 200, hit.text);
+  assert.match(hit.json.text, /answer A/);
+  assert.equal((await quote('cold-a', { workspaceRoot: layout.wsB })).status, 403);
+  const partial = await quote('cold-mixed');
+  assert.equal(partial.status, 403, partial.text);
+  assert.doesNotMatch(partial.text, /second reply/);
+  known.add(layout.wsB);
+  const both = await quote('cold-mixed');
+  assert.equal(both.status, 200, both.text);
+  assert.equal((await quote('cold-incomplete')).status, 403);
+  assert.equal((await quote('cold-untrusted')).status, 403);
+  assert.equal((await quote('cold-untrusted', { workspaceRoot: layout.wsA })).status, 403);
+  for (const [provider, sessionId] of [['codex', codexId], ['dsh', 'cold-dsh']]) {
+    assert.equal((await quote(sessionId, { provider })).status, 403);
+    const legacy = await quote(sessionId, { provider, workspaceRoot: layout.wsA });
+    assert.equal(legacy.status, 200, legacy.text);
+  }
+  known.clear();
+  assert.equal((await quote('cold-a')).status, 403);
+  assert.deepEqual(server.workspacePolicy.listExecRoots(), []);
+  assert.equal(server.store.hasWorkspace(layout.wsA), false);
+});
 
 test('POST /bridge/quote requires host-confirmed challenge; once and workspace modes only widen dialogue, never exec', async () => {
   const layout = newLayout('quote-grant');

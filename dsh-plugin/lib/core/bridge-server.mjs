@@ -1113,8 +1113,15 @@ export async function startUnifiedBridgeServer(options = {}) {
   let healthOwnershipLost = false;
   let healthRefreshTimer = null;
   let serverClosed = false;
+  /** @type {Record<string, string>} */
+  const discoveryFiles = {};
+  function fileOwnedByThisBoot(file) {
+    const existing = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return existing?.bootId === bootId;
+  }
   function writeHealthSnapshot(extra = {}, { initial = false } = {}) {
     if (serverClosed || healthOwnershipLost || healthFile === '') return null;
+    if (discoveryDir && !CLIENT_IDS.every((id) => discoveryFiles[id])) return null;
     // Non-initial refreshes must only proceed if this instance has already established ownership.
     if (!initial && !healthFileWritten) return null;
     const snapshot = getBridgeHealth({ ...(extra && typeof extra === 'object' ? extra : {}) });
@@ -1122,22 +1129,16 @@ export async function startUnifiedBridgeServer(options = {}) {
       const healthDir = path.dirname(healthFile);
       withDiscoveryOwnershipLock(healthDir, () => {
         if (serverClosed || healthOwnershipLost) return;
-        if (!initial) {
-          // Positively verify ownership before every refresh; abort on any mismatch or read error.
-          let existing = null;
-          try {
-            existing = JSON.parse(fs.readFileSync(healthFile, 'utf8'));
-          } catch {
-            return;
+        // Another process may have replaced discovery between publication and
+        // this lock, even on the first write. A read error skips just this cycle.
+        if (!Object.values(discoveryFiles).every(fileOwnedByThisBoot) ||
+            (!initial && !fileOwnedByThisBoot(healthFile))) {
+          healthOwnershipLost = true;
+          if (healthRefreshTimer) {
+            clearInterval(healthRefreshTimer);
+            healthRefreshTimer = null;
           }
-          if (!existing || typeof existing !== 'object' || existing.bootId !== bootId) {
-            healthOwnershipLost = true;
-            if (healthRefreshTimer) {
-              clearInterval(healthRefreshTimer);
-              healthRefreshTimer = null;
-            }
-            return;
-          }
+          return;
         }
         writeJsonAtomic(healthFile, snapshot);
         healthFileWritten = true;
@@ -1469,6 +1470,35 @@ export async function startUnifiedBridgeServer(options = {}) {
   function registeredWorkspaceRoots() {
     return currentWorkspaceRoots();
   }
+
+  // A cold bridge has no store entry for a project already known to DSH.
+  // Recover only the requested directory, only for this dialogue request.
+  // A read must never promote a workspace to an exec root or create a registry row.
+  async function includeHostDialogueRoot(requested, roots) {
+    const raw = asText(requested).trim();
+    if (roots.some((root) => isPathWithinRoot(raw, root))) return true;
+    if (typeof hostAdapter?.ensureWorkspace !== 'function') return false;
+    try {
+      const target = resolveLocalProjectCandidate(raw);
+      if (!target) return false;
+      const resolved = resolveCanonicalPath(target);
+      if (!resolved.ok || !resolveLocalProjectCandidate(resolved.canonicalPath)) return false;
+      const options = { permission: 'dialogue', deniedRoots: workspacePolicy.listDeniedRoots() };
+      if (!matchWorkspaceRoot(target, [resolved.canonicalPath], options).ok) return false;
+      const hit = await hostAdapter.ensureWorkspace(resolved.canonicalPath, {
+        autoRegister: false, awaitRegistry: true,
+      });
+      if (hit?.ok !== true || hit.source !== 'host' || !resolveLocalProjectCandidate(hit.workspaceRoot) ||
+          !matchWorkspaceRoot(target, [hit.workspaceRoot], options).ok) return false;
+      roots.push(resolved.canonicalPath);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  const DIALOGUE_REGISTRATION_HINT =
+    'For an unregistered project, register it in DSH or request user confirmation in Codex with dsh_create_session({ workspaceRoot, registerWorkspaceOnly: true }). This grants workspace trust without starting a session.';
 
   async function probeDriver(driver, provider) {
     if (!driver || typeof driver.probe !== 'function') {
@@ -1846,12 +1876,41 @@ export async function startUnifiedBridgeServer(options = {}) {
       for (const root of currentWorkspaceRoots()) pushAllowed(root);
       for (const root of workspacePolicy.listDialogueRoots()) pushAllowed(root);
 
+      // An empty legacy allowedWorkspaces list means unrestricted. The explicit
+      // allowed scope also enforces Every-Root and incomplete-metadata denial
+      // when a freshly started bridge has no registered roots yet.
       const requestForResolver = dialogueGrant
         ? { ...dialogueRequest, workspaceRoot: '' }
-        : { ...dialogueRequest, allowedWorkspaces };
+        : { ...dialogueRequest, allowedWorkspaces, registeredRoots: allowedWorkspaces, scope: 'allowed' };
       if (dialogueGrant) delete requestForResolver.allowedWorkspaces;
 
-      const result = await dialogueResolver.quoteSessionDialogue(requestForResolver);
+      let result = await dialogueResolver.quoteSessionDialogue(requestForResolver);
+      if (!dialogueGrant && result?.code === 'WORKSPACE_SCOPE_DENIED' &&
+          typeof hostAdapter?.ensureWorkspace === 'function') {
+        // Discover all roots from the session descriptor, not caller arguments.
+        // Never return this internal descriptor or export before reauthorization.
+        const descriptor = await dialogueResolver.resolveSession(dialogueRequest);
+        // Old DSH/Codex single-root descriptors have no completeness bit.
+        // Never infer authorization solely from a cwd found in transcript text.
+        const explicitLegacyRoot = descriptor.metadataComplete === undefined &&
+          (descriptor.provider === 'dsh' || descriptor.provider === 'codex') &&
+          descriptor.workspaceRoots?.length === 1 && path.isAbsolute(dialogueRequest.workspaceRoot) &&
+          sameFsPath(descriptor.workspaceRoots[0], dialogueRequest.workspaceRoot);
+        if (descriptor.ok && (descriptor.metadataComplete === true || explicitLegacyRoot)) {
+          const roots = descriptor.workspaceRoots?.length ? descriptor.workspaceRoots : [descriptor.workspaceRoot];
+          const previous = allowedWorkspaces.length;
+          let covered = true;
+          for (const root of roots) {
+            if (!await includeHostDialogueRoot(root, allowedWorkspaces)) {
+              covered = false;
+              break;
+            }
+          }
+          if (covered && allowedWorkspaces.length > previous) {
+            result = await dialogueResolver.quoteSessionDialogue(requestForResolver);
+          }
+        }
+      }
       if (result && result.ok === true && dialogueGrant) {
         return {
           status: 200,
@@ -1897,7 +1956,7 @@ export async function startUnifiedBridgeServer(options = {}) {
             ...(challenge.ok === true ? { challengeId: challenge.challengeId } : {}),
             actionRequired: 'CONFIRM_IN_HOST_UI',
             grantModes: ['once', 'workspace'],
-            hint: QUOTE_CHALLENGE_HINT,
+            hint: QUOTE_CHALLENGE_HINT + ' ' + DIALOGUE_REGISTRATION_HINT,
           },
         };
       }
@@ -2938,17 +2997,22 @@ export async function startUnifiedBridgeServer(options = {}) {
    * environment, so an HTTP caller can only narrow its own view.
    *
    * @param {Record<string, unknown>} params
-   * @returns {Record<string, unknown>}
+   * @returns {Promise<Record<string, unknown>>}
    */
-  function dialoguePolicyOptions(params) {
+  async function dialoguePolicyOptions(params) {
     /** @type {Record<string, unknown>} */
     const options = { registeredRoots: registeredWorkspaceRoots(), env: process.env };
     const scope = asOptionalText(params.scope);
     const currentWorkspace = asOptionalText(params.currentWorkspace);
-    const callerRoots = asOptionalList(params.callerRoots);
+    const callerRoots = params.callerRoots === undefined ? undefined : parseAllowRoots(params.callerRoots);
     if (scope !== undefined) options.scope = scope;
     else if (currentWorkspace === undefined) options.scope = 'allowed';
-    if (currentWorkspace !== undefined) options.currentWorkspace = currentWorkspace;
+    if (currentWorkspace !== undefined) {
+      options.currentWorkspace = currentWorkspace;
+      if (!scope || scope === 'current' || scope === 'allowed') {
+        await includeHostDialogueRoot(currentWorkspace, options.registeredRoots);
+      }
+    }
     if (callerRoots !== undefined) options.callerRoots = callerRoots;
     return options;
   }
@@ -2963,6 +3027,10 @@ export async function startUnifiedBridgeServer(options = {}) {
    */
   function shapeLibraryBody(body, params) {
     const verbose = isVerboseResponse({ verbose: asOptionalBoolean(params.verbose) === true, env: process.env });
+    if (body?.policy?.denied === true && body.policy.code === 'WORKSPACE_SCOPE_DENIED' &&
+        asOptionalText(params.currentWorkspace) && params.callerRoots === undefined) {
+      body = { ...body, actionRequired: 'REGISTER_WORKSPACE', hint: DIALOGUE_REGISTRATION_HINT };
+    }
     return compactResponse(body, { verbose });
   }
 
@@ -2970,7 +3038,7 @@ export async function startUnifiedBridgeServer(options = {}) {
   async function handleDialogueList(ctx) {
     if (!dialogueLibrary) return dialogueUnavailable('list');
     const params = dialogueParams(ctx);
-    const request = dialoguePolicyOptions(params);
+    const request = await dialoguePolicyOptions(params);
     putFilter(request, 'providers', asOptionalList(params.providers));
     putFilter(request, 'status', asOptionalList(params.status));
     putFilter(request, 'searchableOnly', asOptionalBoolean(params.searchableOnly));
@@ -2996,7 +3064,7 @@ export async function startUnifiedBridgeServer(options = {}) {
   async function handleDialogueSearch(ctx) {
     if (!dialogueLibrary) return dialogueUnavailable('search');
     const params = dialogueParams(ctx);
-    const request = dialoguePolicyOptions(params);
+    const request = await dialoguePolicyOptions(params);
     putFilter(request, 'query', asOptionalText(params.query));
     putFilter(request, 'providers', asOptionalList(params.providers));
     putFilter(request, 'sessionIds', asOptionalList(params.sessionIds));
@@ -3029,7 +3097,7 @@ export async function startUnifiedBridgeServer(options = {}) {
 
     let libraryStatus;
     try {
-      libraryStatus = await dialogueLibrary.status(dialoguePolicyOptions(params));
+      libraryStatus = await dialogueLibrary.status(await dialoguePolicyOptions(params));
     } catch (error) {
       return dialogueFailure('status', error);
     }
@@ -4383,6 +4451,10 @@ export async function startUnifiedBridgeServer(options = {}) {
     const requestedCwd = asText(body.cwd).trim();
     const requestedWorkspaceRoot = asText(body.workspaceRoot).trim();
     const requestedRoot = requestedWorkspaceRoot || requestedCwd;
+    const registerOnly = ctx.pathname === '/bridge/workspace/register' || body.registerWorkspaceOnly === true;
+    if (registerOnly && (!requestedRoot || !path.isAbsolute(requestedRoot))) {
+      return { status: 400, body: { ok: false, code: 'WORKSPACE_REQUIRED', error: 'An absolute workspaceRoot is required' } };
+    }
     if (requestedRoot !== '') {
       const verdict = await authorizeWorkspaceOnFirstUse({
         cwd: requestedCwd || undefined,
@@ -4403,6 +4475,9 @@ export async function startUnifiedBridgeServer(options = {}) {
           },
         };
       }
+    }
+    if (registerOnly) {
+      return { status: 200, body: { ok: true, registered: true, workspaceRoot: requestedRoot, sessionCreated: false } };
     }
     const payload = {
       cwd: body.cwd,
@@ -4701,6 +4776,7 @@ export async function startUnifiedBridgeServer(options = {}) {
   define('POST', '/bridge/chunks/dispatch', 'exec', handleDispatchChunks);
 
   define('POST', '/bridge/workspace/prepare', 'exec', prepareWorkspaceRegistration);
+  define('POST', '/bridge/workspace/register', 'exec', handleSessionCreate);
   define('POST', '/bridge/exec', 'exec', handleExec);
   define('POST', EXEC_STATUS_PATH, 'read', handleExecStatus);
   define('POST', '/v1/dialogue/intent-grant', 'read', handleIntentGrant);
@@ -4937,8 +5013,6 @@ export async function startUnifiedBridgeServer(options = {}) {
   const pid = process.pid;
 
   // ---- discovery files: one per client, 0600, atomically replaced ----
-  /** @type {Record<string, string>} */
-  const discoveryFiles = {};
   if (discoveryDir !== '') {
     withDiscoveryOwnershipLock(discoveryDir, () => {
       for (const clientId of CLIENT_IDS) {
@@ -4976,7 +5050,7 @@ export async function startUnifiedBridgeServer(options = {}) {
     Number.isInteger(rawRefreshInterval) && rawRefreshInterval >= 1_000 && rawRefreshInterval <= 14_000
       ? rawRefreshInterval
       : 10_000;
-  if (healthFile !== '') {
+  if (healthFileWritten) {
     healthRefreshTimer = setInterval(() => {
       try {
         writeHealthSnapshot({});
@@ -5073,8 +5147,7 @@ export async function startUnifiedBridgeServer(options = {}) {
       const unlinkIfOwned = (file) => {
         withDiscoveryOwnershipLock(path.dirname(file), () => {
           try {
-            const existing = JSON.parse(fs.readFileSync(file, 'utf8'));
-            if (existing && typeof existing === 'object' && existing.bootId === bootId) {
+            if (fileOwnedByThisBoot(file)) {
               fs.unlinkSync(file);
             }
           } catch {
