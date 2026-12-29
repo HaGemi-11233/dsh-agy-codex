@@ -48,6 +48,7 @@ import {
   POLICY_CODES as WORKSPACE_POLICY_CODES,
   POLICY_SCOPES as WORKSPACE_POLICY_SCOPES,
   WorkspacePolicy,
+  matchWorkspaceRoot,
   resolveCanonicalPath,
   resolveSessionIdReference,
 } from './workspace-policy.mjs';
@@ -766,6 +767,7 @@ export async function startUnifiedBridgeServer(options = {}) {
       : new CapabilityHealthRegistry(typeof opts.now === 'function' ? { now: opts.now } : {});
   const hookSecret =
     asText(opts.hookSecret).trim() !== '' ? asText(opts.hookSecret).trim() : randomHexSecret();
+  const registrationSecret = opts.workspaceRegistration ? drawUniqueSecret(usedSecrets) : '';
   const hostConfirmationSecret =
     asText(opts.hostConfirmationSecret).trim() || asText(process.env[HOST_SECRET_ENV]).trim() || '';
 
@@ -1397,23 +1399,64 @@ export async function startUnifiedBridgeServer(options = {}) {
     }
   }
 
-  async function adoptWorkspaceForExec(requested) {
-    // Only the host workspace registry may authorize a root not yet loaded in
-    // bridge memory. Project markers and configured allow lists are never an
-    // implicit registration/execution grant (P0-B).
-    if (hostAdapter && typeof hostAdapter.ensureWorkspace === 'function') {
-      let hostHit = null;
-      try {
-        hostHit = await hostAdapter.ensureWorkspace(requested, { autoRegister: false });
-      } catch {
-        hostHit = null;
-      }
-      if (hostHit && hostHit.source === 'host' && asText(hostHit.workspaceRoot).trim() !== '') {
-        const registered = registerAdoptedWorkspace(hostHit.workspaceRoot);
-        if (registered !== '') return registered;
-      }
+  // Only an authoritative registry hit can populate the shared exec roots.
+  // Codex negotiates trust over a private channel, separate from tool arguments.
+  function trustedRegistrationClient(ctx) {
+    const provided = asText(ctx.headers['x-bridge-registration-secret']).trim();
+    return ctx.clientId === 'codex' && !!registrationSecret && !!provided &&
+      safeEqualDigest(sha256Digest(provided), sha256Digest(registrationSecret));
+  }
+
+  async function prepareWorkspaceRegistration(ctx) {
+    if (!trustedRegistrationClient(ctx)) {
+      return { status: 403, body: { ok: false, code: 'REGISTRATION_CHANNEL_REQUIRED' } };
     }
-    return '';
+    const identity = requireCallerSession(ctx, ctx.body);
+    if (!identity.ok) return identity.outcome;
+    const cwd = asText(ctx.body.cwd).trim();
+    const workspaceRoot = asText(ctx.body.workspaceRoot).trim();
+    const file = asText(ctx.body.file).trim();
+    const targetPath = file ? path.resolve(cwd || workspaceRoot || '.', file) : cwd || workspaceRoot;
+    const result = await authorizeWorkspaceOnFirstUse({
+      cwd: cwd || undefined, workspaceRoot: workspaceRoot || undefined, targetPath, caller: identity.caller,
+    }, ctx, true);
+    return { status: 200, body: { ok: true, offer: result.offer ?? null } };
+  }
+
+  async function authorizeWorkspaceOnFirstUse(input, ctx, preview = false) {
+    const initial = authorizeWorkspacePolicy('exec', input);
+    const requested = input.workspaceRoot || input.cwd;
+    if (initial.ok || !requested || !path.isAbsolute(requested) ||
+        ![WORKSPACE_POLICY_CODES.WORKSPACE_UNREGISTERED, WORKSPACE_POLICY_CODES.PATH_OUTSIDE_WORKSPACE,
+          WORKSPACE_POLICY_CODES.CROSS_DRIVE_DENIED].includes(initial.code) ||
+        typeof hostAdapter?.ensureWorkspace !== 'function') return initial;
+
+    const resolved = resolveCanonicalPath(requested);
+    if (!resolved.ok) return initial;
+    const root = resolved.canonicalPath;
+    // Validate the proposed scope before showing any UI, even with no existing roots.
+    const deniedRoots = workspacePolicy.listDeniedRoots();
+    const within = (target) => matchWorkspaceRoot(target, [root], { deniedRoots, permission: 'exec' }).ok;
+    if (![requested, input.cwd, input.targetPath].filter(Boolean).every(within)) return initial;
+    const lookup = () => hostAdapter.ensureWorkspace(root, { autoRegister: false, awaitRegistry: true });
+    try {
+      let hit = await lookup();
+      if (hit?.source !== 'host' && hit?.needsHostCreate === true && trustedRegistrationClient(ctx)) {
+        const owner = JSON.stringify([ctx.clientId, input.caller.callerSessionId]);
+        if (preview) return { offer: opts.workspaceRegistration.offer(root, owner) };
+        const id = asText(ctx.headers['x-bridge-registration-id']).trim();
+        if (!id || !(await opts.workspaceRegistration.accept(id, root, owner))) return initial;
+        hit = await lookup();
+        // Consent covered this exact directory, never an ancestor.
+        if (workspaceDedupKey(hit?.workspaceRoot || '') !== workspaceDedupKey(root)) return initial;
+      }
+      if (preview || hit?.source !== 'host' || !asText(hit.workspaceRoot).trim() ||
+          !matchWorkspaceRoot(root, [hit.workspaceRoot], { deniedRoots }).ok) return initial;
+      if (!registerAdoptedWorkspace(hit.workspaceRoot)) return initial;
+      return authorizeWorkspacePolicy('exec', input);
+    } catch {
+      return initial;
+    }
   }
 
   /**
@@ -3859,7 +3902,7 @@ export async function startUnifiedBridgeServer(options = {}) {
         ) {
           let hit = null;
           try {
-            hit = await hostAdapter.ensureWorkspace(requestedTarget, { autoRegister: false });
+            hit = await hostAdapter.ensureWorkspace(requestedTarget, { autoRegister: false, awaitRegistry: true });
           } catch {
             hit = null;
           }
@@ -3909,7 +3952,7 @@ export async function startUnifiedBridgeServer(options = {}) {
         let fallback = roots[0] || '';
         if (fallback === '' && hostAdapter && typeof hostAdapter.ensureWorkspace === 'function' && discoveryDir !== '') {
           try {
-            const hit = await hostAdapter.ensureWorkspace(discoveryDir, { autoRegister: false });
+            const hit = await hostAdapter.ensureWorkspace(discoveryDir, { autoRegister: false, awaitRegistry: true });
             if (hit?.source === 'host' && asText(hit.workspaceRoot).trim() !== '') {
               fallback = asText(hit.workspaceRoot).trim();
             }
@@ -3957,7 +4000,7 @@ export async function startUnifiedBridgeServer(options = {}) {
           root = roots[0];
         } else if (hostAdapter && typeof hostAdapter.ensureWorkspace === 'function' && discoveryDir !== '') {
           try {
-            const hit = await hostAdapter.ensureWorkspace(discoveryDir, { autoRegister: false });
+            const hit = await hostAdapter.ensureWorkspace(discoveryDir, { autoRegister: false, awaitRegistry: true });
             if (hit?.source === 'host' && asText(hit.workspaceRoot).trim() !== '') {
               root = asText(hit.workspaceRoot).trim();
             }
@@ -4191,43 +4234,17 @@ export async function startUnifiedBridgeServer(options = {}) {
     const requestedCwd = asText(body.cwd).trim();
     const requestedWorkspaceRoot = asText(body.workspaceRoot).trim();
     const requestedRoot = requestedWorkspaceRoot || requestedCwd;
-    if (requestedRoot !== '') {
-      // Host registry adoption runs before policy evaluation; markers never do.
-      syncWorkspacePolicyRoots();
-      const authorizableCwd = requestedCwd || requestedWorkspaceRoot;
-      const probePath = body.file
-        ? path.isAbsolute(asText(body.file).trim())
-          ? asText(body.file).trim()
-          : path.resolve(authorizableCwd || '.', asText(body.file).trim())
-        : authorizableCwd;
-      const preliminary = workspacePolicy.authorizePath({
-        permission: 'exec',
-        cwd: requestedCwd || undefined,
-        workspaceRoot: requestedWorkspaceRoot || undefined,
-        targetPath: probePath,
-        caller,
-      });
-      if (preliminary.ok !== true && !isSensitiveCredentialPath(requestedRoot) && !isUncPath(requestedRoot)) {
-        const adopted = await adoptWorkspaceForExec(requestedRoot);
-        if (adopted !== '') syncWorkspacePolicyRoots();
-      }
-    } else if (!configuredWorkspaces.length) {
-      // No workspace requested and none configured: derive a host workspace if
-      // the host registry knows the bridge's own root.
-      syncWorkspacePolicyRoots();
-    }
-
     const targetPath = body.file
       ? path.isAbsolute(asText(body.file).trim())
         ? asText(body.file).trim()
         : path.resolve(requestedCwd || requestedWorkspaceRoot || '.', asText(body.file).trim())
       : requestedCwd || requestedWorkspaceRoot;
-    const policyVerdict = authorizeWorkspacePolicy('exec', {
+    const policyVerdict = await authorizeWorkspaceOnFirstUse({
       cwd: requestedCwd || undefined,
       workspaceRoot: requestedWorkspaceRoot || undefined,
       targetPath: targetPath || undefined,
       caller,
-    });
+    }, ctx);
     if (policyVerdict.ok !== true) {
       ctxClientIdHolder.value = ctx.clientId;
       ctxCallerHolder.value = caller.callerSessionId;
@@ -4367,13 +4384,12 @@ export async function startUnifiedBridgeServer(options = {}) {
     const requestedWorkspaceRoot = asText(body.workspaceRoot).trim();
     const requestedRoot = requestedWorkspaceRoot || requestedCwd;
     if (requestedRoot !== '') {
-      syncWorkspacePolicyRoots();
-      const verdict = authorizeWorkspacePolicy('exec', {
+      const verdict = await authorizeWorkspaceOnFirstUse({
         cwd: requestedCwd || undefined,
         workspaceRoot: requestedWorkspaceRoot || undefined,
         targetPath: requestedRoot,
         caller: identity.caller,
-      });
+      }, ctx);
       if (verdict.ok !== true) {
         return {
           status: 403,
@@ -4684,6 +4700,7 @@ export async function startUnifiedBridgeServer(options = {}) {
   define('POST', '/bridge/plan-chunks', 'consult', handlePlanChunks);
   define('POST', '/bridge/chunks/dispatch', 'exec', handleDispatchChunks);
 
+  define('POST', '/bridge/workspace/prepare', 'exec', prepareWorkspaceRegistration);
   define('POST', '/bridge/exec', 'exec', handleExec);
   define('POST', EXEC_STATUS_PATH, 'read', handleExecStatus);
   define('POST', '/v1/dialogue/intent-grant', 'read', handleIntentGrant);
@@ -4940,6 +4957,7 @@ export async function startUnifiedBridgeServer(options = {}) {
           readSecret: record.readSecret,
           consultSecret: record.consultSecret,
           execSecret: record.execSecret,
+          ...(clientId === 'codex' && registrationSecret ? { registrationSecret } : {}),
           hookSecret,
         });
         discoveryFiles[clientId] = target;

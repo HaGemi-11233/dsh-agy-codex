@@ -26,6 +26,7 @@ import { UnifiedLedger } from './lib/core/unified-ledger.mjs';
 import { SqliteDeltaLedger, isSqliteAvailable } from './lib/core/sqlite-ledger.mjs';
 import { ExecEngine } from './lib/core/exec-engine.mjs';
 import { createHostAdapter } from './lib/core/dsh-host-adapter.mjs';
+import { createWorkspaceRegistration } from './lib/workspace-registration.mjs';
 import { startUnifiedBridgeServer, SERVICE_NAME } from './lib/core/bridge-server.mjs';
 import { CapabilityHealthRegistry } from './lib/core/capability-health.mjs';
 import { probeDrivers, registerUnifiedDshTools } from './lib/tools/dsh-tools.mjs';
@@ -431,6 +432,7 @@ async function bootPlugin(ctx, config) {
     ledger,
     engine,
     hostAdapter,
+    workspaceRegistration: createWorkspaceRegistration(hostAdapter),
     codexDriver,
     agyDriver,
     deltaLedger,

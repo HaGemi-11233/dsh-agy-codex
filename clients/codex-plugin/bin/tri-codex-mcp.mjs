@@ -28,6 +28,7 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -917,6 +918,7 @@ function readDiscoveryFresh() {
     signature: stat ? statSignature(stat) : '',
     clientId: typeof parsed.clientId === 'string' ? parsed.clientId : '',
     requireServerTicket: parsed.requireServerTicket === true,
+    registrationSecret: typeof parsed.registrationSecret === 'string' ? parsed.registrationSecret : '',
     readSecret,
     consultSecret,
     execSecret,
@@ -1030,7 +1032,79 @@ function callerSessionId(env = process.env) {
  * @param {number} timeoutMs
  * @returns {Promise<{status: number, text: string}>}
  */
-function sendDiscoveryRequest(discovery, method, routePath, secret, payload, timeoutMs) {
+/* Correlate each server-to-client MCP question with the invoking tool call.
+ * Neither the offer nor the registration credential is part of the tool schema. */
+const toolContext = new AsyncLocalStorage();
+const activeCalls = new Map();
+const questions = new Map();
+const pendingTrust = new Map();
+let supportsForms = false;
+
+function askWorkspaceTrust(root, context) {
+  if (context.signal.aborted) return Promise.resolve(false);
+  const id = 'workspace-' + randomUUID();
+  return new Promise((resolve) => {
+    const cancel = () => finish(false);
+    function finish(accepted) {
+      if (!questions.delete(id)) return;
+      clearTimeout(timer);
+      context.signal.removeEventListener('abort', cancel);
+      resolve(accepted);
+    }
+    const timer = setTimeout(cancel, 90_000);
+    questions.set(id, finish);
+    context.signal.addEventListener('abort', cancel, { once: true });
+    writeFrame({
+      jsonrpc: '2.0', id, method: 'elicitation/create',
+      params: {
+        mode: 'form',
+        message: [
+          '是否信任这个 DSH 工作区？',
+          root,
+          'DSH 会记住这个目录。已获执行权限的桥接客户端可在此目录及其子目录运行命令，后续执行仍需审批。',
+        ].join(String.fromCharCode(10, 10)),
+        requestedSchema: {
+          type: 'object',
+          properties: { trust: { type: 'boolean', title: '信任并登记此目录', default: false } },
+          required: ['trust'],
+        },
+      },
+    }, context.framing);
+  });
+}
+
+async function sendDiscoveryRequest(discovery, method, routePath, secret, payload, timeoutMs) {
+  const ui = toolContext.getStore();
+  const eligible = discovery.registrationSecret && method === 'POST' && !payload?.jobId &&
+    (routePath === '/bridge/exec' || routePath === '/bridge/session/create') &&
+    (payload?.cwd || payload?.workspaceRoot);
+  if (!eligible) return sendRawRequest(discovery, method, routePath, secret, payload, timeoutMs);
+  const auth = { 'x-bridge-registration-secret': discovery.registrationSecret };
+  const { cwd, workspaceRoot, file, callerSessionId } = payload;
+  const check = await sendRawRequest(discovery, 'POST', '/bridge/workspace/prepare', secret,
+    { cwd, workspaceRoot, file, callerSessionId }, 25_000, auth);
+  if (check.status !== 200) return check;
+  const offer = JSON.parse(check.text).offer;
+  const denied = (code, error) => ({ status: 403, text: JSON.stringify({ ok: false, code, error }) });
+  if (ui?.signal.aborted) return denied('WORKSPACE_CANCELLED', '已取消本次操作。');
+  if (!offer) return sendRawRequest(discovery, method, routePath, secret, payload, timeoutMs);
+  if (!supportsForms || !ui || typeof offer.root !== 'string' || typeof offer.id !== 'string') {
+    return denied('WORKSPACE_CONFIRMATION_REQUIRED', '当前客户端不支持对话内确认。请在支持提问的 Codex 中重试，或在 DSH 中登记工作区。');
+  }
+  const key = JSON.stringify([discovery.bootId, callerSessionId, offer.root]);
+  let decision = pendingTrust.get(key);
+  if (!decision) {
+    decision = askWorkspaceTrust(offer.root, ui).finally(() => pendingTrust.delete(key));
+    pendingTrust.set(key, decision);
+  }
+  if (!await decision || ui.signal.aborted) {
+    return denied('WORKSPACE_TRUST_DECLINED', '未登记工作区，本次操作已取消。');
+  }
+  return sendRawRequest(discovery, method, routePath, secret, payload, timeoutMs,
+    { ...auth, 'x-bridge-registration-id': offer.id });
+}
+
+function sendRawRequest(discovery, method, routePath, secret, payload, timeoutMs, extraHeaders = {}) {
   const baseUrl = discovery.baseUrl;
   return new Promise((resolve, reject) => {
     let target;
@@ -1051,6 +1125,7 @@ function sendDiscoveryRequest(discovery, method, routePath, secret, payload, tim
         agent: false,
         headers: {
           accept: 'application/json',
+          ...extraHeaders,
           'x-bridge-secret': secret,
           'x-dsh-bridge-client': BRIDGE_CLIENT_HEADER,
           'x-bridge-caller-session': callerSessionId(process.env),
@@ -2285,6 +2360,9 @@ function publicTool(tool) {
 }
 
 function handleInitialize(params) {
+  const elicitation = params?.capabilities?.elicitation;
+  supportsForms = !!elicitation && typeof elicitation === 'object' &&
+    (Object.keys(elicitation).length === 0 || !!elicitation.form);
   const requested = params && typeof params.protocolVersion === 'string' ? params.protocolVersion.trim() : '';
   return {
     protocolVersion: requested || DEFAULT_PROTOCOL_VERSION,
@@ -2302,6 +2380,16 @@ async function dispatch(message, framing) {
   const id = hasId ? message.id : null;
   const method = typeof message.method === 'string' ? message.method : '';
 
+  if (!method && hasId && questions.has(id)) {
+    const result = message.result;
+    questions.get(id)(message.jsonrpc === '2.0' && !message.error &&
+      result?.action === 'accept' && result.content?.trust === true);
+    return;
+  }
+  if (!hasId && method === 'notifications/cancelled') {
+    activeCalls.get(message.params?.requestId)?.abort();
+    return;
+  }
   if (!method) {
     if (hasId) rpcError(id, -32600, 'Invalid Request: missing method', framing);
     return;
@@ -2334,10 +2422,18 @@ async function dispatch(message, framing) {
           rpcError(id, -32602, 'Invalid params: tools/call requires a tool name', framing);
           return;
         }
-        rpcResult(id, await callTool(name, args), framing);
+        const controller = new AbortController();
+        activeCalls.set(id, controller);
+        try {
+          const result = await toolContext.run({ framing, signal: controller.signal }, () => callTool(name, args));
+          rpcResult(id, result, framing);
+        } finally {
+          activeCalls.delete(id);
+        }
         return;
       }
       case 'shutdown':
+        for (const call of activeCalls.values()) call.abort();
         rpcResult(id, {}, framing);
         return;
       case 'resources/list':
@@ -2434,6 +2530,7 @@ function start() {
   });
 
   process.stdin.on('end', () => {
+    for (const call of activeCalls.values()) call.abort();
     try {
       const tail = buffer.toString('utf8').trim();
       if (tail && !looksLikeHeaders(buffer)) emit(tail, 'line');

@@ -23,6 +23,10 @@ import { fileURLToPath } from 'node:url';
 
 import { startUnifiedBridgeServer } from '../dsh-plugin/lib/core/bridge-server.mjs';
 import { BridgeStore } from '../dsh-plugin/lib/core/bridge-store.mjs';
+import { createHostAdapter } from '../dsh-plugin/lib/core/dsh-host-adapter.mjs';
+import { spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
+import { createWorkspaceRegistration } from '../dsh-plugin/lib/workspace-registration.mjs';
 import { ExecTicketManager } from '../dsh-plugin/lib/core/security-policy.mjs';
 import { apply } from '../dsh-plugin/index.js';
 
@@ -1513,6 +1517,163 @@ test('handleExec and session creation refuse unregistered cold-start and marker 
   }
 });
 
+test('Codex asks inside MCP once before registering a workspace and resuming the original call', { timeout: 30_000 }, async (t) => {
+  const sandbox = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'tri-register-')));
+  const folder = (name) => {
+    const root = path.join(sandbox, name);
+    fs.mkdirSync(root);
+    return root;
+  };
+  const known = folder('known');
+  const fresh = folder('new 电子结构');
+  const denied = folder('denied');
+  const missing = folder('missing');
+  const viaSession = folder('session');
+  const rows = [{ id: 'known', path: known }];
+  const creates = [];
+  const registry = {
+    async resolveByPath(root) { return rows.find((row) => row.path === root); },
+    async create(root, title) {
+      creates.push(root);
+      assert.equal(title, path.basename(root));
+      if (root !== missing) rows.push({ id: title, path: root });
+    },
+  };
+  const store = new BridgeStore();
+  const adapter = createHostAdapter({ workspaceRegistry: registry }, store);
+  let starts = 0;
+  adapter.createSession = async () => ({ ok: true, sessionId: 'local-session-' + ++starts });
+  const discoveryDir = path.join(sandbox, 'discovery');
+  const server = await startUnifiedBridgeServer({
+    pluginRoot: PLUGIN_ROOT, port: 0, store, hostAdapter: adapter,
+    workspaceRegistration: createWorkspaceRegistration(adapter), discoveryDir, jobsRoot: path.join(sandbox, 'jobs'),
+  });
+  const file = path.join(discoveryDir, 'dsh-codex-client.json');
+  const discovery = readJson(file);
+  assert.equal(readJson(path.join(discoveryDir, 'dsh-agy-client.json')).registrationSecret, undefined);
+  const client = spawn(process.execPath, [path.resolve(PLUGIN_ROOT, '../clients/codex-plugin/bin/tri-codex-mcp.mjs')], {
+    env: { ...process.env, DSH_CODEX_CLIENT_FILE: file, CODEX_THREAD_ID: 'test-registration' },
+    stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true,
+  });
+  t.after(async () => {
+    client.stdin.end();
+    if (client.exitCode === null) client.kill();
+    await server.close();
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  });
+  const lines = createInterface({ input: client.stdout })[Symbol.asyncIterator]();
+  let nextId = 0;
+  function write(body) {
+    client.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...body }) + String.fromCharCode(10));
+  }
+  async function read() {
+    const line = (await lines.next()).value;
+    assert.ok(line && !line.includes(discovery.registrationSecret));
+    return JSON.parse(line);
+  }
+  const invoke = async (method, params) => {
+    write({ id: ++nextId, method, params });
+    return read();
+  };
+  const run = (cwd, extra = {}) => invoke('tools/call', {
+    name: 'dsh_exec', arguments: { command: process.execPath, args: ['--version'], cwd, ...extra },
+  });
+  const start = (cwd) => invoke('tools/call', { name: 'dsh_create_session', arguments: { cwd } });
+  async function answer(question, root, result) {
+    assert.equal(question.method, 'elicitation/create', JSON.stringify(question).slice(0, 300));
+    assert.equal(question.params.mode, 'form');
+    assert.ok(question.params.message.includes(root));
+    assert.equal(question.params.requestedSchema.properties.trust.default, false);
+    write({ id: question.id, result });
+    const reply = await read();
+    assert.equal(reply.id, nextId);
+    return reply.result.content[0].text;
+  }
+  const yes = { action: 'accept', content: { trust: true } };
+  const raw = (route, body) => requestJson(server.url + '/bridge/' + route, {
+    method: 'POST', headers: auth(discovery.execSecret), body,
+  });
+  assert.equal((await raw('workspace/prepare', { cwd: fresh })).status, 403);
+  assert.equal((await raw('exec', { cwd: fresh, confirmed: true, autoRegister: true })).status, 403);
+  await invoke('initialize', { capabilities: {} });
+  assert.match((await run(denied)).result.content[0].text, /WORKSPACE_CONFIRMATION_REQUIRED/);
+  await invoke('initialize', { capabilities: { elicitation: { form: {} } } });
+  assert.match((await start(known)).result.content[0].text, /local-session-/);
+  assert.match((await run(fresh, { file: path.join(denied, 'outside.js') })).result.content[0].text, /403/);
+  assert.match((await run(fresh, { workspaceRoot: denied })).result.content[0].text, /403/);
+  for (const result of [{ action: 'decline' }, { action: 'cancel' }, { action: 'accept', content: { trust: false } }]) {
+    assert.match(await answer(await run(denied), denied, result), /WORKSPACE_TRUST_DECLINED/);
+  }
+  const shared = await run(denied);
+  assert.equal(shared.method, 'elicitation/create');
+  const firstId = nextId;
+  write({ id: ++nextId, method: 'tools/call', params: {
+    name: 'dsh_exec', arguments: { command: process.execPath, args: ['--version'], cwd: denied },
+  } });
+  write({ id: ++nextId, method: 'ping' });
+  assert.equal((await read()).id, nextId);
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  write({ id: shared.id, result: { action: 'decline' } });
+  const declines = [await read(), await read()];
+  assert.deepEqual(declines.map((item) => item.id).sort(), [firstId, firstId + 1].sort());
+  for (const item of declines) assert.match(item.result.content[0].text, /WORKSPACE_TRUST_DECLINED/);
+  const waiting = await run(denied);
+  assert.equal(waiting.method, 'elicitation/create');
+  write({ method: 'notifications/cancelled', params: { requestId: nextId } });
+  assert.match((await read()).result.content[0].text, /WORKSPACE_TRUST_DECLINED/);
+  assert.equal(store.hasWorkspace(denied), false);
+  assert.deepEqual(creates, []);
+  assert.match(await answer(await run(missing), missing, yes), /403/);
+  assert.equal(store.hasWorkspace(missing), false);
+  assert.match(await answer(await run(fresh), fresh, yes), /HTTP 200/);
+  assert.match((await start(fresh)).result.content[0].text, /local-session-/);
+  assert.match(await answer(await start(viaSession), viaSession, yes), /local-session-/);
+  assert.deepEqual(creates, [missing, fresh, viaSession]);
+  assert.equal(starts, 3);
+});
+
+test('workspace offers bind the client, directory, registry and expiry across Cordis proxies', async (t) => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'tri-cordis-reg-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const rows = [];
+  const service = {
+    async resolveByPath(dir) { return rows.find((row) => row.path === dir); },
+    async create(dir, title) { rows.push({ id: title, path: dir }); },
+  };
+  let active = service, clock = 1;
+  const adapter = createHostAdapter({
+    get(name) {
+      if (name !== 'workspaceRegistry') return undefined;
+      return new Proxy(active, {
+        get(target, key) { return key === Symbol.for('cordis.original') ? target : target[key]; },
+      });
+    },
+  });
+  const registration = createWorkspaceRegistration(adapter, () => clock);
+  const offer = () => registration.offer(root, 'owner').id;
+  const accept = (id) => registration.accept(id, root, 'owner');
+  assert.equal(registration.offer(os.homedir(), 'owner'), null);
+  assert.equal(registration.offer(path.parse(root).root, 'owner'), null);
+  const stale = offer();
+  clock += 120_001;
+  assert.equal(await accept(stale), false);
+  const changed = offer();
+  active = { ...service };
+  assert.equal(await accept(changed), false);
+  active = { ...service, async resolveByPath() { throw new Error('registry unavailable'); } };
+  assert.equal(await accept(offer()), false);
+  active = service;
+  const id = offer();
+  assert.equal(await registration.accept(id, root, 'other'), false);
+  assert.equal(await registration.accept(id, path.dirname(root), 'owner'), false);
+  assert.equal(rows.length, 0);
+  assert.equal(await accept(id), true);
+  assert.equal(await accept(id), false);
+  assert.equal(await accept(offer()), true);
+  assert.equal(rows.length, 1);
+  assert.equal((await adapter.ensureWorkspace(root, { awaitRegistry: true })).source, 'host');
+});
+
 test('handleExec adopts a host workspaceRegistry workspace not yet loaded in bridge memory', async () => {
   const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-agy-codex-p1d-hostws-'));
   const hostProject = path.join(sandbox, 'host-project');
@@ -1528,7 +1689,7 @@ test('handleExec adopts a host workspaceRegistry workspace not yet loaded in bri
       ensureWorkspace(root, options) {
         ensureCalls.push({ root, options });
         return {
-          source: path.resolve(root).toLowerCase() === path.resolve(hostProject).toLowerCase() ? 'host' : 'store',
+          source: path.resolve(root).toLowerCase() === fs.realpathSync.native(hostProject).toLowerCase() ? 'host' : 'store',
           workspaceRoot: root,
         };
       },
@@ -1552,7 +1713,7 @@ test('handleExec adopts a host workspaceRegistry workspace not yet loaded in bri
     });
     const listed = status.json.workspaces.map((root) => path.resolve(root).toLowerCase());
     assert.ok(
-      listed.includes(path.resolve(hostProject).toLowerCase()),
+      listed.includes(fs.realpathSync.native(hostProject).toLowerCase()),
       `host workspace must be registered: ${JSON.stringify(status.json.workspaces)}`,
     );
   } finally {

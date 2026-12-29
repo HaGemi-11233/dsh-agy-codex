@@ -360,14 +360,12 @@ export class DshHostAdapter {
   }
 
   /**
-   * Ensure a workspace row exists. Synchronous by contract; when the registry needs
-   * an async `create`, the flag `needsHostCreate` tells `createSession` to finish the
-   * job on its async path.
-   *
+   * Preserve the synchronous lookup for callers that only need the current list.
+   * Async bridge routes also await the DSH registry's exact-path lookup.
    * @param {string} cwd
-   * @param {{ autoRegister?: boolean }} [options]
+   * @param {{ autoRegister?: boolean, awaitRegistry?: boolean }} [options]
    */
-  ensureWorkspace(cwd, { autoRegister = false } = {}) {
+  ensureWorkspace(cwd, { autoRegister = false, awaitRegistry = false } = {}) {
     const raw = asText(cwd).trim();
     if (raw === '') {
       return { ok: false, code: 'WORKSPACE_REQUIRED', error: 'ensureWorkspace requires a non-empty cwd' };
@@ -377,39 +375,48 @@ export class DshHostAdapter {
     const canonicalTarget = canonicalInfo.ok ? canonicalInfo.canonicalPath : workspaceRoot;
     const registry = this.getService('workspaceRegistry');
 
+    const finish = (hit) => this.#workspaceResult({ registry, workspaceRoot, canonicalTarget, autoRegister, hit });
+    let hit;
+    try {
+      if (typeof registry?.resolveByPath === 'function') {
+        hit = registry.resolveByPath(canonicalTarget);
+        if (!hit && canonicalTarget !== workspaceRoot) hit = registry.resolveByPath(workspaceRoot);
+      }
+    } catch {
+      /* Fall back to the registry list. */
+    }
+    if (typeof hit?.then === 'function') {
+      if (awaitRegistry) {
+        return callWithTimeout(() => hit, [], CREATE_TIMEOUT_MS).then((outcome) =>
+          outcome.ok ? finish(outcome.value) : { ok: false, code: 'WORKSPACE_LOOKUP_FAILED' },
+        );
+      }
+      void Promise.resolve(hit).catch(() => {});
+      hit = null;
+    }
+    return finish(hit);
+  }
+
+  #workspaceResult({ registry, workspaceRoot, canonicalTarget, autoRegister, hit }) {
     let workspaceId = '';
     let hostRoot = '';
     let matchedBy = '';
     if (registry) {
-      try {
-        if (typeof registry.resolveByPath === 'function') {
-          let hit = registry.resolveByPath(canonicalTarget);
-          if (!hit && canonicalTarget !== workspaceRoot) {
-            try {
-              hit = registry.resolveByPath(workspaceRoot);
-            } catch {
-              hit = null;
-            }
-          }
-          if (hit) {
-            const hitPath = workspacePathOf(hit);
-            if (hitPath === '') {
-              workspaceId = workspaceIdOf(hit);
-              matchedBy = 'exact';
-            } else {
-              const hitInfo = resolveCanonicalPath(hitPath);
-              const hitCanonical = hitInfo.ok ? hitInfo.canonicalPath : resolveRoot(hitPath);
-              const exact = pathComparisonKey(hitCanonical) === pathComparisonKey(canonicalTarget);
-              if (exact || isPathWithinRoot(canonicalTarget, hitCanonical)) {
-                workspaceId = workspaceIdOf(hit);
-                hostRoot = hitPath;
-                matchedBy = exact ? 'exact' : 'ancestor';
-              }
-            }
+      if (hit) {
+        const hitPath = workspacePathOf(hit);
+        if (hitPath === '') {
+          workspaceId = workspaceIdOf(hit);
+          matchedBy = 'exact';
+        } else {
+          const hitInfo = resolveCanonicalPath(hitPath);
+          const hitCanonical = hitInfo.ok ? hitInfo.canonicalPath : resolveRoot(hitPath);
+          const exact = pathComparisonKey(hitCanonical) === pathComparisonKey(canonicalTarget);
+          if (exact || isPathWithinRoot(canonicalTarget, hitCanonical)) {
+            workspaceId = workspaceIdOf(hit);
+            hostRoot = hitPath;
+            matchedBy = exact ? 'exact' : 'ancestor';
           }
         }
-      } catch {
-        /* a throwing registry degrades to the store, it does not fail the call */
       }
       if (workspaceId === '' && typeof registry.list === 'function') {
         try {
@@ -465,8 +472,8 @@ export class DshHostAdapter {
 
   /** Async tail of `ensureWorkspace`: create the host workspace row when needed. */
   async #ensureHostWorkspace(cwd, options = {}) {
-    const base = this.ensureWorkspace(cwd, options);
-    if (!base.ok || !base.needsHostCreate) return base;
+    const base = await this.ensureWorkspace(cwd, { ...options, awaitRegistry: true });
+    if (!base.ok || !base.needsHostCreate || options.autoRegister !== true) return base;
     const registry = this.getService('workspaceRegistry');
     const outcome = await this.#tryVariants({
       service: registry,
@@ -474,6 +481,7 @@ export class DshHostAdapter {
       names: ['create'],
       timeoutMs: CREATE_TIMEOUT_MS,
       variants: () => [
+        [base.workspaceRoot, path.basename(base.workspaceRoot)],
         [{ path: base.workspaceRoot, name: path.basename(base.workspaceRoot) }],
         [{ root: base.workspaceRoot }],
         [{ workspaceRoot: base.workspaceRoot }],
