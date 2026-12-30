@@ -38,6 +38,7 @@ import {
   normalizeTokenMode,
   summarizeTranscriptLine,
 } from './lib/token-usage-format.mjs';
+import { consumeSceneIntentAfterTurn } from './lib/scene-intent.mjs';
 
 const CURSOR_VERSION = 1;
 const DISABLED_VALUES = new Set(['off', '0', 'false', 'no', 'disabled']);
@@ -434,15 +435,24 @@ function tryBuildWithCursor(transcriptPath, payload, mode, env) {
  * @param {Record<string, string | undefined>} [env]
  * @returns {Record<string, unknown>}
  */
-export function processPostInvocation(input = {}, env = process.env) {
+export function processPostInvocation(input = {}, env = process.env, deps = {}) {
   try {
     const envSource = env && typeof env === 'object' ? env : {};
-    const mode = resolveTokenUsageMode(envSource);
-    if (mode === 'off') return {};
-
     const payload = input && typeof input === 'object' && !Array.isArray(input)
       ? input
       : {};
+
+    // D-3: consume the reserved single-turn intent for this turnId even when
+    // token-usage injection is off or the transcript is missing. Fail-open.
+    try {
+      consumeSceneIntentAfterTurn(payload, envSource, deps);
+    } catch {
+      // Strictly fail-open: scene/intent state must never block PostInvocation.
+    }
+
+    const mode = resolveTokenUsageMode(envSource);
+    if (mode === 'off') return {};
+
     const transcriptPath = normalizeTranscriptPath(payload.transcriptPath);
     if (transcriptPath === null) return {};
 

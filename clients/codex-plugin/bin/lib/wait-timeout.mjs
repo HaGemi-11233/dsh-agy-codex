@@ -8,6 +8,7 @@
  * `clients/codex-plugin/bin/tri-codex-mcp.mjs` 在模块顶层调用 `start()`，
  * 不能被测试 import；把公式放在本文件是它唯一可测的形态。
  */
+import { computeCodexD2WaitBudget } from './host-budget.mjs';
 
 /** 等待类路由的客户端预算上限：服务端最多等 300s，客户端必须比它晚放手。 */
 export const WAIT_TIMEOUT_CAP_MS = 315_000;
@@ -222,4 +223,123 @@ export function waitOptions(args = {}) {
 export function isWaitRoute(routePath) {
   const route = String(routePath ?? '');
   return route === '/bridge/wait' || route === '/bridge/wait-batch';
+}
+
+/* ------------------------------------------------------------------ *
+ * D-2 long wait (Batch D)
+ *
+ * Batch B's layered budget (`WAIT_TOTAL_BUDGET_MS` / `WAIT_SEGMENT_MAX_MS`
+ * / at most two extra continuations) stays byte-for-byte in force when the
+ * D-2 pilot is off.  The helpers below are only used when the pilot is on.
+ * ------------------------------------------------------------------ */
+
+/** D-2 absolute business wait ceiling. */
+export const D2_WAIT_MAX_TOTAL_MS = 540_000;
+/** A single HTTP wait fragment may never outlive 240s. */
+export const D2_WAIT_HTTP_FRAGMENT_MAX_MS = 240_000;
+/** The server-side business slice inside one 240s HTTP fragment (15s margin). */
+export const D2_WAIT_PAYLOAD_FRAGMENT_MAX_MS = 225_000;
+
+/**
+ * Compute the D-2 budget plus the locked business deadline.  The returned
+ * `businessDeadlineAtMs` is derived once from the fixed `totalDeadline` and
+ * must be reused for every fragment; fragments never get a fresh deadline.
+ *
+ * @param {{ requestedWaitMs?: number, provenHostBudgetMs?: number,
+ *           inheritedDeadline?: number, startedAt?: number, now?: number }} [options]
+ */
+export function resolveD2WaitBudget(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const budget = computeCodexD2WaitBudget(opts);
+  const businessDeadlineAtMs = budget.startedAt + budget.effectiveWaitMs;
+  return {
+    ...budget,
+    d2LongWaitActive: true,
+    businessDeadlineAtMs,
+    effectiveDeadlineAtMs: businessDeadlineAtMs,
+    maxPayloadMs: D2_WAIT_PAYLOAD_FRAGMENT_MAX_MS,
+    maxTransportMs: D2_WAIT_HTTP_FRAGMENT_MAX_MS,
+    marginMs: WAIT_TRANSPORT_MARGIN_MS,
+  };
+}
+
+/**
+ * Plan one D-2 fragment.  `remainingMs` is the *business* time left before the
+ * locked deadline, so the 15s transport margin is added on top instead of
+ * being charged against the business budget.  The HTTP total is still capped
+ * at 240s and the business slice at 225s.
+ *
+ * @param {{ remainingMs?: number, requestedPayloadMs?: number,
+ *           marginMs?: number, maxPayloadMs?: number,
+ *           maxTransportMs?: number }} [options]
+ */
+export function resolveD2WaitFragmentBudget(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const remainingRaw = Number(opts.remainingMs);
+  const remainingMs =
+    Number.isFinite(remainingRaw) && remainingRaw > 0 ? Math.floor(remainingRaw) : 0;
+  const marginRaw = Number(opts.marginMs);
+  const marginMs =
+    Number.isFinite(marginRaw) && marginRaw >= 0
+      ? Math.floor(marginRaw)
+      : WAIT_TRANSPORT_MARGIN_MS;
+  const maxPayloadRaw = Number(opts.maxPayloadMs);
+  const maxPayloadMs =
+    Number.isFinite(maxPayloadRaw) && maxPayloadRaw > 0
+      ? Math.min(D2_WAIT_PAYLOAD_FRAGMENT_MAX_MS, Math.floor(maxPayloadRaw))
+      : D2_WAIT_PAYLOAD_FRAGMENT_MAX_MS;
+  const maxTransportRaw = Number(opts.maxTransportMs);
+  const maxTransportMs =
+    Number.isFinite(maxTransportRaw) && maxTransportRaw > 0
+      ? Math.min(D2_WAIT_HTTP_FRAGMENT_MAX_MS, Math.floor(maxTransportRaw))
+      : D2_WAIT_HTTP_FRAGMENT_MAX_MS;
+  const requestedRaw = Number(opts.requestedPayloadMs);
+  const requestedMs =
+    Number.isFinite(requestedRaw) && requestedRaw > 0
+      ? Math.min(maxPayloadMs, Math.floor(requestedRaw))
+      : maxPayloadMs;
+  const payloadMs = Math.max(0, Math.min(requestedMs, remainingMs));
+  const transportMs = Math.min(maxTransportMs, payloadMs + marginMs);
+  return {
+    payloadMs,
+    transportMs,
+    marginMs,
+    payloadCapMs: maxPayloadMs,
+    transportCapMs: maxTransportMs,
+    feasible: payloadMs >= 1000 && transportMs <= maxTransportMs && transportMs >= payloadMs,
+  };
+}
+
+/**
+ * Pure slice plan for a D-2 wait: `540s` with a proven 600s host budget and a
+ * requested 540s wait yields `225s + 225s + 90s`.
+ *
+ * @param {{ requestedWaitMs?: number, provenHostBudgetMs?: number,
+ *           inheritedDeadline?: number, startedAt?: number, now?: number,
+ *           requestedPayloadMs?: number }} [options]
+ */
+export function planD2WaitFragments(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const startedAtRaw = Number(opts.startedAt);
+  const nowRaw = Number(opts.now);
+  const startedAt = Number.isFinite(startedAtRaw) ? Math.floor(startedAtRaw) : Date.now();
+  const now = Number.isFinite(nowRaw) ? Math.floor(nowRaw) : startedAt;
+  const budget = resolveD2WaitBudget({ ...opts, startedAt, now });
+  const fragments = [];
+  let remainingMs = budget.effectiveWaitMs;
+  while (remainingMs > 0) {
+    const fragment = resolveD2WaitFragmentBudget({
+      remainingMs,
+      requestedPayloadMs: opts.requestedPayloadMs,
+    });
+    if (!fragment.feasible) break;
+    fragments.push(fragment);
+    remainingMs -= fragment.payloadMs;
+  }
+  return {
+    budget,
+    fragments,
+    totalPayloadMs: fragments.reduce((sum, fragment) => sum + fragment.payloadMs, 0),
+    totalTransportMs: fragments.reduce((sum, fragment) => sum + fragment.transportMs, 0),
+  };
 }

@@ -135,12 +135,24 @@ test('clients wire annotations into tools/list and keep self-contained imports',
   assert.match(agySource, /dsh_exec_status:\s*\{\s*scope:\s*'read'[^}]*path:\s*'\/v1\/exec\/status'/);
 
   assert.match(codexSource, /import\s*\{\s*getMcpAnnotations\s*\}\s*from\s*'\.\/lib\/tool-catalog\.mjs'/);
-  assert.match(codexSource, /annotations:\s*getMcpAnnotations\(tool\.name\)/);
+  assert.match(codexSource, /const annotations\s*=\s*getMcpAnnotations\(tool\.name\)/);
+  assert.match(codexSource, /return\s*\{[\s\S]{0,200}?annotations,\s*\};/);
   assert.match(codexSource, /name:\s*'dsh_exec_status'[\s\S]{0,120}?scope:\s*'read'/);
   assert.match(codexSource, /route:\s*'\/v1\/exec\/status'/);
 
   const specifiers = [...codexSource.matchAll(/^\s*import\s+[^'"]*from\s+['"]([^'"]+)['"]/gm)].map((m) => m[1]);
   assert.ok(specifiers.includes('./lib/tool-catalog.mjs'));
+  assert.deepEqual(
+    specifiers.filter((specifier) => specifier.startsWith('./')).sort(),
+    [
+      './lib/economy-guard.mjs',
+      './lib/host-budget.mjs',
+      './lib/sparse-response.mjs',
+      './lib/tool-catalog.mjs',
+      './lib/wait-timeout.mjs',
+    ],
+    'local helpers must match the shipped whitelist',
+  );
   for (const specifier of specifiers) {
     assert.ok(specifier.startsWith('node:') || specifier.startsWith('./'), `unexpected import ${specifier}`);
     if (specifier.startsWith('./')) {

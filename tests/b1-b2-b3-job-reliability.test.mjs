@@ -9,6 +9,9 @@
  *  B3: five-state separation, unreadable result blocks auto-resume, callback
  *      events start with deliveredAt=null, accepted===true is the only delivery
  *      receipt, terminal backfill never reruns a job, segmented event storage.
+ *  D-1: missing host probe / ComposerActivitySnapshot / trusted causal context
+ *      fails closed as inbox-only; only a valid probe plus trusted causal
+ *      context may wake, and non-accepted submissions are never auto-resent.
  *
  * No child process is spawned: cancellation/exec paths are not exercised here.
  */
@@ -93,6 +96,41 @@ async function mountTools({ runtime, workspaceRoot, codexDriver, agyDriver }) {
   });
   assert.equal(mount.ok, true);
   return definitions;
+}
+
+function trustedCausalContextFor(sessionId) {
+  return {
+    causalChainId: `chain-${sessionId}`,
+    causalHopCount: 0,
+    parentJobId: null,
+    originSessionId: sessionId,
+    originTurnId: null,
+  };
+}
+
+/** Host probe that passes D-1 gates for a session; `composer: false` drops the snapshot. */
+function wakeEvidence(sessionId, { composer = true } = {}) {
+  const now = Date.now();
+  const evidence = {
+    activeSessionId: sessionId,
+    runState: 'idle',
+    turnEndedAt: now - 4_000,
+    pendingApprovals: 0,
+    pendingQuestions: 0,
+    expectedActivityRevision: 7,
+  };
+  if (composer) {
+    evidence.composerActivity = {
+      composerDirty: false,
+      isComposing: false,
+      lastKeystrokeAt: now - 6_000,
+      sampledAt: now - 100,
+      windowFocused: true,
+      userPresent: true,
+      activityRevision: 7,
+    };
+  }
+  return evidence;
 }
 
 /* ------------------------------------------------------------------ *
@@ -345,7 +383,7 @@ test('B2: agy_status/agy_cancel 拒绝 Codex 任务，归属不符拒绝且原�
   assert.equal(runtime.getJob(codexJob.jobId).status, 'cancelled');
 });
 
-test('B2: DSH 原生异步提交从可信执行上下文写入 callerSessionId，缺失则 autoWakeAllowed=false', async () => {
+test('B2: DSH 原生 legacy async 提交写入可信 callerSessionId；D-1 下 autoWakeAllowed=false 仅入箱', async () => {
   const { jobsRoot, workspaceRoot } = tempRoot('b2-native-caller');
   const runtime = createJobRuntime({ jobsRoot, bootId: 'boot-native-caller' });
   const gate = makeGate();
@@ -361,8 +399,11 @@ test('B2: DSH 原生异步提交从可信执行上下文写入 callerSessionId�
   const withJob = runtime.getJob(withContext.data.jobId).job;
   assert.equal(withJob.callerSessionId, 'dsh-session-77');
   assert.equal(withJob.metadata.callerSessionId, 'dsh-session-77');
-  assert.equal(withJob.autoWakeAllowed, true);
-  assert.equal(withJob.metadata.autoWakeAllowed, true);
+  // legacy async=true is async_poll, not async_event: trusted identity and the
+  // derived causal chain are kept, but D-1 active wake stays disabled (inbox only).
+  assert.equal(withJob.autoWakeAllowed, false);
+  assert.equal(withJob.metadata.autoWakeAllowed, false);
+  assert.equal(withJob.causalChainId, 'chain:dsh-session-77');
 
   // cwd/args are untrusted: without exec.agent.id nothing may be guessed.
   const withoutContext = await runTool.execute(
@@ -481,83 +522,178 @@ test('B3: 终态创建事件不预填 deliveredAt，hostAccepted/userRead 初始
   assert.equal(meta.resultAvailability, 'available');
 });
 
-test('B3: 仅 prompt accepted===true 才确认投递写入 deliveredAt，未知/失败保持待领取且不重跑任务', async () => {
+test('B3/D-1: 缺探针/缺 ComposerActivitySnapshot/缺可信因果上下文均 fail-closed 仅入箱，齐备时唤醒通过', async () => {
+  async function attempt(label, { trustedCausal = true, wakeHostProbe, sessionId }) {
+    const { jobsRoot, workspaceRoot } = tempRoot(`b3-d1-${label}`);
+    const runtime = createJobRuntime({ jobsRoot, bootId: `boot-d1-${label}` });
+    let runs = 0;
+    const job = runtime.submitJob({
+      provider: 'codex',
+      action: 'codex_run',
+      workspaceRoot,
+      requestId: `d1-${label}`,
+      prompt: 'gated callback',
+      callerSessionId: sessionId,
+      autoWakeAllowed: true,
+      ...(trustedCausal ? { trustedCausalContext: trustedCausalContextFor(sessionId) } : {}),
+      budgets: { executionTimeoutSec: 60 },
+      run: async () => {
+        runs += 1;
+        return 'done';
+      },
+    });
+    assert.equal(job.ok, true, JSON.stringify(job));
+    await runtime.waitJob(job.jobId, { timeoutMs: 2000 });
+    let promptCalls = 0;
+    const adapter = createHostAdapter(
+      {
+        sessionController: {
+          async prompt() {
+            promptCalls += 1;
+            return { accepted: true };
+          },
+        },
+      },
+      null,
+      { jobRuntime: runtime, ...(wakeHostProbe ? { wakeHostProbe } : {}) },
+    );
+    const delivery = await adapter.deliverJobCallbacks();
+    return { label, runtime, job, delivery, promptCalls, runs };
+  }
+
+  const cases = [
+    [
+      'no-causal',
+      'session-no-causal',
+      { trustedCausal: false, wakeHostProbe: () => wakeEvidence('session-no-causal') },
+      'CAUSAL_INFO_MISSING',
+    ],
+    [
+      'no-composer',
+      'session-no-composer',
+      { wakeHostProbe: () => wakeEvidence('session-no-composer', { composer: false }) },
+      'COMPOSER_PROBE_MISSING',
+    ],
+    ['no-probe', 'session-no-probe', {}, 'HOST_PROBE_MISSING'],
+  ];
+  for (const [label, sessionId, options, code] of cases) {
+    const result = await attempt(label, { ...options, sessionId });
+    assert.equal(result.delivery.deliveredCount, 0, label);
+    assert.equal(result.promptCalls, 0, `${label}: must not prompt`);
+    assert.equal(result.delivery.inboxOnly, true, label);
+    assert.equal(
+      result.delivery.skipped.some((entry) => entry.reason === code),
+      true,
+      `${label}: expected ${code}, got ${JSON.stringify(result.delivery.skipped)}`,
+    );
+    const pending = result.runtime.getPendingEvents();
+    assert.equal(pending.length, 1, `${label}: event must stay in the inbox`);
+    assert.equal(pending[0].jobId, result.job.jobId);
+    assert.equal(pending[0].deliveredAt, null);
+    assert.equal(result.runs, 1, `${label}: the job itself already ran once`);
+  }
+
+  const positive = await attempt('valid', {
+    sessionId: 'session-valid',
+    wakeHostProbe: () => wakeEvidence('session-valid'),
+  });
+  assert.equal(positive.delivery.deliveredCount, 1);
+  assert.equal(positive.promptCalls, 1);
+  assert.equal(positive.delivery.inboxOnly, false);
+  assert.equal(positive.runtime.getPendingEvents().length, 0);
+  assert.equal(positive.runs, 1);
+});
+
+test('B3: 仅 prompt accepted===true 才确认投递；非 accepted 记为 uncertain 且不再自动重发', async () => {
   const { jobsRoot, workspaceRoot } = tempRoot('b3-accepted');
   const runtime = createJobRuntime({ jobsRoot, bootId: 'boot-accepted' });
   let runs = 0;
-  const job = runtime.submitJob({
-    provider: 'codex',
-    action: 'codex_run',
-    workspaceRoot,
-    prompt: 'deliver my callback',
-    callerSessionId: 'wake-session',
-    autoWakeAllowed: true,
-    budgets: { executionTimeoutSec: 60 },
-    run: async () => {
-      runs += 1;
-      return 'done';
-    },
-  });
-  await runtime.waitJob(job.jobId, { timeoutMs: 2000 });
+  const submit = (callerSessionId, requestId) =>
+    runtime.submitJob({
+      provider: 'codex',
+      action: 'codex_run',
+      workspaceRoot,
+      requestId,
+      prompt: 'deliver my callback',
+      callerSessionId,
+      autoWakeAllowed: true,
+      trustedCausalContext: trustedCausalContextFor(callerSessionId),
+      budgets: { executionTimeoutSec: 60 },
+      run: async () => {
+        runs += 1;
+        return 'done';
+      },
+    });
+  const refusedJob = submit('wake-refused', 'b3-refused');
+  const acceptedJob = submit('wake-session', 'b3-accepted');
+  assert.equal(refusedJob.ok, true, JSON.stringify(refusedJob));
+  assert.equal(acceptedJob.ok, true, JSON.stringify(acceptedJob));
+  await Promise.all([
+    runtime.waitJob(refusedJob.jobId, { timeoutMs: 2000 }),
+    runtime.waitJob(acceptedJob.jobId, { timeoutMs: 2000 }),
+  ]);
 
-  let hostResponse = { accepted: false };
   const calls = [];
   const ctx = {
     sessionController: {
       async prompt(request, signal) {
         calls.push({ request, hasSignal: signal instanceof AbortSignal });
-        return hostResponse;
+        return request.sessionId === 'wake-session' ? { accepted: true } : { accepted: false };
       },
     },
   };
-  const adapter = createHostAdapter(ctx, null, { jobRuntime: runtime });
+  const adapter = createHostAdapter(ctx, null, {
+    jobRuntime: runtime,
+    wakeHostProbe: ({ callerSessionId }) => wakeEvidence(callerSessionId),
+  });
 
-  const refused = await adapter.deliverJobCallbacks();
-  assert.equal(calls.length, 1);
-  assert.equal(refused.deliveredCount, 0);
-  assert.equal(refused.failedCount, 1);
-  assert.equal(refused.failed[0].accepted, false);
+  const first = await adapter.deliverJobCallbacks();
+  assert.equal(first.deliveredCount, 1);
+  assert.equal(first.delivered[0].jobId, acceptedJob.jobId);
+  assert.equal(first.failedCount, 1);
+  assert.equal(first.failed[0].deliveryId, `job_callback:${refusedJob.jobId}`);
+  assert.equal(first.failed[0].accepted, false);
+  assert.equal(calls.length, 2, 'each session must receive at most one wake attempt');
+
   let pending = runtime.getPendingEvents();
-  assert.equal(pending.length, 1);
+  assert.equal(pending.length, 1, 'only the non-accepted event stays in the inbox');
+  assert.equal(pending[0].jobId, refusedJob.jobId);
   assert.equal(pending[0].deliveredAt, null);
   assert.equal(pending[0].hostAccepted, false);
-  assert.equal(readMeta(jobsRoot, job.jobId).hostAccepted, false);
+  assert.equal(runtime.callbackDelivery.get(first.failed[0].deliveryId).deliveryState, 'uncertain');
+  assert.equal(readMeta(jobsRoot, refusedJob.jobId).hostAccepted, false);
+  assert.equal(readMeta(jobsRoot, refusedJob.jobId).deliveredAt, null);
 
-  // A response without the accepted receipt is still unknown, not delivered.
-  hostResponse = { ok: true };
-  const unknown = await adapter.deliverJobCallbacks();
-  assert.equal(calls.length, 2);
-  assert.equal(unknown.deliveredCount, 0);
-  assert.equal(runtime.getPendingEvents().length, 1);
-  assert.equal(readMeta(jobsRoot, job.jobId).hostAccepted, false);
+  const acceptedMeta = readMeta(jobsRoot, acceptedJob.jobId);
+  assert.equal(acceptedMeta.hostAccepted, true);
+  assert.equal(Number.isFinite(Date.parse(acceptedMeta.deliveredAt)), true);
+  assert.equal(acceptedMeta.userRead, false);
 
-  hostResponse = { accepted: true };
-  const accepted = await adapter.deliverJobCallbacks();
-  assert.equal(calls.length, 3);
-  assert.equal(accepted.deliveredCount, 1);
-  assert.equal(accepted.delivered[0].deliveryId, `job_callback:${job.jobId}`);
-  assert.equal(Number.isFinite(Date.parse(accepted.delivered[0].deliveredAt)), true);
-
-  pending = runtime.getPendingEvents();
-  assert.equal(pending.length, 0, 'a delivered callback leaves the pending queue');
   const deliveredEvent = runtime
     .getPendingEvents({ includeAcknowledged: true })
-    .find((candidate) => candidate.jobId === job.jobId);
+    .find((candidate) => candidate.jobId === acceptedJob.jobId);
   assert.equal(deliveredEvent.hostAccepted, true);
   assert.equal(Number.isFinite(Date.parse(deliveredEvent.deliveredAt)), true);
 
-  const meta = readMeta(jobsRoot, job.jobId);
-  assert.equal(meta.hostAccepted, true);
-  assert.equal(Number.isFinite(Date.parse(meta.deliveredAt)), true);
-  assert.equal(meta.userRead, false);
-  assert.equal(runs, 1, 'callback delivery must never re-run the job');
-
-  const firstPrompt = calls[0].request;
-  assert.equal(firstPrompt.sessionId, 'wake-session');
-  assert.equal(firstPrompt.mode, 'queue');
-  assert.equal(Array.isArray(firstPrompt.content), true);
-  assert.match(firstPrompt.content[0].text, /completion callback/i);
+  // D-1: an unconfirmed submission is marked uncertain and must never be resent.
+  const second = await adapter.deliverJobCallbacks();
+  assert.equal(second.deliveredCount, 0);
+  assert.equal(calls.length, 2, 'uncertain deliveries must never trigger a second prompt');
+  assert.equal(
+    second.skipped.some((entry) => entry.reason === 'DELIVERY_UNCERTAIN'),
+    true,
+    JSON.stringify(second.skipped),
+  );
+  pending = runtime.getPendingEvents();
+  assert.equal(pending.length, 1);
+  assert.equal(runs, 2, 'callback delivery must never re-run any job');
   assert.equal(calls[0].hasSignal, true);
+
+  const deliveredPrompt = calls.find((entry) => entry.request.sessionId === 'wake-session');
+  assert.ok(deliveredPrompt);
+  assert.equal(deliveredPrompt.request.mode, 'queue');
+  assert.equal(Array.isArray(deliveredPrompt.request.content), true);
+  assert.match(deliveredPrompt.request.content[0].text, /completion callback/i);
 });
 
 test('B3: 终态缺失事件按任务补建，投递 id 固定且绝不重跑任务', async () => {

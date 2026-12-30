@@ -69,6 +69,21 @@
       "id": "l2-worker-supervisor",
       "source": "dsh-plugin/lib/core/l2-worker-supervisor.mjs",
       "peer": "dsh-plugin/lib/l2-worker-supervisor.mjs"
+    },
+    {
+      "id": "pilot-policy",
+      "source": "dsh-plugin/lib/core/pilot-policy.mjs",
+      "peer": "dsh-plugin/lib/pilot-policy.mjs"
+    },
+    {
+      "id": "archive-policy",
+      "source": "dsh-plugin/lib/core/archive-policy.mjs",
+      "peer": "dsh-plugin/lib/archive-policy.mjs"
+    },
+    {
+      "id": "conversation-service",
+      "source": "clients/agy-plugin/bin/lib/conversation-service.mjs",
+      "peer": "agy-plugin/bin/lib/conversation-service.mjs"
     }
   ],
   "projection": [
@@ -181,10 +196,21 @@
           { "id": "title-cli-sessions", "pattern": "<title>[^<]*CLI 会话", "flags": "i" },
           { "id": "mcp-postmessage", "pattern": "postMessage" },
           { "id": "mcp-tools-call", "pattern": "tools/call" },
-          { "id": "closing-html", "pattern": "</html>" }
+          { "id": "closing-html", "pattern": "</html>" },
+          { "id": "batch-c-settings", "pattern": "dsh_settings" },
+          { "id": "batch-c-session-manager", "pattern": "dsh_session_manage" },
+          { "id": "batch-c-handoff-draft", "pattern": "dsh_handoff_draft" },
+          { "id": "batch-d-pilots", "pattern": "dsh_pilots" },
+          { "id": "batch-c-settings-dom", "pattern": "data-preset-select" },
+          { "id": "batch-c-manager-dom", "pattern": "data-manager-action" },
+          { "id": "batch-c-attention-dom", "pattern": "data-attention-session" },
+          { "id": "batch-c-archive-toggle", "pattern": "data-toggle-archived" },
+          { "id": "batch-c-dispatch-history", "pattern": "data-dispatch-history" },
+          { "id": "batch-c-handoff-dom", "pattern": "data-handoff-action" }
         ],
         "forbidden": [
-          { "id": "external-cdn-asset", "pattern": "(?:src|href)\\s*=\\s*[\"']https?://", "flags": "i" }
+          { "id": "external-cdn-asset", "pattern": "(?:src|href)\\s*=\\s*[\"']https?://", "flags": "i" },
+          { "id": "codex-tool-string", "pattern": "codex_[A-Za-z0-9_]+" }
         ]
       }
     },
@@ -203,7 +229,7 @@
           "styles.css"
         ],
         "forbidden": [
-          { "id": "codex-tool-string", "pattern": "[\"']codex_[A-Za-z0-9_]+[\"']" }
+          { "id": "codex-tool-string", "pattern": "codex_[A-Za-z0-9_]+" }
         ]
       }
     }
@@ -224,7 +250,11 @@
           { "id": "buildExactAgyPermissionAllowList", "pattern": "export function buildExactAgyPermissionAllowList" },
           { "id": "buildSensitiveDenyRules", "pattern": "export function buildSensitiveDenyRules" },
           { "id": "dsh_exec_status", "pattern": "'dsh_exec_status'" },
-          { "id": "dsh_exec", "pattern": "'dsh_exec'" }
+          { "id": "dsh_exec", "pattern": "'dsh_exec'" },
+          { "id": "dsh_settings", "pattern": "'dsh_settings'" },
+          { "id": "dsh_session_manage", "pattern": "'dsh_session_manage'" },
+          { "id": "dsh_handoff_draft", "pattern": "'dsh_handoff_draft'" },
+          { "id": "dsh_pilots", "pattern": "'dsh_pilots'" }
         ],
         "peer": [
           { "id": "getToolSpec", "pattern": "export function getToolSpec" },
@@ -234,7 +264,11 @@
           { "id": "buildExactAgyPermissionAllowList", "pattern": "export function buildExactAgyPermissionAllowList" },
           { "id": "buildSensitiveDenyRules", "pattern": "export function buildSensitiveDenyRules" },
           { "id": "dsh_exec_status", "pattern": "'dsh_exec_status'" },
-          { "id": "dsh_exec", "pattern": "'dsh_exec'" }
+          { "id": "dsh_exec", "pattern": "'dsh_exec'" },
+          { "id": "dsh_settings", "pattern": "'dsh_settings'" },
+          { "id": "dsh_session_manage", "pattern": "'dsh_session_manage'" },
+          { "id": "dsh_handoff_draft", "pattern": "'dsh_handoff_draft'" },
+          { "id": "dsh_pilots", "pattern": "'dsh_pilots'" }
         ]
       }
     },
@@ -265,6 +299,44 @@
           { "id": "fast-mcp-entry", "pattern": "fast-mcp-entry\\.mjs" },
           { "id": "external-agy-fast", "pattern": "external-agy-fast\\.mjs" },
           { "id": "fast-session-start", "pattern": "fast-session-start\\.mjs" }
+        ]
+      }
+    },
+    {
+      "id": "plugin-settings",
+      "source": "dsh-plugin/lib/core/plugin-settings.mjs",
+      "peer": "dsh-plugin/lib/plugin-settings.mjs",
+      "contract": "plugin-settings-dual-protocol",
+      "requirements": {
+        "source": [
+          { "id": "schema-version", "pattern": "export const SETTINGS_SCHEMA_VERSION = 1" },
+          { "id": "normalizeTokenUsageMode", "pattern": "export function normalizeTokenUsageMode" },
+          { "id": "readSharedSettings", "pattern": "export function readSharedSettings" },
+          { "id": "patchSharedSettings", "pattern": "export function patchSharedSettings" },
+          { "id": "SETTINGS_PRESETS", "pattern": "export const SETTINGS_PRESETS" },
+          { "id": "UNIFIED_PRESET_CONTROLLED_KEYS", "pattern": "export const UNIFIED_PRESET_CONTROLLED_KEYS" },
+          { "id": "normalizeEndpointStates", "pattern": "export function normalizeEndpointStates" },
+          { "id": "resolveSettingsView", "pattern": "export function resolveSettingsView" },
+          { "id": "previewPresetSwitch", "pattern": "export function previewPresetSwitch" },
+          { "id": "applyPresetSwitch", "pattern": "export function applyPresetSwitch" },
+          { "id": "pinSettingValue", "pattern": "export function pinSettingValue" },
+          { "id": "restoreSettingsInheritance", "pattern": "export function restoreSettingsInheritance" },
+          { "id": "source-scope", "pattern": "SETTINGS_SCOPE = 'dsh-agy-codex'" }
+        ],
+        "peer": [
+          { "id": "schema-version", "pattern": "export const SETTINGS_SCHEMA_VERSION = 1" },
+          { "id": "normalizeTokenUsageMode", "pattern": "export function normalizeTokenUsageMode" },
+          { "id": "readSharedSettings", "pattern": "export function readSharedSettings" },
+          { "id": "patchSharedSettings", "pattern": "export function patchSharedSettings" },
+          { "id": "SETTINGS_PRESETS", "pattern": "export const SETTINGS_PRESETS" },
+          { "id": "UNIFIED_PRESET_CONTROLLED_KEYS", "pattern": "export const UNIFIED_PRESET_CONTROLLED_KEYS" },
+          { "id": "normalizeEndpointStates", "pattern": "export function normalizeEndpointStates" },
+          { "id": "resolveSettingsView", "pattern": "export function resolveSettingsView" },
+          { "id": "previewPresetSwitch", "pattern": "export function previewPresetSwitch" },
+          { "id": "applyPresetSwitch", "pattern": "export function applyPresetSwitch" },
+          { "id": "pinSettingValue", "pattern": "export function pinSettingValue" },
+          { "id": "restoreSettingsInheritance", "pattern": "export function restoreSettingsInheritance" },
+          { "id": "peer-scope", "pattern": "SNAPSHOT_SCOPE = 'dsh-agy-bridge'" }
         ]
       }
     }

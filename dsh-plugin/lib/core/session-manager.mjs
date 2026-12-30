@@ -66,6 +66,21 @@ export const DEFAULT_DISPLAY_PREFERENCE = Object.freeze({
   manualTakeover: false,
 });
 
+/**
+ * Host archive read-back evidence is kept separate from the four-key display
+ * preference so local fold state can never masquerade as a confirmed host
+ * archive. Both fields are booleans and both are persisted.
+ */
+export const HOST_ARCHIVE_EVIDENCE_KEYS = Object.freeze([
+  'hostArchiveVerified',
+  'restoredByUser',
+]);
+
+export const DEFAULT_HOST_ARCHIVE_EVIDENCE = Object.freeze({
+  hostArchiveVerified: false,
+  restoredByUser: false,
+});
+
 /** 默认自动折叠空闲阈值：30 分钟。 */
 export const DEFAULT_AUTO_FOLD_IDLE_MS = 30 * 60 * 1000;
 
@@ -687,6 +702,8 @@ export class BridgeSessionManager {
   #sessions;
   /** @type {Map<string, { autoFold: boolean, pinned: boolean, hostArchived: boolean, manualTakeover: boolean }>} */
   #preferences;
+  /** @type {Map<string, { hostArchiveVerified: boolean, restoredByUser: boolean }>} */
+  #hostArchiveEvidence;
   /** @type {Map<string, Record<string, any>>} */
   #dispatches;
   #pendingSequence;
@@ -705,6 +722,7 @@ export class BridgeSessionManager {
     this.#workspaceRoots = new Map();
     this.#sessions = new Map();
     this.#preferences = new Map();
+    this.#hostArchiveEvidence = new Map();
     this.#dispatches = new Map();
     this.#pendingSequence = 0;
 
@@ -768,6 +786,19 @@ export class BridgeSessionManager {
         if (record) this.#dispatches.set(record.jobId, record);
       }
     }
+    const archiveEvidence = toObj(state.hostArchiveEvidence);
+    if (archiveEvidence) {
+      for (const [sessionId, value] of Object.entries(archiveEvidence)) {
+        const id = asText(sessionId).trim();
+        const evidence = toObj(value);
+        if (id === '' || !evidence) continue;
+        const hostArchiveVerified = evidence.hostArchiveVerified === true;
+        const restoredByUser = evidence.restoredByUser === true;
+        if (hostArchiveVerified || restoredByUser) {
+          this.#hostArchiveEvidence.set(id, { hostArchiveVerified, restoredByUser });
+        }
+      }
+    }
   }
 
   #persist() {
@@ -775,6 +806,10 @@ export class BridgeSessionManager {
     const displayPreferences = {};
     for (const sessionId of [...this.#preferences.keys()].sort()) {
       displayPreferences[sessionId] = this.#preferences.get(sessionId);
+    }
+    const hostArchiveEvidence = {};
+    for (const sessionId of [...this.#hostArchiveEvidence.keys()].sort()) {
+      hostArchiveEvidence[sessionId] = this.#hostArchiveEvidence.get(sessionId);
     }
     const dispatchHistory = {};
     for (const record of [...this.#dispatches.values()].sort((left, right) =>
@@ -786,6 +821,7 @@ export class BridgeSessionManager {
       version: SESSION_MANAGER_STATE_VERSION,
       updatedAt: this.#now(),
       displayPreferences,
+      hostArchiveEvidence,
       dispatchHistory,
     });
     return true;
@@ -1013,6 +1049,7 @@ export class BridgeSessionManager {
   /** @param {Record<string, any>} session */
   #sessionSummary(session) {
     const displayPreference = this.getDisplayPreference(session.sessionId);
+    const hostArchiveEvidence = this.getHostArchiveEvidence(session.sessionId);
     const attentionState = this.#attentionStateFor(session);
     const hiddenByAutoFold =
       displayPreference.autoFold === true &&
@@ -1031,6 +1068,9 @@ export class BridgeSessionManager {
       slug: session.slug || null,
       title: session.title || null,
       displayPreference,
+      hostArchiveVerified: hostArchiveEvidence.hostArchiveVerified === true,
+      restoredByUser: hostArchiveEvidence.restoredByUser === true,
+      hostArchiveEvidence,
       attentionState,
       hiddenByAutoFold,
       lastStatus: session.lastStatus,
@@ -1137,9 +1177,202 @@ export class BridgeSessionManager {
     );
   }
 
-  /** 宿主侧归档/取消归档；只影响 `hostArchived`，不推导 `autoFold`。 */
-  setHostArchived(sessionId, archived = true) {
-    return this.setDisplayPreference(sessionId, { hostArchived: archived !== false });
+  /** @param {unknown} sessionId */
+  getHostArchiveEvidence(sessionId) {
+    const id = asText(sessionId).trim();
+    if (id === '') return { ...DEFAULT_HOST_ARCHIVE_EVIDENCE };
+    const stored = this.#hostArchiveEvidence.get(id);
+    return stored ? { ...stored } : { ...DEFAULT_HOST_ARCHIVE_EVIDENCE };
+  }
+
+  /** @param {string} sessionId @param {{ hostArchiveVerified?: boolean, restoredByUser?: boolean }} next */
+  #storeHostArchiveEvidence(sessionId, next) {
+    const current = this.getHostArchiveEvidence(sessionId);
+    const normalized = {
+      hostArchiveVerified: next?.hostArchiveVerified === true,
+      restoredByUser: next?.restoredByUser === true,
+    };
+    if (sameJson(current, normalized)) return current;
+    if (!normalized.hostArchiveVerified && !normalized.restoredByUser) {
+      this.#hostArchiveEvidence.delete(sessionId);
+    } else {
+      this.#hostArchiveEvidence.set(sessionId, normalized);
+    }
+    this.#persist();
+    return { ...normalized };
+  }
+
+  /**
+   * Parse a host read-back receipt. Only an explicit archived boolean from
+   * the read-back counts; a local autoFold marker is rejected.
+   */
+  #readHostArchiveReceipt(receipt) {
+    const obj = toObj(receipt);
+    if (!obj) {
+      return {
+        ok: false,
+        archived: null,
+        restoredByUser: false,
+        reasonCode: 'HOST_ARCHIVE_RECEIPT_INVALID',
+      };
+    }
+    const source = normalizeProvider(obj.source);
+    const method = normalizeProvider(obj.method);
+    const autoFoldSourced = obj.autoFold === true
+      || obj.fromAutoFold === true
+      || source === 'autofold'
+      || method === 'autofold';
+    if (autoFoldSourced) {
+      return {
+        ok: false,
+        archived: null,
+        restoredByUser: false,
+        reasonCode: 'HOST_ARCHIVE_AUTOFOLD_NOT_READBACK',
+      };
+    }
+    const conversation = toObj(obj.conversation) || {};
+    const session = toObj(obj.session) || {};
+    const raw = obj.hostArchived
+      ?? obj.archived
+      ?? conversation.archived
+      ?? conversation.hostArchived
+      ?? conversation.isArchived
+      ?? session.archived
+      ?? session.hostArchived
+      ?? session.isArchived;
+    const archived = typeof raw === 'boolean' ? raw : null;
+    const denied = obj.verified === false
+      || obj.hostArchiveVerified === false
+      || obj.readback === false;
+    const ok = archived !== null && !denied;
+    return {
+      ok,
+      archived,
+      restoredByUser: obj.restoredByUser === true || conversation.restoredByUser === true,
+      reasonCode: ok ? 'OK' : 'HOST_ARCHIVE_UNVERIFIED',
+    };
+  }
+
+  /**
+   * 宿主侧归档/取消归档的本地偏好写入；只影响 `hostArchived`，不推导
+   * `autoFold`。没有回读回执时 `hostArchiveVerified` 保持 false，本地状态
+   * 绝不冒充经宿主 GetConversation 确认的归档成功。
+   */
+  setHostArchived(sessionId, archived = true, receiptOrOptions = null) {
+    let targetId = sessionId;
+    let value = archived !== false;
+    let receiptInput = receiptOrOptions;
+    const objectForm = toObj(sessionId);
+    if (objectForm) {
+      targetId = objectForm.sessionId ?? objectForm.id;
+      const requested = objectForm.hostArchived ?? objectForm.archived;
+      if (typeof requested === 'boolean') value = requested;
+      if (objectForm.receipt !== undefined) receiptInput = objectForm.receipt;
+      else if (!toObj(receiptOrOptions)) receiptInput = objectForm;
+    }
+    const id = requireSessionId(targetId);
+    const previousPreference = this.getDisplayPreference(id);
+    const preference = this.setDisplayPreference(id, { hostArchived: value });
+    const receipt = toObj(receiptInput);
+    if (receipt) {
+      const parsed = this.#readHostArchiveReceipt(receipt);
+      const matches = parsed.ok && parsed.archived === value;
+      const current = this.getHostArchiveEvidence(id);
+      let restoredByUser = current.restoredByUser;
+      if (matches) {
+        if (value) {
+          restoredByUser = parsed.restoredByUser === true;
+        } else {
+          restoredByUser = parsed.restoredByUser === true
+            || previousPreference.hostArchived === true
+            || current.restoredByUser === true;
+        }
+      }
+      this.#storeHostArchiveEvidence(id, {
+        hostArchiveVerified: matches,
+        restoredByUser,
+      });
+    } else {
+      const current = this.getHostArchiveEvidence(id);
+      const restoredByUser = value
+        ? current.restoredByUser
+        : (previousPreference.hostArchived === true || current.restoredByUser === true);
+      this.#storeHostArchiveEvidence(id, {
+        hostArchiveVerified: false,
+        restoredByUser,
+      });
+    }
+    return preference;
+  }
+
+  /**
+   * 以宿主 GetConversation 回读回执确认归档/取消归档。只有回执中的显式
+   * archived 布尔值才能更新 `hostArchived`；autoFold 来源或无效回执只会
+   * 留下 `hostArchiveVerified = false` 的诊断证据。
+   */
+  confirmHostArchiveReceipt(sessionIdOrReceipt, maybeReceipt = undefined) {
+    let sessionId = '';
+    let receipt = null;
+    if (typeof sessionIdOrReceipt === 'string') {
+      sessionId = sessionIdOrReceipt;
+      receipt = maybeReceipt;
+    } else {
+      const obj = toObj(sessionIdOrReceipt);
+      if (obj) {
+        sessionId = asText(obj.sessionId ?? obj.id ?? '').trim();
+        if (toObj(obj.receipt)) receipt = obj.receipt;
+        else if (toObj(maybeReceipt)) receipt = maybeReceipt;
+        else receipt = obj;
+      } else if (toObj(maybeReceipt)) {
+        receipt = maybeReceipt;
+        sessionId = asText(maybeReceipt.sessionId ?? maybeReceipt.id ?? '').trim();
+      }
+    }
+    const id = asText(sessionId).trim();
+    if (id === '') {
+      return { ok: false, code: 'SESSION_ID_REQUIRED', error: 'sessionId is required' };
+    }
+    const currentPreference = this.getDisplayPreference(id);
+    const currentEvidence = this.getHostArchiveEvidence(id);
+    const parsed = this.#readHostArchiveReceipt(receipt);
+    if (!parsed.ok) {
+      this.#storeHostArchiveEvidence(id, {
+        hostArchiveVerified: false,
+        restoredByUser: currentEvidence.restoredByUser,
+      });
+      return {
+        ok: false,
+        code: parsed.reasonCode,
+        sessionId: id,
+        hostArchived: currentPreference.hostArchived,
+        hostArchiveVerified: false,
+        restoredByUser: currentEvidence.restoredByUser,
+        displayPreference: currentPreference,
+      };
+    }
+    const archived = parsed.archived;
+    const preference = this.setDisplayPreference(id, { hostArchived: archived });
+    let restoredByUser = currentEvidence.restoredByUser;
+    if (archived) {
+      restoredByUser = parsed.restoredByUser === true;
+    } else {
+      restoredByUser = parsed.restoredByUser === true
+        || currentPreference.hostArchived === true
+        || currentEvidence.restoredByUser === true;
+    }
+    const evidence = this.#storeHostArchiveEvidence(id, {
+      hostArchiveVerified: true,
+      restoredByUser,
+    });
+    return {
+      ok: true,
+      code: null,
+      sessionId: id,
+      hostArchived: archived,
+      hostArchiveVerified: evidence.hostArchiveVerified,
+      restoredByUser: evidence.restoredByUser,
+      displayPreference: preference,
+    };
   }
 
   /**

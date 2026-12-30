@@ -2,8 +2,8 @@
  * P2-C: thin Codex MCP client for the unified DSH x AGY x Codex bridge.
  *
  * Exercises the real stdio process against a real in-memory bridge server:
- *   1. initialize + tools/list advertise the full 23-tool catalogue, over both
- *      NDJSON and Content-Length framing.
+ *   1. initialize + tools/list advertise the full 24-tool catalogue (including
+ *      dsh_pilots), over both NDJSON and Content-Length framing.
  *   2. tri_status authenticates with the read secret and reports clientId=codex.
  *   3. Zero-hop agy_consult round-trips; hopDepth=1 is refused server-side with
  *      403 RECURSIVE_CONSULT_DENIED before the driver is reached.
@@ -68,6 +68,7 @@ const EXPECTED_TOOLS = [
   'dsh_exec',
   'dsh_exec_status',
   'dsh_notify',
+  'dsh_pilots',
   'dsh_quote_session',
   'dsh_read_batch',
   'dsh_search',
@@ -380,7 +381,7 @@ function parseErrorResult(result) {
  * 1. Handshake: 23 tools, both framings
  * ------------------------------------------------------------------ */
 
-test('initialize and tools/list advertise all 23 tools over both framings', async () => {
+test('initialize and tools/list advertise all 24 tools over both framings', async () => {
   const h = await harness();
   const client = startClient({ DSH_CODEX_CLIENT_FILE: h.codexDiscoveryFile });
 
@@ -397,7 +398,7 @@ test('initialize and tools/list advertise all 23 tools over both framings', asyn
 
     const listed = await client.request('tools/list', {});
     const names = listed.message.result.tools.map((tool) => tool.name).sort();
-    assert.equal(names.length, 23, `expected ${EXPECTED_TOOLS.length} tools, got ${names.length}: ${names.join(', ')}`);
+    assert.equal(names.length, 24, `expected ${EXPECTED_TOOLS.length} tools, got ${names.length}: ${names.join(', ')}`);
     assert.deepEqual(names, [...EXPECTED_TOOLS].sort());
 
     for (const tool of listed.message.result.tools) {

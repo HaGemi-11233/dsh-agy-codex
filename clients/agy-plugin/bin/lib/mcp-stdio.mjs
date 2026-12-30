@@ -64,6 +64,26 @@ export function startMcpStdioServer(config = {}) {
   /** 回包格式：跟随最近一条请求的帧格式，默认 NDJSON。 */
   let framing = 'ndjson';
 
+  /**
+   * 正在执行的 tools/call 请求：JSON-RPC id -> AbortController。
+   * 宿主发送 `notifications/cancelled` 时只中止对应请求的本机 HTTP/等待，
+   * 不会向桥发任何业务取消请求。
+   */
+  const activeCalls = new Map();
+
+  function abortActiveCall(requestId) {
+    if (requestId === undefined || requestId === null) return false;
+    const controller = activeCalls.get(requestId);
+    if (!controller) return false;
+    activeCalls.delete(requestId);
+    try {
+      controller.abort();
+    } catch {
+      /* already aborted */
+    }
+    return true;
+  }
+
   function log(...args) {
     try {
       process.stderr.write(`[${name}] ${args.map((value) => String(value)).join(' ')}\n`);
@@ -98,6 +118,12 @@ export function startMcpStdioServer(config = {}) {
     const { id, method, params } = message;
     const isNotification = id === undefined || id === null;
 
+    // 请求级取消：通知本身永不回包，只中止对应 in-flight 调用。
+    if (method === 'notifications/cancelled') {
+      abortActiveCall(params?.requestId);
+      return undefined;
+    }
+
     try {
       switch (method) {
         case 'initialize': {
@@ -128,15 +154,25 @@ export function startMcpStdioServer(config = {}) {
           if (!toolMap.has(toolName)) {
             return replyErr(id, -32602, `Unknown tool: ${toolName}`);
           }
+          const controller = new AbortController();
+          activeCalls.set(id, controller);
           let result;
           try {
-            result = await onToolCall(toolName, args);
+            result = await onToolCall(toolName, args, {
+              requestId: id,
+              signal: controller.signal,
+            });
           } catch (error) {
+            if (controller.signal.aborted) return undefined;
             return replyOk(id, {
               content: [{ type: 'text', text: `Tool error: ${error?.message || String(error)}` }],
               isError: true,
             });
+          } finally {
+            if (activeCalls.get(id) === controller) activeCalls.delete(id);
           }
+          // 被宿主取消的请求已清理资源，绝不再回发正常响应。
+          if (controller.signal.aborted) return undefined;
           // 已经构造好 content 的结果（含结构化错误）原样返回，保留 isError。
           if (result && Array.isArray(result.content)) return replyOk(id, result);
           const isError = result?.isError === true || result?.ok === false;
@@ -169,6 +205,14 @@ export function startMcpStdioServer(config = {}) {
           return replyOk(id, found);
         }
         case 'shutdown':
+          for (const controller of activeCalls.values()) {
+            try {
+              controller.abort();
+            } catch {
+              /* already aborted */
+            }
+          }
+          activeCalls.clear();
           if (!isNotification) replyOk(id, {});
           process.exit(0);
           return undefined;

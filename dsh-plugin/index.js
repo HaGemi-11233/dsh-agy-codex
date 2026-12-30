@@ -42,9 +42,11 @@ import {
   DEFAULT_TOKEN_USAGE_MODE,
   TOKEN_USAGE_MODES,
   ensureSharedSettingsSnapshot,
+  isPilotEffectiveActive,
   normalizeTokenUsageMode,
   patchSharedSettings,
   readSharedSettings,
+  resolvePilotsState,
 } from './lib/core/plugin-settings.mjs';
 
 /**
@@ -535,6 +537,26 @@ async function bootPlugin(ctx, config) {
   }
   let sharedTokenUsageMode = normalizeTokenUsageMode(sharedDocument.tokenUsageMode);
   let sharedSettingsInfo = sharedSettingsView(sharedDocument);
+
+  /**
+   * D-1: only an explicit async_event plus a verified, fresh and enabled
+   * `pilots.asyncEventWake` may request an active host wake. Recomputed from
+   * the shared document each call so a settings change needs no restart.
+   */
+  const isAsyncEventWakeActive = () => {
+    try {
+      const document = readSharedSettings();
+      const pilots = resolvePilotsState({
+        settingsSnapshot: document,
+        overrides: document && typeof document === 'object' ? document.overrides : undefined,
+        env: process.env,
+        productScope: 'dsh-agy-codex',
+      });
+      return isPilotEffectiveActive(pilots, 'asyncEventWake');
+    } catch {
+      return false;
+    }
+  };
   const sharedProgressRules = Object.prototype.hasOwnProperty.call(sharedDocument, 'progressRules')
     ? sharedDocument.progressRules
     : undefined;
@@ -612,7 +634,9 @@ async function bootPlugin(ctx, config) {
       ledger,
       codexDriver,
       agyDriver,
+      hostAdapter,
       probes,
+      isAsyncEventWakeActive,
       peerTools: config.peerTools,
       exposeUnavailablePeerTools: config.exposeUnavailablePeerTools,
     },

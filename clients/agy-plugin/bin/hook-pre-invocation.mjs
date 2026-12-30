@@ -23,6 +23,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { callBridge } from './lib/bridge-client.mjs';
+import { prepareSceneIntentForTurn } from './lib/scene-intent.mjs';
 
 /** 轮询预算：宁可漏一轮指令，也不能拖住 AGY 的启动。 */
 const POLL_TIMEOUT_MS = 800;
@@ -481,6 +482,15 @@ export async function submitIntentGrant(body, env = process.env, deps = {}) {
  */
 export async function runPreInvocationHook(input, env = process.env, deps = {}) {
   const safeInput = input && typeof input === 'object' && !Array.isArray(input) ? input : {};
+
+  // D-3: read the session scene and reserve a pending single-turn intent bound
+  // to this turnId. Isolated under the runtime root; never touches the shared
+  // settings file, and any failure is fail-open.
+  try {
+    prepareSceneIntentForTurn(safeInput, env, deps);
+  } catch {
+    // Strictly fail-open: scene/intent state must never block an invocation.
+  }
 
   // Start D1 intent registration first (bounded timeout, never rejects) so it
   // overlaps with the steer poll instead of adding sequential latency.

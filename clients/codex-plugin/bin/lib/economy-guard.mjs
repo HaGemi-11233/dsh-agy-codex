@@ -449,6 +449,10 @@ export function shapeWaitResponse(payload, state, options = {}) {
  */
 export function shouldAutoContinueWait(prevPayload, currPayload, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
+  if (opts.d2LongWaitActive === true) {
+    if (!d2LongWaitBudgetAllows(opts)) return false;
+    return d2LongWaitTargetActive(currPayload);
+  }
   const maxExtraAttemptsRaw = toFiniteNumber(opts.maxExtraAttempts);
   const maxExtraAttempts =
     maxExtraAttemptsRaw === null ? CLIENT_WAIT_MAX_EXTRA_ATTEMPTS : maxExtraAttemptsRaw;
@@ -536,6 +540,18 @@ function batchItemNeedsImmediateReturn(item) {
  */
 export function shouldAutoContinueBatchWait(prevPayload, currPayload, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
+  if (opts.d2LongWaitActive === true) {
+    if (!d2LongWaitBudgetAllows(opts)) return false;
+    if (!currPayload || typeof currPayload !== 'object' || Array.isArray(currPayload)) return false;
+    if (currPayload.ok === false) return false;
+    if (currPayload.blockedOnUserQuestion === true) return false;
+    const results = Array.isArray(currPayload.results) ? currPayload.results : null;
+    if (!results || results.length === 0) return false;
+    for (const item of results) {
+      if (!d2LongWaitTargetActive(item)) return false;
+    }
+    return true;
+  }
   const maxExtraAttemptsRaw = toFiniteNumber(opts.maxExtraAttempts);
   const maxExtraAttempts =
     maxExtraAttemptsRaw === null ? CLIENT_WAIT_MAX_EXTRA_ATTEMPTS : maxExtraAttemptsRaw;
@@ -692,6 +708,74 @@ function remainingBudgetAllows(options) {
   if (opts.remainingBudgetMs === undefined) return true;
   const remaining = toFiniteNumber(opts.remainingBudgetMs);
   return remaining !== null && remaining > 0;
+}
+
+/* ------------------------------------------------------------------ *
+ * D-2 long wait: no attempt cap, no progress requirement; continuation is
+ * controlled by the locked budget and whether the target is still active.
+ * ------------------------------------------------------------------ */
+
+function d2LongWaitBudgetAllows(options) {
+  const opts = options && typeof options === 'object' ? options : {};
+  if (opts.signalAborted === true) return false;
+  if (opts.signal && opts.signal.aborted === true) return false;
+  if (opts.cancelled === true) return false;
+
+  let remaining = toFiniteNumber(opts.remainingBudgetMs);
+  if (remaining === null) {
+    const totalDeadline = toFiniteNumber(opts.totalDeadline);
+    const now = toFiniteNumber(opts.now);
+    if (totalDeadline !== null && now !== null) {
+      remaining = totalDeadline - now;
+    } else if (opts.effectiveWaitMs !== undefined) {
+      remaining = toFiniteNumber(opts.effectiveWaitMs);
+    }
+  }
+  if (remaining === null) return true;
+  return remaining > 0;
+}
+
+/** True for terminal / stalled / human-blocking / cancelled D-2 targets. */
+function d2LongWaitTargetStopped(payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return true;
+  if (payload.ok === false || payload.failed === true) return true;
+  if (payload.error != null && payload.error !== false) return true;
+  if (payload.stalled === true || payload.timedOut === true) return true;
+  if (payload.blockedOnUserQuestion === true) return true;
+  if (payload.replyReceived === true || payload.waitCompleted === true) return true;
+  if (Number(payload.pendingApprovalsCount) > 0 || Number(payload.pendingAsksCount) > 0) return true;
+  if (payload.steerInterrupted === true || payload.interrupted === true) return true;
+  if (payload.cancelled === true || payload.canceled === true) return true;
+
+  const status = statusText(payload.status);
+  const waitStatus = statusText(payload.waitStatus);
+  const taskStatus = statusText(payload.taskStatus);
+  const receiptStatus = statusText(payload.receiptStatus);
+
+  if (CONTINUE_TERMINAL_WAIT_STATUSES.has(status)) return true;
+  if (CONTINUE_TERMINAL_WAIT_STATUSES.has(waitStatus)) return true;
+  if (CONTINUE_TERMINAL_TASK_STATUSES.has(status)) return true;
+  if (CONTINUE_TERMINAL_TASK_STATUSES.has(taskStatus)) return true;
+  if (receiptStatus !== '') {
+    if (receiptStatus === 'urgent') return true;
+    if (receiptStatus !== 'still_running_budget' && receiptStatus !== 'timeout') return true;
+  }
+  return false;
+}
+
+function d2LongWaitTargetActive(payload) {
+  if (d2LongWaitTargetStopped(payload)) return false;
+  const status = statusText(payload.status);
+  const waitStatus = statusText(payload.waitStatus);
+  const taskStatus = statusText(payload.taskStatus);
+
+  if (payload.running === true) return true;
+  if (status === 'still_running' || waitStatus === 'still_running') return true;
+  if (CONTINUE_ACTIVE_TASK_STATUSES.has(status)) return true;
+  if (CONTINUE_ACTIVE_TASK_STATUSES.has(taskStatus)) return true;
+  // A shard-level wait timeout against a live target is normal.
+  if (waitStatus === 'timeout' && payload.running !== false) return true;
+  return false;
 }
 
 /**

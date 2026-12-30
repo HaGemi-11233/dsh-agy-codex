@@ -22,6 +22,8 @@ import { assertWorkspaceScopedPath } from '../core/security-policy.mjs';
 import { JobRuntime, TERMINAL_JOB_STATUSES } from '../core/job-runtime.mjs';
 import { compactResponse, isVerboseResponse } from '../core/sparse-response.mjs';
 import { ACTIVE_TASK_STATUSES, computeEffectiveWaitBudget, normalizeWaitOutcome } from '../core/wait-contract.mjs';
+import { resolvePeerCallMode } from '../core/tool-catalog.mjs';
+import { isPilotEffectiveActive } from '../core/pilot-policy.mjs';
 
 export const TOOL_NAMES = Object.freeze({
   status: 'bridge_status',
@@ -71,6 +73,7 @@ const RUN_TOOL_MATRIX = Object.freeze([
       'timeoutSec',
       'model',
       'async',
+      'dshPeerCallMode',
       'requestId',
       'sessionKey',
       'executionTimeoutSec',
@@ -90,6 +93,7 @@ const RUN_TOOL_MATRIX = Object.freeze([
       'model',
       'conversationId',
       'async',
+      'dshPeerCallMode',
       'requestId',
       'sessionKey',
       'executionTimeoutSec',
@@ -429,6 +433,12 @@ function runToolSchema(entry) {
       type: 'boolean',
       description: 'Launch this turn as a background Job and return a jobId immediately; omit to block.',
     },
+    dshPeerCallMode: {
+      type: 'string',
+      enum: ['sync', 'async_poll', 'async_event'],
+      description:
+        'D-1 peer call mode. sync blocks; async_poll returns a jobId and only writes the inbox; async_event additionally requests a gated host wake (downgrades to async_poll unless pilots.asyncEventWake is effectiveActive).',
+    },
     requestId: { type: 'string', description: 'Idempotency key: the same id + same input reuses one Job.' },
     sessionKey: { type: 'string', description: 'Logical session lock key (one non-terminal Job per key).' },
     executionTimeoutSec: { type: 'number', description: 'Wall-clock budget for the async Job itself.' },
@@ -627,6 +637,108 @@ function resolveJobRuntime(options, serverHandle) {
   } catch {
     return null;
   }
+}
+
+/**
+ * D-1 call-mode normalization on top of the pure catalog helper.
+ *
+ * - Missing / `async:false` -> `sync`; legacy `async:true` -> `async_poll`.
+ * - Only an explicit `async_event` with `pilots.asyncEventWake.effectiveActive`
+ *   stays `async_event`; otherwise it downgrades to `async_poll` plus an inbox
+ *   reminder (never an error).
+ * - Contradictory parameters (for example `async:false` together with
+ *   `dshPeerCallMode:'async_event'`) keep `CALL_MODE_CONFLICT`.
+ *
+ * @param {object} [input]
+ * @param {{ isAsyncEventWakeActive?: () => boolean, pilots?: unknown, pilotState?: unknown, settingsView?: { pilots?: unknown } }} [options]
+ * @returns {{ ok: true, requestedMode: string, mode: string, fallback: object|null, inboxReminder: boolean } | { ok: false, errorCode: string, message: string }}
+ */
+export function resolveDshPeerCallMode(input = {}, options = {}) {
+  const decision = resolvePeerCallMode(input);
+  if (!decision || decision.ok !== true) {
+    return {
+      ok: false,
+      errorCode: asText(decision && decision.errorCode) || 'CALL_MODE_CONFLICT',
+      message: asText(decision && decision.message) || 'invalid dshPeerCallMode',
+    };
+  }
+  const requestedMode = decision.mode;
+  if (requestedMode !== 'async_event') {
+    return {
+      ok: true,
+      requestedMode,
+      mode: requestedMode,
+      fallback: null,
+      inboxReminder: requestedMode === 'async_poll',
+    };
+  }
+
+  let active = false;
+  try {
+    const opts = asObject(options);
+    if (typeof opts.isAsyncEventWakeActive === 'function') {
+      active = opts.isAsyncEventWakeActive() === true;
+    } else {
+      const pilots =
+        opts.pilots ??
+        opts.pilotState ??
+        (opts.settingsView && typeof opts.settingsView === 'object' ? opts.settingsView.pilots : null);
+      active = isPilotEffectiveActive(pilots, 'asyncEventWake');
+    }
+  } catch {
+    active = false;
+  }
+
+  if (active) {
+    return { ok: true, requestedMode, mode: 'async_event', fallback: null, inboxReminder: false };
+  }
+  return {
+    ok: true,
+    requestedMode,
+    mode: 'async_poll',
+    fallback: {
+      requested: 'async_event',
+      effective: 'async_poll',
+      code: 'PILOTS_ASYNC_EVENT_WAKE_INACTIVE',
+      inboxReminder: true,
+    },
+    inboxReminder: true,
+  };
+}
+
+/**
+ * Trusted causal context for a newly submitted job. It is derived from the
+ * server-side adapter registry only; model-supplied arguments are never read.
+ *
+ * @param {string} callerSessionId
+ * @param {object} options
+ */
+function trustedCausalContextFor(callerSessionId, options) {
+  const session = asText(callerSessionId).trim();
+  if (session === '') return null;
+  const opts = asObject(options);
+  const hostAdapter = opts.hostAdapter && typeof opts.hostAdapter === 'object' ? opts.hostAdapter : null;
+  if (hostAdapter && typeof hostAdapter.getTrustedCausalContext === 'function') {
+    try {
+      const context = hostAdapter.getTrustedCausalContext(session);
+      if (context && typeof context === 'object') {
+        const chainId = asText(context.causalChainId).trim();
+        const hopCount = context.causalHopCount;
+        if (chainId !== '' && Number.isInteger(hopCount) && hopCount >= 0) {
+          return {
+            causalChainId: chainId,
+            causalHopCount: hopCount,
+            parentJobId: asText(context.parentJobId).trim() || undefined,
+            originSessionId: asText(context.originSessionId).trim() || session,
+            originTurnId: asText(context.originTurnId).trim() || undefined,
+          };
+        }
+      }
+    } catch {
+      /* fall through to a fresh server-side chain */
+    }
+  }
+  return { causalChainId: `chain:${session}`, causalHopCount: 0, originSessionId: session };
 }
 
 /** @param {object} waited JobRuntime.waitJob result @param {string} provider */
@@ -1208,7 +1320,19 @@ export async function registerUnifiedDshTools(ctx, deps = {}) {
           const model = asText(args.model).trim();
           const conversationId = entry.provider === 'codex' ? '' : asText(args.conversationId).trim();
           const callerSessionId = trustedCallerSessionId(exec);
-          const autoWakeAllowed = callerSessionId !== '';
+          const modeDecision = resolveDshPeerCallMode(args, options);
+          if (modeDecision.ok !== true) {
+            return {
+              ok: false,
+              code: modeDecision.errorCode,
+              provider: entry.provider,
+              error: modeDecision.message,
+            };
+          }
+          const requestedCallMode = modeDecision.requestedMode;
+          const callMode = modeDecision.mode;
+          const autoWakeAllowed = callMode === 'async_event' && callerSessionId !== '';
+          const trustedCausalContext = trustedCausalContextFor(callerSessionId, options);
           const workspaceRoot = asText(args.workspaceRoot).trim() || scoped.cwd;
 
           const payload = {
@@ -1247,8 +1371,8 @@ export async function registerUnifiedDshTools(ctx, deps = {}) {
             return agyRun(turnPayload);
           };
 
-          // ---- P0-E/P0-F: `async: true` hands the turn to the shared kernel ----
-          if (args.async === true) {
+          // ---- P0-E/P0-F: async_poll / async_event hand the turn to the kernel ----
+          if (callMode !== 'sync') {
             const runtime = resolveJobRuntime(options, serverHandle);
             if (!runtime || typeof runtime.submitJob !== 'function') {
               return {
@@ -1285,6 +1409,9 @@ export async function registerUnifiedDshTools(ctx, deps = {}) {
               ...(conversationId !== '' ? { conversationId } : {}),
               callerSessionId: callerSessionId || undefined,
               autoWakeAllowed,
+              dshPeerCallMode: callMode,
+              autoWakeAuthorized: callMode === 'async_event',
+              ...(trustedCausalContext ? { trustedCausalContext } : {}),
               sessionKey: asText(args.sessionKey).trim() || undefined,
               requestId: requestId === '' ? undefined : requestId,
               prompt,
@@ -1293,6 +1420,7 @@ export async function registerUnifiedDshTools(ctx, deps = {}) {
                 tool: entry.name,
                 sandboxMode,
                 taskId,
+                dshPeerCallMode: callMode,
                 ...(model !== '' ? { model } : {}),
                 ...(callerSessionId !== '' ? { callerSessionId } : {}),
                 autoWakeAllowed,
@@ -1313,6 +1441,10 @@ export async function registerUnifiedDshTools(ctx, deps = {}) {
                 provider: entry.provider,
                 code,
                 requestId: asText(submitted && submitted.requestId) || (requestId === '' ? null : requestId),
+                dshPeerCallMode: callMode,
+                requestedPeerCallMode: requestedCallMode,
+                callModeFallback: modeDecision.fallback || null,
+                inboxReminder: modeDecision.inboxReminder === true,
                 error: asText(submitted && submitted.detail) || 'async submit failed',
               };
             }
@@ -1320,6 +1452,10 @@ export async function registerUnifiedDshTools(ctx, deps = {}) {
             return {
               ok: true,
               async: true,
+              dshPeerCallMode: callMode,
+              requestedPeerCallMode: requestedCallMode,
+              callModeFallback: modeDecision.fallback || null,
+              inboxReminder: modeDecision.inboxReminder === true,
               provider: entry.provider,
               jobId: submitted.jobId,
               requestId: asText(submitted.requestId) || null,
@@ -1335,7 +1471,13 @@ export async function registerUnifiedDshTools(ctx, deps = {}) {
 
           try {
             const result = await invokeTurn();
-            return result && typeof result === 'object' ? result : { ok: true, provider: entry.provider, result };
+            return {
+              ...(result && typeof result === 'object' ? result : { ok: true, provider: entry.provider, result }),
+              dshPeerCallMode: callMode,
+              requestedPeerCallMode: requestedCallMode,
+              callModeFallback: modeDecision.fallback || null,
+              inboxReminder: false,
+            };
           } catch (error) {
             return {
               ok: false,

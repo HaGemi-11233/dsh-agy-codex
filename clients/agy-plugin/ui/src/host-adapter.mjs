@@ -61,6 +61,164 @@ export const RADAR_EVENT = 'radar_update';
 
 const DEFAULT_RPC_TIMEOUT_MS = 30_000;
 
+/** Batch D 宿主工具名：UI 只通过这些工具做实验开关、续接草稿与会话管理。 */
+export const HOST_TOOL_NAMES = Object.freeze({
+  pilots: 'dsh_pilots',
+  handoffDraft: 'dsh_handoff_draft',
+  sessionManage: 'dsh_session_manage',
+});
+
+/** 能力状态枚举与 pilot-policy 的 CAPABILITY_STATES 对齐。 */
+export const PILOT_CAPABILITY_STATES = Object.freeze([
+  'verified',
+  'unverified',
+  'unsupported',
+  'degraded',
+]);
+
+function hostObject(value) {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+}
+
+/** 从 MCP 工具回包中取出 structuredContent（没有则回退顶层 payload）。 */
+export function toolStructuredContent(result) {
+  const raw = hostObject(result);
+  if (!raw) return null;
+  return hostObject(raw.structuredContent) || raw;
+}
+
+/**
+ * 把 UI 动作名规整到 `dsh_session_manage` 的宿主契约：
+ * archive -> hostArchive + value，fold -> autoFold + value，pin -> pin|unpin。
+ */
+export function sessionManageActionArgs(action, sessionId, next = true) {
+  const id = String(sessionId ?? '').trim();
+  if (id === '') return null;
+  const name = String(action ?? '').trim();
+  const value = next !== false;
+  if (name === 'pin') return { action: value ? 'pin' : 'unpin', sessionId: id };
+  if (name === 'unpin') return { action: 'unpin', sessionId: id };
+  if (name === 'fold' || name === 'autoFold') return { action: 'autoFold', sessionId: id, value };
+  if (name === 'archive' || name === 'hostArchive') {
+    return { action: 'hostArchive', sessionId: id, value };
+  }
+  if (name === 'manualTakeover') return { action: 'manualTakeover', sessionId: id, value };
+  return null;
+}
+
+/** 规整发往宿主的工具调用；其它工具逐字透传。 */
+export function normalizeHostToolCall(input) {
+  const raw = hostObject(input);
+  if (!raw || typeof raw.name !== 'string') return input;
+  const args = hostObject(raw.arguments) ? { ...raw.arguments } : {};
+  if (raw.name === HOST_TOOL_NAMES.sessionManage) {
+    const action = String(args.action ?? '').trim() || 'list';
+    if (action === 'list') return raw;
+    const next = args.value !== undefined
+      ? args.value !== false
+      : args.archived !== undefined
+        ? args.archived !== false
+        : args.folded !== undefined
+          ? args.folded !== false
+          : args.pinned !== undefined
+            ? args.pinned !== false
+            : true;
+    const mapped = sessionManageActionArgs(action, args.sessionId, next);
+    return mapped ? { ...raw, arguments: mapped } : raw;
+  }
+  if (raw.name === HOST_TOOL_NAMES.pilots) {
+    if (typeof args.action !== 'string' || args.action.trim() === '') args.action = 'status';
+    return { ...raw, arguments: args };
+  }
+  if (raw.name === HOST_TOOL_NAMES.handoffDraft) {
+    if (typeof args.action !== 'string' || args.action.trim() === '') args.action = 'prepare';
+    return { ...raw, arguments: args };
+  }
+  return raw;
+}
+
+function collectPilotEntries(result) {
+  const sc = toolStructuredContent(result);
+  const out = {};
+  if (!sc) return out;
+  const containers = [
+    sc.pilots,
+    sc.view && sc.view.pilots,
+    sc.settings && sc.settings.pilots,
+    sc.settings && sc.settings.view && sc.settings.view.pilots,
+    sc.result && sc.result.pilots,
+    sc.data && sc.data.pilots,
+    sc.pilot,
+  ];
+  for (const container of containers) {
+    const entries = hostObject(container);
+    if (!entries) continue;
+    for (const [key, value] of Object.entries(entries)) {
+      const id = String(key).replace(/^pilots\./, '');
+      if (typeof value === 'boolean') {
+        out[id] = { ...(out[id] || {}), pilotId: id, enabled: value, effectiveEnabled: value };
+        continue;
+      }
+      const entry = hostObject(value);
+      if (!entry) continue;
+      out[id] = { ...(out[id] || {}), ...entry, pilotId: String(entry.pilotId ?? id) };
+    }
+  }
+  return out;
+}
+
+/** 解析 `dsh_pilots` 回包：兼容完整 settings view 与单 pilot 状态。 */
+export function parsePilotState(result) {
+  const sc = toolStructuredContent(result);
+  const pilots = collectPilotEntries(result);
+  for (const entry of Object.values(pilots)) {
+    const state = String(entry.capabilityState ?? entry.state ?? 'unverified');
+    entry.capabilityState = PILOT_CAPABILITY_STATES.includes(state) ? state : 'unverified';
+    entry.effectiveActive = entry.effectiveActive === true && entry.capabilityState === 'verified';
+  }
+  return {
+    ok: Boolean(sc) && sc.ok !== false,
+    pilots,
+    action: typeof sc?.action === 'string' ? sc.action : '',
+    raw: sc,
+  };
+}
+
+/** 解析 `dsh_handoff_draft` 回包：兼容顶层与 `{ handoff: {...} }` 嵌套结构。 */
+export function parseHandoffDraftState(result) {
+  const sc = toolStructuredContent(result);
+  if (!sc) return null;
+  const nested = hostObject(sc.handoff) || {};
+  const merged = { ...sc, ...nested };
+  merged.ok = sc.ok !== false && nested.ok !== false;
+  merged.brief = sc.handoff?.brief ?? sc.brief;
+  merged.handoff = nested;
+  return merged;
+}
+
+/** 解析 `dsh_session_manage` 回包：统一字段名并保留原始负载。 */
+export function parseSessionManageState(result) {
+  const sc = toolStructuredContent(result);
+  if (!sc) return null;
+  const workspaceGroups = Array.isArray(sc.workspaceGroups)
+    ? sc.workspaceGroups
+    : Array.isArray(sc.groups)
+      ? sc.groups
+      : [];
+  return {
+    ok: sc.ok !== false,
+    sessions: Array.isArray(sc.sessions) ? sc.sessions : [],
+    workspaceGroups,
+    attentionAlerts: Array.isArray(sc.attentionAlerts) ? sc.attentionAlerts : [],
+    dispatchHistory: Array.isArray(sc.dispatchHistory) ? sc.dispatchHistory : [],
+    sessionId: typeof sc.sessionId === 'string' ? sc.sessionId : '',
+    displayPreference: hostObject(sc.displayPreference) || {},
+    code: typeof sc.code === 'string' ? sc.code : '',
+    error: typeof sc.error === 'string' ? sc.error : '',
+    raw: sc,
+  };
+}
+
 /** 只在 Node 下存在 `unref`；浏览器里 setTimeout 返回数字。 */
 function unrefTimer(timer) {
   if (timer && typeof timer.unref === 'function') timer.unref();
@@ -261,7 +419,31 @@ export class VsCodeHostAdapter {
 
   // ---- 与 ext-apps App 对齐的业务方法 ----
   callServerTool(input, options) {
-    return this.request('callServerTool', input, options);
+    return this.request('callServerTool', normalizeHostToolCall(input), options);
+  }
+
+  /** Batch D：dsh_pilots 动作调用 + 状态解析。 */
+  callPilots(args = { action: 'status' }, options) {
+    return this.callServerTool(
+      { name: HOST_TOOL_NAMES.pilots, arguments: args },
+      options,
+    ).then(parsePilotState);
+  }
+
+  /** Batch D：dsh_handoff_draft 动作调用 + 状态解析。 */
+  callHandoffDraft(args = {}, options) {
+    return this.callServerTool(
+      { name: HOST_TOOL_NAMES.handoffDraft, arguments: args },
+      options,
+    ).then(parseHandoffDraftState);
+  }
+
+  /** Batch D：dsh_session_manage 动作调用 + 状态解析。 */
+  callSessionManage(args = { action: 'list' }, options) {
+    return this.callServerTool(
+      { name: HOST_TOOL_NAMES.sessionManage, arguments: args },
+      options,
+    ).then(parseSessionManageState);
   }
 
   sendMessage(message, options) {
@@ -336,7 +518,31 @@ export class McpAppHostAdapter {
   }
 
   callServerTool(input, options) {
-    return this.app.callServerTool(input, options);
+    return this.app.callServerTool(normalizeHostToolCall(input), options);
+  }
+
+  /** Batch D：dsh_pilots 动作调用 + 状态解析。 */
+  callPilots(args = { action: 'status' }, options) {
+    return this.callServerTool(
+      { name: HOST_TOOL_NAMES.pilots, arguments: args },
+      options,
+    ).then(parsePilotState);
+  }
+
+  /** Batch D：dsh_handoff_draft 动作调用 + 状态解析。 */
+  callHandoffDraft(args = {}, options) {
+    return this.callServerTool(
+      { name: HOST_TOOL_NAMES.handoffDraft, arguments: args },
+      options,
+    ).then(parseHandoffDraftState);
+  }
+
+  /** Batch D：dsh_session_manage 动作调用 + 状态解析。 */
+  callSessionManage(args = { action: 'list' }, options) {
+    return this.callServerTool(
+      { name: HOST_TOOL_NAMES.sessionManage, arguments: args },
+      options,
+    ).then(parseSessionManageState);
   }
 
   sendMessage(message, options) {

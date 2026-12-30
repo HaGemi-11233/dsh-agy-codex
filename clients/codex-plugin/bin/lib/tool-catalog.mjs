@@ -85,6 +85,10 @@ const RAW_TOOLS = [
   ['dsh_dispatch_chunks', 'orchestration', 'exec', 'stateful', [false, false, false, false], false, false],
   ['dsh_send_message', 'session', 'exec', 'stateful', [false, false, false, false], false, false],
   ['dsh_cancel_turn', 'session', 'exec', 'stateful', [false, true, true, false], false, false],
+  ['dsh_settings', 'status', 'exec', 'stateful', [false, false, false, false], false, false],
+  ['dsh_session_manage', 'session', 'exec', 'stateful', [false, false, true, false], false, false],
+  ['dsh_handoff_draft', 'session', 'exec', 'stateful', [false, false, false, false], false, false],
+  ['dsh_pilots', 'status', 'exec', 'stateful', [false, false, false, false], false, false],
   ['dsh_read_batch', 'read', 'read', 'none', [true, false, true, false], true, true],
   ['dsh_search', 'read', 'read', 'none', [true, false, true, false], true, true],
   ['agy_consult', 'consult', 'consult', 'low', [false, false, false, true], false, true],
@@ -144,6 +148,49 @@ export function listCodexAutoAllowTools() {
 /** 返回目录内全部工具名（保持目录顺序）。 */
 export function listAllToolNames() {
   return TOOL_CATALOG.map((spec) => spec.name);
+}
+
+/** peer 调用模式：同步、异步轮询、异步事件唤醒。 */
+export const PEER_CALL_MODES = Object.freeze(['sync', 'async_poll', 'async_event']);
+
+/**
+ * 归一化 peer 调用模式。兼容旧的 async 布尔参数与显式 dshPeerCallMode：
+ * - 缺省（且未传 async）→ sync；
+ * - async=false → 仅允许 sync；
+ * - async=true 且未显式传 dshPeerCallMode → async_poll（旧行为）；
+ * - 显式合法 dshPeerCallMode 且与 async 不冲突 → 返回该模式；
+ * - 冲突或未知取值 → { ok: false, errorCode: 'CALL_MODE_CONFLICT', message }。
+ */
+export function resolvePeerCallMode(input = {}) {
+  const args = input && typeof input === 'object' ? input : {};
+  const rawMode = args.dshPeerCallMode;
+  const hasMode = rawMode !== undefined && rawMode !== null;
+  const legacyAsync = typeof args.async === 'boolean' ? args.async : undefined;
+
+  if (hasMode && !PEER_CALL_MODES.includes(rawMode)) {
+    return {
+      ok: false,
+      errorCode: 'CALL_MODE_CONFLICT',
+      message: `unknown dshPeerCallMode: ${String(rawMode)}`,
+    };
+  }
+  if (legacyAsync === false && hasMode && rawMode !== 'sync') {
+    return {
+      ok: false,
+      errorCode: 'CALL_MODE_CONFLICT',
+      message: `async=false conflicts with dshPeerCallMode=${rawMode}`,
+    };
+  }
+  if (legacyAsync === true && hasMode && rawMode === 'sync') {
+    return {
+      ok: false,
+      errorCode: 'CALL_MODE_CONFLICT',
+      message: 'async=true conflicts with dshPeerCallMode=sync',
+    };
+  }
+
+  if (hasMode) return { ok: true, mode: rawMode };
+  return { ok: true, mode: legacyAsync === true ? 'async_poll' : 'sync' };
 }
 
 function resolveServerNames(options) {

@@ -75,6 +75,7 @@ import {
 } from './plugin-settings.mjs';
 import { BridgeSessionManager } from './session-manager.mjs';
 import { HandoffDraftManager } from './handoff-draft.mjs';
+import { buildPilotCapabilityView, createPilotCoordinator } from './pilot-coordinator.mjs';
 
 export const SERVICE_NAME = '@local/dsh-agy-codex';
 export const DEFAULT_BRIDGE_PORT = 47821;
@@ -552,6 +553,8 @@ function writeJsonAtomic(target, data) {
 
 /** @param {number} status @param {unknown} payload */
 function sendJson(res, status, payload) {
+  // Never write to a socket that is already gone (client disconnect cleanup).
+  if (!res || res.destroyed === true || res.writableEnded === true) return;
   const body = Buffer.from(`${JSON.stringify(payload)}\n`, 'utf8');
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
@@ -981,6 +984,19 @@ export async function startUnifiedBridgeServer(options = {}) {
     asText(opts.stateDir).trim() !== ''
       ? path.resolve(asText(opts.stateDir).trim())
       : path.join(explicitSettingsPath !== '' ? path.dirname(explicitSettingsPath) : settingsRoot, 'bridge-state');
+
+  // Batch D: pilots capability view + verified evidence. The runtime root is
+  // injectable so tests stay inside os.tmpdir(); it defaults to the bridge
+  // state directory (pilot-policy appends the product scope itself).
+  const pilotRuntimeDirInput = asText(opts.pilotRuntimeDir).trim();
+  const pilotRuntimeDir =
+    pilotRuntimeDirInput !== '' ? path.resolve(pilotRuntimeDirInput) : stateDir;
+  const pilotCoordinator = createPilotCoordinator({
+    runtimeDir: pilotRuntimeDir,
+    productScope: 'dsh-agy-codex',
+    env: process.env,
+    ...(explicitSettingsPath !== '' ? { settingsPath: explicitSettingsPath } : {}),
+  });
 
   const sessionManager =
     opts.sessionManager && typeof opts.sessionManager === 'object'
@@ -1953,6 +1969,8 @@ export async function startUnifiedBridgeServer(options = {}) {
         drivers: { agy, codex },
         workspaces: safeCall(() => store.listWorkspaces(), []),
         counts: safeCall(() => store.getCounts(), {}),
+        pilots: pilotCoordinator.resolvePilots(),
+        pilotCapability: pilotCoordinator.buildDiscoveryPilots(),
         ...(deltaLedgerInfo ? { deltaLedger: deltaLedgerInfo } : {}),
       },
     };
@@ -2791,10 +2809,20 @@ export async function startUnifiedBridgeServer(options = {}) {
       source.timeoutSec !== null &&
       Number.isFinite(timeoutSecNumeric) &&
       timeoutSecNumeric >= 0;
+    const explicitZeroWait =
+      explicitTimeoutMs === 0 ||
+      (explicitTimeoutMs === null && hasTimeoutSec && timeoutSecNumeric === 0);
+    const targets = Array.isArray(source.targets) ? source.targets : [];
+    const sessionTargeted =
+      asText(source.sessionId).trim() !== '' ||
+      targets.some(
+        (target) => target && typeof target === 'object' && asText(target.sessionId).trim() !== '',
+      );
     const computed = computeEffectiveWaitBudget({
       caller,
-      // The server contract allows a zero balance; never re-inflate it to 1s.
-      minWaitMs: 0,
+      // Session/event waits honor the exact granted budget (F4); polling
+      // asks/approvals keep the legacy 1s floor, except an explicit zero.
+      ...(explicitZeroWait || sessionTargeted ? { minWaitMs: 0 } : {}),
       ...(explicitTimeoutMs !== null
         ? { requestedWaitMs: explicitTimeoutMs }
         : hasTimeoutSec
@@ -2994,6 +3022,56 @@ export async function startUnifiedBridgeServer(options = {}) {
     };
   }
 
+  /**
+   * Abort a blocking wait as soon as the HTTP client goes away. Listen on
+   * `res.close` (NOT `req.close`: Node 16+ emits that as soon as a normal POST
+   * body has been read) and only treat it as a disconnect when the response
+   * has not finished writing. A normal close after `res.end()` must not abort.
+   *
+   * @param {object} ctx request context (needs `ctx.res`)
+   */
+  function createClientDisconnectGuard(ctx) {
+    const res = ctx && ctx.res;
+    const controller = new AbortController();
+    let disconnected = false;
+    const abortForDisconnect = () => {
+      if (disconnected) return;
+      disconnected = true;
+      try {
+        controller.abort('client_disconnected');
+      } catch {
+        /* abort with a reason never fails in supported Node versions */
+      }
+    };
+    const onClose = () => {
+      if (res && res.writableFinished === true) return;
+      abortForDisconnect();
+    };
+    if (res) {
+      try {
+        if (res.destroyed === true) abortForDisconnect();
+        else if (typeof res.once === 'function') res.once('close', onClose);
+      } catch {
+        /* a transport without close events still gets the deadline behavior */
+      }
+    }
+    return {
+      controller,
+      get disconnected() {
+        return disconnected;
+      },
+      detach() {
+        if (res && typeof res.off === 'function') {
+          try {
+            res.off('close', onClose);
+          } catch {
+            /* best-effort listener cleanup */
+          }
+        }
+      },
+    };
+  }
+
   async function handleWait(ctx) {
     const body = ctx.body && typeof ctx.body === 'object' ? ctx.body : {};
     const startedAt = Date.now();
@@ -3005,14 +3083,22 @@ export async function startUnifiedBridgeServer(options = {}) {
     // P1-1: forward the two refinement knobs explicitly. The store owns their
     // defaults (`waitMode` -> legacy, `compactUnsettled` -> true), so passing
     // `undefined` keeps every existing caller on the legacy envelope.
-    const result = await store.waitForActivity({
-      ...body,
-      clientId: ctx.clientId,
-      waitMode: body.waitMode,
-      compactUnsettled: body.compactUnsettled,
-      timeoutMs: budget.grantedTimeoutMs,
-      deadlineAtMs: budget.deadlineAtMs,
-    });
+    const connection = createClientDisconnectGuard(ctx);
+    let result;
+    try {
+      result = await store.waitForActivity({
+        ...body,
+        clientId: ctx.clientId,
+        waitMode: body.waitMode,
+        compactUnsettled: body.compactUnsettled,
+        timeoutMs: budget.grantedTimeoutMs,
+        deadlineAtMs: budget.deadlineAtMs,
+        // Only stops this waiter; the DSH session keeps running in the background.
+        signal: connection.controller.signal,
+      });
+    } finally {
+      connection.detach();
+    }
     const elapsedMs = Date.now() - startedAt;
     const contractBody = withWaitContract(result, ctx, { elapsedMs }, budget);
     const waitId = resolveWaitId(body.waitId);
@@ -3043,15 +3129,23 @@ export async function startUnifiedBridgeServer(options = {}) {
     // V2.1: `returnWhen` is a server-side wake policy -- forward it verbatim so
     // the store can validate it (400 UNSUPPORTED_RETURN_WHEN) and echo
     // `returnWhen` / `wakeReason` straight back through the `...source` spread.
-    const result = await store.waitBatch({
-      ...body,
-      clientId: ctx.clientId,
-      waitMode: body.waitMode,
-      compactUnsettled: body.compactUnsettled,
-      returnWhen: body.returnWhen,
-      timeoutMs: budget.grantedTimeoutMs,
-      deadlineAtMs: budget.deadlineAtMs,
-    });
+    const connection = createClientDisconnectGuard(ctx);
+    let result;
+    try {
+      result = await store.waitBatch({
+        ...body,
+        clientId: ctx.clientId,
+        waitMode: body.waitMode,
+        compactUnsettled: body.compactUnsettled,
+        returnWhen: body.returnWhen,
+        timeoutMs: budget.grantedTimeoutMs,
+        deadlineAtMs: budget.deadlineAtMs,
+        // Aborts only the waiters; every target session continues running.
+        signal: connection.controller.signal,
+      });
+    } finally {
+      connection.detach();
+    }
 
     // Aggregate view: one shared deadline, so the budget is computed once and
     // every target carries the same requested/effective pair.
@@ -3254,6 +3348,16 @@ export async function startUnifiedBridgeServer(options = {}) {
           title: rawChunk.title || (body.titlePrefix ? `${body.titlePrefix}:${chunkId}` : chunkId),
           prompt: rawChunk.prompt,
         };
+        // Baseline cursor BEFORE the prompt is dispatched: a fresh empty
+        // session starts at 0, a reused session at its real lastSeq. Without
+        // this the caller can only guess and a fast chunk's reply receipt is
+        // missed (a false timeout).
+        const requestedSessionId = asText(rawChunk.sessionId).trim();
+        let baselineSinceSeq = 0;
+        if (requestedSessionId !== '') {
+          const baselineInfo = resolveSessionWaitInfo(requestedSessionId);
+          baselineSinceSeq = Math.max(0, Math.floor(Number(baselineInfo && baselineInfo.lastSeq) || 0));
+        }
         try {
           const baseResult =
             hostAdapter && typeof hostAdapter.createSession === 'function'
@@ -3268,6 +3372,7 @@ export async function startUnifiedBridgeServer(options = {}) {
               ok: false,
               sessionId,
               promptSent: false,
+              sinceSeq: baselineSinceSeq,
               code: asText(result.code) || 'SESSION_CREATE_FAILED',
               error: asText(result.error) || 'session creation failed',
             };
@@ -3277,6 +3382,7 @@ export async function startUnifiedBridgeServer(options = {}) {
             ok: true,
             sessionId,
             promptSent: result.promptSent !== false,
+            sinceSeq: baselineSinceSeq,
             ...(result.reused === true ? { reused: true } : {}),
           };
         } catch (error) {
@@ -3285,6 +3391,7 @@ export async function startUnifiedBridgeServer(options = {}) {
             ok: false,
             sessionId: '',
             promptSent: false,
+            sinceSeq: baselineSinceSeq,
             code: asText(error && error.code) || 'DISPATCH_FAILED',
             error: error && error.message ? String(error.message) : String(error),
           };
@@ -3294,7 +3401,7 @@ export async function startUnifiedBridgeServer(options = {}) {
 
     const targets = dispatched
       .filter((item) => item.ok === true && typeof item.sessionId === 'string' && item.sessionId !== '')
-      .map((item) => ({ chunkId: item.chunkId, sessionId: item.sessionId }));
+      .map((item) => ({ chunkId: item.chunkId, sessionId: item.sessionId, sinceSeq: item.sinceSeq }));
     const successCount = dispatched.filter((item) => item.ok === true).length;
     const allOk = dispatched.length > 0 && successCount === dispatched.length;
     const partialFailure = successCount > 0 && successCount < dispatched.length;
@@ -4053,8 +4160,25 @@ export async function startUnifiedBridgeServer(options = {}) {
     const caller = asText(body.caller).trim() || ctx.clientId || 'dsh';
     const requestedWaitMs =
       body.timeoutMs !== undefined ? body.timeoutMs : body.waitTimeoutMs;
+    // An explicit 0ms budget is "do not park" — never let the default 1s
+    // minimum-wait floor turn `codex_wait(timeoutSec: 0)` into a hard 1s wait.
+    const requestedWaitNumeric = Number(requestedWaitMs);
+    const explicitZeroWaitMs =
+      requestedWaitMs !== undefined &&
+      requestedWaitMs !== null &&
+      requestedWaitMs !== '' &&
+      Number.isFinite(requestedWaitNumeric) &&
+      requestedWaitNumeric === 0;
+    const explicitZeroWaitSec =
+      (requestedWaitMs === undefined || requestedWaitMs === null) &&
+      body.timeoutSec !== undefined &&
+      body.timeoutSec !== null &&
+      body.timeoutSec !== '' &&
+      Number.isFinite(Number(body.timeoutSec)) &&
+      Number(body.timeoutSec) === 0;
     const budget = computeEffectiveWaitBudget({
       caller,
+      ...(explicitZeroWaitMs || explicitZeroWaitSec ? { minWaitMs: 0 } : {}),
       ...(requestedWaitMs !== undefined && requestedWaitMs !== null
         ? { requestedWaitMs }
         : body.timeoutSec !== undefined
@@ -5300,11 +5424,19 @@ export async function startUnifiedBridgeServer(options = {}) {
   function settingsSnapshotPayload() {
     const settings = readSharedSettings(settingsRequestOptions());
     const endpointStates = currentEndpointStates(settings);
-    const view = resolveSettingsView(settings, process.env, endpointStates, null);
+    const view = resolveSettingsView(settings, process.env, endpointStates, null, {
+      productScope: 'dsh-agy-codex',
+      runtimeDir: pilotRuntimeDir,
+    });
+    const pilots = pilotCoordinator.resolvePilots();
     return {
       revision: Number.isInteger(settings.revision) ? settings.revision : 0,
       settings,
       view,
+      // Top-level convenience view: `/bridge/settings` readers no longer need
+      // to dig into `view.pilots`, and discovery clients get the compact bools.
+      pilots,
+      pilotCapability: buildPilotCapabilityView(pilots),
       endpointStates,
     };
   }
@@ -5386,6 +5518,7 @@ export async function startUnifiedBridgeServer(options = {}) {
       if (hasExpected) options.expectedRevision = body.expectedRevision;
       const result = patchSharedSettings(patch, options);
       if (result.ok !== true) return settingsUpdateFailure(result);
+      publishDiscoveryFiles();
       return { status: 200, body: { ok: true, ...settingsSnapshotPayload(), changed: true } };
     }
 
@@ -5429,6 +5562,7 @@ export async function startUnifiedBridgeServer(options = {}) {
 
     const patch = derivedSettingsPatch(current, derived);
     if (Object.keys(patch).length === 0) {
+      publishDiscoveryFiles();
       return { status: 200, body: { ok: true, ...settingsSnapshotPayload(), changed: false } };
     }
     const result = patchSharedSettings(patch, {
@@ -5437,6 +5571,7 @@ export async function startUnifiedBridgeServer(options = {}) {
       replaceFields: Object.keys(patch),
     });
     if (result.ok !== true) return settingsUpdateFailure(result);
+    publishDiscoveryFiles();
     return { status: 200, body: { ok: true, ...settingsSnapshotPayload(), changed: true } };
   }
 
@@ -5754,7 +5889,17 @@ export async function startUnifiedBridgeServer(options = {}) {
       ) {
         return { status: 400, body: { ok: false, ...outcome } };
       }
-      return { status: 200, body: { ok: true, handoff: outcome } };
+      // Two shapes for two generations of callers: `handoff` carries the full
+      // manager outcome, while `brief` stays at the top level for clients that
+      // read `response.brief` directly. Both read the same object.
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          brief: outcome && typeof outcome === 'object' ? outcome.brief ?? null : null,
+          handoff: outcome,
+        },
+      };
     } catch (error) {
       const code = asText(error && error.code) || 'HANDOFF_FAILED';
       return {
@@ -5766,6 +5911,86 @@ export async function startUnifiedBridgeServer(options = {}) {
         },
       };
     }
+  }
+
+  /* ---------------- Batch D: pilots capability view + evidence ---------------- */
+
+  function pilotRouteParams(ctx) {
+    if (ctx && ctx.method === 'GET') {
+      return ctx.query && typeof ctx.query === 'object' ? ctx.query : {};
+    }
+    return ctx && ctx.body && typeof ctx.body === 'object' && !Array.isArray(ctx.body) ? ctx.body : {};
+  }
+
+  /**
+   * `GET`/`POST /bridge/pilots` — query the resolved pilots view and record or
+   * invalidate verified capability evidence. Recording is a write, hence the
+   * POST route is exec-scoped; reads stay read-scoped.
+   */
+  async function handlePilots(ctx) {
+    const params = pilotRouteParams(ctx);
+    const action = asText(params.action).trim().toLowerCase() || 'status';
+    if (action === 'status') {
+      const requestedPilot = asText(params.pilotId ?? params.key ?? params.pilot);
+      const state = pilotCoordinator.status();
+      const evidenceResult = pilotCoordinator.evidence(
+        requestedPilot === '' ? undefined : requestedPilot,
+      );
+      return {
+        status: 200,
+        body: {
+          ...state,
+          action: 'status',
+          ...(evidenceResult.ok === true
+            ? { evidence: evidenceResult.evidence }
+            : { evidence: null, evidenceError: evidenceResult }),
+        },
+      };
+    }
+    if (action === 'record' || action === 'record_evidence') {
+      const recorded = pilotCoordinator.recordEvidence(params);
+      if (recorded.ok !== true) {
+        return { status: 400, body: { ...recorded, ok: false, action: 'record' } };
+      }
+      publishDiscoveryFiles();
+      return {
+        status: 200,
+        body: {
+          ...pilotCoordinator.status(),
+          action: 'record',
+          pilotId: recorded.pilotId,
+          pilot: recorded.pilot,
+          evidence: recorded.evidence,
+          evidencePath: recorded.path,
+        },
+      };
+    }
+    if (action === 'invalidate') {
+      const invalidated = pilotCoordinator.invalidateEvidence(params);
+      if (invalidated.ok !== true) {
+        return { status: 400, body: { ...invalidated, ok: false, action: 'invalidate' } };
+      }
+      publishDiscoveryFiles();
+      return {
+        status: 200,
+        body: {
+          ...pilotCoordinator.status(),
+          action: 'invalidate',
+          pilotId: invalidated.pilotId,
+          pilot: invalidated.pilot,
+          evidence: invalidated.evidence,
+          evidencePath: invalidated.path,
+        },
+      };
+    }
+    return {
+      status: 400,
+      body: {
+        ok: false,
+        code: 'INVALID_ACTION',
+        error: `unsupported pilots action: ${action}`,
+      },
+    };
   }
 
   /** @param {unknown} fn @param {unknown} fallback */
@@ -5819,6 +6044,8 @@ export async function startUnifiedBridgeServer(options = {}) {
   define('GET', '/bridge/settings', 'read', handleSettingsGet);
   define('POST', '/bridge/settings', 'exec', handleSettingsPost);
   define('POST', '/bridge/settings/preview', 'read', handleSettingsPreview);
+  define('POST', '/bridge/pilots', 'exec', handlePilots);
+  define('GET', '/bridge/pilots', 'read', handlePilots);
   define('GET', '/bridge/sessions/manage', 'read', handleSessionsManageGet);
   define('POST', '/bridge/sessions/manage', 'exec', handleSessionsManagePost);
   define('POST', '/bridge/handoff/draft', 'exec', handleHandoffDraft);
@@ -6030,11 +6257,13 @@ export async function startUnifiedBridgeServer(options = {}) {
           },
         };
       }
-      if (!res.headersSent) sendJson(res, outcome.status, outcome.body);
+      if (!res.headersSent && res.destroyed !== true && res.writableEnded !== true) {
+        sendJson(res, outcome.status, outcome.body);
+      }
     };
 
     run().catch((error) => {
-      if (!res.headersSent) {
+      if (!res.headersSent && res.destroyed !== true && res.writableEnded !== true) {
         sendJson(res, 500, {
           ok: false,
           code: 'INTERNAL_ERROR',
@@ -6076,7 +6305,13 @@ export async function startUnifiedBridgeServer(options = {}) {
   const pid = process.pid;
 
   // ---- discovery files: one per client, 0600, atomically replaced ----
-  if (discoveryDir !== '') {
+  // `pilots` is the compact boolean capability view existing clients already
+  // read (`discovery.pilots.codexLongWait === true`); `pilotDetails` carries
+  // the full resolved view for diagnostics.
+  function publishDiscoveryFiles() {
+    if (discoveryDir === '' || serverClosed) return;
+    const pilots = pilotCoordinator.resolvePilots();
+    const capabilityView = buildPilotCapabilityView(pilots);
     withDiscoveryOwnershipLock(discoveryDir, () => {
       for (const clientId of CLIENT_IDS) {
         const target = path.join(discoveryDir, DISCOVERY_FILENAMES[clientId]);
@@ -6091,6 +6326,8 @@ export async function startUnifiedBridgeServer(options = {}) {
           pid,
           startedAt,
           requireServerTicket,
+          pilots: capabilityView,
+          pilotDetails: pilots,
           readSecret: record.readSecret,
           consultSecret: record.consultSecret,
           execSecret: record.execSecret,
@@ -6101,6 +6338,8 @@ export async function startUnifiedBridgeServer(options = {}) {
       }
     });
   }
+
+  if (discoveryDir !== '') publishDiscoveryFiles();
 
   // Startup health snapshot is credential-free and written atomically.
   try {

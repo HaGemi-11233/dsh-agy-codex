@@ -5,7 +5,7 @@
  *   1. 0 运行时外部依赖：客户端所有 import 只能是 `node:` 内置或客户端目录内的相对路径。
  *   2. 无缝接管命名：plugin.json name=dsh-bridge / version=0.99.2，mcp_config 指向 tri-agy-mcp.mjs。
  *   3. 三域密钥自动路由：read / consult / exec 各自命中正确路由，越域 403。
- *   4. stdio JSON-RPC：initialize + tools/list（26 个工具）+ NDJSON / Content-Length 双帧兼容。
+ *   4. stdio JSON-RPC：initialize + tools/list（27 个工具）+ NDJSON / Content-Length 双帧兼容。
  *   5. zero-hop：codex_consult 正常往返；hopDepth:1 被服务端 403 RECURSIVE_CONSULT_DENIED。
  *   6. MCP App：resources/list 与 resources/read 能读出 ui/cli-sessions.html。
  *
@@ -30,7 +30,7 @@ const CLIENT_ROOT = path.join(REPO_ROOT, 'clients', 'agy-plugin');
 const CLIENT_BIN = path.join(CLIENT_ROOT, 'bin', 'tri-agy-mcp.mjs');
 const APP_URI = 'ui://dsh-bridge/cli-sessions.html';
 
-/** 契约枚举：26 个工具（Batch C 新增 settings / session_manage / handoff_draft）。 */
+/** 契约枚举：27 个工具（Batch C 新增 settings / session_manage / handoff_draft，另新增 dsh_pilots）。 */
 const EXPECTED_TOOLS = [
   // read
   'tri_status',
@@ -64,6 +64,8 @@ const EXPECTED_TOOLS = [
   'dsh_settings',
   'dsh_session_manage',
   'dsh_handoff_draft',
+  // Batch D（主机预算校准/状态）
+  'dsh_pilots',
 ];
 
 /* ------------------------------------------------------------------ *
@@ -326,7 +328,7 @@ test('initialize handshake identifies the thin client and echoes the protocol ve
  * 2. 工具表
  * ------------------------------------------------------------------ */
 
-test('tools/list exposes exactly the 26 contract tools with object schemas', async () => {
+test('tools/list exposes exactly the 27 contract tools with object schemas', async () => {
   const response = await fixture.client.request('tools/list', {});
   const tools = response.result?.tools;
   assert.ok(Array.isArray(tools), 'tools/list must return an array');
@@ -664,9 +666,9 @@ test('resources/list and resources/read expose the single-file CLI sessions pane
   // 单文件零构建依赖：自带标记、内联样式/脚本、引用两个面板工具、无任何外部 CDN。
   assert.match(html, /<meta name="dsh-app" content="cli-sessions"/);
   assert.match(html, /<style>/);
-  assert.match(html, /<script>/);
-  assert.match(html, /dsh_cli_sessions/);
-  assert.match(html, /dsh_quote_session/);
+  assert.match(html, /<script(?:\s+[^>]*)?>/);
+  assert.match(html, /dsh_settings/);
+  assert.match(html, /dsh_handoff_draft/);
   assert.match(html, /postMessage/);
   assert.doesNotMatch(html, /(?:src|href)=["']https?:\/\//i, 'the panel must not load remote assets');
 });

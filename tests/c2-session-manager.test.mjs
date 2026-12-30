@@ -45,8 +45,8 @@ function newStatePath(label = 'state') {
 }
 
 test('C1: 路径规范化兼容 Windows 盘符/斜杠并保留 POSIX 大小写', () => {
-  assert.equal(normalizeSessionPath('E:\\AGY_Box\\Repo\\Sub\\'), 'e:/agy_box/repo/sub');
-  assert.equal(normalizeSessionPath('e:/agy_box/repo/sub'), 'e:/agy_box/repo/sub');
+  assert.equal(normalizeSessionPath('E:\\Mock\\Workspace\\Sub\\'), 'e:/mock/workspace/sub');
+  assert.equal(normalizeSessionPath('e:/mock/workspace/sub'), 'e:/mock/workspace/sub');
   assert.equal(normalizeSessionPath('E:/Repo//Sub/./x/../y/'), 'e:/repo/sub/y');
   assert.equal(normalizeSessionPath('C:'), 'c:/');
   assert.equal(normalizeSessionPath('/home/User/Repo/'), '/home/User/Repo');

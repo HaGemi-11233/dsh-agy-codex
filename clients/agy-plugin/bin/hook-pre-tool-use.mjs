@@ -59,6 +59,12 @@ import {
   resolveProviderCacheTtlSec,
 } from './lib/economy-core.mjs';
 import { listAgyAutoAllowTools } from './lib/tool-catalog.mjs';
+import {
+  WAIT_POLICY_DEFAULTS,
+  deriveWaitGeneration,
+  resolveCallDeadlineAt,
+  shouldContinueWait,
+} from './lib/wait-policy.mjs';
 
 export { readContextWatermarkConfig };
 
@@ -296,6 +302,7 @@ function generateWaitId() {
 export function buildWaitIdOverwrite(toolCall, matched, env = process.env, makeWaitId = generateWaitId) {
   if (!isWaitContinueHookEnabled(env)) return null;
   if (!matched || !isWaitDeadlineCandidate(toolCall, matched)) return null;
+  if (!shouldContinueWait(toolCall, matched)) return null;
   if (!toolCall || typeof toolCall !== 'object') return null;
 
   const args = toolCall.args && typeof toolCall.args === 'object' && !Array.isArray(toolCall.args)
@@ -463,12 +470,14 @@ export function matchCodexWaitTool(toolCall) {
   return null;
 }
 
-/** dsh_wait 始终需要 waitId/截止状态；dsh_create_session 仅 waitTimeoutSec>0 时需要。 */
+/**
+ * dsh_wait 需要 waitId/截止状态，但 timeoutSec<=0 的零秒快照明确禁止续等；
+ * dsh_create_session 仅 waitTimeoutSec>0 时需要。
+ */
 export function isWaitDeadlineCandidate(toolCall, matched) {
   if (!matched || typeof matched !== 'object') return false;
-  if (matched.tool === 'dsh_wait') return true;
-  if (matched.tool === 'dsh_create_session') return hasPositiveWaitTimeout(toolCall, matched);
-  return false;
+  if (matched.tool !== 'dsh_wait' && matched.tool !== 'dsh_create_session') return false;
+  return shouldContinueWait(toolCall, matched);
 }
 
 export function readCacheTtlSec(env = process.env) {
@@ -535,7 +544,13 @@ export function recordWaitDeadlineState(waitId, info = {}, env = process.env, de
     const nowSafe = Number.isFinite(now) && now > 0 ? Math.floor(now) : Date.now();
     const startedAt = toEpochMs(info.startedAt) ?? nowSafe;
     const toolName = isNonEmptyString(info.toolName) ? info.toolName.trim() : 'dsh_wait';
-    const deadlineAtMs = toEpochMs(info.deadlineAtMs) ?? cacheDeadlineAt;
+    const callDeadlineAtMs =
+      toEpochMs(info.callDeadlineAtMs) ??
+      resolveCallDeadlineAt(startedAt, cacheDeadlineAt, WAIT_POLICY_DEFAULTS.agyWaitCallerCapMs);
+    const sliceDeadlineAtMs = toEpochMs(info.sliceDeadlineAtMs) ?? callDeadlineAtMs;
+    const deadlineAtMs = toEpochMs(info.deadlineAtMs) ?? callDeadlineAtMs;
+    const generation =
+      deriveWaitGeneration({ generation: info.generation, waitId: id, startedAtMs: startedAt }) || '';
     const conversationId = isNonEmptyString(info.conversationId) ? info.conversationId.trim() : '';
     const statePath = resolveWaitDeadlineStatePath(env, deps);
     const state = readWaitDeadlineState(statePath);
@@ -549,10 +564,13 @@ export function recordWaitDeadlineState(waitId, info = {}, env = process.env, de
     }
     state[id] = {
       cacheDeadlineAt,
+      callDeadlineAtMs,
+      sliceDeadlineAtMs,
       deadlineAtMs,
       startedAt,
       toolName,
       waitId: id,
+      ...(generation !== '' ? { generation } : {}),
       ...(conversationId !== '' ? { conversationId } : {}),
     };
 
@@ -1206,24 +1224,37 @@ export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
     // 仅在 waitTimeoutSec>0 且开关开启时注入 waitId 并记录共享绝对 cacheDeadlineAt。
     const createMatched = matchCreateSessionWaitTool(safeInput.toolCall);
     const codexWaitMatched = matchCodexWaitTool(safeInput.toolCall);
-    if (codexWaitMatched && isWaitContinueHookEnabled(env)) {
+    if (
+      codexWaitMatched &&
+      isWaitContinueHookEnabled(env) &&
+      shouldContinueWait(safeInput.toolCall, codexWaitMatched)
+    ) {
       const effective = effectiveWaitArgs(safeInput.toolCall, codexWaitMatched).inner;
       const jobId = isNonEmptyString(effective.jobId) ? effective.jobId.trim() : '';
       if (jobId !== '') {
-        const codexDeadlineAtMs = resolveCacheDeadlineAt(
+        const codexWaitId = `${CODEX_WAIT_STATE_PREFIX}${jobId}`;
+        const codexCacheDeadlineAt = resolveCacheDeadlineAt(
           safeInput.toolCall,
           codexWaitMatched,
           env,
           safeNowMs,
         );
+        const codexCallDeadlineAtMs = resolveCallDeadlineAt(
+          safeNowMs,
+          codexCacheDeadlineAt,
+          WAIT_POLICY_DEFAULTS.agyWaitCallerCapMs,
+        );
         recordWaitDeadlineState(
-          `${CODEX_WAIT_STATE_PREFIX}${jobId}`,
+          codexWaitId,
           {
-            cacheDeadlineAt: codexDeadlineAtMs,
-            deadlineAtMs: codexDeadlineAtMs,
+            cacheDeadlineAt: codexCacheDeadlineAt,
+            callDeadlineAtMs: codexCallDeadlineAtMs,
+            sliceDeadlineAtMs: codexCallDeadlineAtMs,
+            deadlineAtMs: codexCallDeadlineAtMs,
             startedAt: safeNowMs,
             toolName: 'codex_wait',
             conversationId,
+            generation: deriveWaitGeneration({ waitId: codexWaitId, startedAtMs: safeNowMs }),
           },
           env,
           deps,
@@ -1249,21 +1280,29 @@ export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
       const waitId =
         waitIdFromOverwrite(createOverwrite) ||
         (isNonEmptyString(effective.waitId) ? effective.waitId.trim() : '');
-      const createDeadlineAtMs = resolveCacheDeadlineAt(
+      const createCacheDeadlineAt = resolveCacheDeadlineAt(
         safeInput.toolCall,
         createMatched,
         env,
         safeNowMs,
       );
+      const createCallDeadlineAtMs = resolveCallDeadlineAt(
+        safeNowMs,
+        createCacheDeadlineAt,
+        WAIT_POLICY_DEFAULTS.agyWaitCallerCapMs,
+      );
       if (waitId !== '') {
         recordWaitDeadlineState(
           waitId,
           {
-            cacheDeadlineAt: createDeadlineAtMs,
-            deadlineAtMs: createDeadlineAtMs,
+            cacheDeadlineAt: createCacheDeadlineAt,
+            callDeadlineAtMs: createCallDeadlineAtMs,
+            sliceDeadlineAtMs: createCallDeadlineAtMs,
+            deadlineAtMs: createCallDeadlineAtMs,
             startedAt: safeNowMs,
             toolName: 'dsh_create_session',
             conversationId,
+            generation: deriveWaitGeneration({ waitId, startedAtMs: safeNowMs }),
           },
           env,
           deps,
@@ -1271,7 +1310,7 @@ export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
         createOverwrite = mergePreToolUseOverwrites(
           createOverwrite,
           buildWaitControlOverwrite(safeInput.toolCall, createMatched, {
-            deadlineAtMs: createDeadlineAtMs,
+            deadlineAtMs: createCallDeadlineAtMs,
             conversationId,
             waitId,
           }),
@@ -1334,25 +1373,37 @@ export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
   // W1b：codex_wait 进入免审放行集后仍需记录共享绝对 cacheDeadlineAt，
   // 供 PostToolUse 无思考续等；F5 起同时把总截止和会话/waitId 随请求透传。
   let overwrite = null;
-  if (matched.tool === 'codex_wait' && isWaitContinueHookEnabled(env)) {
+  if (
+    matched.tool === 'codex_wait' &&
+    isWaitContinueHookEnabled(env) &&
+    shouldContinueWait(safeInput.toolCall, matched)
+  ) {
     const effective = effectiveWaitArgs(safeInput.toolCall, matched).inner;
     const jobId = isNonEmptyString(effective.jobId) ? effective.jobId.trim() : '';
     if (jobId !== '') {
       const codexWaitId = `${CODEX_WAIT_STATE_PREFIX}${jobId}`;
-      const codexDeadlineAtMs = resolveCacheDeadlineAt(
+      const codexCacheDeadlineAt = resolveCacheDeadlineAt(
         safeInput.toolCall,
         matched,
         env,
         safeNowMs,
       );
+      const codexCallDeadlineAtMs = resolveCallDeadlineAt(
+        safeNowMs,
+        codexCacheDeadlineAt,
+        WAIT_POLICY_DEFAULTS.agyWaitCallerCapMs,
+      );
       recordWaitDeadlineState(
         codexWaitId,
         {
-          cacheDeadlineAt: codexDeadlineAtMs,
-          deadlineAtMs: codexDeadlineAtMs,
+          cacheDeadlineAt: codexCacheDeadlineAt,
+          callDeadlineAtMs: codexCallDeadlineAtMs,
+          sliceDeadlineAtMs: codexCallDeadlineAtMs,
+          deadlineAtMs: codexCallDeadlineAtMs,
           startedAt: safeNowMs,
           toolName: 'codex_wait',
           conversationId,
+          generation: deriveWaitGeneration({ waitId: codexWaitId, startedAtMs: safeNowMs }),
         },
         env,
         deps,
@@ -1362,7 +1413,7 @@ export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
         overwrite = mergePreToolUseOverwrites(
           overwrite,
           buildWaitControlOverwrite(safeInput.toolCall, matched, {
-            deadlineAtMs: codexDeadlineAtMs,
+            deadlineAtMs: codexCallDeadlineAtMs,
             conversationId,
             waitId: codexWaitId,
           }),
@@ -1384,20 +1435,28 @@ export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
       waitIdFromOverwrite(overwrite) ||
       (isNonEmptyString(effective.waitId) ? effective.waitId.trim() : '');
     if (waitId !== '') {
-      const waitDeadlineAtMs = resolveCacheDeadlineAt(
+      const waitCacheDeadlineAt = resolveCacheDeadlineAt(
         safeInput.toolCall,
         matched,
         env,
         safeNowMs,
       );
+      const waitCallDeadlineAtMs = resolveCallDeadlineAt(
+        safeNowMs,
+        waitCacheDeadlineAt,
+        WAIT_POLICY_DEFAULTS.agyWaitCallerCapMs,
+      );
       recordWaitDeadlineState(
         waitId,
         {
-          cacheDeadlineAt: waitDeadlineAtMs,
-          deadlineAtMs: waitDeadlineAtMs,
+          cacheDeadlineAt: waitCacheDeadlineAt,
+          callDeadlineAtMs: waitCallDeadlineAtMs,
+          sliceDeadlineAtMs: waitCallDeadlineAtMs,
+          deadlineAtMs: waitCallDeadlineAtMs,
           startedAt: safeNowMs,
           toolName: matched.tool,
           conversationId,
+          generation: deriveWaitGeneration({ waitId, startedAtMs: safeNowMs }),
         },
         env,
         deps,
@@ -1405,7 +1464,7 @@ export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
       overwrite = mergePreToolUseOverwrites(
         overwrite,
         buildWaitControlOverwrite(safeInput.toolCall, matched, {
-          deadlineAtMs: waitDeadlineAtMs,
+          deadlineAtMs: waitCallDeadlineAtMs,
           conversationId,
           waitId,
         }),

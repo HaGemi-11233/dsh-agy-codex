@@ -381,6 +381,109 @@ function renderEndpointSummary(states) {
   return `<ul class="settings-endpoint-states" data-endpoint-states>${rows.join('')}</ul>`;
 }
 
+const PILOT_SWITCH_DEFINITIONS = Object.freeze([
+  Object.freeze({
+    id: 'asyncEventWake',
+    key: 'pilots.asyncEventWake',
+    label: '异步事件唤醒（试点）',
+  }),
+  Object.freeze({
+    id: 'codexLongWait',
+    key: 'pilots.codexLongWait',
+    label: 'Codex 长等待（试点）',
+  }),
+  Object.freeze({
+    id: 'bridgeCapsule',
+    key: 'pilots.bridgeCapsule',
+    label: '桥接胶囊（试点）',
+  }),
+  Object.freeze({
+    id: 'autoArchiveOldSession',
+    key: 'pilots.autoArchiveOldSession',
+    label: '旧会话自动归档（试点）',
+  }),
+]);
+
+const PILOT_STATE_LABELS = Object.freeze({
+  verified: '已验证',
+  unverified: '未验证',
+  unsupported: '不支持',
+  degraded: '降级',
+});
+
+function pilotEntryFromView(view, definition) {
+  if (!view || typeof view !== 'object') return null;
+  const containers = [
+    view.pilots,
+    view.view && view.view.pilots,
+    view.settings && view.settings.pilots,
+    view.unified && view.unified.pilots,
+    view.data && view.data.pilots,
+  ];
+  for (const container of containers) {
+    if (!container || typeof container !== 'object' || Array.isArray(container)) continue;
+    const raw = container[definition.id] ?? container[definition.key];
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw;
+  }
+  return null;
+}
+
+function renderPilotRow(view, definition) {
+  const entry = pilotEntryFromView(view, definition) || {};
+  const forcedUnsupported = definition.id === 'codexLongWait';
+  const rawState = String(entry.capabilityState ?? entry.state ?? 'unverified');
+  const capabilityState = forcedUnsupported
+    ? 'unsupported'
+    : Object.prototype.hasOwnProperty.call(PILOT_STATE_LABELS, rawState)
+      ? rawState
+      : 'unverified';
+  const stateLabel = PILOT_STATE_LABELS[capabilityState];
+  const enabled = entry.enabled === true;
+  const effectiveEnabled = typeof entry.effectiveEnabled === 'boolean'
+    ? entry.effectiveEnabled
+    : enabled;
+  const effectiveActive = !forcedUnsupported
+    && entry.effectiveActive === true
+    && capabilityState === 'verified';
+  const source = typeof entry.source === 'string' ? entry.source : 'default';
+  const reason = typeof entry.reasonCode === 'string' && entry.reasonCode.trim() !== ''
+    ? entry.reasonCode.trim()
+    : '';
+  return `<li class="pilot-row" data-pilot-key="${escapeHtml(definition.key)}" data-pilot-id="${escapeHtml(definition.id)}" data-pilot-capability="${escapeHtml(capabilityState)}" data-pilot-enabled="${enabled ? 'true' : 'false'}" data-pilot-effective-active="${effectiveActive ? 'true' : 'false'}" data-pilot-effective-enabled="${effectiveEnabled ? 'true' : 'false'}" data-pilot-source="${escapeHtml(source)}">
+    <div class="pilot-row-head">
+      <label class="pilot-switch" title="实验性开关：由统一设置的 fields[] 值控制">
+        <input type="checkbox" data-pilot-switch="${escapeHtml(definition.key)}"${enabled ? ' checked' : ''} disabled />
+        <span>${escapeHtml(definition.label)}</span>
+      </label>
+      <code>${escapeHtml(definition.key)}</code>
+      <span class="pilot-badge pilot-badge-${escapeHtml(capabilityState)}" data-pilot-badge="${escapeHtml(capabilityState)}">${escapeHtml(stateLabel)} · ${escapeHtml(capabilityState)}</span>
+    </div>
+    <div class="pilot-meta">
+      <span data-pilot-enabled-label>开关：${enabled ? '开' : '关'}（有效：${effectiveEnabled ? '开' : '关'}）</span>
+      <span data-pilot-effective-label>生效状态：${effectiveActive ? '已生效' : '未生效'}（effectiveActive=${effectiveActive ? 'true' : 'false'}）</span>
+      <span data-pilot-state-label>能力状态：${escapeHtml(capabilityState)}</span>
+      ${reason ? `<span data-pilot-reason>原因：${escapeHtml(reason)}</span>` : ''}
+    </div>
+  </li>`;
+}
+
+/**
+ * Render the diagnostics "experimental automation" subsection: four pilots.*
+ * switches, their capability badges (verified / unverified / unsupported /
+ * degraded), effectiveActive and the preset isolation note. The dual-product
+ * UI always pins `codexLongWait` to unsupported.
+ */
+export function renderExperimentalAutomationSection(view) {
+  const source = unwrapUnifiedInput(view) || {};
+  const rows = PILOT_SWITCH_DEFINITIONS.map((definition) => renderPilotRow(source, definition)).join('');
+  return `<section class="settings-pilot-section" data-experimental-automation data-pilots-section>
+    <h4>实验性自动化</h4>
+    <p class="settings-pilot-intro">4 个独立实验开关默认关闭，需能力证据为 verified 且无熔断时才会实际生效（effectiveActive）。</p>
+    <p class="settings-pilot-preset-note" data-pilot-preset-isolation><strong>Preset 强隔离</strong>：pilots.* 不受省流 / 均衡 / 全速预设控制，切换预设不会启用、禁用或覆盖这些实验开关。</p>
+    <ul class="pilot-list" data-pilot-list>${rows}</ul>
+  </section>`;
+}
+
 function renderUnifiedField(field, input, meta, states) {
   if (!field || typeof field !== 'object') return '';
   const fieldKey = typeof field.key === 'string' ? field.key : '';
@@ -474,6 +577,7 @@ export function renderUnifiedSettingsView(view) {
           ${description}
           ${renderEndpointSummary(states)}
           <div class="settings-group-fields">${renderedFields}</div>
+          ${id === 'diagnostics' ? renderExperimentalAutomationSection(source) : ''}
         </details>`;
       }
       return `<section class="settings-group" data-settings-group="${escapeHtml(id)}" data-advanced-section="false">

@@ -43,7 +43,21 @@ import {
   resolveWaitFragmentBudget,
   waitOptions,
   WAIT_SEGMENT_MAX_MS,
+  D2_WAIT_HTTP_FRAGMENT_MAX_MS,
+  D2_WAIT_MAX_TOTAL_MS,
+  D2_WAIT_PAYLOAD_FRAGMENT_MAX_MS,
+  resolveD2WaitBudget,
+  resolveD2WaitFragmentBudget,
 } from './lib/wait-timeout.mjs';
+import {
+  CALIBRATION_TIERS_SEC,
+  beginBudgetCalibrationProbe,
+  computeCodexD2WaitBudget,
+  confirmBudgetCalibrationReceipt,
+  hostBudgetProofPath,
+  invalidateHostBudgetProof,
+  loadHostBudgetProof,
+} from './lib/host-budget.mjs';
 import { compactResponse, isVerboseResponse } from './lib/sparse-response.mjs';
 import { getMcpAnnotations } from './lib/tool-catalog.mjs';
 import {
@@ -520,12 +534,12 @@ const TOOLS = [
     timeoutMs: EXEC_TIMEOUT_MS,
     title: 'Run a workspace-scoped command in DSH',
     description:
-      'Run workspace command (exec); merge build+test+git diff --stat for single approval; async returns jobId+logPath. Poll: dsh_exec_status.',
+      'Run workspace command (single approval; chain build/test + git diff --stat); async returns jobId+logPath.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        file: { type: 'string', description: 'Workspace script (.mjs/.ps1/.py/binary).' },
+        file: { type: 'string', description: 'Workspace script.' },
         args: { type: 'array', items: { type: 'string' }, description: 'Argv array, no shell.' },
         cwd: { type: 'string', description: 'Workspace dir.' },
         command: { type: 'string', description: 'Command instead of file.' },
@@ -548,13 +562,13 @@ const TOOLS = [
     timeoutMs: READ_TIMEOUT_MS,
     title: 'Read async exec job status',
     description:
-      'Read-only exec job status/claim (read secret, zero ticket/approval): pass jobId; optional waitTimeoutMs or action="wait". Prefer this over dsh_exec for polling.',
+      'Read-only exec job status/claim; pass jobId; optional waitTimeoutMs or action="wait".',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       required: ['jobId'],
       properties: {
-        jobId: { type: 'string', description: 'Async exec job id returned by dsh_exec(async:true).' },
+        jobId: { type: 'string', description: 'Async exec job id.' },
         waitTimeoutMs: { type: 'number', description: 'Optional bounded wait (ms).' },
         action: { type: 'string', description: 'Optional: status (default) | wait.' },
       },
@@ -574,7 +588,7 @@ const TOOLS = [
       properties: {
         cwd: { type: 'string', description: 'Working dir; pairs with workspaceRoot.' },
         workspaceRoot: { type: 'string', description: 'Workspace root; pairs with cwd.' },
-        registerWorkspaceOnly: { type: 'boolean', description: 'Request confirmation to trust this workspace without starting a session.' },
+        registerWorkspaceOnly: { type: 'boolean', description: 'Trust workspace without starting a session.' },
         sessionId: { type: 'string', description: 'Existing session to bind.' },
         threadOrConvId: { type: 'string', description: 'Host thread id.' },
         requestId: { type: 'string', description: 'Idempotency key.' },
@@ -719,6 +733,32 @@ const TOOLS = [
         limit: { type: 'number', description: 'Max sessions/provider.' },
         concurrency: { type: 'number', description: 'Workers (2).' },
         verbose: { type: 'boolean', default: false, description: 'Full payload.' },
+      },
+    },
+  },
+  {
+    // Host-budget calibration (D-2) is a local action: no bridge route and no
+    // business side effects.  It is still scoped `exec` so the host asks the
+    // user before a real calibration wait starts.
+    name: 'dsh_pilots',
+    scope: 'exec',
+    method: 'POST',
+    route: '/bridge/pilots',
+    timeoutMs: READ_TIMEOUT_MS,
+    title: 'Host budget pilot (D-2)',
+    description: 'Host-budget status/calibration for long dsh_wait.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['status', 'calibrate_host_budget', 'confirm_host_budget', 'invalidate_host_budget'],
+          description: 'status or host-budget action.',
+        },
+        tierSec: { type: 'number', enum: [75, 180, 300, 600], description: 'Tier (s).' },
+        probeId: { type: 'string', description: 'Probe id.' },
+        challenge: { type: 'string', description: 'One-time challenge.' },
       },
     },
   },
@@ -919,6 +959,11 @@ function readDiscoveryFresh() {
         ? parsed.instanceId.trim()
         : '';
 
+  const rawPilots =
+    parsed.pilots && typeof parsed.pilots === 'object' && !Array.isArray(parsed.pilots)
+      ? parsed.pilots
+      : {};
+
   return {
     file,
     baseUrl,
@@ -931,6 +976,10 @@ function readDiscoveryFresh() {
     readSecret,
     consultSecret,
     execSecret,
+    // Bridge-side pilot switches are consulted only by the D-2 dsh_wait path.
+    pilots: {
+      codexLongWait: rawPilots.codexLongWait === true,
+    },
   };
 }
 
@@ -981,6 +1030,96 @@ export function resetBridgeHotRestartState() {
   requestCompleted.clear();
   lastBootId = '';
   lastReconnect = null;
+}
+
+/* ------------------------------------------------------------------ *
+ * D-2 host budget identity
+ *
+ * `connectionEpoch` is minted per MCP connection (re-initialize mints a new
+ * one), so a proof can never survive a new host connection.  The host
+ * fingerprint covers the declared host timeout plus the host/platform
+ * identity: a declaration is shown to the user but never trusted as proof.
+ * ------------------------------------------------------------------ */
+
+function readDeclaredHostBudgetMs() {
+  try {
+    const manifest = JSON.parse(fs.readFileSync(new URL('../.mcp.json', import.meta.url), 'utf8'));
+    const seconds = Number(manifest?.mcpServers?.tri_bridge?.tool_timeout_sec);
+    if (Number.isFinite(seconds) && seconds > 0) return Math.floor(seconds * 1000);
+  } catch {
+    /* fall through to the shipped ladder's declared value */
+  }
+  return 660_000;
+}
+
+const DECLARED_HOST_BUDGET_MS = readDeclaredHostBudgetMs();
+let connectionEpoch = '';
+let hostFingerprint = '';
+
+function computeHostFingerprint(initializeParams = {}) {
+  const params =
+    initializeParams && typeof initializeParams === 'object' ? initializeParams : {};
+  const clientInfo =
+    params.clientInfo && typeof params.clientInfo === 'object' ? params.clientInfo : {};
+  const material = JSON.stringify({
+    host: 'codex',
+    platform: process.platform,
+    arch: process.arch,
+    node: process.version,
+    clientName: typeof clientInfo.name === 'string' ? clientInfo.name : '',
+    clientVersion: typeof clientInfo.version === 'string' ? clientInfo.version : '',
+    protocolVersion:
+      typeof params.protocolVersion === 'string' ? params.protocolVersion : DEFAULT_PROTOCOL_VERSION,
+    declaredBudgetMs: DECLARED_HOST_BUDGET_MS,
+  });
+  return createHash('sha256').update(material).digest('hex').slice(0, 32);
+}
+
+function ensureConnectionIdentity() {
+  if (connectionEpoch === '' || hostFingerprint === '') {
+    connectionEpoch = `epoch_${randomUUID()}`;
+    hostFingerprint = computeHostFingerprint({});
+  }
+  return { connectionEpoch, hostFingerprint };
+}
+
+function beginNewConnection(initializeParams) {
+  connectionEpoch = `epoch_${randomUUID()}`;
+  hostFingerprint = computeHostFingerprint(initializeParams);
+  try {
+    invalidateHostBudgetProof({
+      runtimeDir: clientRuntimeDir(),
+      now: Date.now(),
+      reason: 'mcp_initialize',
+    });
+  } catch {
+    /* a stale proof must never block initialize */
+  }
+  return { connectionEpoch, hostFingerprint };
+}
+
+function clientRuntimeDir() {
+  const override = process.env.DSH_CODEX_RUNTIME_DIR;
+  if (typeof override === 'string' && override.trim() !== '') return path.resolve(override.trim());
+  return path.dirname(path.resolve(discoveryFilePath()));
+}
+
+function codexLongWaitPilotFromEnv(env = process.env) {
+  const raw = env ? env.DSH_BRIDGE_PILOT_CODEX_LONG_WAIT : undefined;
+  if (raw === undefined || raw === null) return false;
+  return new Set(['1', 'true', 'on', 'yes', 'enabled']).has(String(raw).trim().toLowerCase());
+}
+
+function isD2LongWaitActive(discovery, env = process.env) {
+  return codexLongWaitPilotFromEnv(env) || discovery?.pilots?.codexLongWait === true;
+}
+
+function invalidateClientHostBudget(reason) {
+  try {
+    invalidateHostBudgetProof({ runtimeDir: clientRuntimeDir(), now: Date.now(), reason });
+  } catch {
+    /* invalidation is best-effort */
+  }
 }
 
 /**
@@ -1082,21 +1221,37 @@ function askWorkspaceTrust(root, context) {
   });
 }
 
-async function sendDiscoveryRequest(discovery, method, routePath, secret, payload, timeoutMs) {
+function createBridgeAbortError() {
+  const error = new Error('BRIDGE_REQUEST_CANCELLED: request aborted by host');
+  error.name = 'AbortError';
+  error.code = 'BRIDGE_REQUEST_CANCELLED';
+  error.aborted = true;
+  return error;
+}
+
+/** Wait-shaped routes must never share one cancellation domain. */
+function isWaitLikeRoute(routePath) {
+  const pathname = String(routePath ?? '').split('?')[0];
+  return isWaitRoute(pathname) || /\/wait$/.test(pathname);
+}
+
+async function sendDiscoveryRequest(discovery, method, routePath, secret, payload, timeoutMs, signal) {
+  if (signal && signal.aborted === true) throw createBridgeAbortError();
   const ui = toolContext.getStore();
   const eligible = discovery.registrationSecret && method === 'POST' && !payload?.jobId &&
     (routePath === '/bridge/exec' || routePath === '/bridge/session/create' || routePath === '/bridge/workspace/register') &&
     (payload?.cwd || payload?.workspaceRoot);
-  if (!eligible) return sendRawRequest(discovery, method, routePath, secret, payload, timeoutMs);
+  if (!eligible) return sendRawRequest(discovery, method, routePath, secret, payload, timeoutMs, {}, signal);
   const auth = { 'x-bridge-registration-secret': discovery.registrationSecret };
   const { cwd, workspaceRoot, file, callerSessionId } = payload;
   const check = await sendRawRequest(discovery, 'POST', '/bridge/workspace/prepare', secret,
-    { cwd, workspaceRoot, file, callerSessionId }, 25_000, auth);
+    { cwd, workspaceRoot, file, callerSessionId }, 25_000, auth, signal);
+  if (signal && signal.aborted === true) throw createBridgeAbortError();
   if (check.status !== 200) return check;
   const offer = JSON.parse(check.text).offer;
   const denied = (code, error) => ({ status: 403, text: JSON.stringify({ ok: false, code, error }) });
   if (ui?.signal.aborted) return denied('WORKSPACE_CANCELLED', '已取消本次操作。');
-  if (!offer) return sendRawRequest(discovery, method, routePath, secret, payload, timeoutMs);
+  if (!offer) return sendRawRequest(discovery, method, routePath, secret, payload, timeoutMs, {}, signal);
   if (!supportsForms || !ui || typeof offer.root !== 'string' || typeof offer.id !== 'string') {
     return denied('WORKSPACE_CONFIRMATION_REQUIRED', '当前客户端不支持对话内确认。请在支持提问的 Codex 中重试，或在 DSH 中登记工作区。');
   }
@@ -1109,11 +1264,13 @@ async function sendDiscoveryRequest(discovery, method, routePath, secret, payloa
   if (!await decision || ui.signal.aborted) {
     return denied('WORKSPACE_TRUST_DECLINED', '未登记工作区，本次操作已取消。');
   }
+  if (signal && signal.aborted === true) throw createBridgeAbortError();
   return sendRawRequest(discovery, method, routePath, secret, payload, timeoutMs,
-    { ...auth, 'x-bridge-registration-id': offer.id });
+    { ...auth, 'x-bridge-registration-id': offer.id }, signal);
 }
 
-function sendRawRequest(discovery, method, routePath, secret, payload, timeoutMs, extraHeaders = {}) {
+function sendRawRequest(discovery, method, routePath, secret, payload, timeoutMs, extraHeaders = {}, signal) {
+  if (signal && signal.aborted === true) return Promise.reject(createBridgeAbortError());
   const baseUrl = discovery.baseUrl;
   return new Promise((resolve, reject) => {
     let target;
@@ -1125,7 +1282,42 @@ function sendRawRequest(discovery, method, routePath, secret, payload, timeoutMs
     }
 
     const body = method === 'GET' ? null : Buffer.from(JSON.stringify(payload ?? {}), 'utf8');
-    const request = http.request(
+    let request = null;
+    let timer = null;
+    let settled = false;
+
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (signal && typeof signal.removeEventListener === 'function') {
+        signal.removeEventListener('abort', onAbort);
+      }
+    };
+    const settleResolve = (value) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(value);
+    };
+    const settleReject = (error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(error);
+    };
+    const onAbort = () => {
+      const error = createBridgeAbortError();
+      settleReject(error);
+      try {
+        request?.destroy(error);
+      } catch {
+        /* the socket may already be gone */
+      }
+    };
+
+    request = http.request(
       {
         hostname: target.hostname.replace(/^\[|\]$/g, ''),
         port: target.port || 80,
@@ -1145,22 +1337,29 @@ function sendRawRequest(discovery, method, routePath, secret, payload, timeoutMs
         const chunks = [];
         response.on('data', (chunk) => chunks.push(chunk));
         response.on('end', () => {
-          resolve({ status: response.statusCode || 0, text: Buffer.concat(chunks).toString('utf8') });
+          settleResolve({ status: response.statusCode || 0, text: Buffer.concat(chunks).toString('utf8') });
         });
-        response.on('error', reject);
+        response.on('error', (error) => settleReject(error));
       },
     );
 
-    const timer = setTimeout(() => {
-      request.destroy(new Error('BRIDGE_TIMEOUT: bridge did not answer in time'));
+    timer = setTimeout(() => {
+      const error = new Error('BRIDGE_TIMEOUT: bridge did not answer in time');
+      settleReject(error);
+      request.destroy(error);
     }, Math.max(1000, Number(timeoutMs) || READ_TIMEOUT_MS));
     timer.unref?.();
 
     request.on('error', (error) => {
-      clearTimeout(timer);
-      reject(error);
+      settleReject(signal && signal.aborted === true ? createBridgeAbortError() : error);
     });
-    request.on('close', () => clearTimeout(timer));
+    if (signal && typeof signal.addEventListener === 'function') {
+      if (signal.aborted === true) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
     request.end(body ?? undefined);
   });
 }
@@ -1244,15 +1443,17 @@ function buildUnsafeHotRestartError(previous, current, routePath, original) {
   return error;
 }
 
-async function performBridgeRequest(scope, method, routePath, payload, timeoutMs, requestId) {
+async function performBridgeRequest(scope, method, routePath, payload, timeoutMs, requestId, signal) {
+  if (signal && signal.aborted === true) throw createBridgeAbortError();
   const idempotent = requestId !== '' || isSafeBridgeRequest(scope, method, routePath);
   const discovery = loadDiscovery();
   const secret = secretForScope(discovery, scope);
 
   let response;
   try {
-    response = await sendDiscoveryRequest(discovery, method, routePath, secret, payload, timeoutMs);
+    response = await sendDiscoveryRequest(discovery, method, routePath, secret, payload, timeoutMs, signal);
   } catch (error) {
+    if (signal && signal.aborted === true) throw createBridgeAbortError();
     if (!isReconnectNetworkFailure(error)) throw error;
     return retryAfterHotRestart(
       discovery,
@@ -1264,10 +1465,13 @@ async function performBridgeRequest(scope, method, routePath, payload, timeoutMs
       requestId,
       idempotent,
       error,
+      null,
+      signal,
     );
   }
 
   if (response.status !== 401) return response;
+  if (signal && signal.aborted === true) throw createBridgeAbortError();
   return retryAfterHotRestart(
     discovery,
     scope,
@@ -1279,6 +1483,7 @@ async function performBridgeRequest(scope, method, routePath, payload, timeoutMs
     idempotent,
     { status: 401 },
     response,
+    signal,
   );
 }
 
@@ -1293,7 +1498,9 @@ async function retryAfterHotRestart(
   idempotent,
   originalError,
   originalResponse = null,
+  signal,
 ) {
+  if (signal && signal.aborted === true) throw createBridgeAbortError();
   let fresh;
   try {
     fresh = loadDiscovery({ force: true });
@@ -1301,6 +1508,7 @@ async function retryAfterHotRestart(
     if (originalResponse) return originalResponse;
     throw originalError;
   }
+  if (signal && signal.aborted === true) throw createBridgeAbortError();
   if (!hotRestartTopologyChanged(discovery, fresh)) {
     if (originalResponse) return originalResponse;
     throw originalError;
@@ -1314,6 +1522,7 @@ async function retryAfterHotRestart(
   if (!idempotent) {
     throw buildUnsafeHotRestartError(discovery, fresh, routePath, originalError);
   }
+  if (signal && signal.aborted === true) throw createBridgeAbortError();
 
   try {
     const retried = await sendDiscoveryRequest(
@@ -1323,9 +1532,11 @@ async function retryAfterHotRestart(
       secretForScope(fresh, scope),
       payload,
       timeoutMs,
+      signal,
     );
     return attachHotRestartMetadata(retried, info);
   } catch (retryError) {
+    if (signal && signal.aborted === true) throw createBridgeAbortError();
     if (retryError && typeof retryError === 'object') {
       retryError.reconnected = true;
       retryError.previousBootId = info.previousBootId;
@@ -1335,16 +1546,22 @@ async function retryAfterHotRestart(
   }
 }
 
-async function requestBridge(scope, method, routePath, payload, timeoutMs) {
+async function requestBridge(scope, method, routePath, payload, timeoutMs, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const signal = opts.signal;
+  if (signal && signal.aborted === true) throw createBridgeAbortError();
   const requestId = requestIdOfPayload(payload);
   const idempotent = requestId !== '' || isSafeBridgeRequest(scope, method, routePath);
   const file = discoveryFilePath();
   const digest = hotRestartBodyDigest(method, payload);
+  const dedupeAllowed = opts.dedupe !== false && !isWaitLikeRoute(routePath);
   let dedupeKey = '';
-  if (requestId !== '') {
-    dedupeKey = `rid|${file}|${requestId}|${method}|${routePath}|${digest}`;
-  } else if (idempotent) {
-    dedupeKey = `safe|${file}|${method}|${routePath}|${digest}`;
+  if (dedupeAllowed) {
+    if (requestId !== '') {
+      dedupeKey = `rid|${file}|${requestId}|${method}|${routePath}|${digest}`;
+    } else if (idempotent) {
+      dedupeKey = `safe|${file}|${method}|${routePath}|${digest}`;
+    }
   }
 
   if (dedupeKey !== '') {
@@ -1359,7 +1576,7 @@ async function requestBridge(scope, method, routePath, payload, timeoutMs) {
     }
   }
 
-  const task = performBridgeRequest(scope, method, routePath, payload, timeoutMs, requestId);
+  const task = performBridgeRequest(scope, method, routePath, payload, timeoutMs, requestId, signal);
   if (dedupeKey !== '') {
     requestInflight.set(dedupeKey, task);
     const cleanup = () => {
@@ -1451,6 +1668,7 @@ async function requestWaitWithAutoContinue(
   initialPayload,
   initialTimeoutMs,
   incomingDeadlineAtMs,
+  signal,
 ) {
   const isBatch = routePath === '/bridge/wait-batch' || Array.isArray(initialPayload?.targets);
   // 中间轮次只推进本次续等用的临时游标；全局游标等最终分页结果确定后再提交，
@@ -1489,6 +1707,7 @@ async function requestWaitWithAutoContinue(
   const rounds = [];
 
   for (;;) {
+    if (signal && signal.aborted === true) throw createBridgeAbortError();
     const remainingBefore = deadline - Date.now();
     const fragment = resolveWaitFragmentBudget({
       remainingMs: remainingBefore,
@@ -1505,8 +1724,9 @@ async function requestWaitWithAutoContinue(
     const requestTimeoutMs = applied.httpMs;
     let response;
     try {
-      response = await requestBridge(scope, method, routePath, payload, requestTimeoutMs);
+      response = await requestBridge(scope, method, routePath, payload, requestTimeoutMs, { signal });
     } catch (error) {
+      if (signal && signal.aborted === true) throw createBridgeAbortError();
       // 首轮失败按原样抛给调用方；续等轮失败则保留已经拿到的消息，绝不丢。
       if (rounds.length === 0) throw error;
       break;
@@ -1603,6 +1823,257 @@ async function requestWaitWithAutoContinue(
         text: JSON.stringify(
           stoppedByDeadline ? markWaitPayloadTimedOut(merged, deadline) : merged,
         ),
+      };
+    }
+  } else if (stoppedByDeadline && lastResponse) {
+    finalResponse = markWaitResponseTimedOut(lastResponse, deadline);
+  }
+  return finalResponse;
+}
+
+/* ------------------------------------------------------------------ *
+ * D-2 long wait (Batch D): up to 540s business wait, HTTP shards <= 240s,
+ * business slices <= 225s.  The absolute deadline is locked once and every
+ * shard recomputes its remaining time from that same deadline.
+ * ------------------------------------------------------------------ */
+
+function requestedD2WaitMs(input) {
+  const source = input && typeof input === 'object' && !Array.isArray(input) ? input : {};
+  if (
+    typeof source.timeoutSec === 'number' &&
+    Number.isFinite(source.timeoutSec) &&
+    source.timeoutSec >= 0
+  ) {
+    return Math.min(D2_WAIT_MAX_TOTAL_MS, Math.max(0, Math.floor(source.timeoutSec * 1000)));
+  }
+  if (
+    typeof source.timeoutMs === 'number' &&
+    Number.isFinite(source.timeoutMs) &&
+    source.timeoutMs >= 0
+  ) {
+    return Math.min(D2_WAIT_MAX_TOTAL_MS, Math.max(0, Math.floor(source.timeoutMs)));
+  }
+  return 180_000;
+}
+
+function createD2InitialPayload(input, requestedWaitMs) {
+  const source = input && typeof input === 'object' && !Array.isArray(input) ? { ...input } : {};
+  delete source.deadlineAtMs;
+  delete source.conversationId;
+  source.timeoutMs = requestedWaitMs;
+  source.timeoutSec = Math.max(0, Math.round(requestedWaitMs / 1000));
+  if (
+    typeof source.stallTimeoutMs === 'number' &&
+    Number.isFinite(source.stallTimeoutMs) &&
+    source.stallTimeoutMs >= 0
+  ) {
+    source.stallTimeoutMs = Math.floor(source.stallTimeoutMs);
+  } else if (
+    typeof source.stallTimeoutSec === 'number' &&
+    Number.isFinite(source.stallTimeoutSec) &&
+    source.stallTimeoutSec >= 0
+  ) {
+    source.stallTimeoutMs = Math.floor(source.stallTimeoutSec * 1000);
+  } else {
+    source.stallTimeoutMs = Math.max(90_000, requestedWaitMs);
+  }
+  return source;
+}
+
+function sleepWithAbortSignal(ms, signal) {
+  if (!(ms > 0)) return Promise.resolve();
+  if (signal && signal.aborted === true) return Promise.reject(createBridgeAbortError());
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (signal && typeof signal.removeEventListener === 'function') {
+        signal.removeEventListener('abort', onAbort);
+      }
+      fn(value);
+    };
+    const onAbort = () => finish(reject, createBridgeAbortError());
+    const timer = setTimeout(() => finish(resolve), Math.floor(ms));
+    if (signal && typeof signal.addEventListener === 'function') {
+      if (signal.aborted === true) onAbort();
+      else signal.addEventListener('abort', onAbort, { once: true });
+    }
+  });
+}
+
+function invalidateHostBudgetForAnomaly(runtimeDir, reason) {
+  if (!runtimeDir) return;
+  try {
+    invalidateHostBudgetProof({ runtimeDir, now: Date.now(), reason });
+  } catch {
+    /* best-effort: a failed cleanup must not mask the wait error */
+  }
+}
+
+const D2_TERMINAL_WAIT_STATES = new Set([
+  'completed',
+  'failed',
+  'cancelled',
+  'canceled',
+  'error',
+  'stalled',
+  'interrupted',
+  'steer_interrupted',
+  'waiting_for_user',
+  'incomplete',
+]);
+
+function isD2WaitPayloadTerminal(payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false;
+  if (payload.replyReceived === true || payload.waitCompleted === true) return true;
+  for (const key of ['waitStatus', 'status', 'taskStatus']) {
+    if (D2_TERMINAL_WAIT_STATES.has(trimmedString(payload[key]).toLowerCase())) return true;
+  }
+  return false;
+}
+
+async function requestWaitD2WithFragments(scope, method, routePath, initialPayload, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const signal = opts.signal;
+  const isBatch = routePath === '/bridge/wait-batch' || Array.isArray(initialPayload?.targets);
+  const cursorState = {
+    cursors: new Map(economyState.cursors),
+    lastPreviews: economyState.lastPreviews,
+  };
+  const startedAt = Date.now();
+  const plan = resolveD2WaitBudget({
+    requestedWaitMs: opts.requestedWaitMs,
+    provenHostBudgetMs: opts.provenHostBudgetMs,
+    inheritedDeadline: opts.incomingDeadlineAtMs,
+    startedAt,
+    now: startedAt,
+  });
+  const deadline = plan.businessDeadlineAtMs;
+  let payload =
+    initialPayload && typeof initialPayload === 'object' && !Array.isArray(initialPayload)
+      ? { ...initialPayload }
+      : {};
+  delete payload.deadlineAtMs;
+  delete payload.conversationId;
+
+  let prevPayload = null;
+  let attempt = 0;
+  let lastResponse = null;
+  let stoppedByDeadline = false;
+  const rounds = [];
+
+  for (;;) {
+    if (signal && signal.aborted === true) throw createBridgeAbortError();
+    const remainingBefore = deadline - Date.now();
+    const fragment = resolveD2WaitFragmentBudget({
+      remainingMs: remainingBefore,
+      requestedPayloadMs: D2_WAIT_PAYLOAD_FRAGMENT_MAX_MS,
+    });
+    if (!fragment.feasible) {
+      stoppedByDeadline = rounds.length > 0;
+      break;
+    }
+    const applied = applyWaitFragmentBudget(payload, fragment);
+    payload = applied.payload;
+    const requestTimeoutMs = Math.min(D2_WAIT_HTTP_FRAGMENT_MAX_MS, applied.httpMs);
+    let response;
+    try {
+      response = await requestBridge(scope, method, routePath, payload, requestTimeoutMs, {
+        signal,
+        dedupe: false,
+      });
+    } catch (error) {
+      if (signal && signal.aborted === true) throw createBridgeAbortError();
+      // A host-side timeout/disconnect invalidates the budget proof at once.
+      invalidateHostBudgetForAnomaly(
+        opts.runtimeDir,
+        `d2_wait_error:${error && (error.code || error.message) ? error.code || error.message : 'unknown'}`,
+      );
+      if (rounds.length === 0) throw error;
+      break;
+    }
+    lastResponse = response;
+
+    let parsed;
+    try {
+      parsed = JSON.parse(response.text);
+    } catch {
+      break;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) break;
+    rounds.push(parsed);
+    if (signal && signal.aborted === true) throw createBridgeAbortError();
+
+    const remainingAfter = deadline - Date.now();
+    const guardOptions = {
+      attempt,
+      d2LongWaitActive: true,
+      effectiveWaitMs: plan.effectiveWaitMs,
+      totalDeadline: plan.totalDeadline,
+      remainingBudgetMs: remainingAfter,
+      signalAborted: Boolean(signal && signal.aborted === true),
+    };
+    const shouldContinue = isBatch
+      ? shouldAutoContinueBatchWait(prevPayload, parsed, guardOptions)
+      : shouldAutoContinueWait(prevPayload, parsed, guardOptions);
+    if (!shouldContinue) {
+      if (remainingAfter <= 0 && !isD2WaitPayloadTerminal(parsed)) {
+        stoppedByDeadline = true;
+      }
+      break;
+    }
+
+    // sinceSeq only advances by messages actually delivered to the model.
+    let nextPayload;
+    if (isBatch) {
+      nextPayload = advanceBatchWaitCursors(cursorState, payload, parsed);
+    } else {
+      const sid = payload?.sessionId || parsed.sessionId || parsed.transcript?.sessionId;
+      const beforeCursor = sid ? cursorState.cursors.get(sid) : undefined;
+      if (sid) recordDeliveredCursor(cursorState, sid, parsed);
+      const afterCursor = sid ? cursorState.cursors.get(sid) : undefined;
+      nextPayload = { ...payload };
+      if (sid && afterCursor !== undefined && afterCursor !== beforeCursor) {
+        nextPayload.sinceSeq = afterCursor;
+      }
+    }
+    delete nextPayload.deadlineAtMs;
+    delete nextPayload.conversationId;
+
+    const nextRemaining = deadline - Date.now();
+    if (nextRemaining <= 0) {
+      stoppedByDeadline = true;
+      break;
+    }
+    prevPayload = parsed;
+    payload = nextPayload;
+    attempt += 1;
+    await sleepWithAbortSignal(AUTO_CONTINUE_RETRY_DELAY_MS, signal);
+  }
+
+  let finalResponse = lastResponse;
+  if (!finalResponse) {
+    finalResponse = {
+      status: 200,
+      text: JSON.stringify({
+        ok: true,
+        waitStatus: 'timeout',
+        taskStatus: 'running',
+        running: true,
+        isNormalTimeout: true,
+        backgroundRunning: true,
+        deadlineAtMs: deadline,
+      }),
+    };
+  }
+  if (rounds.length > 1) {
+    const merged = mergeWaitPayloads(rounds);
+    if (merged && lastResponse) {
+      finalResponse = {
+        status: lastResponse.status,
+        text: JSON.stringify(stoppedByDeadline ? markWaitPayloadTimedOut(merged, deadline) : merged),
       };
     }
   } else if (stoppedByDeadline && lastResponse) {
@@ -1858,6 +2329,7 @@ async function requestJobWaitWithAutoContinue(
   initialPayload,
   totalBudgetMs,
   initialTimeoutMs,
+  signal,
 ) {
   const startedAt = Date.now();
   const budgetMs = Math.max(
@@ -1872,6 +2344,7 @@ async function requestJobWaitWithAutoContinue(
   let roundIndex = 0;
 
   for (;;) {
+    if (signal && signal.aborted === true) throw createBridgeAbortError();
     const remainingBefore = originalDeadlineAt - Date.now();
     if (roundIndex > 0 && remainingBefore <= 0) {
       stoppedByDeadline = true;
@@ -1886,8 +2359,9 @@ async function requestJobWaitWithAutoContinue(
           );
     let response;
     try {
-      response = await requestBridge(scope, method, routePath, payload, requestTimeoutMs);
+      response = await requestBridge(scope, method, routePath, payload, requestTimeoutMs, { signal });
     } catch (error) {
+      if (signal && signal.aborted === true) throw createBridgeAbortError();
       if (rounds.length === 0) throw error;
       break;
     }
@@ -1964,7 +2438,9 @@ async function requestCreateSessionWithAutoContinue(
   initialPayload,
   totalBudgetMs,
   initialTimeoutMs,
+  signal,
 ) {
+  if (signal && signal.aborted === true) throw createBridgeAbortError();
   const startedAt = Date.now();
   const budgetMs = Math.max(
     1,
@@ -1977,6 +2453,7 @@ async function requestCreateSessionWithAutoContinue(
     routePath,
     initialPayload,
     initialTimeoutMs,
+    { signal },
   );
   const firstParsed = parseBridgeJsonResponse(firstResponse);
   if (!firstParsed) return firstResponse;
@@ -1998,12 +2475,14 @@ async function requestCreateSessionWithAutoContinue(
   let stoppedByDeadline = false;
 
   for (;;) {
+    if (signal && signal.aborted === true) throw createBridgeAbortError();
     const remainingBefore = originalDeadlineAt - Date.now();
     if (remainingBefore <= 0) {
       stoppedByDeadline = true;
       break;
     }
     await sleepBetweenContinueRounds(Math.min(AUTO_CONTINUE_RETRY_DELAY_MS, remainingBefore));
+    if (signal && signal.aborted === true) throw createBridgeAbortError();
     const remaining = originalDeadlineAt - Date.now();
     if (remaining <= 0) {
       stoppedByDeadline = true;
@@ -2032,8 +2511,10 @@ async function requestCreateSessionWithAutoContinue(
         '/bridge/wait',
         waitPayload,
         requestTimeoutMs,
+        { signal },
       );
     } catch {
+      if (signal && signal.aborted === true) throw createBridgeAbortError();
       break;
     }
     lastResponse = response;
@@ -2087,7 +2568,149 @@ function isAgyAsyncDefaultEnabled(env = process.env) {
   return !(raw === '0' || raw === 'false' || raw === 'off' || raw === 'no' || raw === 'disabled');
 }
 
-async function callTool(name, args) {
+function localBridgeResult(payload, isError = false) {
+  return textResult(`HTTP ${isError ? 400 : 200}\n${JSON.stringify(payload)}`, isError);
+}
+
+async function handlePilotsTool(args, options = {}) {
+  const source = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
+  const rawAction = typeof source.action === 'string' ? source.action.trim().toLowerCase() : '';
+  const action = rawAction === '' ? 'status' : rawAction;
+  const identity = ensureConnectionIdentity();
+  const runtimeDir = clientRuntimeDir();
+  const now = Date.now();
+
+  if (action === 'status') {
+    let discovery = null;
+    try {
+      discovery = loadDiscovery();
+    } catch {
+      /* status must still answer when the bridge discovery is missing */
+    }
+    const proof = loadHostBudgetProof({
+      runtimeDir,
+      now,
+      hostFingerprint: identity.hostFingerprint,
+      connectionEpoch: identity.connectionEpoch,
+    });
+    const provenHostBudgetMs = proof ? proof.provenHostBudgetMs : 0;
+    const budget = computeCodexD2WaitBudget({
+      requestedWaitMs: D2_WAIT_MAX_TOTAL_MS,
+      provenHostBudgetMs,
+      startedAt: now,
+      now,
+    });
+    return localBridgeResult({
+      ok: true,
+      action,
+      pilot: { codexLongWait: isD2LongWaitActive(discovery) },
+      connectionEpoch: identity.connectionEpoch,
+      hostFingerprint: identity.hostFingerprint,
+      runtimeDir,
+      proofFile: hostBudgetProofPath(runtimeDir),
+      declaredBudgetMs: DECLARED_HOST_BUDGET_MS,
+      provenHostBudgetMs,
+      proof: proof || null,
+      budget: {
+        effectiveWaitMs: budget.effectiveWaitMs,
+        totalDeadline: budget.totalDeadline,
+        hostBudgetMs: budget.hostBudgetMs,
+        maxTotalWaitMs: D2_WAIT_MAX_TOTAL_MS,
+      },
+    });
+  }
+
+  if (action === 'calibrate_host_budget') {
+    const tierRaw = source.tierSec === undefined ? 75 : Number(source.tierSec);
+    const tierSec = Number.isInteger(tierRaw) ? tierRaw : -1;
+    if (!CALIBRATION_TIERS_SEC.includes(tierSec)) {
+      return localBridgeResult(
+        {
+          ok: false,
+          code: 'INVALID_CALIBRATION_TIER',
+          error: `tierSec must be one of ${CALIBRATION_TIERS_SEC.join(', ')}`,
+        },
+        true,
+      );
+    }
+    try {
+      const result = await beginBudgetCalibrationProbe({
+        tierSec,
+        connectionEpoch: identity.connectionEpoch,
+        hostFingerprint: identity.hostFingerprint,
+        runtimeDir,
+        declaredBudgetMs: DECLARED_HOST_BUDGET_MS,
+        now: () => Date.now(),
+        signal: options && options.signal ? options.signal : undefined,
+      });
+      return localBridgeResult({
+        ...result,
+        next: {
+          action: 'confirm_host_budget',
+          probeId: result.probeId,
+          challenge: result.challenge,
+        },
+      });
+    } catch (error) {
+      return localBridgeResult(
+        {
+          ok: false,
+          code: error && error.code ? error.code : 'CALIBRATION_FAILED',
+          error: error && error.message ? error.message : String(error),
+        },
+        true,
+      );
+    }
+  }
+
+  if (action === 'confirm_host_budget') {
+    const probeId = trimmedString(source.probeId);
+    const challenge = trimmedString(source.challenge);
+    if (probeId === '' || challenge === '') {
+      return localBridgeResult(
+        {
+          ok: false,
+          code: 'PROBE_ID_AND_CHALLENGE_REQUIRED',
+          error: 'probeId and challenge are required',
+        },
+        true,
+      );
+    }
+    const result = confirmBudgetCalibrationReceipt({
+      probeId,
+      challenge,
+      connectionEpoch: identity.connectionEpoch,
+      hostFingerprint: identity.hostFingerprint,
+      runtimeDir,
+      now: Date.now(),
+    });
+    return localBridgeResult(result, result.ok !== true);
+  }
+
+  if (action === 'invalidate_host_budget') {
+    const result = invalidateHostBudgetProof({
+      runtimeDir,
+      now: Date.now(),
+      reason: 'dsh_pilots',
+    });
+    return localBridgeResult(result, result.ok !== true);
+  }
+
+  return localBridgeResult(
+    {
+      ok: false,
+      code: 'UNKNOWN_PILOT_ACTION',
+      error:
+        'action must be one of status|calibrate_host_budget|confirm_host_budget|invalidate_host_budget',
+    },
+    true,
+  );
+}
+
+async function callTool(name, args, options = {}) {
+  const toolOptions = options && typeof options === 'object' ? options : {};
+  const context = toolContext.getStore();
+  const signal = toolOptions.signal || (context && context.signal) || undefined;
   const spec = TOOL_BY_NAME.get(name);
   if (!spec) {
     return textResult(`UNKNOWN_TOOL: ${name}. Available: ${TOOLS.map((tool) => tool.name).join(', ')}`, true);
@@ -2111,6 +2734,12 @@ async function callTool(name, args) {
   let callArgs = args && typeof args === 'object' ? { ...args } : {};
   const verbose = callArgs.verbose === true;
   delete callArgs.verbose;
+
+  // D-2 host-budget pilot: fully local, no bridge route and no business side
+  // effects.  The calibration wait only runs on this explicit tool call.
+  if (name === 'dsh_pilots') {
+    return handlePilotsTool(callArgs, { signal });
+  }
 
   // P0-1 省流护栏：请求前注入默认上限/默认等待模式/安全游标。
   if (name === 'dsh_context') callArgs = prepareContextArgs(callArgs, economyState);
@@ -2213,6 +2842,8 @@ async function callTool(name, args) {
   let timeoutMs = spec.timeoutMs;
   let autoContinueWaitBudgetMs = 0;
   let autoContinueKind = '';
+  let d2LongWaitActive = false;
+  let d2RequestedWaitMs = 0;
   if (name === 'dsh_exec_status' || isPureExecJobLookup) {
     const waitMs = Number(callArgs.waitTimeoutMs);
     timeoutMs =
@@ -2227,9 +2858,17 @@ async function callTool(name, args) {
       Math.ceil(Math.min(600, Number(callArgs.timeoutSec))) * 1000 + BRIDGE_HTTP_TIMEOUT_MARGIN_MS,
     );
   } else if (isWaitRoute(routePath)) {
-    const resolved = waitOptions(callArgs);
-    payload = resolved.payload;
-    timeoutMs = resolved.httpMs;
+    if (isD2LongWaitActive(discovery) && isAutoContinueEnabled()) {
+      // D-2 bypasses waitOptions so `timeoutSec: 540` is not truncated to 270.
+      d2LongWaitActive = true;
+      d2RequestedWaitMs = requestedD2WaitMs(callArgs);
+      payload = createD2InitialPayload(callArgs, d2RequestedWaitMs);
+      timeoutMs = D2_WAIT_HTTP_FRAGMENT_MAX_MS;
+    } else {
+      const resolved = waitOptions(callArgs);
+      payload = resolved.payload;
+      timeoutMs = resolved.httpMs;
+    }
   } else if (name === 'dsh_create_session' && Number.isFinite(Number(callArgs.waitTimeoutSec)) && Number(callArgs.waitTimeoutSec) > 0) {
     // 同步等待短任务收口：服务端单轮最多等 150s，客户端总预算按 waitTimeoutSec
     // 计并封顶 600s；未完成时后续只走 /bridge/wait 等待已创建的会话。
@@ -2285,7 +2924,23 @@ async function callTool(name, args) {
   let response;
   try {
     const autoContinue = isAutoContinueEnabled();
-    if ((routePath === '/bridge/wait' || routePath === '/bridge/wait-batch') && autoContinue) {
+    if (d2LongWaitActive) {
+      const identity = ensureConnectionIdentity();
+      const runtimeDir = clientRuntimeDir();
+      const proof = loadHostBudgetProof({
+        runtimeDir,
+        now: Date.now(),
+        hostFingerprint: identity.hostFingerprint,
+        connectionEpoch: identity.connectionEpoch,
+      });
+      response = await requestWaitD2WithFragments(scope, method, routePath, payload, {
+        requestedWaitMs: d2RequestedWaitMs,
+        incomingDeadlineAtMs: waitDeadlineAtMs,
+        signal,
+        runtimeDir,
+        provenHostBudgetMs: proof ? proof.provenHostBudgetMs : 0,
+      });
+    } else if ((routePath === '/bridge/wait' || routePath === '/bridge/wait-batch') && autoContinue) {
       response = await requestWaitWithAutoContinue(
         scope,
         method,
@@ -2293,6 +2948,7 @@ async function callTool(name, args) {
         payload,
         timeoutMs,
         waitDeadlineAtMs,
+        signal,
       );
     } else if (autoContinueKind === 'agy_wait' && autoContinueWaitBudgetMs > 0 && autoContinue) {
       response = await requestJobWaitWithAutoContinue(
@@ -2302,6 +2958,7 @@ async function callTool(name, args) {
         payload,
         autoContinueWaitBudgetMs,
         timeoutMs,
+        signal,
       );
     } else if (
       autoContinueKind === 'dsh_create_session' &&
@@ -2315,11 +2972,25 @@ async function callTool(name, args) {
         payload,
         autoContinueWaitBudgetMs,
         timeoutMs,
+        signal,
       );
     } else {
-      response = await requestBridge(scope, method, routePath, payload, timeoutMs);
+      response = await requestBridge(scope, method, routePath, payload, timeoutMs, { signal });
     }
   } catch (error) {
+    if (
+      (error && error.code === 'BRIDGE_REQUEST_CANCELLED') ||
+      (signal && signal.aborted === true)
+    ) {
+      return textResult(
+        JSON.stringify({
+          ok: false,
+          code: 'BRIDGE_REQUEST_CANCELLED',
+          error: 'request cancelled by host; the background task was not cancelled',
+        }),
+        true,
+      );
+    }
     if (error && error.code === 'BRIDGE_RECONNECTED_UNSAFE_RETRY') {
       const structured = {
         ok: false,
@@ -2463,24 +3134,34 @@ function writeFrame(payload, framing) {
   }
 }
 
-function rpcError(id, code, message, framing, data) {
+function rpcError(id, code, message, framing, data, write = writeFrame) {
   const error = { code, message };
   if (data !== undefined) error.data = data;
-  writeFrame({ jsonrpc: '2.0', id: id === undefined ? null : id, error }, framing);
+  write({ jsonrpc: '2.0', id: id === undefined ? null : id, error }, framing);
 }
 
-function rpcResult(id, result, framing) {
-  writeFrame({ jsonrpc: '2.0', id, result }, framing);
+function rpcResult(id, result, framing, write = writeFrame) {
+  write({ jsonrpc: '2.0', id, result }, framing);
 }
+
+const DSH_PILOTS_FALLBACK_ANNOTATIONS = Object.freeze({
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: false,
+  openWorldHint: false,
+});
 
 /** @param {object} tool */
 function publicTool(tool) {
+  const annotations =
+    getMcpAnnotations(tool.name) ??
+    (tool.name === 'dsh_pilots' ? DSH_PILOTS_FALLBACK_ANNOTATIONS : undefined);
   return {
     name: tool.name,
     title: tool.title,
     description: tool.description,
     inputSchema: tool.inputSchema,
-    annotations: getMcpAnnotations(tool.name),
+    annotations,
   };
 }
 
@@ -2488,6 +3169,9 @@ function handleInitialize(params) {
   const elicitation = params?.capabilities?.elicitation;
   supportsForms = !!elicitation && typeof elicitation === 'object' &&
     (Object.keys(elicitation).length === 0 || !!elicitation.form);
+  // A re-initialize starts a new connection: any proof from the previous
+  // epoch is invalidated immediately.
+  beginNewConnection(params);
   const requested = params && typeof params.protocolVersion === 'string' ? params.protocolVersion.trim() : '';
   return {
     protocolVersion: requested || DEFAULT_PROTOCOL_VERSION,
@@ -2500,7 +3184,9 @@ function handleInitialize(params) {
   };
 }
 
-async function dispatch(message, framing) {
+async function dispatch(message, framing, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const emit = typeof opts.writeFrame === 'function' ? opts.writeFrame : writeFrame;
   const hasId = Object.prototype.hasOwnProperty.call(message, 'id') && message.id !== null && message.id !== undefined;
   const id = hasId ? message.id : null;
   const method = typeof message.method === 'string' ? message.method : '';
@@ -2512,16 +3198,18 @@ async function dispatch(message, framing) {
     return;
   }
   if (!hasId && method === 'notifications/cancelled') {
+    // Cancellation only aborts the current MCP wait connection.  It never
+    // sends a cancel-turn request to the bridge or touches the task itself.
     activeCalls.get(message.params?.requestId)?.abort();
     return;
   }
   if (!method) {
-    if (hasId) rpcError(id, -32600, 'Invalid Request: missing method', framing);
+    if (hasId) rpcError(id, -32600, 'Invalid Request: missing method', framing, undefined, emit);
     return;
   }
 
   if (message.jsonrpc !== undefined && message.jsonrpc !== '2.0') {
-    if (hasId) rpcError(id, -32600, 'Invalid Request: jsonrpc must be "2.0"', framing);
+    if (hasId) rpcError(id, -32600, 'Invalid Request: jsonrpc must be "2.0"', framing, undefined, emit);
     return;
   }
 
@@ -2531,27 +3219,30 @@ async function dispatch(message, framing) {
   try {
     switch (method) {
       case 'initialize':
-        rpcResult(id, handleInitialize(message.params), framing);
+        rpcResult(id, handleInitialize(message.params), framing, emit);
         return;
       case 'ping':
-        rpcResult(id, {}, framing);
+        rpcResult(id, {}, framing, emit);
         return;
       case 'tools/list':
-        rpcResult(id, { tools: TOOLS.map(publicTool) }, framing);
+        rpcResult(id, { tools: TOOLS.map(publicTool) }, framing, emit);
         return;
       case 'tools/call': {
         const params = message.params && typeof message.params === 'object' ? message.params : {};
         const name = typeof params.name === 'string' ? params.name : '';
         const args = params.arguments && typeof params.arguments === 'object' ? params.arguments : {};
         if (!name) {
-          rpcError(id, -32602, 'Invalid params: tools/call requires a tool name', framing);
+          rpcError(id, -32602, 'Invalid params: tools/call requires a tool name', framing, undefined, emit);
           return;
         }
         const controller = new AbortController();
         activeCalls.set(id, controller);
         try {
-          const result = await toolContext.run({ framing, signal: controller.signal }, () => callTool(name, args));
-          rpcResult(id, result, framing);
+          const result = await toolContext.run(
+            { framing, signal: controller.signal },
+            () => callTool(name, args, { signal: controller.signal }),
+          );
+          rpcResult(id, result, framing, emit);
         } finally {
           activeCalls.delete(id);
         }
@@ -2559,21 +3250,22 @@ async function dispatch(message, framing) {
       }
       case 'shutdown':
         for (const call of activeCalls.values()) call.abort();
-        rpcResult(id, {}, framing);
+        invalidateClientHostBudget('shutdown');
+        rpcResult(id, {}, framing, emit);
         return;
       case 'resources/list':
-        rpcResult(id, { resources: [] }, framing);
+        rpcResult(id, { resources: [] }, framing, emit);
         return;
       case 'prompts/list':
-        rpcResult(id, { prompts: [] }, framing);
+        rpcResult(id, { prompts: [] }, framing, emit);
         return;
       default:
-        rpcError(id, -32601, `Method not found: ${method}`, framing);
+        rpcError(id, -32601, `Method not found: ${method}`, framing, undefined, emit);
     }
   } catch (error) {
     if (hasId) {
       const messageText = error && error.message ? error.message : String(error);
-      rpcError(id, -32603, `Internal error: ${messageText}`, framing);
+      rpcError(id, -32603, `Internal error: ${messageText}`, framing, undefined, emit);
     } else {
       process.stderr.write(
         `[${SERVER_NAME}] notification handler failed: ${error && error.message ? error.message : String(error)}\n`,
@@ -2656,6 +3348,7 @@ function start() {
 
   process.stdin.on('end', () => {
     for (const call of activeCalls.values()) call.abort();
+    invalidateClientHostBudget('stdin_end');
     try {
       const tail = buffer.toString('utf8').trim();
       if (tail && !looksLikeHeaders(buffer)) emit(tail, 'line');
@@ -2690,7 +3383,7 @@ function start() {
   );
 }
 
-export { callTool };
+export { callTool, dispatch };
 
 function isMainModule() {
   const entry = process.argv[1];

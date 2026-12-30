@@ -276,14 +276,14 @@ test('文件系统回退覆盖全局目录、工作区目录、禁用标记与 e
 
   const sameHome = makeTempDir(t);
   makeGlobalPlugin(sameHome, { name: 'agy-fast', version: '0.3.4' });
-  const same = await probeExternalAgyFast({ homeDir: sameHome, cwd });
+  const same = await probeExternalAgyFast({ homeDir: sameHome, cwd, env: {} });
   assert.equal(same.externalEnabled, true);
   assert.equal(same.versionRelation, 'same');
   assert.equal(same.upgradeHint, null);
 
   const newerHome = makeTempDir(t);
   makeGlobalPlugin(newerHome, { name: 'agy-fast', version: '0.4.0' });
-  const newer = await probeExternalAgyFast({ homeDir: newerHome, cwd });
+  const newer = await probeExternalAgyFast({ homeDir: newerHome, cwd, env: {} });
   assert.equal(newer.externalEnabled, true);
   assert.equal(newer.versionRelation, 'newer');
   assert.equal(newer.upgradeHint, null);
@@ -292,7 +292,7 @@ test('文件系统回退覆盖全局目录、工作区目录、禁用标记与 e
   const emptyHome = makeTempDir(t);
   const workspaceCwd = makeTempDir(t);
   const workspaceDir = makeWorkspacePlugin(workspaceCwd, { name: 'agy-fast', version: '0.3.4' });
-  const workspace = await probeExternalAgyFast({ homeDir: emptyHome, cwd: workspaceCwd });
+  const workspace = await probeExternalAgyFast({ homeDir: emptyHome, cwd: workspaceCwd, env: {} });
   assert.equal(workspace.source, 'filesystem');
   assert.equal(workspace.externalEnabled, true);
   assert.equal(workspace.builtinEnabled, false);
@@ -301,7 +301,7 @@ test('文件系统回退覆盖全局目录、工作区目录、禁用标记与 e
 
   const disabledHome = makeTempDir(t);
   makeGlobalPlugin(disabledHome, { name: 'agy-fast', version: '0.3.4', disabled: true });
-  const disabled = await probeExternalAgyFast({ homeDir: disabledHome, cwd });
+  const disabled = await probeExternalAgyFast({ homeDir: disabledHome, cwd, env: {} });
   assert.equal(disabled.externalEnabled, false);
   assert.equal(disabled.builtinEnabled, true);
   assert.equal(disabled.reason, 'external-disabled-global');
@@ -318,7 +318,7 @@ test('文件系统回退覆盖全局目录、工作区目录、禁用标记与 e
   assert.equal(byExactEnv.externalEnabled, true);
   assert.equal(byExactEnv.externalPath, exactDir);
 
-  const missing = await probeExternalAgyFast({ homeDir: makeTempDir(t), cwd: makeTempDir(t) });
+  const missing = await probeExternalAgyFast({ homeDir: makeTempDir(t), cwd: makeTempDir(t), env: {} });
   assert.equal(missing.externalEnabled, false);
   assert.equal(missing.builtinEnabled, true);
   assert.equal(missing.source, 'filesystem');

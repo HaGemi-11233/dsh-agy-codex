@@ -34,6 +34,19 @@ import { startMcpStdioServer } from './lib/mcp-stdio.mjs';
 import { compactResponse, isVerboseResponse } from './lib/sparse-response.mjs';
 import { getMcpAnnotations } from './lib/tool-catalog.mjs';
 import { CALLER_TICKET_FIELD } from './lib/caller-ticket.mjs';
+import {
+  SteerInterruptError,
+  createSteerWatcher,
+  resolveSteerSignalPath as resolveSteerSignalFilePath,
+} from './lib/steer-signal.mjs';
+import { WAIT_POLICY_DEFAULTS, resolveCallDeadlineAt } from './lib/wait-policy.mjs';
+import {
+  createConversationServiceClient,
+  archiveConversation,
+  createEmptyHandoffConversation,
+  reconcileUncertainConversation,
+  unarchiveConversation,
+} from './lib/conversation-service.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -156,6 +169,14 @@ const TOOLS = [
         deadlineAtMs: {
           type: 'number',
           description: 'Absolute total deadline (epoch ms) from the hook; can only shorten the wait.',
+        },
+        cacheDeadlineAt: {
+          type: 'number',
+          description: 'Original shared cache deadline (epoch ms); returned intact, never rewritten to the 240s call cap.',
+        },
+        callDeadlineAtMs: {
+          type: 'number',
+          description: 'Current call deadline (epoch ms), capped at 240s.',
         },
         conversationId: {
           type: 'string',
@@ -404,6 +425,14 @@ const TOOLS = [
           type: 'number',
           description: 'Absolute total deadline (epoch ms) from the hook; fragments only consume the remainder.',
         },
+        cacheDeadlineAt: {
+          type: 'number',
+          description: 'Original shared cache deadline (epoch ms); returned intact, never rewritten to the 240s call cap.',
+        },
+        callDeadlineAtMs: {
+          type: 'number',
+          description: 'Current call deadline (epoch ms), capped at 240s.',
+        },
         conversationId: {
           type: 'string',
           description: 'AGY conversation id for session-scoped Steer matching.',
@@ -578,6 +607,21 @@ const TOOLS = [
             additionalProperties: false,
           },
         },
+        waitTimeoutSec: {
+          type: 'number',
+          description:
+            'Optional merged first wait after dispatch (0 disables, capped at 240). Exec-first; any wait failure keeps handles.',
+        },
+        returnWhen: {
+          type: 'string',
+          enum: ['all', 'any', 'all_or_urgent'],
+          description: 'First-wait batch wake policy (default all_or_urgent).',
+        },
+        waitMode: {
+          type: 'string',
+          enum: ['legacy', 'turn_end'],
+          description: 'First-wait turn mode (default turn_end).',
+        },
       },
       required: ['chunks'],
       additionalProperties: false,
@@ -651,13 +695,34 @@ const TOOLS = [
       properties: {
         action: {
           type: 'string',
-          enum: ['list', 'pin', 'unpin', 'autoFold', 'hostArchive', 'manualTakeover'],
+          enum: [
+            'list',
+            'pin',
+            'unpin',
+            'autoFold',
+            'hostArchive',
+            'manualTakeover',
+            'createEmpty',
+            'reconcile',
+            'archive',
+            'unarchive',
+            'undo',
+          ],
         },
         sessionId: { type: 'string', description: 'Bridge-derived session id for preference actions.' },
         value: {
           type: 'boolean',
           description: 'For autoFold/hostArchive/manualTakeover: false undoes the action (default true).',
         },
+        sourceConversationId: { type: 'string', description: 'Track A: AGY source conversation to hand off.' },
+        conversationId: { type: 'string', description: 'Track A: AGY conversation id to archive/unarchive.' },
+        projectId: { type: 'string', description: 'Track A reconcile: project id.' },
+        environmentId: { type: 'string', description: 'Track A reconcile: environment id.' },
+        title: { type: 'string', description: 'Track A: new/reconciled conversation title.' },
+        tags: { type: 'array', items: { type: 'string' }, description: 'Track A empty-create tags.' },
+        expectedProjectId: { type: 'string', description: 'Track A empty-create project guard.' },
+        startedAt: { type: 'number', description: 'Track A reconcile: create start epoch ms.' },
+        windowMs: { type: 'number', description: 'Track A reconcile: search window.' },
       },
       required: ['action'],
       additionalProperties: false,
@@ -689,6 +754,25 @@ const TOOLS = [
         archiveOldSession: { type: 'boolean' },
       },
       required: ['action', 'sourceSessionId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dsh_pilots',
+    description:
+      'Report gray-release pilot switches and verify the local long-wait capability. Status is read-only; calibration actions fail closed when no host budget prover is available.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['status', 'calibrate_host_budget', 'confirm_host_budget', 'invalidate_host_budget'],
+          description: 'status (def) | calibrate_host_budget | confirm_host_budget | invalidate_host_budget.',
+        },
+        tierSec: { type: 'number', description: 'Calibration tier (s).' },
+        probeId: { type: 'string', description: 'Calibration probe id.' },
+        challenge: { type: 'string', description: 'One-time calibration challenge.' },
+      },
       additionalProperties: false,
     },
   },
@@ -744,6 +828,7 @@ const ROUTES = Object.freeze({
   dsh_settings: { scope: 'read', method: 'GET', path: '/bridge/settings' },
   dsh_session_manage: { scope: 'read', method: 'GET', path: '/bridge/sessions/manage' },
   dsh_handoff_draft: { scope: 'exec', method: 'POST', path: '/bridge/handoff/draft' },
+  dsh_pilots: { scope: 'read', method: 'GET', path: '/bridge/settings' },
 });
 
 /* ------------------------------------------------------------------ *
@@ -985,6 +1070,8 @@ const CODEX_WAIT_STEER_SLICE_MS = 1_500;
 /** B4/F5: AGY caller cap; incoming deadlineAtMs can only reduce this. */
 const AGY_WAIT_CALLER_CAP_MS = 240_000;
 const STEER_SIGNAL_FILE = 'steer-interrupt.json';
+/** Last conversation archived by track A: makes `undo` a true one-click restore. */
+let lastArchivedTrackAConversationId = '';
 
 function isDisabledSwitch(value) {
   return DISABLED_SWITCH.has(String(value ?? '').trim().toLowerCase());
@@ -1203,6 +1290,250 @@ export function consumeSteerInterruptSignal(signalPath, startedAt, context = {})
   }
 }
 
+/* ------------------------------------------------------------------ *
+ * Long-wait Steer quick-break + no-CDP read-only timing probe
+ *
+ * The probe records T0 (wait started) .. T5 (receipt returned) locally.
+ * It never enables an unverified capability: until a real host run proves
+ * the timings, the reported state stays `unverified` and fail-closed.
+ * ------------------------------------------------------------------ */
+
+const WAIT_TIMING_POINTS = Object.freeze(['T0', 'T1', 'T2', 'T3', 'T4', 'T5']);
+let lastWaitTimingProbe = null;
+let composerWaitMonitor = null;
+
+/** Optional capsule-injector monitor (or compatible object) used while waiting. */
+export function setComposerWaitMonitor(monitor) {
+  composerWaitMonitor = monitor && typeof monitor === 'object' ? monitor : null;
+  return composerWaitMonitor;
+}
+
+function createWaitTimingProbe() {
+  const startedAt = Date.now();
+  const points = Object.fromEntries(WAIT_TIMING_POINTS.map((label) => [label, null]));
+  const api = {
+    points,
+    mark(label, at = Date.now()) {
+      if (WAIT_TIMING_POINTS.includes(label) && points[label] === null) {
+        const value = Number(at);
+        points[label] = Number.isFinite(value) ? value : Date.now();
+      }
+      return api;
+    },
+    snapshot() {
+      return {
+        capabilityState: 'unverified',
+        verification: 'unverified',
+        verified: false,
+        effectiveActive: false,
+        failClosed: true,
+        startedAt,
+        points: { ...points },
+      };
+    },
+  };
+  return api;
+}
+
+function publishWaitTimingProbe(probe) {
+  if (!probe || typeof probe.snapshot !== 'function') return null;
+  lastWaitTimingProbe = probe.snapshot();
+  return lastWaitTimingProbe;
+}
+
+/** Read-only diagnostic view; never claims verification without real evidence. */
+export function readWaitTimingProbe() {
+  if (!lastWaitTimingProbe) {
+    const points = Object.fromEntries(WAIT_TIMING_POINTS.map((label) => [label, null]));
+    return {
+      capabilityState: 'unverified',
+      verification: 'unverified',
+      verified: false,
+      effectiveActive: false,
+      failClosed: true,
+      startedAt: null,
+      points,
+    };
+  }
+  return { ...lastWaitTimingProbe, points: { ...lastWaitTimingProbe.points } };
+}
+
+function attachComposerAbort(monitor, onSubmitted, probe, controller) {
+  if (!monitor || typeof monitor !== 'object' || typeof onSubmitted !== 'function') return () => {};
+  let previous = null;
+  try {
+    previous = monitor.onComposerSubmitted;
+  } catch {
+    previous = null;
+  }
+  const wrapped = (event) => {
+    onSubmitted(event);
+    if (typeof previous === 'function') {
+      try {
+        previous(event);
+      } catch {
+        /* the host callback must never break the wait abort */
+      }
+    }
+  };
+  try {
+    monitor.onComposerSubmitted = wrapped;
+  } catch {
+    return () => {};
+  }
+  return () => {
+    try {
+      if (monitor.onComposerSubmitted === wrapped) {
+        monitor.onComposerSubmitted = typeof previous === 'function' ? previous : null;
+      }
+    } catch {
+      /* monitor was disposed */
+    }
+  };
+}
+
+/**
+ * Combine one local AbortController with the optional host signal, the
+ * steer-signal watcher and an optional composer-submission monitor.
+ * A host cancel stays a host cancel; a Steer/composer event is reported as
+ * `steer_interrupted` after the HTTP request is destroyed immediately.
+ */
+function createWaitSteerBridge({ env = process.env, hostSignal, startedAt, context = {}, options = {} } = {}) {
+  const probe = createWaitTimingProbe();
+  probe.mark('T0');
+  const controller = new AbortController();
+  const cleanups = [];
+  let composerInterrupted = false;
+  let disposed = false;
+  const steerEnabled = isSteerCheckEnabled(env);
+  const watcher = steerEnabled
+    ? createSteerWatcher({
+        env,
+        signalPath: resolveSteerSignalFilePath(env),
+        startedAt,
+        context,
+        ...(Number.isFinite(Number(options.steerPollMs)) ? { pollMs: Number(options.steerPollMs) } : {}),
+      })
+    : null;
+
+  const abortController = (reason) => {
+    if (controller.signal.aborted) return;
+    try {
+      controller.abort(reason);
+    } catch {
+      /* already aborted */
+    }
+  };
+
+  if (hostSignal && typeof hostSignal === 'object' && typeof hostSignal.aborted === 'boolean') {
+    const onHostAbort = () => abortController(hostSignal.reason);
+    if (hostSignal.aborted) onHostAbort();
+    else if (typeof hostSignal.addEventListener === 'function') {
+      hostSignal.addEventListener('abort', onHostAbort, { once: true });
+      cleanups.push(() => hostSignal.removeEventListener?.('abort', onHostAbort));
+    }
+  }
+
+  if (watcher) {
+    const onSteerAbort = () => {
+      probe.mark('T2');
+      abortController(watcher.signal.reason || new SteerInterruptError());
+    };
+    if (watcher.signal.aborted) onSteerAbort();
+    else {
+      watcher.signal.addEventListener('abort', onSteerAbort, { once: true });
+      cleanups.push(() => watcher.signal.removeEventListener('abort', onSteerAbort));
+    }
+    watcher.start();
+  }
+
+  let restoreComposer = () => {};
+  if (steerEnabled) {
+    const monitor =
+      options.composerMonitor ||
+      options.capsuleMonitor ||
+      options.composerSubmissionMonitor ||
+      (options.onComposerSubmitted && typeof options.onComposerSubmitted === 'object'
+        ? options.onComposerSubmitted
+        : null) ||
+      composerWaitMonitor;
+    restoreComposer = attachComposerAbort(
+      monitor,
+      () => {
+        composerInterrupted = true;
+        probe.mark('T2');
+        abortController(new SteerInterruptError());
+      },
+      probe,
+      controller,
+    );
+    cleanups.push(restoreComposer);
+  }
+
+  const isSteerInterrupted = () => Boolean(composerInterrupted || (watcher && watcher.isInterrupted()));
+
+  return {
+    signal: controller.signal,
+    controller,
+    probe,
+    watcher,
+    mark: (label) => probe.mark(label),
+    markCallStarted: () => probe.mark('T1'),
+    markHttpSettled: () => probe.mark('T3'),
+    async check() {
+      if (!watcher) return isSteerInterrupted();
+      let hit = false;
+      try {
+        hit = await watcher.check();
+      } catch {
+        hit = false;
+      }
+      if (hit) probe.mark('T2');
+      return isSteerInterrupted();
+    },
+    isSteerInterrupted,
+    finalize() {
+      probe.mark('T4');
+      probe.mark('T5');
+      publishWaitTimingProbe(probe);
+      const snapshot = probe.snapshot();
+      this.lastProbe = snapshot;
+      return snapshot;
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      for (const cleanup of cleanups) {
+        try {
+          cleanup();
+        } catch {
+          /* best effort */
+        }
+      }
+      try {
+        watcher?.dispose();
+      } catch {
+        /* best effort */
+      }
+    },
+  };
+}
+
+function steerInterruptedPayload({ sessionId = null, nextSeq = 0, jobId = '', extra = null } = {}) {
+  const seq = Number(nextSeq);
+  return {
+    ...(extra && typeof extra === 'object' && !Array.isArray(extra) ? extra : {}),
+    ok: true,
+    waitStatus: 'steer_interrupted',
+    reason: 'user_input_steer',
+    steerInterrupted: true,
+    backgroundRunning: true,
+    sessionId: typeof sessionId === 'string' && sessionId !== '' ? sessionId : null,
+    nextSeq: Number.isFinite(seq) ? seq : 0,
+    ...(jobId ? { jobId } : {}),
+  };
+}
+
 function clampCodexWaitMs(ms) {
   if (!Number.isFinite(ms) || ms < 0) return CODEX_WAIT_DEFAULT_MS;
   return Math.min(CODEX_WAIT_MAX_MS, Math.floor(ms));
@@ -1243,12 +1574,23 @@ function positiveDeadlineValue(value) {
   return Number.isFinite(numeric) && numeric > 0 ? Math.floor(numeric) : null;
 }
 
-async function dispatchCodexWait(toolName, route, payload, verbose, callerTicket = '') {
+function resolveWaitCacheDeadline(payload = {}, nowMs = Date.now()) {
+  const rawCache = positiveDeadlineValue(payload.cacheDeadlineAt);
+  const envCache = positiveDeadlineValue(process.env.DSH_BRIDGE_CACHE_DEADLINE_AT);
+  const legacy = positiveDeadlineValue(payload.deadlineAtMs);
+  if (rawCache !== null) return rawCache;
+  if (envCache !== null) return envCache;
+  if (legacy !== null) return legacy;
+  return Math.floor(nowMs + WAIT_POLICY_DEFAULTS.cacheTtlSec * 1000);
+}
+
+async function dispatchCodexWait(toolName, route, payload, verbose, callerTicket = '', context = {}) {
   const requestedWaitMs = resolveCodexWaitMs(payload);
   const jobId = typeof payload.jobId === 'string' ? payload.jobId.trim() : '';
   // B4/F5: control fields are local only and never reach the bridge body.
   const {
     deadlineAtMs: rawDeadlineAtMs,
+    cacheDeadlineAt: rawCacheDeadlineAt,
     conversationId: rawConversationId,
     waitId: rawWaitId,
     bootId: rawBootId,
@@ -1261,95 +1603,152 @@ async function dispatchCodexWait(toolName, route, payload, verbose, callerTicket
   const bootId = typeof rawBootId === 'string' ? rawBootId.trim() : '';
   const steerEnabled = isSteerCheckEnabled(process.env);
   const startedAt = Date.now();
-  // The AGY caller cap is 240s. An incoming absolute deadline can only tighten it.
-  const cappedWaitMs =
-    incomingDeadlineAtMs !== null || steerEnabled
-      ? Math.min(requestedWaitMs, AGY_WAIT_CALLER_CAP_MS)
-      : requestedWaitMs;
-  const requestedDeadlineAtMs = startedAt + cappedWaitMs;
-  const deadlineAtMs =
-    incomingDeadlineAtMs !== null
-      ? Math.min(requestedDeadlineAtMs, incomingDeadlineAtMs)
-      : requestedDeadlineAtMs;
+  const cacheDeadlineAt = resolveWaitCacheDeadline(payload, startedAt);
+  const explicitCacheDeadline =
+    positiveDeadlineValue(rawCacheDeadlineAt) !== null ||
+    positiveDeadlineValue(process.env.DSH_BRIDGE_CACHE_DEADLINE_AT) !== null ||
+    incomingDeadlineAtMs !== null;
+  // Legacy compatibility: without Steer and without an explicit deadline the
+  // pre-wave-3 caller may still use the full 600s Codex budget. Steer-aware and
+  // deadline-bearing calls use the 240s AGY call cap; the cache deadline is
+  // always returned intact (never rewritten to the call cap).
+  const legacyUncapped = !steerEnabled && !explicitCacheDeadline;
+  const callCapMs = legacyUncapped ? requestedWaitMs : AGY_WAIT_CALLER_CAP_MS;
+  const callDeadlineAtMs = legacyUncapped
+    ? Math.floor(startedAt + requestedWaitMs)
+    : resolveCallDeadlineAt(startedAt, cacheDeadlineAt, AGY_WAIT_CALLER_CAP_MS);
+  const requestedDeadlineAtMs = startedAt + Math.min(requestedWaitMs, callCapMs);
+  const deadlineAtMs = Math.min(
+    requestedDeadlineAtMs,
+    callDeadlineAtMs,
+    incomingDeadlineAtMs === null ? Number.POSITIVE_INFINITY : incomingDeadlineAtMs,
+  );
   const requests = { jobId, requestedWaitMs, startedAt, deadlineAtMs };
-  const body = { ...cleanPayload, timeoutMs: requestedWaitMs };
+  const body = { ...cleanPayload, timeoutMs: Math.min(requestedWaitMs, callCapMs) };
   if (payload.timeoutMs === undefined && payload.timeoutSec !== undefined) {
-    body.timeoutSec = requestedWaitMs / 1000;
+    body.timeoutSec = body.timeoutMs / 1000;
   }
+  const bridge = createWaitSteerBridge({
+    env: process.env,
+    hostSignal: context.signal,
+    startedAt,
+    context: { conversationId, waitId: controlWaitId, jobId, bootId },
+    options: context,
+  });
+
+  const withDeadlines = (payloadOut) => ({
+    ...payloadOut,
+    cacheDeadlineAt,
+    callDeadlineAtMs,
+    deadlineAtMs,
+  });
 
   const timeoutOutput = (base) => {
+    bridge.finalize();
     const payloadOut = {
       ...codexWaitOutputPayload(base, requests),
       waitStatus: 'timeout',
       taskStatus: (base && base.taskStatus) || 'running',
-      deadlineAtMs,
       backgroundRunning: true,
       running: true,
     };
+    const sparse = compactResponse(withDeadlines(payloadOut), { verbose });
+    return okResult({ ...sparse, _route: route.path, _scope: route.scope });
+  };
+
+  const finishSteer = (last) => {
+    bridge.finalize();
+    const payloadOut = steerInterruptedPayload({
+      sessionId: (last && last.sessionId) || payload.sessionId || null,
+      nextSeq: (last && last.nextSeq) || 0,
+      jobId,
+    });
     const sparse = compactResponse(payloadOut, { verbose });
     return okResult({ ...sparse, _route: route.path, _scope: route.scope });
   };
 
-  if (requestedWaitMs > 0 && deadlineAtMs <= Date.now()) {
-    return timeoutOutput(null);
-  }
+  try {
+    if (requestedWaitMs > 0 && deadlineAtMs <= Date.now()) {
+      return timeoutOutput(null);
+    }
 
-  // 关闭 Steer 感知或 0 预算：单次请求，保持原语义。
-  if (!steerEnabled || requestedWaitMs === 0) {
-    const remainingMs = Math.max(0, deadlineAtMs - Date.now());
-    const effectiveWaitMs = Math.min(requestedWaitMs, remainingMs);
-    if (requestedWaitMs > 0 && effectiveWaitMs <= 0) return timeoutOutput(null);
-    const result = await callBridge(route.path, {
-      scope: route.scope,
-      method: route.method,
-      body: { ...body, timeoutMs: effectiveWaitMs },
-      timeoutMs: Math.min(615_000, Math.max(effectiveWaitMs + 20_000, 20_000)),
-      ...(callerTicket !== '' ? { callerTicket } : {}),
-    });
-    const sparse = compactResponse(result, { verbose });
-    return okResult({ ...sparse, deadlineAtMs, _route: route.path, _scope: route.scope });
-  }
-
-  const signalPath = resolveSteerSignalPath(process.env);
-  const steerContext = { conversationId, waitId: controlWaitId, jobId, bootId };
-  let last = null;
-  for (;;) {
-    const remaining = deadlineAtMs - Date.now();
-    if (remaining <= 0) return timeoutOutput(last);
-    if (consumeSteerInterruptSignal(signalPath, startedAt, steerContext)) {
-      const payloadOut = {
-        ...codexWaitOutputPayload(last, requests),
-        waitStatus: 'steer_interrupted',
-        taskStatus: (last && last.taskStatus) || 'running',
-        steerInterrupted: true,
-        deadlineAtMs,
-      };
-      const sparse = compactResponse(payloadOut, { verbose });
+    // 关闭 Steer 感知或 0 预算：单次请求，保持原语义（宿主取消仍会秒断）。
+    if (!steerEnabled || requestedWaitMs === 0) {
+      // Without an explicit deadline the requested budget is the authority;
+      // subtracting Date.now() here would shave the default 210s by 1ms.
+      const remainingMs = explicitCacheDeadline
+        ? Math.max(0, deadlineAtMs - Date.now())
+        : requestedWaitMs;
+      const effectiveWaitMs = Math.min(requestedWaitMs, remainingMs);
+      if (requestedWaitMs > 0 && effectiveWaitMs <= 0) return timeoutOutput(null);
+      bridge.markCallStarted();
+      let result;
+      try {
+        result = await callBridge(route.path, {
+          scope: route.scope,
+          method: route.method,
+          body: { ...body, timeoutMs: effectiveWaitMs },
+          timeoutMs: Math.min(615_000, Math.max(effectiveWaitMs + 20_000, 20_000)),
+          signal: bridge.signal,
+          ...(callerTicket !== '' ? { callerTicket } : {}),
+        });
+      } catch (error) {
+        bridge.markHttpSettled();
+        if (bridge.isSteerInterrupted()) return finishSteer(null);
+        throw error;
+      }
+      bridge.markHttpSettled();
+      if (bridge.isSteerInterrupted()) return finishSteer(result);
+      bridge.finalize();
+      const sparse = compactResponse(withDeadlines(result), { verbose });
       return okResult({ ...sparse, _route: route.path, _scope: route.scope });
     }
-    const sliceMs = Math.max(1, Math.min(CODEX_WAIT_STEER_SLICE_MS, remaining));
-    const response = await callBridge(route.path, {
-      scope: route.scope,
-      method: route.method,
-      body: {
-        ...body,
-        timeoutMs: sliceMs,
-        ...(body.timeoutSec !== undefined ? { timeoutSec: sliceMs / 1000 } : {}),
-      },
-      timeoutMs: Math.max(5_000, sliceMs + 15_000),
-      ...(callerTicket !== '' ? { callerTicket } : {}),
-    });
-    last = response && typeof response === 'object' ? response : null;
-    const waitStatus = last && typeof last.waitStatus === 'string' ? last.waitStatus : '';
-    if (waitStatus !== 'timeout') {
-      const sparse = compactResponse(last || response, { verbose });
-      return okResult({ ...sparse, deadlineAtMs, _route: route.path, _scope: route.scope });
+
+    let last = null;
+    for (;;) {
+      const remaining = deadlineAtMs - Date.now();
+      if (remaining <= 0) return timeoutOutput(last);
+      if (await bridge.check()) return finishSteer(last);
+      const sliceMs = Math.max(1, Math.min(CODEX_WAIT_STEER_SLICE_MS, remaining));
+      bridge.markCallStarted();
+      let response;
+      try {
+        response = await callBridge(route.path, {
+          scope: route.scope,
+          method: route.method,
+          body: {
+            ...body,
+            timeoutMs: sliceMs,
+            ...(body.timeoutSec !== undefined ? { timeoutSec: sliceMs / 1000 } : {}),
+          },
+          timeoutMs: Math.max(5_000, sliceMs + 15_000),
+          signal: bridge.signal,
+          ...(callerTicket !== '' ? { callerTicket } : {}),
+        });
+      } catch (error) {
+        bridge.markHttpSettled();
+        if (bridge.isSteerInterrupted()) return finishSteer(last);
+        throw error;
+      }
+      bridge.markHttpSettled();
+      last = response && typeof response === 'object' ? response : null;
+      if (bridge.isSteerInterrupted()) return finishSteer(last);
+      const waitStatus = last && typeof last.waitStatus === 'string' ? last.waitStatus : '';
+      if (waitStatus !== 'timeout') {
+        bridge.finalize();
+        const sparse = compactResponse(withDeadlines(last || response), { verbose });
+        return okResult({ ...sparse, _route: route.path, _scope: route.scope });
+      }
+      if (Date.now() >= deadlineAtMs) return timeoutOutput(last);
     }
-    if (Date.now() >= deadlineAtMs) return timeoutOutput(last);
+  } finally {
+    bridge.dispose();
   }
 }
 
-export async function dispatchTool(toolName, args) {
+export async function dispatchTool(toolName, args, context = {}) {
+  const contextOptions = context && typeof context === 'object' ? context : {};
+  const hostSignal = contextOptions.signal;
   const payload = args && typeof args === 'object' ? { ...args } : {};
   // `verbose` 是纯客户端开关：先摘掉，绝不下发给 HTTP 桥（后端 schema 会拒绝多余字段）。
   const verbose = payload.verbose === true;
@@ -1359,15 +1758,45 @@ export async function dispatchTool(toolName, args) {
     ? payload[CALLER_TICKET_FIELD].trim()
     : '';
   delete payload[CALLER_TICKET_FIELD];
+  // 显式负值预算不是「没给」：直接拒绝，绝不静默回退默认秒数。
+  if (
+    (toolName === 'dsh_wait' || toolName === 'codex_wait') &&
+    Object.prototype.hasOwnProperty.call(payload, 'timeoutSec') &&
+    Number.isFinite(Number(payload.timeoutSec)) &&
+    Number(payload.timeoutSec) < 0
+  ) {
+    return failResult({
+      tool: toolName,
+      code: 'INVALID_TIMEOUT_SEC',
+      error: 'timeoutSec must be >= 0 (negative values are rejected, not defaulted)',
+    });
+  }
+  if (
+    toolName === 'codex_wait' &&
+    Object.prototype.hasOwnProperty.call(payload, 'timeoutMs') &&
+    Number.isFinite(Number(payload.timeoutMs)) &&
+    Number(payload.timeoutMs) < 0
+  ) {
+    return failResult({
+      tool: toolName,
+      code: 'INVALID_TIMEOUT_SEC',
+      error: 'timeoutMs must be >= 0 (negative values are rejected, not defaulted)',
+    });
+  }
   // F5: wait-control fields are consumed by the dedicated wait branches only;
   // every other strict bridge body must never see them.
   if (toolName !== 'dsh_wait' && toolName !== 'codex_wait') {
     delete payload.deadlineAtMs;
-    delete payload.conversationId;
+    delete payload.cacheDeadlineAt;
+    delete payload.callDeadlineAtMs;
+    // dsh_session_manage 的轨道 A 需要 conversationId；其余工具仍剥离该控制字段。
+    if (toolName !== 'dsh_session_manage') delete payload.conversationId;
     delete payload.bootId;
   }
   // 回包姿态：显式 `verbose: true` 或 `DSH_BRIDGE_VERBOSE_RESPONSE=1`（与稀疏模块同一判定）。
   const fullResponse = isVerboseResponse({ verbose });
+  const callToolBridge = (routePath, options = {}) =>
+    callBridge(routePath, { ...(hostSignal ? { signal: hostSignal } : {}), ...options });
 
   // `dsh_dialogue_sync` 严禁携带 force：schema 根本不暴露它，客户端再剥一次（纵深防御）。
   if (toolName === 'dsh_dialogue_sync') delete payload.force;
@@ -1378,63 +1807,123 @@ export async function dispatchTool(toolName, args) {
       : [];
     const isBatch = targets.length > 0;
     const rawDeadlineAtMs = payload.deadlineAtMs;
+    const rawCacheDeadlineAt = payload.cacheDeadlineAt;
     const rawConversationId = payload.conversationId;
+    const rawBootId = payload.bootId;
     delete payload.deadlineAtMs;
+    delete payload.cacheDeadlineAt;
+    delete payload.callDeadlineAtMs;
     delete payload.conversationId;
     delete payload.bootId;
-    const incomingDeadlineAtMs = positiveDeadlineValue(rawDeadlineAtMs);
     const nowMs = Date.now();
-    const callerDeadlineAtMs = nowMs + AGY_WAIT_CALLER_CAP_MS;
-    const deadlineAtMs =
-      incomingDeadlineAtMs !== null
-        ? Math.min(incomingDeadlineAtMs, callerDeadlineAtMs)
-        : callerDeadlineAtMs;
-    const remainingMs = deadlineAtMs - nowMs;
+    const cacheDeadlineAt = resolveWaitCacheDeadline(
+      { cacheDeadlineAt: rawCacheDeadlineAt, deadlineAtMs: rawDeadlineAtMs },
+      nowMs,
+    );
+    // Only the current call is capped at 240s; the shared cache deadline is
+    // returned untouched so PostToolUse can continue in the same cache window.
+    const callDeadlineAtMs = resolveCallDeadlineAt(nowMs, cacheDeadlineAt, AGY_WAIT_CALLER_CAP_MS);
+    const remainingMs = callDeadlineAtMs - nowMs;
     const routePath = isBatch ? '/bridge/wait-batch' : '/bridge/wait';
-    if (remainingMs <= 0) {
-      const timeoutPayload = {
-        ok: true,
-        waitStatus: 'timeout',
-        taskStatus: 'running',
-        running: true,
-        timedOut: true,
-        isNormalTimeout: true,
-        backgroundRunning: true,
-        deadlineAtMs,
-        ...(typeof payload.waitId === 'string' && payload.waitId.trim() !== ''
-          ? { waitId: payload.waitId.trim() }
-          : {}),
-        ...(typeof rawConversationId === 'string' && rawConversationId.trim() !== ''
-          ? { conversationId: rawConversationId.trim() }
-          : {}),
-      };
-      const sparse = compactResponse(timeoutPayload, { verbose });
-      return okResult({ ...sparse, _route: routePath });
-    }
-    const requestedSecRaw = Number(payload.timeoutSec);
-    const requestedSec = Number.isFinite(requestedSecRaw) && requestedSecRaw >= 0 ? requestedSecRaw : 120;
-    const deadlineCapSec =
-      incomingDeadlineAtMs !== null
-        ? Math.max(0, (deadlineAtMs - nowMs) / 1000)
-        : AGY_WAIT_CALLER_CAP_MS / 1000;
-    const boundedSec = Math.max(0, Math.min(requestedSec, deadlineCapSec));
-    const body = {
-      ...payload,
-      timeoutSec: boundedSec,
-      ...(isBatch
-        ? { targets, mode: typeof payload.mode === 'string' && payload.mode.trim() ? payload.mode : 'all' }
-        : { messagesMode: payload.messagesMode || 'final_only' }),
-    };
-    const wait = waitOptions(body);
-    const result = await callBridge(routePath, {
-      scope: 'read',
-      method: 'POST',
-      body: wait.payload,
-      timeoutMs: wait.httpMs,
-      ...(callerTicket !== '' ? { callerTicket } : {}),
+    const primarySessionId =
+      (typeof payload.sessionId === 'string' && payload.sessionId.trim()) ||
+      (isBatch && typeof targets[0]?.sessionId === 'string' ? targets[0].sessionId.trim() : '') ||
+      '';
+    const waitId = typeof payload.waitId === 'string' ? payload.waitId.trim() : '';
+    const bridge = createWaitSteerBridge({
+      env: process.env,
+      hostSignal,
+      startedAt: nowMs,
+      context: {
+        sessionId: primarySessionId,
+        conversationId: typeof rawConversationId === 'string' ? rawConversationId.trim() : '',
+        waitId,
+        bootId: typeof rawBootId === 'string' ? rawBootId.trim() : '',
+      },
+      options: contextOptions,
     });
-    const sparse = compactResponse(result, { verbose });
-    return okResult({ ...sparse, deadlineAtMs, _route: routePath });
+
+    const finishSteer = (last) => {
+      bridge.finalize();
+      const sessionId =
+        (last && last.sessionId) ||
+        primarySessionId ||
+        null;
+      const lastSeq =
+        last && last.nextSeq !== undefined && last.nextSeq !== null ? Number(last.nextSeq) : Number.NaN;
+      const targetSeq = Number(isBatch ? targets[0]?.sinceSeq : payload.sinceSeq);
+      const nextSeq = Number.isFinite(lastSeq)
+        ? lastSeq
+        : Number.isFinite(targetSeq)
+          ? targetSeq
+          : 0;
+      const payloadOut = steerInterruptedPayload({ sessionId, nextSeq });
+      const sparse = compactResponse(payloadOut, { verbose });
+      return okResult({ ...sparse, _route: routePath });
+    };
+
+    try {
+      if (remainingMs <= 0) {
+        bridge.finalize();
+        const timeoutPayload = {
+          ok: true,
+          waitStatus: 'timeout',
+          taskStatus: 'running',
+          running: true,
+          timedOut: true,
+          isNormalTimeout: true,
+          backgroundRunning: true,
+          cacheDeadlineAt,
+          callDeadlineAtMs,
+          deadlineAtMs: callDeadlineAtMs,
+          ...(waitId !== '' ? { waitId } : {}),
+          ...(typeof rawConversationId === 'string' && rawConversationId.trim() !== ''
+            ? { conversationId: rawConversationId.trim() }
+            : {}),
+        };
+        const sparse = compactResponse(timeoutPayload, { verbose });
+        return okResult({ ...sparse, _route: routePath });
+      }
+      const requestedSecRaw = Number(payload.timeoutSec);
+      const requestedSec = Number.isFinite(requestedSecRaw) && requestedSecRaw >= 0 ? requestedSecRaw : 120;
+      const deadlineCapSec = Math.max(0, (callDeadlineAtMs - nowMs) / 1000);
+      const boundedSec = Math.max(0, Math.min(requestedSec, deadlineCapSec));
+      const body = {
+        ...payload,
+        timeoutSec: boundedSec,
+        ...(isBatch
+          ? { targets, mode: typeof payload.mode === 'string' && payload.mode.trim() ? payload.mode : 'all' }
+          : { messagesMode: payload.messagesMode || 'final_only' }),
+      };
+      const wait = waitOptions(body);
+      bridge.markCallStarted();
+      if (await bridge.check()) return finishSteer(null);
+      let result;
+      try {
+        result = await callBridge(routePath, {
+          scope: 'read',
+          method: 'POST',
+          body: wait.payload,
+          timeoutMs: wait.httpMs,
+          signal: bridge.signal,
+          ...(callerTicket !== '' ? { callerTicket } : {}),
+        });
+      } catch (error) {
+        bridge.markHttpSettled();
+        if (bridge.isSteerInterrupted()) return finishSteer(null);
+        throw error;
+      }
+      bridge.markHttpSettled();
+      if (bridge.isSteerInterrupted()) return finishSteer(result);
+      bridge.finalize();
+      const sparse = compactResponse(
+        { ...result, cacheDeadlineAt, callDeadlineAtMs, deadlineAtMs: callDeadlineAtMs },
+        { verbose },
+      );
+      return okResult({ ...sparse, _route: routePath });
+    } finally {
+      bridge.dispose();
+    }
   }
 
   // `dsh_dialogue_library` 一个工具对应三个端点：`action` 是路由判别符，绝不下发。
@@ -1453,7 +1942,7 @@ export async function dispatchTool(toolName, args) {
     if (action === 'status') {
       const query = dialogueLibraryStatusQuery(payload, verbose);
       const routePath = `/bridge/dialogue-library/status${query === '' ? '' : `?${query}`}`;
-      const result = await callBridge(routePath, {
+      const result = await callToolBridge(routePath, {
         scope: 'read',
         method: 'GET',
         timeoutMs: 10_000,
@@ -1465,7 +1954,7 @@ export async function dispatchTool(toolName, args) {
 
     const routePath =
       action === 'search' ? '/bridge/dialogue-library/search' : '/bridge/dialogue-library/list';
-    const result = await callBridge(routePath, {
+    const result = await callToolBridge(routePath, {
       scope: 'read',
       method: 'POST',
       body: payload,
@@ -1484,7 +1973,7 @@ export async function dispatchTool(toolName, args) {
         : 'get';
     delete payload.action;
     if (action === 'get') {
-      const result = await callBridge('/bridge/settings', {
+      const result = await callToolBridge('/bridge/settings', {
         scope: 'read',
         method: 'GET',
         timeoutMs: 15_000,
@@ -1507,7 +1996,7 @@ export async function dispatchTool(toolName, args) {
           error: 'action="preview" requires nextPreset (economy / balanced / turbo)',
         });
       }
-      const result = await callBridge('/bridge/settings/preview', {
+      const result = await callToolBridge('/bridge/settings/preview', {
         scope: 'read',
         method: 'POST',
         body: { nextPreset },
@@ -1552,7 +2041,7 @@ export async function dispatchTool(toolName, args) {
         body = { ...revision, patch: payload.patch };
       }
       body.action = backendAction;
-      const result = await callBridge('/bridge/settings', {
+      const result = await callToolBridge('/bridge/settings', {
         scope: 'exec',
         method: 'POST',
         body,
@@ -1569,21 +2058,296 @@ export async function dispatchTool(toolName, args) {
     });
   }
 
+  // --- Wave 3: optional merged first wait after chunk dispatch ------------
+  if (toolName === 'dsh_dispatch_chunks') {
+    const rawWaitTimeout = payload.waitTimeoutSec;
+    const waitTimeoutRaw =
+      rawWaitTimeout === undefined || rawWaitTimeout === null || rawWaitTimeout === ''
+        ? 0
+        : Number(rawWaitTimeout);
+    if (rawWaitTimeout !== undefined && rawWaitTimeout !== null && rawWaitTimeout !== '' &&
+        (!Number.isFinite(waitTimeoutRaw) || waitTimeoutRaw < 0)) {
+      return failResult({
+        tool: toolName,
+        code: 'INVALID_WAIT_TIMEOUT_SEC',
+        error: 'waitTimeoutSec must be a non-negative number',
+      });
+    }
+    const waitTimeoutSec =
+      Number.isFinite(waitTimeoutRaw) && waitTimeoutRaw > 0
+        ? Math.min(AGY_WAIT_CALLER_CAP_MS / 1000, waitTimeoutRaw)
+        : 0;
+    const returnWhenRaw = typeof payload.returnWhen === 'string' ? payload.returnWhen.trim() : '';
+    const returnWhen = ['all', 'any', 'all_or_urgent'].includes(returnWhenRaw)
+      ? returnWhenRaw
+      : 'all_or_urgent';
+    const waitModeRaw = typeof payload.waitMode === 'string' ? payload.waitMode.trim() : '';
+    const waitMode = ['legacy', 'turn_end'].includes(waitModeRaw) ? waitModeRaw : 'turn_end';
+    delete payload.waitTimeoutSec;
+    delete payload.returnWhen;
+    delete payload.waitMode;
+
+    let dispatchData;
+    try {
+      dispatchData = await callBridge('/bridge/chunks/dispatch', {
+        scope: 'exec',
+        method: 'POST',
+        body: payload,
+        timeoutMs: 60_000,
+        ...(hostSignal ? { signal: hostSignal } : {}),
+        ...(callerTicket !== '' ? { callerTicket } : {}),
+      });
+    } catch (error) {
+      const body = error && typeof error === 'object' ? error.body : null;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) throw error;
+      dispatchData = body;
+    }
+    if (!dispatchData || typeof dispatchData !== 'object' || Array.isArray(dispatchData)) {
+      dispatchData = { ok: false, code: 'INVALID_DISPATCH_RESPONSE', error: 'dispatch returned no object' };
+    }
+    const dispatchTargets = (Array.isArray(dispatchData.targets) ? dispatchData.targets : [])
+      .filter(
+        (target) =>
+          target &&
+          typeof target === 'object' &&
+          !Array.isArray(target) &&
+          typeof target.sessionId === 'string' &&
+          target.sessionId.trim() !== '',
+      );
+    const dispatchBase = { ...dispatchData, targets: dispatchTargets };
+    if (waitTimeoutSec <= 0 || dispatchTargets.length === 0) {
+      const sparse = compactResponse(dispatchBase, { verbose });
+      const result = okResult({ ...sparse, _route: '/bridge/chunks/dispatch', _scope: 'exec' });
+      return dispatchBase.ok === false ? { ...result, isError: true } : result;
+    }
+
+    const waitTargets = dispatchTargets.map((target) => {
+      const seq = Number(target.sinceSeq);
+      return {
+        ...(typeof target.chunkId === 'string' && target.chunkId !== '' ? { chunkId: target.chunkId } : {}),
+        sessionId: target.sessionId.trim(),
+        sinceSeq: Number.isFinite(seq) ? Math.max(0, Math.floor(seq)) : 0,
+        ...(typeof target.completionMarker === 'string' && target.completionMarker !== ''
+          ? { completionMarker: target.completionMarker }
+          : {}),
+      };
+    });
+    const startedAt = Date.now();
+    const cacheDeadlineAt = resolveWaitCacheDeadline({}, startedAt);
+    const callDeadlineAtMs = resolveCallDeadlineAt(startedAt, cacheDeadlineAt, AGY_WAIT_CALLER_CAP_MS);
+    const waitDeadlineAt = Math.min(startedAt + waitTimeoutSec * 1000, callDeadlineAtMs);
+    const waitMs = Math.max(0, waitDeadlineAt - startedAt);
+    const waitBody = {
+      targets: waitTargets,
+      mode: 'all',
+      returnWhen,
+      waitMode,
+      timeoutSec: waitMs / 1000,
+      messagesMode: 'final_only',
+    };
+    const wait = waitOptions(waitBody);
+    const firstWaitMeta = { waitTimeoutSec, returnWhen, waitMode, merged: true };
+    const baseWithWait = () => ({
+      ...dispatchBase,
+      targets: dispatchTargets,
+      ...(Array.isArray(dispatchData.dispatched) ? { dispatched: dispatchData.dispatched } : {}),
+    });
+    const bridge = createWaitSteerBridge({
+      env: process.env,
+      hostSignal,
+      startedAt,
+      context: {
+        sessionId: waitTargets[0]?.sessionId || '',
+        conversationId:
+          typeof payload.conversationId === 'string' ? payload.conversationId.trim() : '',
+        bootId: '',
+      },
+      options: contextOptions,
+    });
+    const steerMerged = (last) => {
+      bridge.finalize();
+      const lastSeq =
+        last && last.nextSeq !== undefined && last.nextSeq !== null ? Number(last.nextSeq) : Number.NaN;
+      const payloadOut = steerInterruptedPayload({
+        sessionId:
+          (last && last.sessionId) ||
+          waitTargets[0]?.sessionId ||
+          null,
+        nextSeq: Number.isFinite(lastSeq) ? lastSeq : (waitTargets[0]?.sinceSeq ?? 0),
+        extra: {
+          ...baseWithWait(),
+          firstWait: { ...firstWaitMeta, status: 'steer_interrupted' },
+        },
+      });
+      const sparse = compactResponse(payloadOut, { verbose });
+      return okResult({ ...sparse, _route: '/bridge/wait-batch', _scope: 'read' });
+    };
+
+    try {
+      bridge.markCallStarted();
+      if (await bridge.check()) return steerMerged(null);
+      let waitResult;
+      try {
+        waitResult = await callBridge('/bridge/wait-batch', {
+          scope: 'read',
+          method: 'POST',
+          body: wait.payload,
+          timeoutMs: wait.httpMs,
+          signal: bridge.signal,
+          ...(callerTicket !== '' ? { callerTicket } : {}),
+        });
+      } catch (error) {
+        bridge.markHttpSettled();
+        if (bridge.isSteerInterrupted()) return steerMerged(null);
+        if (hostSignal && hostSignal.aborted) throw error;
+        bridge.finalize();
+        const merged = {
+          ...baseWithWait(),
+          firstWait: { ...firstWaitMeta, status: 'failed' },
+          waitStatus: 'wait_failed',
+          waitErrorCode: error?.code || 'WAIT_FAILED',
+          waitError: error?.message || String(error),
+        };
+        const sparse = compactResponse(merged, { verbose });
+        return okResult({ ...sparse, _route: '/bridge/wait-batch', _scope: 'read' });
+      }
+      bridge.markHttpSettled();
+      if (bridge.isSteerInterrupted()) return steerMerged(waitResult);
+      bridge.finalize();
+      const merged = {
+        ...baseWithWait(),
+        ...(waitResult && typeof waitResult === 'object' && !Array.isArray(waitResult) ? waitResult : {}),
+        targets: dispatchTargets,
+        firstWait: {
+          ...firstWaitMeta,
+          status:
+            waitResult && typeof waitResult.waitStatus === 'string' && waitResult.waitStatus !== ''
+              ? waitResult.waitStatus
+              : 'ok',
+        },
+      };
+      const sparse = compactResponse(merged, { verbose });
+      return okResult({ ...sparse, _route: '/bridge/wait-batch', _scope: 'read' });
+    } finally {
+      bridge.dispose();
+    }
+  }
+
   // --- Batch C: bridge session management --------------------------------
   if (toolName === 'dsh_session_manage') {
     const action =
       typeof payload.action === 'string' && payload.action.trim() !== ''
         ? payload.action.trim()
         : 'list';
-    if (!['list', 'pin', 'unpin', 'autoFold', 'hostArchive', 'manualTakeover'].includes(action)) {
+    const TRACK_A_ACTIONS = Object.freeze({
+      createEmpty: 'createEmpty',
+      emptyCreate: 'createEmpty',
+      create_empty: 'createEmpty',
+      reconcile: 'reconcile',
+      reconcileUncertain: 'reconcile',
+      reconcile_uncertain: 'reconcile',
+      archive: 'archive',
+      archiveConversation: 'archive',
+      archive_conversation: 'archive',
+      unarchive: 'unarchive',
+      unarchiveConversation: 'unarchive',
+      unarchive_conversation: 'unarchive',
+      undo: 'unarchive',
+      undoArchive: 'unarchive',
+      restore: 'unarchive',
+    });
+    const trackAAction = TRACK_A_ACTIONS[action] || TRACK_A_ACTIONS[action.toLowerCase()] || '';
+    if (
+      trackAAction === '' &&
+      !['list', 'pin', 'unpin', 'autoFold', 'hostArchive', 'manualTakeover'].includes(action)
+    ) {
       return failResult({
         tool: toolName,
         code: 'INVALID_ACTION',
         error: `unsupported dsh_session_manage action: ${action}`,
       });
     }
+    if (trackAAction !== '') {
+      const serviceOptions = contextOptions.conversationServiceClient
+        ? { client: contextOptions.conversationServiceClient }
+        : contextOptions.env
+          ? { env: contextOptions.env }
+          : {};
+      const text = (value) => (typeof value === 'string' ? value.trim() : '');
+      const isUndoAction = action.toLowerCase() === 'undo' || action.toLowerCase() === 'undoarchive';
+      let operatedConversationId = '';
+      let result;
+      if (trackAAction === 'createEmpty') {
+        const sourceConversationId =
+          text(payload.sourceConversationId) || text(payload.sourceSessionId);
+        if (sourceConversationId === '') {
+          return failResult({
+            tool: toolName,
+            code: 'SOURCE_CONVERSATION_ID_REQUIRED',
+            error: 'action="createEmpty" requires sourceConversationId',
+          });
+        }
+        const input = { sourceConversationId };
+        if (payload.expectedProjectId !== undefined) input.expectedProjectId = payload.expectedProjectId;
+        if (payload.title !== undefined) input.title = payload.title;
+        if (payload.tags !== undefined) input.tags = payload.tags;
+        result = await createEmptyHandoffConversation(input, serviceOptions);
+      } else if (trackAAction === 'reconcile') {
+        result = await reconcileUncertainConversation(
+          {
+            projectId: payload.projectId,
+            environmentId: payload.environmentId,
+            title: payload.title !== undefined ? payload.title : '',
+            startedAt: payload.startedAt,
+            windowMs: payload.windowMs,
+          },
+          serviceOptions,
+        );
+      } else {
+        const conversationId =
+          text(payload.conversationId) ||
+          text(payload.sessionId) ||
+          (isUndoAction ? lastArchivedTrackAConversationId : '');
+        if (conversationId === '') {
+          return failResult({
+            tool: toolName,
+            code: 'CONVERSATION_ID_REQUIRED',
+            error: `action="${action}" requires conversationId`,
+          });
+        }
+        operatedConversationId = conversationId;
+        result =
+          trackAAction === 'archive'
+            ? await archiveConversation({ conversationId }, serviceOptions)
+            : await unarchiveConversation({ conversationId }, serviceOptions);
+      }
+      const payloadOut = {
+        ...(result && typeof result === 'object' && !Array.isArray(result) ? result : { ok: false, value: result }),
+        trackA: 'conversation_service',
+        action,
+      };
+      if (payloadOut.ok !== false) {
+        if (trackAAction === 'archive' && operatedConversationId !== '') {
+          lastArchivedTrackAConversationId = operatedConversationId;
+        } else if (
+          trackAAction === 'unarchive' &&
+          operatedConversationId !== '' &&
+          operatedConversationId === lastArchivedTrackAConversationId
+        ) {
+          lastArchivedTrackAConversationId = '';
+        }
+      }
+      const sparse = compactResponse(payloadOut, { verbose });
+      const out = okResult({
+        ...sparse,
+        _route: `conversation-service://track-a/${trackAAction}`,
+        _scope: 'exec',
+      });
+      if (payloadOut.ok === false) out.isError = true;
+      return out;
+    }
     if (action === 'list') {
-      const result = await callBridge('/bridge/sessions/manage', {
+      const result = await callToolBridge('/bridge/sessions/manage', {
         scope: 'read',
         method: 'GET',
         timeoutMs: 30_000,
@@ -1602,7 +2366,7 @@ export async function dispatchTool(toolName, args) {
     }
     const body = { action, sessionId };
     if (payload.value !== undefined) body.value = payload.value;
-    const result = await callBridge('/bridge/sessions/manage', {
+    const result = await callToolBridge('/bridge/sessions/manage', {
       scope: 'exec',
       method: 'POST',
       body,
@@ -1636,7 +2400,7 @@ export async function dispatchTool(toolName, args) {
       });
     }
     const body = { ...payload, action, sourceSessionId };
-    const result = await callBridge('/bridge/handoff/draft', {
+    const result = await callToolBridge('/bridge/handoff/draft', {
       scope: 'exec',
       method: 'POST',
       body,
@@ -1645,6 +2409,73 @@ export async function dispatchTool(toolName, args) {
     });
     const sparse = compactResponse(result, { verbose });
     return okResult({ ...sparse, _route: '/bridge/handoff/draft', _scope: 'exec' });
+  }
+
+  // --- Wave 3: gray-release pilots --------------------------------
+  if (toolName === 'dsh_pilots') {
+    const action =
+      typeof payload.action === 'string' && payload.action.trim() !== ''
+        ? payload.action.trim().toLowerCase()
+        : 'status';
+    const probe = readWaitTimingProbe();
+    if (action !== 'status') {
+      return failResult({
+        tool: toolName,
+        code: 'HOST_BUDGET_PROVE_UNAVAILABLE',
+        error:
+          'host budget calibration is fail-closed on this AGY client; no verified no-CDP prover is available',
+      });
+    }
+    let bridgeSettings = null;
+    let bridgeError = null;
+    try {
+      bridgeSettings = await callToolBridge('/bridge/settings', {
+        scope: 'read',
+        method: 'GET',
+        timeoutMs: 15_000,
+        ...(hostSignal ? { signal: hostSignal } : {}),
+        ...(callerTicket !== '' ? { callerTicket } : {}),
+      });
+    } catch (error) {
+      bridgeError = { code: error?.code || 'BRIDGE_ERROR', error: error?.message || String(error) };
+    }
+    const view =
+      bridgeSettings && bridgeSettings.view && typeof bridgeSettings.view === 'object'
+        ? bridgeSettings.view
+        : {};
+    const pilots =
+      view.pilots && typeof view.pilots === 'object'
+        ? view.pilots
+        : bridgeSettings && bridgeSettings.settings && bridgeSettings.settings.pilots &&
+            typeof bridgeSettings.settings.pilots === 'object'
+          ? bridgeSettings.settings.pilots
+          : {};
+    const pilot = {};
+    for (const [key, value] of Object.entries(pilots)) {
+      pilot[key] =
+        value === true ||
+        (value && typeof value === 'object' && (value.effectiveActive === true || value.effectiveEnabled === true));
+    }
+    const payloadOut = {
+      ok: true,
+      action: 'status',
+      product: 'tri',
+      bridgeAvailable: Boolean(bridgeSettings),
+      revision: Number.isInteger(bridgeSettings?.revision) ? bridgeSettings.revision : 0,
+      pilots,
+      pilot,
+      waitSteerProbe: {
+        ...probe,
+        capabilityState: 'unverified',
+        verified: false,
+        effectiveActive: false,
+        failClosed: true,
+        reasonCode: 'STEER_PROBE_UNVERIFIED',
+      },
+      ...(bridgeError ? { bridgeError } : {}),
+    };
+    const sparse = compactResponse(payloadOut, { verbose });
+    return okResult({ ...sparse, _route: '/bridge/settings', _scope: 'read' });
   }
 
   let route = ROUTES[toolName];
@@ -1670,7 +2501,7 @@ export async function dispatchTool(toolName, args) {
 
   // `/bridge/peer/codex/wait` blocks server-side; segmented + Steer-aware dispatch.
   if (toolName === 'codex_wait') {
-    return dispatchCodexWait(toolName, route, payload, verbose, callerTicket);
+    return dispatchCodexWait(toolName, route, payload, verbose, callerTicket, contextOptions);
   }
 
   // codex_steer is deliberately minimal: only jobId + text may cross the wire.
@@ -1746,7 +2577,7 @@ export async function dispatchTool(toolName, args) {
               ? 10_000
               : 25_000;
 
-  const result = await callBridge(route.path, {
+  const result = await callToolBridge(route.path, {
     scope: route.scope,
     method: route.method,
     body: route.method === 'GET' ? undefined : payload,

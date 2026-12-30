@@ -1,13 +1,15 @@
 /**
- * Manual new-session continuation draft core (Batch C / C-3).
+ * Manual new-session continuation draft core (Batch C / C-3, tightened in
+ * Batch D / Wave 1 / Chunk H).
  *
- * This module is deliberately dependency-free (Node >= 22 built-ins only) and
- * has two layers:
+ * This module is deliberately dependency-free (Node >= 22 built-ins plus the
+ * pure local archive policy) and has two layers:
  *
  *   1. `buildHandoffBrief` / `verifyWorkspaceRoots`: pure-ish preview and
  *      fail-closed workspace metadata checks.
  *   2. `HandoffDraftManager`: a persisted, idempotent state machine
- *      (`draft_prepared` -> `session_created` -> `draft_seeded` -> `sent`).
+ *      (`draft_prepared` -> `session_created` -> `draft_seeded` -> `sent`)
+ *      with an explicit `create_uncertain` reconciliation state.
  *
  * Safety invariants:
  *   - A brief is never larger than 4096 UTF-8 bytes and never drops the fixed
@@ -16,6 +18,17 @@
  *     been verified. An unverified workspace produces a local draft only.
  *   - Repeated/concurrent triggers for the same (sourceSessionId, handoffKey)
  *     share one handoffId and never call createSession twice.
+ *   - A timed-out or ambiguous creation enters `create_uncertain`; the manager
+ *     refuses to create a second empty session until the existing target is
+ *     reconciled explicitly.
+ *   - Copying a draft only records `deliveryState = 'draft_copied'`. Only a
+ *     composer write plus read-back verification records `draft_seeded`.
+ *   - `sentEvidence.verified` is true only after a real first-message receipt
+ *     or an explicit trusted `recordSentEvidence` call. A copied or seeded
+ *     draft can never authorize automatic old-session archiving.
+ *   - An explicit `archiveOldSession: false` always revokes an earlier true,
+ *     and a user unarchive permanently blocks automatic archiving for that
+ *     handoff.
  *   - In-flight jobs keep their original owner unless an explicit
  *     `reassignInFlightJob` call records the previous owner.
  *   - The old session's unsent draft is snapshotted verbatim and never
@@ -25,6 +38,21 @@ import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
+import {
+  ARCHIVE_ACTIVE_JOB_STATUSES,
+  ARCHIVE_STATES,
+  applyUnarchiveRestored,
+  evaluateAutoArchiveEligibility,
+  evaluateManualArchiveAllowed,
+} from './archive-policy.mjs';
+
+export {
+  ARCHIVE_STATES,
+  applyUnarchiveRestored,
+  evaluateAutoArchiveEligibility,
+  evaluateManualArchiveAllowed,
+};
+
 export const MAX_BRIEF_BYTES = 4096;
 
 export const BILLING_NOTICE =
@@ -33,6 +61,7 @@ export const BILLING_NOTICE =
 export const HANDOFF_STATES = Object.freeze([
   'draft_prepared',
   'session_created',
+  'create_uncertain',
   'draft_seeded',
   'sent',
 ]);
@@ -40,9 +69,32 @@ export const HANDOFF_STATES = Object.freeze([
 export const HANDOFF_STATE = Object.freeze({
   DRAFT_PREPARED: 'draft_prepared',
   SESSION_CREATED: 'session_created',
+  CREATE_UNCERTAIN: 'create_uncertain',
+  DRAFT_COPIED: 'draft_copied',
   DRAFT_SEEDED: 'draft_seeded',
   SENT: 'sent',
   DRAFT_LOCAL_ONLY: 'draft_local_only',
+});
+
+/** How the prepared brief reaches the target session's composer. */
+export const DELIVERY_METHODS = Object.freeze(['clipboard', 'manual', 'composer']);
+
+/**
+ * Delivery progress for the draft itself. `draft_copied` and `draft_seeded`
+ * are deliberately distinct and neither one authorizes archiving.
+ */
+export const DELIVERY_STATES = Object.freeze([
+  'not_delivered',
+  'draft_copied',
+  'draft_seeded',
+  'sent',
+]);
+
+export const DELIVERY_STATE = Object.freeze({
+  NOT_DELIVERED: 'not_delivered',
+  DRAFT_COPIED: 'draft_copied',
+  DRAFT_SEEDED: 'draft_seeded',
+  SENT: 'sent',
 });
 
 export const WORKSPACE_METADATA_UNVERIFIED = 'WORKSPACE_METADATA_UNVERIFIED';
@@ -69,6 +121,64 @@ function hasOwn(object, key) {
 function normalizeIdentifier(value) {
   if (value === undefined || value === null) return '';
   return String(value).trim();
+}
+
+function normalizeDeliveryMethod(value, fallback = 'composer') {
+  const text = normalizeIdentifier(value).toLowerCase();
+  return DELIVERY_METHODS.includes(text) ? text : fallback;
+}
+
+function normalizeDeliveryState(value, fallback = 'not_delivered') {
+  const text = normalizeIdentifier(value);
+  return DELIVERY_STATES.includes(text) ? text : fallback;
+}
+
+function normalizeObservedAt(value, fallback = '') {
+  if (value === undefined || value === null) return fallback;
+  if (value instanceof Date) {
+    return Number.isFinite(value.getTime()) ? value.toISOString() : fallback;
+  }
+  if (typeof value === 'string') return value.trim() || fallback;
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  return fallback;
+}
+
+function isActiveBridgeJobStatus(value) {
+  return ARCHIVE_ACTIVE_JOB_STATUSES.includes(normalizeIdentifier(value).toLowerCase());
+}
+
+function countActiveBridgeJobs(record) {
+  if (!isObject(record)) return null;
+  if (typeof record.activeBridgeJobCount === 'number' && Number.isFinite(record.activeBridgeJobCount)) {
+    return record.activeBridgeJobCount;
+  }
+  const refs = Array.isArray(record.inFlightJobRefs)
+    ? record.inFlightJobRefs
+    : Array.isArray(record.inFlightJobs)
+      ? record.inFlightJobs
+      : null;
+  if (!refs) return null;
+  let count = 0;
+  for (const ref of refs) {
+    if (!isObject(ref)) continue;
+    if (isActiveBridgeJobStatus(ref.status ?? ref.state)) count += 1;
+  }
+  return count;
+}
+
+function resolvePilotEffectiveActive(source) {
+  if (!isObject(source)) return false;
+  if (typeof source.pilotEffectiveActive === 'boolean') return source.pilotEffectiveActive;
+  const pilots = source.pilots;
+  if (isObject(pilots)) {
+    const entry = pilots.autoArchiveOldSession ?? pilots['pilots.autoArchiveOldSession'];
+    if (isObject(entry) && entry.effectiveActive === true) return true;
+  }
+  return false;
+}
+
+function toBoolean(value) {
+  return value === true;
 }
 
 function byteLength(text) {
@@ -925,8 +1035,15 @@ function transitionRecord(record, nextState, at) {
   if (record.status === nextState) return false;
   const allowed = {
     [HANDOFF_STATE.DRAFT_LOCAL_ONLY]: [HANDOFF_STATE.DRAFT_PREPARED],
-    [HANDOFF_STATE.DRAFT_PREPARED]: [HANDOFF_STATE.SESSION_CREATED],
-    [HANDOFF_STATE.SESSION_CREATED]: [HANDOFF_STATE.DRAFT_SEEDED],
+    [HANDOFF_STATE.DRAFT_PREPARED]: [
+      HANDOFF_STATE.SESSION_CREATED,
+      HANDOFF_STATE.CREATE_UNCERTAIN,
+    ],
+    [HANDOFF_STATE.CREATE_UNCERTAIN]: [HANDOFF_STATE.SESSION_CREATED],
+    [HANDOFF_STATE.SESSION_CREATED]: [
+      HANDOFF_STATE.DRAFT_SEEDED,
+      HANDOFF_STATE.SENT,
+    ],
     [HANDOFF_STATE.DRAFT_SEEDED]: [HANDOFF_STATE.SENT],
   };
   if (!allowed[record.status]?.includes(nextState)) {
@@ -938,9 +1055,12 @@ function transitionRecord(record, nextState, at) {
   record.step = nextState;
   record.state = nextState;
   if (!Array.isArray(record.completedSteps)) record.completedSteps = [];
-  if (!record.completedSteps.includes(nextState)) record.completedSteps.push(nextState);
   if (!isObject(record.stageTimestamps)) record.stageTimestamps = {};
-  record.stageTimestamps[nextState] = at;
+  // `create_uncertain` is a blocking reconciliation state, not progress.
+  if (nextState !== HANDOFF_STATE.CREATE_UNCERTAIN) {
+    if (!record.completedSteps.includes(nextState)) record.completedSteps.push(nextState);
+    record.stageTimestamps[nextState] = at;
+  }
   return true;
 }
 
@@ -1114,6 +1234,22 @@ export class HandoffDraftManager {
       error.code = 'HANDOFF_STATE_CORRUPT';
       throw error;
     }
+    if (!DELIVERY_METHODS.includes(parsed.deliveryMethod)) {
+      parsed.deliveryMethod = 'composer';
+    }
+    let derivedDeliveryState = 'not_delivered';
+    if (parsed.status === HANDOFF_STATE.SENT) derivedDeliveryState = 'sent';
+    else if (parsed.status === HANDOFF_STATE.DRAFT_SEEDED) derivedDeliveryState = 'draft_seeded';
+    if (!DELIVERY_STATES.includes(parsed.deliveryState)) {
+      parsed.deliveryState = derivedDeliveryState;
+    }
+    if (!isObject(parsed.sentEvidence)) parsed.sentEvidence = null;
+    if (typeof parsed.archiveOldSession !== 'boolean') parsed.archiveOldSession = false;
+    if (!ARCHIVE_STATES.includes(parsed.archiveState)) {
+      parsed.archiveState = parsed.archiveOldSession ? 'pending' : 'not_requested';
+    }
+    if (typeof parsed.oldSessionArchived !== 'boolean') parsed.oldSessionArchived = false;
+    if (typeof parsed.restoredByUser !== 'boolean') parsed.restoredByUser = false;
     return parsed;
   }
 
@@ -1145,6 +1281,13 @@ export class HandoffDraftManager {
       targetWorkspaceRoots: [...(record.targetWorkspaceRoots || [])],
       unsentDraftPreserved: record.unsentDraftPreserved === true,
       oldSessionPreserved: record.oldSessionPreserved === true,
+      deliveryMethod: record.deliveryMethod || 'composer',
+      deliveryState: record.deliveryState || DELIVERY_STATE.NOT_DELIVERED,
+      sentEvidence: cloneJsonLike(record.sentEvidence ?? null),
+      archiveOldSession: record.archiveOldSession === true,
+      archiveState: record.archiveState || 'not_requested',
+      oldSessionArchived: record.oldSessionArchived === true,
+      restoredByUser: record.restoredByUser === true,
       completedSteps: [...record.completedSteps],
       record,
       ...extra,
@@ -1153,6 +1296,116 @@ export class HandoffDraftManager {
 
   _failure(code, message, extra = {}) {
     return { ok: false, code, message, ...extra };
+  }
+
+  /**
+   * Apply explicit caller choices to an existing record. In particular an
+   * explicit `archiveOldSession: false` always revokes an earlier `true`; the
+   * checkbox is never latched with an OR expression.
+   */
+  _applyExplicitInputs(record, input) {
+    if (!isObject(record) || !isObject(input)) return false;
+    let changed = false;
+    if (typeof input.archiveOldSession === 'boolean') {
+      if (record.archiveOldSession !== input.archiveOldSession) {
+        record.archiveOldSession = input.archiveOldSession;
+        changed = true;
+      }
+      if (input.archiveOldSession === false) {
+        if (record.archiveState !== 'not_requested') {
+          record.archiveState = 'not_requested';
+          changed = true;
+        }
+      } else if (record.archiveState === 'not_requested') {
+        record.archiveState = 'pending';
+        changed = true;
+      }
+    }
+    if (typeof input.deliveryMethod === 'string') {
+      const method = normalizeDeliveryMethod(
+        input.deliveryMethod,
+        record.deliveryMethod || 'composer',
+      );
+      if (method !== record.deliveryMethod && record.deliveryState !== DELIVERY_STATE.SENT) {
+        record.deliveryMethod = method;
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  _findRecordByHandoffId(handoffId) {
+    const wanted = normalizeIdentifier(handoffId);
+    if (wanted === '' || !fs.existsSync(this.stateDir)) return null;
+    let entries;
+    try {
+      entries = fs.readdirSync(this.stateDir);
+    } catch {
+      return null;
+    }
+    for (const name of entries) {
+      if (!name.startsWith('handoff-') || !name.endsWith('.json')) continue;
+      try {
+        const parsed = JSON.parse(fs.readFileSync(path.join(this.stateDir, name), 'utf8'));
+        if (!isObject(parsed) || parsed.handoffId !== wanted) continue;
+        const sourceSessionId = normalizeIdentifier(parsed.sourceSessionId);
+        const handoffKey = normalizeIdentifier(parsed.handoffKey);
+        if (sourceSessionId === '' || handoffKey === '') return null;
+        return this._readRecord(sourceSessionId, handoffKey);
+      } catch {
+        // Ignore unreadable/corrupt siblings while looking up one handoff id.
+      }
+    }
+    return null;
+  }
+
+  _resolveRecordInput(input) {
+    const source = isObject(input) ? input : {};
+    const sourceSessionId = normalizeIdentifier(source.sourceSessionId ?? source.sourceId);
+    const handoffKey = normalizeIdentifier(source.handoffKey ?? source.key);
+    if (sourceSessionId !== '' && handoffKey !== '') {
+      return this._readRecord(sourceSessionId, handoffKey);
+    }
+    const handoffId = normalizeIdentifier(source.handoffId);
+    if (handoffId !== '') return this._findRecordByHandoffId(handoffId);
+    return null;
+  }
+
+  _findRecordByTargetSessionId(targetSessionId) {
+    const wanted = normalizeIdentifier(targetSessionId);
+    if (wanted === '' || !fs.existsSync(this.stateDir)) return null;
+    let entries;
+    try {
+      entries = fs.readdirSync(this.stateDir);
+    } catch {
+      return null;
+    }
+    for (const name of entries) {
+      if (!name.startsWith('handoff-') || !name.endsWith('.json')) continue;
+      try {
+        const parsed = JSON.parse(fs.readFileSync(path.join(this.stateDir, name), 'utf8'));
+        if (!isObject(parsed)) continue;
+        if (normalizeIdentifier(parsed.targetSessionId) !== wanted) continue;
+        return parsed;
+      } catch {
+        // Ignore unreadable/corrupt siblings while checking target uniqueness.
+      }
+    }
+    return null;
+  }
+
+  _markCreateUncertainState(record, details = {}) {
+    const at = this._now();
+    if (record.status !== HANDOFF_STATE.CREATE_UNCERTAIN) {
+      transitionRecord(record, HANDOFF_STATE.CREATE_UNCERTAIN, at);
+    }
+    record.createUncertainAt = at;
+    record.createUncertain = {
+      at,
+      reason: details.reason || 'CREATE_OUTCOME_UNCERTAIN',
+      detail: details.detail ?? null,
+    };
+    return record.createUncertain;
   }
 
   async _withKeyLock(sourceSessionId, handoffKey, run) {
@@ -1183,6 +1436,10 @@ export class HandoffDraftManager {
       && existing.status !== HANDOFF_STATE.DRAFT_PREPARED
       && existing.status !== HANDOFF_STATE.DRAFT_LOCAL_ONLY
     ) {
+      const previousJson = JSON.stringify(existing);
+      if (this._applyExplicitInputs(existing, input)) {
+        this._saveRecord(existing, previousJson);
+      }
       return {
         ok: true,
         code: null,
@@ -1258,8 +1515,22 @@ export class HandoffDraftManager {
       }
     }
 
-    const archiveOldSession = existing?.archiveOldSession === true
-      || input.archiveOldSession === true;
+    const explicitArchiveChoice = typeof input.archiveOldSession === 'boolean';
+    const archiveOldSession = explicitArchiveChoice
+      ? input.archiveOldSession
+      : existing?.archiveOldSession === true;
+    const deliveryMethod = normalizeDeliveryMethod(
+      input.deliveryMethod ?? existing?.deliveryMethod,
+      existing?.deliveryMethod ?? 'composer',
+    );
+    const deliveryState = existing?.deliveryState ?? DELIVERY_STATE.NOT_DELIVERED;
+    const archiveState = explicitArchiveChoice
+      ? (input.archiveOldSession === false
+        ? 'not_requested'
+        : (existing?.archiveState && existing.archiveState !== 'not_requested'
+          ? existing.archiveState
+          : 'pending'))
+      : (existing?.archiveState ?? (archiveOldSession ? 'pending' : 'not_requested'));
     const sourceSnapshot = this._buildSourceSnapshot(
       sourceSessionId,
       roots,
@@ -1305,9 +1576,14 @@ export class HandoffDraftManager {
       createAttempts: 0,
       seedAttempts: 0,
       sendAttempts: 0,
+      deliveryMethod,
+      deliveryState,
+      sentEvidence: null,
       archiveOldSession,
+      archiveState,
       oldSessionPreserved: true,
       oldSessionArchived: false,
+      restoredByUser: false,
       reassignments: [],
       sourceSessionSnapshot: sourceSnapshot,
     };
@@ -1321,9 +1597,14 @@ export class HandoffDraftManager {
     record.inFlightJobRefs = jobRefs;
     record.unsentDraft = unsentDraftPreserved ? cloneJsonLike(unsentDraft) : null;
     record.unsentDraftPreserved = unsentDraftPreserved;
+    record.deliveryMethod = deliveryMethod;
+    record.deliveryState = deliveryState;
+    if (!isObject(record.sentEvidence)) record.sentEvidence = null;
     record.archiveOldSession = archiveOldSession;
+    record.archiveState = archiveState;
     record.oldSessionPreserved = true;
     if (record.oldSessionArchived === undefined) record.oldSessionArchived = false;
+    if (typeof record.restoredByUser !== 'boolean') record.restoredByUser = false;
     record.sourceSessionSnapshot = sourceSnapshot;
     record.brief = briefString;
     record.briefMeta = briefMeta;
@@ -1392,6 +1673,7 @@ export class HandoffDraftManager {
         workspaceRoots: [...record.workspaceRoots],
       },
       archiveOldSession: record.archiveOldSession,
+      deliveryMethod: record.deliveryMethod || 'composer',
       unsentDraftPreserved: record.unsentDraftPreserved === true,
       inFlightJobRefs: cloneJsonLike(record.inFlightJobRefs),
     };
@@ -1408,6 +1690,7 @@ export class HandoffDraftManager {
       brief: record.brief,
       briefMeta: cloneJsonLike(record.briefMeta),
       billingNotice: record.billingNotice || BILLING_NOTICE,
+      deliveryMethod: record.deliveryMethod || 'composer',
       workspaceRoots: [...record.targetWorkspaceRoots],
       inFlightJobRefs: cloneJsonLike(record.inFlightJobRefs),
       unsentDraftPreserved: record.unsentDraftPreserved === true,
@@ -1420,6 +1703,11 @@ export class HandoffDraftManager {
       return this._failure('HANDOFF_DRAFT_NOT_FOUND', 'prepareDraft must be called first');
     }
 
+    const explicitSnapshot = JSON.stringify(record);
+    if (this._applyExplicitInputs(record, input)) {
+      this._saveRecord(record, explicitSnapshot);
+    }
+
     if (record.status === HANDOFF_STATE.DRAFT_LOCAL_ONLY) {
       const prepared = await this._prepareDraftLocked(input, identity);
       record = prepared.record;
@@ -1429,6 +1717,14 @@ export class HandoffDraftManager {
           code: WORKSPACE_METADATA_UNVERIFIED,
         });
       }
+    }
+
+    if (record.status === HANDOFF_STATE.CREATE_UNCERTAIN) {
+      return this._outcome(record, {
+        ok: false,
+        code: 'CREATE_UNCERTAIN_RECONCILE_REQUIRED',
+        message: 'creation outcome is uncertain; reconcile the existing target session before retrying',
+      });
     }
 
     if (record.status === HANDOFF_STATE.DRAFT_SEEDED || record.status === HANDOFF_STATE.SENT) {
@@ -1456,11 +1752,16 @@ export class HandoffDraftManager {
           message: errorMessage(error),
           at: createAttemptedAt,
         };
+        this._markCreateUncertainState(record, {
+          reason: 'SESSION_CREATE_FAILED',
+          detail: errorMessage(error),
+        });
         this._saveRecord(record);
         return this._outcome(record, {
           ok: false,
           code: 'SESSION_CREATE_FAILED',
           error: errorMessage(error),
+          extra: { uncertain: true },
         });
       }
 
@@ -1473,11 +1774,16 @@ export class HandoffDraftManager {
           message: 'createSession did not return a target session id',
           at: createAttemptedAt,
         };
+        this._markCreateUncertainState(record, {
+          reason: 'SESSION_CREATE_INVALID_RESULT',
+          detail: 'createSession did not return a target session id',
+        });
         this._saveRecord(record);
         return this._outcome(record, {
           ok: false,
           code: 'SESSION_CREATE_INVALID_RESULT',
           message: 'createSession did not return a target session id',
+          extra: { uncertain: true },
         });
       }
 
@@ -1514,7 +1820,15 @@ export class HandoffDraftManager {
       this._saveRecord(record);
     }
 
-    if (record.status === HANDOFF_STATE.SESSION_CREATED) {
+    if (record.status === HANDOFF_STATE.SESSION_CREATED && record.deliveryMethod !== 'composer') {
+      const copiedAt = this._now();
+      if (record.deliveryState !== DELIVERY_STATE.SENT) {
+        record.deliveryState = DELIVERY_STATE.DRAFT_COPIED;
+      }
+      record.copiedAt = record.copiedAt || copiedAt;
+      record.lastError = null;
+      this._saveRecord(record);
+    } else if (record.status === HANDOFF_STATE.SESSION_CREATED) {
       if (typeof this.seedDraft !== 'function') {
         return this._outcome(record, {
           ok: false,
@@ -1524,8 +1838,9 @@ export class HandoffDraftManager {
       }
 
       const seedAttemptedAt = this._now();
+      let seedResult;
       try {
-        await this.seedDraft(this._buildSeedPayload(record));
+        seedResult = await this.seedDraft(this._buildSeedPayload(record));
       } catch (error) {
         record.seedAttempts = (record.seedAttempts || 0) + 1;
         record.lastError = {
@@ -1542,8 +1857,35 @@ export class HandoffDraftManager {
         });
       }
 
+      const readbackFailed = isObject(seedResult)
+        && (
+          seedResult.readbackVerified === false
+          || seedResult.composerReadbackVerified === false
+          || seedResult.verified === false
+          || seedResult.ok === false
+          || seedResult.success === false
+        );
+      if (readbackFailed) {
+        record.seedAttempts = (record.seedAttempts || 0) + 1;
+        record.lastError = {
+          step: HANDOFF_STATE.SESSION_CREATED,
+          code: 'DRAFT_SEED_READBACK_UNVERIFIED',
+          message: 'composer write read-back was not verified; draft was not marked as seeded',
+          at: seedAttemptedAt,
+        };
+        this._saveRecord(record);
+        return this._outcome(record, {
+          ok: false,
+          code: 'DRAFT_SEED_READBACK_UNVERIFIED',
+          message: 'composer write read-back was not verified; draft was not marked as seeded',
+        });
+      }
+
       record.seedAttempts = (record.seedAttempts || 0) + 1;
       record.seededAt = this._now();
+      if (record.deliveryState !== DELIVERY_STATE.SENT) {
+        record.deliveryState = DELIVERY_STATE.DRAFT_SEEDED;
+      }
       record.lastError = null;
       transitionRecord(record, HANDOFF_STATE.DRAFT_SEEDED, record.seededAt);
       this._saveRecord(record);
@@ -1599,6 +1941,7 @@ export class HandoffDraftManager {
       briefMeta: cloneJsonLike(record.briefMeta),
       billingNotice: record.billingNotice || BILLING_NOTICE,
       startsModelBilling: true,
+      deliveryMethod: record.deliveryMethod || 'composer',
       workspaceRoots: [...record.targetWorkspaceRoots],
       inFlightJobRefs: cloneJsonLike(record.inFlightJobRefs),
       unsentDraftPreserved: record.unsentDraftPreserved === true,
@@ -1606,9 +1949,14 @@ export class HandoffDraftManager {
   }
 
   /**
-   * Explicitly send the seeded draft as the first message of the target
+   * Explicitly send the delivered draft as the first message of the target
    * session. Calling this function is what authorizes the billing transition;
    * prepare/continue/start never send automatically.
+   *
+   * A missing callback, a thrown callback or an explicit failure receipt never
+   * changes the handoff to `sent` and never produces verified evidence. A
+   * successful callback only yields `sentEvidence.verified = true` when its
+   * receipt binds this target session, a first-turn id and an observed time.
    */
   async sendHandoff(input = {}) {
     const identity = resolveInputIdentity(input);
@@ -1626,7 +1974,12 @@ export class HandoffDraftManager {
       if (record.status === HANDOFF_STATE.SENT) {
         return this._outcome(record, { ok: true });
       }
-      if (record.status !== HANDOFF_STATE.DRAFT_SEEDED) {
+      const canSendFromSessionCreated = record.status === HANDOFF_STATE.SESSION_CREATED
+        && (
+          record.deliveryState === DELIVERY_STATE.DRAFT_COPIED
+          || record.deliveryState === DELIVERY_STATE.DRAFT_SEEDED
+        );
+      if (record.status !== HANDOFF_STATE.DRAFT_SEEDED && !canSendFromSessionCreated) {
         return this._outcome(record, {
           ok: false,
           code: 'INVALID_HANDOFF_STATE',
@@ -1635,38 +1988,849 @@ export class HandoffDraftManager {
       }
 
       const attemptedAt = this._now();
-      if (typeof this.sendFirstMessage === 'function') {
-        try {
-          await this.sendFirstMessage(this._buildSendPayload(record));
-        } catch (error) {
-          record.sendAttempts = (record.sendAttempts || 0) + 1;
-          record.lastError = {
-            step: HANDOFF_STATE.DRAFT_SEEDED,
-            code: 'SEND_FIRST_MESSAGE_FAILED',
-            message: errorMessage(error),
-            at: attemptedAt,
-          };
-          this._saveRecord(record);
-          return this._outcome(record, {
-            ok: false,
-            code: 'SEND_FIRST_MESSAGE_FAILED',
-            error: errorMessage(error),
-          });
-        }
+      if (typeof this.sendFirstMessage !== 'function') {
+        record.sendAttempts = (record.sendAttempts || 0) + 1;
+        record.sentEvidence = {
+          verified: false,
+          targetSessionId: record.targetSessionId ?? null,
+          firstTurnId: null,
+          observedAt: null,
+          recordedAt: attemptedAt,
+          source: 'unavailable',
+          reasonCode: 'SEND_FIRST_MESSAGE_UNAVAILABLE',
+        };
+        record.lastError = {
+          step: record.status,
+          code: 'SEND_FIRST_MESSAGE_UNAVAILABLE',
+          message: 'sendFirstMessage callback is required to authorize the first message',
+          at: attemptedAt,
+        };
+        this._saveRecord(record);
+        return this._outcome(record, {
+          ok: false,
+          code: 'SEND_FIRST_MESSAGE_UNAVAILABLE',
+          message: 'sendFirstMessage callback is required to authorize the first message',
+        });
       }
 
+      let receipt;
+      try {
+        receipt = await this.sendFirstMessage(this._buildSendPayload(record));
+      } catch (error) {
+        record.sendAttempts = (record.sendAttempts || 0) + 1;
+        record.sentEvidence = {
+          verified: false,
+          targetSessionId: record.targetSessionId ?? null,
+          firstTurnId: null,
+          observedAt: null,
+          recordedAt: this._now(),
+          source: 'send_first_message',
+          reasonCode: 'SEND_FIRST_MESSAGE_FAILED',
+        };
+        record.lastError = {
+          step: record.status,
+          code: 'SEND_FIRST_MESSAGE_FAILED',
+          message: errorMessage(error),
+          at: attemptedAt,
+        };
+        this._saveRecord(record);
+        return this._outcome(record, {
+          ok: false,
+          code: 'SEND_FIRST_MESSAGE_FAILED',
+          error: errorMessage(error),
+        });
+      }
+
+      if (
+        isObject(receipt)
+        && (
+          receipt.ok === false
+          || receipt.success === false
+          || receipt.sent === false
+          || receipt.delivered === false
+        )
+      ) {
+        const receiptCode = normalizeIdentifier(receipt.code) || 'SEND_FIRST_MESSAGE_FAILED';
+        const receiptMessage = normalizeIdentifier(receipt.message ?? receipt.error)
+          || 'sendFirstMessage reported a failure receipt';
+        record.sendAttempts = (record.sendAttempts || 0) + 1;
+        record.sentEvidence = {
+          verified: false,
+          targetSessionId: record.targetSessionId ?? null,
+          firstTurnId: null,
+          observedAt: null,
+          recordedAt: this._now(),
+          source: 'send_first_message',
+          reasonCode: receiptCode,
+        };
+        record.lastError = {
+          step: record.status,
+          code: receiptCode,
+          message: receiptMessage,
+          at: attemptedAt,
+        };
+        this._saveRecord(record);
+        return this._outcome(record, {
+          ok: false,
+          code: receiptCode,
+          message: receiptMessage,
+        });
+      }
+
+      const sentAt = this._now();
+      const recordTarget = normalizeIdentifier(record.targetSessionId);
+      const receiptTarget = normalizeIdentifier(
+        receipt?.targetSessionId
+          ?? receipt?.sessionId
+          ?? receipt?.conversation?.sessionId
+          ?? receipt?.session?.sessionId,
+      ) || recordTarget;
+      const firstTurnId = normalizeIdentifier(
+        receipt?.firstTurnId
+          ?? receipt?.turnId
+          ?? receipt?.firstMessageId
+          ?? input.firstTurnId
+          ?? input.turnId,
+      );
+      const observedAt = normalizeObservedAt(
+        receipt?.observedAt
+          ?? receipt?.startedAt
+          ?? receipt?.firstTurnAt
+          ?? receipt?.at,
+        sentAt,
+      );
+      const receiptDeniedEvidence = isObject(receipt)
+        && (receipt.verified === false || receipt.hostEvidenceVerified === false);
+      const verified = receiptDeniedEvidence !== true
+        && recordTarget !== ''
+        && receiptTarget === recordTarget
+        && firstTurnId !== ''
+        && observedAt !== '';
+
       record.sendAttempts = (record.sendAttempts || 0) + 1;
-      record.sentAt = this._now();
+      record.sentAt = sentAt;
+      record.sentEvidence = {
+        verified,
+        targetSessionId: record.targetSessionId ?? null,
+        firstTurnId: firstTurnId || null,
+        observedAt: observedAt || null,
+        recordedAt: sentAt,
+        source: 'send_first_message',
+        ...(verified
+          ? {}
+          : {
+            reasonCode: firstTurnId === ''
+              ? 'FIRST_TURN_EVIDENCE_REQUIRED'
+              : 'SENT_EVIDENCE_UNVERIFIED',
+          }),
+      };
+      if (record.deliveryState !== DELIVERY_STATE.SENT) {
+        record.deliveryState = DELIVERY_STATE.SENT;
+      }
       record.lastError = null;
-      transitionRecord(record, HANDOFF_STATE.SENT, record.sentAt);
+      transitionRecord(record, HANDOFF_STATE.SENT, sentAt);
       this._saveRecord(record);
-      return this._outcome(record, { ok: true });
+      return this._outcome(record, {
+        ok: true,
+        extra: { sentEvidenceVerified: verified },
+      });
     });
   }
 
   /** Alias for sendHandoff (host-managed first message). */
   async markSent(input = {}) {
     return this.sendHandoff(input);
+  }
+
+  /**
+   * Mark a target-session creation attempt as ambiguous (timeout, transport
+   * loss, malformed result). The manager refuses to call createSession again
+   * until the existing target session is reconciled explicitly.
+   */
+  markCreateUncertain(input = {}) {
+    const source = isObject(input) ? input : {};
+    const record = this._resolveRecordInput(source);
+    if (!record) {
+      return this._failure('HANDOFF_DRAFT_NOT_FOUND', 'prepareDraft must be called first');
+    }
+    if (record.targetSessionId) {
+      return this._outcome(record, {
+        ok: false,
+        code: 'TARGET_SESSION_ALREADY_CREATED',
+        message: 'a target session already exists; reconcile against it instead',
+      });
+    }
+    if (
+      record.status !== HANDOFF_STATE.DRAFT_PREPARED
+      && record.status !== HANDOFF_STATE.CREATE_UNCERTAIN
+    ) {
+      return this._outcome(record, {
+        ok: false,
+        code: 'INVALID_HANDOFF_STATE',
+        message: `cannot mark creation uncertain from state ${record.status}`,
+      });
+    }
+    const previous = JSON.stringify(record);
+    this._applyExplicitInputs(record, source);
+    record.createAttempts = Math.max(Number(record.createAttempts) || 0, 1);
+    const uncertain = this._markCreateUncertainState(record, {
+      reason: normalizeIdentifier(source.reason) || 'CREATE_OUTCOME_UNCERTAIN',
+      detail: source.message ?? source.error ?? null,
+    });
+    record.lastError = {
+      step: HANDOFF_STATE.CREATE_UNCERTAIN,
+      code: 'SESSION_CREATE_UNCERTAIN',
+      message: 'creation outcome is uncertain; reconcile before retrying',
+      at: uncertain.at,
+    };
+    this._saveRecord(record, previous);
+    return this._outcome(record, {
+      ok: true,
+      extra: { uncertain: true, createUncertain: cloneJsonLike(uncertain) },
+    });
+  }
+
+  /**
+   * Bind an already-created target session to an uncertain handoff without
+   * calling createSession. The same session id may not be bound to two
+   * handoffs, and reconciliation never invents a second empty session.
+   */
+  reconcileCreatedSession(input = {}) {
+    const source = isObject(input) ? input : {};
+    const record = this._resolveRecordInput(source);
+    if (!record) {
+      return this._failure('HANDOFF_DRAFT_NOT_FOUND', 'prepareDraft must be called first');
+    }
+
+    let targetSessionId = extractTargetSessionId(source);
+    if (!targetSessionId) {
+      targetSessionId = extractTargetSessionId(
+        source.created ?? source.result ?? source.createdSession ?? source.session ?? null,
+      );
+    }
+    if (!targetSessionId) {
+      targetSessionId = normalizeIdentifier(
+        source.createdSessionId
+          ?? source.existingSessionId
+          ?? source.reconciledTargetSessionId,
+      ) || null;
+    }
+    if (!targetSessionId) {
+      return this._outcome(record, {
+        ok: false,
+        code: 'TARGET_SESSION_ID_REQUIRED',
+        message: 'targetSessionId is required to reconcile an uncertain creation',
+      });
+    }
+    if (targetSessionId === record.sourceSessionId) {
+      return this._outcome(record, {
+        ok: false,
+        code: 'TARGET_SESSION_INVALID',
+        message: 'target session must be distinct from the source session',
+      });
+    }
+    if (
+      record.status !== HANDOFF_STATE.CREATE_UNCERTAIN
+      && record.status !== HANDOFF_STATE.SESSION_CREATED
+    ) {
+      return this._outcome(record, {
+        ok: false,
+        code: 'INVALID_HANDOFF_STATE',
+        message: `cannot reconcile a target session from state ${record.status}`,
+      });
+    }
+    if (record.targetSessionId && record.targetSessionId !== targetSessionId) {
+      return this._outcome(record, {
+        ok: false,
+        code: 'TARGET_SESSION_MISMATCH',
+        message: 'target session id does not match the already bound target session',
+      });
+    }
+
+    const returnedRoots = extractTargetWorkspaceRoots(
+      source.created ?? source.result ?? source,
+    );
+    if (
+      returnedRoots
+      && (
+        returnedRoots.invalid
+        || returnedRoots.roots.length !== record.workspaceRoots.length
+        || !sameRootSet(returnedRoots.roots, record.workspaceRoots)
+      )
+    ) {
+      return this._outcome(record, {
+        ok: false,
+        code: 'TARGET_WORKSPACE_ROOTS_MISMATCH',
+        message: 'target session workspace roots do not match the source session',
+      });
+    }
+
+    if (!record.targetSessionId) {
+      const boundElsewhere = this._findRecordByTargetSessionId(targetSessionId);
+      if (boundElsewhere && boundElsewhere.handoffId !== record.handoffId) {
+        return this._outcome(record, {
+          ok: false,
+          code: 'TARGET_SESSION_ALREADY_BOUND',
+          message: 'target session is already bound to another handoff',
+        });
+      }
+    }
+
+    const now = this._now();
+    const previousStatus = record.status;
+    const previous = JSON.stringify(record);
+    record.targetSessionId = targetSessionId;
+    if (
+      !Array.isArray(record.targetWorkspaceRoots)
+      || record.targetWorkspaceRoots.length !== record.workspaceRoots.length
+      || !sameRootSet(record.targetWorkspaceRoots, record.workspaceRoots)
+    ) {
+      record.targetWorkspaceRoots = [...record.workspaceRoots];
+    }
+    record.lastCreateUncertain = record.createUncertain ?? null;
+    record.createUncertain = null;
+    record.reconciledAt = now;
+    record.createReconciliation = {
+      at: now,
+      targetSessionId,
+      previousStatus,
+    };
+    record.lastError = null;
+    if (previousStatus === HANDOFF_STATE.CREATE_UNCERTAIN) {
+      transitionRecord(record, HANDOFF_STATE.SESSION_CREATED, now);
+    } else if (!record.completedSteps.includes(HANDOFF_STATE.SESSION_CREATED)) {
+      record.completedSteps.push(HANDOFF_STATE.SESSION_CREATED);
+    }
+    this._saveRecord(record, previous);
+    return this._outcome(record, {
+      ok: true,
+      extra: { reconciled: true, targetSessionId },
+    });
+  }
+
+  /**
+   * Record a clipboard/manual copy. This only sets `deliveryState` to
+   * `draft_copied`; it never claims that a composer was seeded.
+   */
+  markDraftCopied(input = {}) {
+    const source = isObject(input) ? input : {};
+    const record = this._resolveRecordInput(source);
+    if (!record) {
+      return this._failure('HANDOFF_DRAFT_NOT_FOUND', 'prepareDraft must be called first');
+    }
+    const previous = JSON.stringify(record);
+    if (typeof source.archiveOldSession === 'boolean') {
+      this._applyExplicitInputs(record, source);
+    }
+    if (typeof source.deliveryMethod === 'string') {
+      record.deliveryMethod = normalizeDeliveryMethod(
+        source.deliveryMethod,
+        record.deliveryMethod || 'clipboard',
+      );
+    } else if (record.deliveryMethod === 'composer' && record.deliveryState !== DELIVERY_STATE.SENT) {
+      record.deliveryMethod = 'clipboard';
+    }
+    if (
+      record.deliveryState !== DELIVERY_STATE.DRAFT_SEEDED
+      && record.deliveryState !== DELIVERY_STATE.SENT
+    ) {
+      record.deliveryState = DELIVERY_STATE.DRAFT_COPIED;
+      record.copiedAt = record.copiedAt || this._now();
+    }
+    record.lastError = null;
+    this._saveRecord(record, previous);
+    return this._outcome(record, { ok: true });
+  }
+
+  /**
+   * Record a composer seed only after the caller confirms the composer write
+   * was read back successfully. A copy can never be upgraded without that
+   * explicit read-back confirmation.
+   */
+  markDraftSeeded(input = {}) {
+    const source = isObject(input) ? input : {};
+    const record = this._resolveRecordInput(source);
+    if (!record) {
+      return this._failure('HANDOFF_DRAFT_NOT_FOUND', 'prepareDraft must be called first');
+    }
+    if (!record.targetSessionId) {
+      return this._outcome(record, {
+        ok: false,
+        code: 'TARGET_SESSION_NOT_CREATED',
+        message: 'target session must exist before recording a seeded draft',
+      });
+    }
+    const readbackVerified = source.composerReadbackVerified === true
+      || source.readbackVerified === true
+      || source.cdpReadbackVerified === true
+      || source.composerVerified === true
+      || source.verified === true;
+    const method = normalizeDeliveryMethod(
+      source.deliveryMethod,
+      record.deliveryMethod || 'composer',
+    );
+    if (method !== 'composer') {
+      return this._outcome(record, {
+        ok: false,
+        code: 'DELIVERY_METHOD_NOT_COMPOSER',
+        message: 'draft_seeded requires the composer delivery method',
+      });
+    }
+    const previous = JSON.stringify(record);
+    if (!readbackVerified) {
+      record.lastError = {
+        step: record.status,
+        code: 'DRAFT_READBACK_UNVERIFIED',
+        message: 'composer read-back verification is required before marking draft_seeded',
+        at: this._now(),
+      };
+      this._saveRecord(record, previous);
+      return this._outcome(record, {
+        ok: false,
+        code: 'DRAFT_READBACK_UNVERIFIED',
+        message: 'composer read-back verification is required before marking draft_seeded',
+      });
+    }
+    if (
+      record.status !== HANDOFF_STATE.SESSION_CREATED
+      && record.status !== HANDOFF_STATE.DRAFT_SEEDED
+      && record.status !== HANDOFF_STATE.SENT
+    ) {
+      return this._outcome(record, {
+        ok: false,
+        code: 'INVALID_HANDOFF_STATE',
+        message: `cannot mark draft seeded from state ${record.status}`,
+      });
+    }
+    record.deliveryMethod = 'composer';
+    if (record.status !== HANDOFF_STATE.SENT) {
+      record.deliveryState = DELIVERY_STATE.DRAFT_SEEDED;
+    }
+    record.seededAt = record.seededAt || this._now();
+    record.lastError = null;
+    if (record.status === HANDOFF_STATE.SESSION_CREATED) {
+      transitionRecord(record, HANDOFF_STATE.DRAFT_SEEDED, record.seededAt);
+    }
+    this._saveRecord(record, previous);
+    return this._outcome(record, { ok: true });
+  }
+
+  /** Shorter aliases for hosts that use verb-only names. */
+  markCopied(input = {}) {
+    return this.markDraftCopied(input);
+  }
+
+  markSeeded(input = {}) {
+    return this.markDraftSeeded(input);
+  }
+
+  /**
+   * Record explicit trusted evidence that the target session's first real turn
+   * started. This is the only way to create verified evidence without a
+   * successful `sendFirstMessage` callback. Missing target, first-turn id or
+   * observed time never produces `verified: true`.
+   */
+  recordSentEvidence(input = {}) {
+    const source = isObject(input) ? input : {};
+    const receipt = isObject(source.receipt) ? source.receipt : {};
+    const record = this._resolveRecordInput(source);
+    if (!record) {
+      return this._failure('HANDOFF_DRAFT_NOT_FOUND', 'prepareDraft must be called first');
+    }
+    const suppliedHandoffId = normalizeIdentifier(source.handoffId);
+    if (suppliedHandoffId !== '' && suppliedHandoffId !== record.handoffId) {
+      return this._outcome(record, {
+        ok: false,
+        code: 'HANDOFF_ID_MISMATCH',
+        message: 'handoffId does not match this handoff record',
+      });
+    }
+    const recordTarget = normalizeIdentifier(record.targetSessionId);
+    if (recordTarget === '') {
+      return this._outcome(record, {
+        ok: false,
+        code: 'TARGET_SESSION_NOT_CREATED',
+        message: 'target session must exist before recording first-turn evidence',
+      });
+    }
+
+    const suppliedTarget = normalizeIdentifier(
+      source.targetSessionId
+        ?? source.sessionId
+        ?? receipt.targetSessionId
+        ?? receipt.sessionId,
+    );
+    const firstTurnId = normalizeIdentifier(
+      source.firstTurnId
+        ?? source.turnId
+        ?? source.firstMessageId
+        ?? receipt.firstTurnId
+        ?? receipt.turnId,
+    );
+    const observedAt = normalizeObservedAt(
+      source.observedAt ?? source.at ?? receipt.observedAt ?? receipt.at,
+      '',
+    );
+    const targetMismatch = suppliedTarget !== '' && suppliedTarget !== recordTarget;
+    const explicitDenied = source.verified === false || receipt.verified === false;
+    const validStatus = record.status === HANDOFF_STATE.SENT
+      || record.status === HANDOFF_STATE.DRAFT_SEEDED
+      || record.status === HANDOFF_STATE.SESSION_CREATED;
+    const verified = validStatus
+      && !targetMismatch
+      && !explicitDenied
+      && firstTurnId !== ''
+      && observedAt !== '';
+    const now = this._now();
+    record.sentEvidence = {
+      verified,
+      targetSessionId: recordTarget,
+      firstTurnId: firstTurnId || null,
+      observedAt: observedAt || null,
+      recordedAt: now,
+      source: 'explicit_record',
+      ...(verified
+        ? {}
+        : {
+          reasonCode: !validStatus
+            ? 'INVALID_HANDOFF_STATE'
+            : targetMismatch
+              ? 'TARGET_SESSION_MISMATCH'
+              : explicitDenied
+                ? 'SENT_EVIDENCE_DENIED'
+                : 'SENT_EVIDENCE_INCOMPLETE',
+        }),
+    };
+
+    if (!validStatus) {
+      record.lastError = {
+        step: record.status,
+        code: 'INVALID_HANDOFF_STATE',
+        message: `cannot record sent evidence from state ${record.status}`,
+        at: now,
+      };
+      this._saveRecord(record);
+      return this._outcome(record, {
+        ok: false,
+        code: 'INVALID_HANDOFF_STATE',
+        message: `cannot record sent evidence from state ${record.status}`,
+      });
+    }
+    if (!verified) {
+      record.lastError = {
+        step: record.status,
+        code: 'SENT_EVIDENCE_INVALID',
+        message: 'first-turn evidence must bind this target, a first-turn id and observedAt',
+        at: now,
+      };
+      this._saveRecord(record);
+      return this._outcome(record, {
+        ok: false,
+        code: 'SENT_EVIDENCE_INVALID',
+        message: 'first-turn evidence must bind this target, a first-turn id and observedAt',
+      });
+    }
+
+    if (record.status !== HANDOFF_STATE.SENT) {
+      transitionRecord(record, HANDOFF_STATE.SENT, now);
+    }
+    if (record.deliveryState !== DELIVERY_STATE.SENT) {
+      record.deliveryState = DELIVERY_STATE.SENT;
+    }
+    record.sentAt = record.sentAt || now;
+    record.lastError = null;
+    this._saveRecord(record);
+    return this._outcome(record, {
+      ok: true,
+      extra: { sentEvidenceVerified: true },
+    });
+  }
+
+  /**
+   * Evaluate automatic archive eligibility for this handoff. The policy is
+   * authoritative; this wrapper only feeds the persisted record identity,
+   * delivery state and optional host observations into it.
+   */
+  evaluateArchive(input = {}) {
+    const source = isObject(input) ? input : {};
+    const record = this._resolveRecordInput(source);
+    if (!record) {
+      const sourceId = normalizeIdentifier(source.sourceSessionId ?? source.sourceId);
+      const targetId = normalizeIdentifier(source.targetSessionId ?? source.targetId);
+      if (sourceId !== '' && targetId !== '') {
+        return evaluateAutoArchiveEligibility(source);
+      }
+      return {
+        eligible: false,
+        archiveState: 'blocked',
+        reasonCode: 'HANDOFF_DRAFT_NOT_FOUND',
+        failedGuards: ['handoffRecord'],
+      };
+    }
+
+    const activeJobCount = source.activeBridgeJobCount
+      ?? source.inFlightActiveJobCount
+      ?? (Array.isArray(source.activeBridgeJobs) ? source.activeBridgeJobs.length : undefined)
+      ?? record.activeBridgeJobCount
+      ?? countActiveBridgeJobs(record);
+    const pendingApprovalCount = source.pendingApprovalCount
+      ?? source.approvalCount
+      ?? (Array.isArray(source.pendingApprovals) ? source.pendingApprovals.length : undefined)
+      ?? record.pendingApprovalCount
+      ?? (Array.isArray(record.pendingApprovals) ? record.pendingApprovals.length : undefined);
+    const pendingAskCount = source.pendingAskCount
+      ?? source.askCount
+      ?? (Array.isArray(source.pendingAsks) ? source.pendingAsks.length : undefined)
+      ?? record.pendingAskCount
+      ?? (Array.isArray(record.pendingAsks) ? record.pendingAsks.length : undefined);
+    const deliveryState = record.status === HANDOFF_STATE.SENT
+      ? (source.deliveryState ?? record.deliveryState)
+      : record.deliveryState;
+    const ctx = {
+      pilotEffectiveActive: resolvePilotEffectiveActive(source),
+      archiveOldSession: record.archiveOldSession === true,
+      sourceSessionId: record.sourceSessionId,
+      targetSessionId: record.targetSessionId,
+      workspaceMatch: source.workspaceMatch
+        ?? (
+          Boolean(record.targetSessionId)
+          && sameRootSet(record.targetWorkspaceRoots, record.workspaceRoots)
+        ),
+      sentEvidence: hasOwn(source, 'sentEvidence')
+        ? source.sentEvidence
+        : record.sentEvidence,
+      deliveryState,
+      sourceRunState: source.sourceRunState ?? record.sourceRunState,
+      activeBridgeJobCount: activeJobCount,
+      pendingApprovalCount,
+      pendingAskCount,
+      manuallyTakenOver: record.manuallyTakenOver === true || source.manuallyTakenOver === true,
+      protectedSession: record.protectedSession === true || source.protectedSession === true,
+      restoredByUser: record.restoredByUser === true || source.restoredByUser === true,
+      hostAlreadyArchived: record.hostAlreadyArchived === true || source.hostAlreadyArchived === true,
+    };
+    const passThroughKeys = [
+      'composerCleanVerified',
+      'draftRevision',
+      'draftDigest',
+      'snapshotDraftRevision',
+      'snapshotDraftDigest',
+      'hasUnsnapshottedDraft',
+      'unsnapshottedDraft',
+      'unsnapshottedDraftCount',
+      'unsnapshottedDrafts',
+    ];
+    for (const key of passThroughKeys) {
+      if (source[key] !== undefined) ctx[key] = source[key];
+      else if (record[key] !== undefined) ctx[key] = record[key];
+    }
+    if (source.draftSnapshot !== undefined) ctx.draftSnapshot = source.draftSnapshot;
+    else if (record.draftSnapshot !== undefined) ctx.draftSnapshot = record.draftSnapshot;
+
+    const result = evaluateAutoArchiveEligibility(ctx);
+    const previous = JSON.stringify(record);
+    const terminalState = record.archiveState === 'archived'
+      || record.archiveState === 'restored'
+      || record.archiveState === 'archiving'
+      || record.archiveState === 'restoring';
+    if (!terminalState) {
+      if (result.eligible) record.archiveState = 'eligible';
+      else if (result.reasonCode === 'ARCHIVE_NOT_SELECTED') record.archiveState = 'not_requested';
+      else record.archiveState = 'blocked';
+    }
+    record.archiveEvaluation = {
+      at: this._now(),
+      eligible: result.eligible,
+      reasonCode: result.reasonCode ?? null,
+      failedGuards: [...result.failedGuards],
+    };
+    this._saveRecord(record, previous);
+    return result;
+  }
+
+  /**
+   * Evaluate a user-initiated one-click archive/restore for this handoff.
+   * It intentionally ignores the default-off pilot and composer probe.
+   */
+  evaluateManualArchive(input = {}) {
+    const source = isObject(input) ? input : {};
+    const record = this._resolveRecordInput(source);
+    if (!record) return evaluateManualArchiveAllowed(source);
+    const ctx = {
+      ...source,
+      sourceSessionId: record.sourceSessionId,
+      targetSessionId: record.targetSessionId,
+      workspaceMatch: source.workspaceMatch
+        ?? (
+          Boolean(record.targetSessionId)
+          && sameRootSet(record.targetWorkspaceRoots, record.workspaceRoots)
+        ),
+      sourceRunState: source.sourceRunState ?? record.sourceRunState,
+      activeBridgeJobCount: source.activeBridgeJobCount
+        ?? source.inFlightActiveJobCount
+        ?? (Array.isArray(source.activeBridgeJobs) ? source.activeBridgeJobs.length : undefined)
+        ?? record.activeBridgeJobCount
+        ?? countActiveBridgeJobs(record),
+      pendingApprovalCount: source.pendingApprovalCount
+        ?? source.approvalCount
+        ?? (Array.isArray(source.pendingApprovals) ? source.pendingApprovals.length : undefined)
+        ?? record.pendingApprovalCount
+        ?? (Array.isArray(record.pendingApprovals) ? record.pendingApprovals.length : undefined),
+      pendingAskCount: source.pendingAskCount
+        ?? source.askCount
+        ?? (Array.isArray(source.pendingAsks) ? source.pendingAsks.length : undefined)
+        ?? record.pendingAskCount
+        ?? (Array.isArray(record.pendingAsks) ? record.pendingAsks.length : undefined),
+    };
+    return evaluateManualArchiveAllowed(ctx);
+  }
+
+  /**
+   * Persist an archive host result. Accepts an explicit `archiveState` (or
+   * `ok` / `failed` / `blocked` / `uncertain` shorthand) plus an optional
+   * receipt. Full host confirmation is recorded only when the receipt proves
+   * it; a local fold preference never implies a verified host archive.
+   */
+  markArchiveResult(input = {}, maybeReceipt = undefined) {
+    let source = isObject(input) ? input : {};
+    let record = this._resolveRecordInput(source);
+    if (!record && typeof input === 'string' && isObject(maybeReceipt)) {
+      const recordFromReceipt = this._resolveRecordInput(maybeReceipt);
+      if (recordFromReceipt) {
+        return this.markArchiveResult({ ...maybeReceipt, archiveState: input });
+      }
+    }
+    if (!record) {
+      return this._failure('HANDOFF_DRAFT_NOT_FOUND', 'prepareDraft must be called first');
+    }
+    if (typeof input === 'string') source = { ...source, archiveState: input };
+    let state = typeof input === 'string'
+      ? input
+      : (source.archiveState ?? source.state ?? source.result ?? source.archiveResult);
+    if (typeof state !== 'string') {
+      if (source.ok === true || source.success === true || source.archived === true) state = 'archived';
+      else if (
+        source.ok === false
+        || source.success === false
+        || source.failed === true
+        || source.error !== undefined
+      ) {
+        state = 'failed';
+      } else if (source.blocked === true) state = 'blocked';
+      else if (source.uncertain === true) state = 'uncertain';
+      else state = '';
+    }
+    state = normalizeIdentifier(state).toLowerCase();
+    const aliases = {
+      success: 'archived',
+      ok: 'archived',
+      failure: 'failed',
+      error: 'failed',
+      restore: 'restored',
+      unarchive: 'restored',
+    };
+    if (aliases[state]) state = aliases[state];
+    if (!ARCHIVE_STATES.includes(state)) {
+      return this._failure(
+        'INVALID_ARCHIVE_STATE',
+        `unknown archive state: ${state || '(missing)'}`,
+      );
+    }
+    const receipt = maybeReceipt !== undefined
+      ? maybeReceipt
+      : (source.receipt !== undefined
+        ? source.receipt
+        : source.archiveReceipt ?? null);
+    const previous = JSON.stringify(record);
+    const now = this._now();
+    if (state === 'restored') {
+      applyUnarchiveRestored(record, receipt);
+      record.archiveResult = {
+        archiveState: 'restored',
+        at: now,
+        receipt: cloneJsonLike(receipt ?? null),
+      };
+      this._saveRecord(record, previous);
+      return this._outcome(record, {
+        ok: true,
+        extra: { archiveState: 'restored', restoredByUser: true },
+      });
+    }
+
+    record.archiveState = state;
+    record.archiveResult = {
+      archiveState: state,
+      at: now,
+      receipt: cloneJsonLike(receipt ?? null),
+      error: source.error !== undefined
+        ? cloneJsonLike(source.error)
+        : source.message !== undefined
+          ? String(source.message)
+          : null,
+    };
+    if (state === 'archived') {
+      record.oldSessionArchived = true;
+      record.hostAlreadyArchived = true;
+      record.hostArchiveVerified = source.hostArchiveVerified === true
+        || (isObject(receipt)
+          && (receipt.verified === true || receipt.hostArchiveVerified === true));
+      record.archivedAt = now;
+      record.lastError = null;
+    } else {
+      if (typeof source.oldSessionArchived === 'boolean') {
+        record.oldSessionArchived = source.oldSessionArchived;
+      }
+      if (state === 'failed' || state === 'blocked' || state === 'uncertain') {
+        record.lastError = {
+          step: 'archive',
+          code: normalizeIdentifier(source.code) || `ARCHIVE_${state.toUpperCase()}`,
+          message: source.error !== undefined
+            ? String(source.error)
+            : source.message !== undefined
+              ? String(source.message)
+              : null,
+          at: now,
+        };
+      }
+    }
+    this._saveRecord(record, previous);
+    return this._outcome(record, {
+      ok: true,
+      extra: { archiveState: state },
+    });
+  }
+
+  /**
+   * Mark a user-initiated unarchive/restore. The handoff permanently carries
+   * `restoredByUser = true`, so automatic archiving can never fire again for
+   * the same handoff even if the checkbox is re-selected.
+   */
+  markRestoredByUser(input = {}, maybeReceipt = undefined) {
+    const source = isObject(input) ? input : {};
+    const record = this._resolveRecordInput(source);
+    if (!record) {
+      return this._failure('HANDOFF_DRAFT_NOT_FOUND', 'prepareDraft must be called first');
+    }
+    const receipt = maybeReceipt !== undefined
+      ? maybeReceipt
+      : (source.receipt !== undefined
+        ? source.receipt
+        : source.unarchiveReceipt ?? null);
+    const previous = JSON.stringify(record);
+    const now = this._now();
+    applyUnarchiveRestored(record, receipt);
+    record.hostAlreadyArchived = false;
+    record.restoredAt = now;
+    record.archiveResult = {
+      archiveState: 'restored',
+      at: now,
+      receipt: cloneJsonLike(receipt ?? null),
+    };
+    this._saveRecord(record, previous);
+    return this._outcome(record, {
+      ok: true,
+      extra: { archiveState: 'restored', restoredByUser: true },
+    });
   }
 
   /**

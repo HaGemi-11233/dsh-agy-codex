@@ -28,6 +28,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import {
+  PILOT_DEFINITIONS,
+  parsePilotEnvBoolean,
+  resolvePilotsState,
+} from './pilot-policy.mjs';
+
+export * from './pilot-policy.mjs';
 
 export const SETTINGS_FILENAME = 'dsh-bridge-settings.json';
 export const SNAPSHOT_FILENAME = 'dsh-bridge-settings.snapshot.json';
@@ -37,6 +44,7 @@ export const SETTINGS_PRESET_VERSION = 1;
 export const SETTINGS_SCOPE = 'dsh-agy-codex';
 export const TOKEN_USAGE_MODES = Object.freeze(['both', 'turn', 'step', 'off']);
 export const DEFAULT_TOKEN_USAGE_MODE = 'both';
+const PILOT_DEFAULT_PRODUCT_SCOPE = SETTINGS_SCOPE;
 
 const RESERVED_PATCH_KEYS = new Set(['schemaVersion', 'revision', 'updatedAt', 'presetVersion']);
 const OFF_ALIASES = new Set(['0', 'false', 'no', 'disabled']);
@@ -1600,9 +1608,23 @@ const UNIFIED_FIELD_DEFINITIONS = Object.freeze([
     appliesWhen: 'immediate',
     storage: 'shared',
   }),
+  ...PILOT_DEFINITIONS.map((definition) =>
+    Object.freeze({
+      key: definition.key,
+      group: 'diagnostics',
+      label: definition.label,
+      description: definition.description,
+      type: 'boolean',
+      default: definition.default === true,
+      env: definition.env,
+      envKind: 'pilotBoolean',
+      appliesWhen: definition.appliesWhen || 'restart',
+      storage: 'shared',
+    }),
+  ),
 ]);
 
-const UNIFIED_PRESET_CONTROLLED_KEYS = Object.freeze([
+export const UNIFIED_PRESET_CONTROLLED_KEYS = Object.freeze([
   ...new Set(
     UNIFIED_PRESET_ORDER.flatMap((presetId) => Object.keys(UNIFIED_PRESET_VALUES[presetId])),
   ),
@@ -1716,6 +1738,12 @@ function unifiedReadEnvHit(env, definition) {
   }
   if (kind === 'tokenUsageMode') {
     return { active: true, value: unifiedTokenUsageModeFromEnv(raw) };
+  }
+  if (kind === 'pilotBoolean') {
+    const parsed = parsePilotEnvBoolean(raw);
+    if (parsed.invalidEnv) return { active: true, value: false };
+    if (!parsed.valid) return { active: false, value: undefined };
+    return { active: true, value: parsed.value };
   }
   if (kind === 'boolean') {
     const parsed = unifiedParseBoolean(raw);
@@ -2141,7 +2169,11 @@ function unifiedBuildFieldView(definition, context) {
     savedSource = resolved.source;
   }
   const envHit = unifiedReadEnvHit(environment, definition);
-  const effectiveValue = envHit.active ? envHit.value : savedValue;
+  const pilotField = definition.key.startsWith('pilots.');
+  if (pilotField && typeof savedValue !== 'boolean') savedValue = false;
+  const resolvedEffective = envHit.active ? envHit.value : savedValue;
+  const effectiveValue =
+    pilotField && typeof resolvedEffective !== 'boolean' ? false : resolvedEffective;
   const source = envHit.active ? 'env' : savedSource;
   const field = {
     key: definition.key,
@@ -2195,13 +2227,42 @@ function unifiedBuildFieldView(definition, context) {
  * @param {unknown} [endpointStates]
  * @param {{ metrics?: boolean }|null} [panelSettings]
  */
-export function resolveSettingsView(doc, env, endpointStates, panelSettings = null) {
+export function resolveSettingsView(doc, env, endpointStates, panelSettings = null, pilotOptions = {}) {
   const document = unifiedAsObject(doc);
   const environment = env && typeof env === 'object' ? env : process.env;
   const states = normalizeEndpointStates(endpointStates);
   const baseInfo = unifiedReadBasePreset(document);
   const pinnedKeys = unifiedReadPinnedKeys(document);
   const pinnedSet = new Set(pinnedKeys);
+  const panel = unifiedIsPlainObject(panelSettings) ? panelSettings : {};
+  const pilotInput = unifiedIsPlainObject(pilotOptions) ? pilotOptions : {};
+  const pilotConfig = {
+    productScope: unifiedHasOwn(pilotInput, 'productScope')
+      ? pilotInput.productScope
+      : panel.productScope,
+    runtimeDir: unifiedHasOwn(pilotInput, 'runtimeDir') ? pilotInput.runtimeDir : panel.runtimeDir,
+    currentContext: unifiedHasOwn(pilotInput, 'currentContext')
+      ? pilotInput.currentContext
+      : panel.currentContext,
+    circuitStates: unifiedHasOwn(pilotInput, 'circuitStates')
+      ? pilotInput.circuitStates
+      : panel.circuitStates,
+    capabilityOverrides: unifiedHasOwn(pilotInput, 'capabilityOverrides')
+      ? pilotInput.capabilityOverrides
+      : panel.capabilityOverrides,
+    now: unifiedHasOwn(pilotInput, 'now') ? pilotInput.now : panel.now,
+  };
+  const pilots = resolvePilotsState({
+    settingsSnapshot: document,
+    overrides: unifiedReadOverrides(document) || undefined,
+    env: environment,
+    productScope: pilotConfig.productScope || PILOT_DEFAULT_PRODUCT_SCOPE,
+    runtimeDir: pilotConfig.runtimeDir,
+    currentContext: pilotConfig.currentContext,
+    circuitStates: pilotConfig.circuitStates,
+    capabilityOverrides: pilotConfig.capabilityOverrides,
+    now: pilotConfig.now,
+  });
   const context = {
     document,
     environment,
@@ -2258,6 +2319,7 @@ export function resolveSettingsView(doc, env, endpointStates, panelSettings = nu
     dualModeCopy: states.dualModeCopy,
     currentPreset: baseInfo.value,
     pinnedKeys: pinnedKeys.slice(),
+    pilots,
     presets: {
       current: baseInfo.value,
       options: UNIFIED_PRESET_ORDER.map((id) => ({

@@ -203,8 +203,35 @@ test('manifest projects known cross-repo source differences deterministically', 
     'mcp-postmessage',
     'mcp-tools-call',
     'closing-html',
+    'batch-c-settings',
+    'batch-c-session-manager',
+    'batch-c-handoff-draft',
+    'batch-d-pilots',
+    'batch-c-settings-dom',
+    'batch-c-manager-dom',
+    'batch-c-attention-dom',
+    'batch-c-archive-toggle',
+    'batch-c-dispatch-history',
+    'batch-c-handoff-dom',
   ]) {
     assert.ok(requiredIds.has(id), `ui-cli-sessions missing marker: ${id}`);
+  }
+  assert.ok(
+    uiCliSessions.options.forbidden.some((spec) => spec.id === 'codex-tool-string'),
+    'ui-cli-sessions must ban any codex_ tool residue in both UI artifacts',
+  );
+
+  for (const id of ['pilot-policy', 'archive-policy', 'conversation-service']) {
+    const entry = manifest.exact.find((item) => item.id === id);
+    assert.ok(entry, `manifest exact must declare ${id}`);
+  }
+  const pluginSettings = manifest.contract.find((entry) => entry.id === 'plugin-settings');
+  assert.ok(pluginSettings, 'manifest contract must declare plugin-settings');
+  assert.equal(pluginSettings.contract, 'plugin-settings-dual-protocol');
+  const sourceMarkerIds = pluginSettings.requirements.source.map((spec) => spec.id);
+  const peerMarkerIds = pluginSettings.requirements.peer.map((spec) => spec.id);
+  for (const id of sourceMarkerIds.slice(0, -1)) {
+    assert.ok(peerMarkerIds.includes(id), `plugin-settings peer contract missing marker: ${id}`);
   }
 
   const uiSrc = projections.get('ui-src');
@@ -230,4 +257,12 @@ test('full bridge-sync check passes against the sibling dual repo when present',
     assert.ok(entry, `missing projection result: ${id}`);
     assert.equal(entry.ok, true, `${id}: ${entry.detail}`);
   }
+  for (const id of ['pilot-policy', 'archive-policy', 'conversation-service']) {
+    const entry = result.modes.exact.find((item) => item.id === id);
+    assert.ok(entry, `missing exact result: ${id}`);
+    assert.equal(entry.ok, true, `${id}: ${entry.detail}`);
+  }
+  const pluginSettings = result.modes.contract.find((item) => item.id === 'plugin-settings');
+  assert.ok(pluginSettings, 'missing contract result: plugin-settings');
+  assert.equal(pluginSettings.ok, true, `plugin-settings: ${pluginSettings.detail}`);
 });

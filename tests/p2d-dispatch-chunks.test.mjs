@@ -202,9 +202,9 @@ test('Wave 0 is dispatched concurrently and returns remainingWaves + wait-ready 
     ],
   );
   assert.deepEqual(result.body.targets, [
-    { chunkId: 'alpha', sessionId: 'session-tri:alpha' },
-    { chunkId: 'beta', sessionId: 'session-tri:beta' },
-    { chunkId: 'gamma', sessionId: 'session-tri:gamma' },
+    { chunkId: 'alpha', sessionId: 'session-tri:alpha', sinceSeq: 0 },
+    { chunkId: 'beta', sessionId: 'session-tri:beta', sinceSeq: 0 },
+    { chunkId: 'gamma', sessionId: 'session-tri:gamma', sinceSeq: 0 },
   ]);
   assert.equal(maxActive, 3, 'Wave 0 must fan out concurrently');
   assert.equal(calls.length, 3);
@@ -245,6 +245,6 @@ test('a partial Wave 0 failure returns 200 + partialFailure and only successful 
   assert.equal(result.body.dispatched.length, 2);
   assert.equal(result.body.dispatched[1].code, 'SESSION_FAILED');
   assert.deepEqual(result.body.targets, [
-    { chunkId: 'alpha', sessionId: 'session-tri:alpha' },
+    { chunkId: 'alpha', sessionId: 'session-tri:alpha', sinceSeq: 0 },
   ]);
 });

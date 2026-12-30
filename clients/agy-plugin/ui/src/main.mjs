@@ -1271,6 +1271,23 @@ function attachUnifiedSettingsPreview(dialog, view) {
   };
 }
 
+async function attachPilotsToSettingsView(view) {
+  if (!view || typeof view !== 'object') return view;
+  if (view.pilots && typeof view.pilots === 'object' && !Array.isArray(view.pilots)) return view;
+  try {
+    const res = await app.callServerTool({ name: 'dsh_pilots', arguments: { action: 'status' } });
+    if (res?.isError === true) return view;
+    const sc = res?.structuredContent;
+    if (!sc || typeof sc !== 'object' || sc.ok === false) return view;
+    if (sc.pilots && typeof sc.pilots === 'object' && !Array.isArray(sc.pilots)) {
+      view.pilots = sc.pilots;
+    }
+    return view;
+  } catch {
+    return view;
+  }
+}
+
 async function openSettingsDialog() {
   if (state.settingsLoading) return;
   state.settingsLoading = true;
@@ -1278,6 +1295,7 @@ async function openSettingsDialog() {
   try {
     const sc = await callSettingsTool({ action: 'get' });
     view = settingsViewFromPayload(sc);
+    if (view) view = await attachPilotsToSettingsView(view);
   } catch {
     view = null;
   }
@@ -1403,18 +1421,17 @@ function handoffViewFromResult(result) {
     ? result.structuredContent
     : result;
   if (!sc || typeof sc !== 'object' || sc.isError === true) return null;
-  const briefRaw = typeof sc.brief === 'string'
-    ? sc.brief
-    : typeof sc.draft === 'string'
-      ? sc.draft
-      : typeof sc.brief?.brief === 'string'
-        ? sc.brief.brief
-        : '';
-  if (briefRaw === '') return null;
-  const meta = sc.briefMeta && typeof sc.briefMeta === 'object' ? sc.briefMeta : {};
-  const serverTruncated = sc.truncated === true || meta.truncated === true;
-  const rawOriginal = Number(meta.originalBytes ?? sc.originalBytes);
-  const rawFinal = Number(meta.finalBytes ?? sc.finalBytes);
+  const nested = sc.handoff && typeof sc.handoff === 'object' && !Array.isArray(sc.handoff)
+    ? sc.handoff
+    : null;
+  const detail = nested ? { ...sc, ...nested } : sc;
+  /* 顶层兼容旧桥回包；嵌套兼容 { ok, handoff: {...} } 新桥回包。 */
+  const briefRaw = sc.handoff?.brief ?? sc.brief ?? sc.draft ?? sc.brief?.brief ?? nested?.draft ?? '';
+  if (typeof briefRaw !== 'string' || briefRaw === '') return null;
+  const meta = detail.briefMeta && typeof detail.briefMeta === 'object' ? detail.briefMeta : {};
+  const serverTruncated = detail.truncated === true || meta.truncated === true;
+  const rawOriginal = Number(meta.originalBytes ?? detail.originalBytes);
+  const rawFinal = Number(meta.finalBytes ?? detail.finalBytes);
   const originalBytes = Number.isFinite(rawOriginal) && rawOriginal > 0
     ? rawOriginal
     : utf8ByteLength(briefRaw);
@@ -1429,34 +1446,40 @@ function handoffViewFromResult(result) {
   }
   const finalBytes = utf8ByteLength(brief);
   const truncated = serverTruncated || localTruncated;
-  const code = typeof sc.code === 'string' ? sc.code : '';
-  const step = typeof sc.step === 'string' ? sc.step : '';
-  const status = typeof sc.status === 'string' ? sc.status : '';
+  const code = typeof detail.code === 'string' ? detail.code : '';
+  const step = typeof detail.step === 'string' ? detail.step : '';
+  const status = typeof detail.status === 'string' ? detail.status : '';
   const localOnly = step === 'draft_local_only'
     || code === HANDOFF_LOCAL_ONLY_CODE
-    || sc.workspaceVerification?.ok === false
-    || sc.record?.status === 'draft_local_only';
-  const truncationNotice = typeof sc.truncationNotice === 'string' && sc.truncationNotice.trim() !== ''
-    ? sc.truncationNotice.trim()
+    || detail.workspaceVerification?.ok === false
+    || detail.record?.status === 'draft_local_only';
+  const truncationNotice = typeof detail.truncationNotice === 'string' && detail.truncationNotice.trim() !== ''
+    ? detail.truncationNotice.trim()
     : typeof meta.truncationNotice === 'string' && meta.truncationNotice.trim() !== ''
       ? meta.truncationNotice.trim()
       : truncated
         ? `简报已截断：原始 ${originalBytes} 字节，超过 4KB（${HANDOFF_MAX_BRIEF_BYTES} 字节）上限，当前 ${finalBytes} 字节。未展示内容请回旧会话重新核实。`
         : '';
-  const billingNotice = typeof sc.billingNotice === 'string' && sc.billingNotice.trim() !== ''
-    ? sc.billingNotice.trim()
+  const billingNotice = typeof detail.billingNotice === 'string' && detail.billingNotice.trim() !== ''
+    ? detail.billingNotice.trim()
     : typeof meta.billingNotice === 'string' && meta.billingNotice.trim() !== ''
       ? meta.billingNotice.trim()
       : HANDOFF_FALLBACK_BILLING_NOTICE;
+  const deliveryState = typeof detail.deliveryState === 'string' && detail.deliveryState !== ''
+    ? detail.deliveryState
+    : 'not_delivered';
+  const archiveState = typeof detail.archiveState === 'string' && detail.archiveState !== ''
+    ? detail.archiveState
+    : 'not_requested';
   return {
-    ok: sc.ok !== false,
+    ok: detail.ok !== false,
     code,
     step,
     status,
-    handoffId: typeof sc.handoffId === 'string' ? sc.handoffId : '',
-    sourceSessionId: String(sc.sourceSessionId || state.selectedId || ''),
-    handoffKey: String(sc.handoffKey || ''),
-    targetSessionId: typeof sc.targetSessionId === 'string' ? sc.targetSessionId : '',
+    handoffId: typeof detail.handoffId === 'string' ? detail.handoffId : '',
+    sourceSessionId: String(detail.sourceSessionId || state.selectedId || ''),
+    handoffKey: String(detail.handoffKey || ''),
+    targetSessionId: typeof detail.targetSessionId === 'string' ? detail.targetSessionId : '',
     brief,
     originalBytes,
     serverFinalBytes,
@@ -1466,14 +1489,36 @@ function handoffViewFromResult(result) {
     truncationNotice,
     billingNotice,
     localOnly,
-    createAllowed: !localOnly && sc.ok !== false,
-    workspaceVerification: sc.workspaceVerification || null,
-    unsentDraftPreserved: sc.unsentDraftPreserved === true,
+    createAllowed: !localOnly && detail.ok !== false,
+    workspaceVerification: detail.workspaceVerification || null,
+    unsentDraftPreserved: detail.unsentDraftPreserved === true,
+    deliveryMethod: typeof detail.deliveryMethod === 'string' ? detail.deliveryMethod : '',
+    deliveryState,
+    archiveOldSession: detail.archiveOldSession === true || archiveState === 'pending',
+    archiveState,
+    oldSessionArchived: detail.oldSessionArchived === true || archiveState === 'archived',
+    restoredByUser: detail.restoredByUser === true,
   };
+}
+
+function handoffCopyStatusLabel(value) {
+  if (value === 'draft_copied') return 'draft_copied（已复制草稿，未发送、未计费）';
+  if (value === 'draft_seeded') return 'draft_seeded（已写入目标输入框，未发送）';
+  if (value === 'sent') return 'sent（已发送首条消息，开始计费）';
+  return 'not_delivered（尚未交付）';
+}
+
+function handoffCopyFallbackHtml(view) {
+  return `<p class="handoff-copy-fallback-note" data-handoff-copy-fallback-note>剪贴板不可用：已退回只读文本框并全选，请手动复制。</p>
+    <textarea class="handoff-copy-fallback-text" data-handoff-fallback readonly rows="8">${escHtml(view.brief)}</textarea>`;
 }
 
 function renderHandoffDialogHtml(view) {
   if (!view) return '';
+  const archived = view.oldSessionArchived === true || view.archiveState === 'archived';
+  const deliveryState = typeof view.deliveryState === 'string' && view.deliveryState !== ''
+    ? view.deliveryState
+    : 'not_delivered';
   const metaRows = [
     ['来源会话', view.sourceSessionId || '—'],
     ['交接键', view.handoffKey || '—'],
@@ -1482,6 +1527,8 @@ function renderHandoffDialogHtml(view) {
     ['目标会话', view.targetSessionId || '—'],
     ['简报大小', `${view.finalBytes} / ${view.maxBytes} 字节`],
     ['工作区校验', view.localOnly ? '未验证（仅本地草稿）' : '已验证'],
+    ['交付状态', deliveryState],
+    ['归档状态', view.archiveState || (archived ? 'archived' : 'not_requested')],
   ].map(([label, value]) => `<div><dt>${escHtml(label)}</dt><dd>${escHtml(value)}</dd></div>`).join('');
   const truncationHtml = view.truncated
     ? `<p class="handoff-truncation" data-handoff-truncated="true">${escHtml(view.truncationNotice || '简报超过 4KB，已截断。')}</p>`
@@ -1489,10 +1536,14 @@ function renderHandoffDialogHtml(view) {
   const localOnlyHtml = view.localOnly
     ? '<p class="handoff-local-only" data-handoff-local-only>工作区元数据未通过验证，只能保留本地草稿，不能创建目标会话。</p>'
     : '';
-  return `<small>手动新会话续接</small>
+  const archiveButton = archived
+    ? '<button type="button" class="btn" data-handoff-action="unarchive">一键取消归档并返回</button>'
+    : '<button type="button" class="btn" data-handoff-action="archive">一键归档</button>';
+  return `<small data-handoff-track="a" data-handoff-no-cdp="true">轨道 A · 无 CDP 手动续接面板</small>
     <h2 id="handoff-dialog-title">续接草稿</h2>
     <p class="handoff-billing" data-handoff-billing>${escHtml(view.billingNotice)}</p>
     <p class="handoff-billing-strong" data-billing-notice><strong>本地零费用整理草稿</strong>：仅整理与预览，不自动发送消息；<strong>发送首条消息开始计费</strong>。</p>
+    <p class="handoff-copy-status" data-handoff-copy-status="${escHtml(deliveryState)}" data-handoff-status="${escHtml(deliveryState)}">交付状态：${escHtml(handoffCopyStatusLabel(deliveryState))}</p>
     <dl class="handoff-meta">${metaRows}</dl>
     ${localOnlyHtml}
     ${truncationHtml}
@@ -1500,42 +1551,188 @@ function renderHandoffDialogHtml(view) {
       <div class="handoff-brief-label">简报预览（≤4KB / ${view.maxBytes} 字节）</div>
       <pre class="handoff-brief" data-handoff-brief>${escHtml(view.brief)}</pre>
     </div>
+    <div class="handoff-copy-fallback-host" data-handoff-copy-fallback-host></div>
     <footer class="handoff-actions">
+      <button type="button" class="btn" data-handoff-action="copy">复制续接草稿</button>
+      ${archiveButton}
       <button type="button" class="btn" data-handoff-action="local">仅保留本地草稿</button>
       <button type="button" class="btn btn-primary" data-handoff-action="create"${view.createAllowed ? '' : ' disabled'}>创建并注入草稿（不发送）</button>
     </footer>`;
 }
 
-function openHandoffPreviewDialog(view) {
-  const dialog = document.createElement('dialog');
-  dialog.className = 'handoff-dialog';
-  dialog.setAttribute('aria-labelledby', 'handoff-dialog-title');
-  dialog.innerHTML = renderHandoffDialogHtml(view);
-  dialog.onclose = () => dialog.remove();
+async function copyHandoffBrief(view, dialog = null) {
+  if (!view || typeof view.brief !== 'string' || view.brief === '') {
+    showToast('没有可复制的续接简报');
+    return false;
+  }
+  let clipboardOk = false;
+  try {
+    const nav = typeof navigator !== 'undefined' ? navigator : null;
+    if (nav && nav.clipboard && typeof nav.clipboard.writeText === 'function') {
+      await nav.clipboard.writeText(view.brief);
+      clipboardOk = true;
+    }
+  } catch {
+    clipboardOk = false;
+  }
+  let fallback = false;
+  if (!clipboardOk) {
+    fallback = true;
+    const host = dialog && typeof dialog.querySelector === 'function'
+      ? dialog.querySelector('[data-handoff-copy-fallback-host]')
+      : null;
+    if (host) host.innerHTML = handoffCopyFallbackHtml(view);
+    let textarea = null;
+    if (dialog && typeof dialog.querySelector === 'function') {
+      textarea = dialog.querySelector('[data-handoff-fallback]');
+    }
+    if (!textarea && host && typeof host.querySelector === 'function') {
+      textarea = host.querySelector('[data-handoff-fallback]');
+    }
+    if (textarea) {
+      try {
+        if (typeof textarea.focus === 'function') textarea.focus();
+        if (typeof textarea.select === 'function') textarea.select();
+        if (typeof textarea.setSelectionRange === 'function') {
+          textarea.setSelectionRange(0, String(textarea.value ?? view.brief).length);
+        }
+      } catch {
+        /* 只读文本框选择失败不阻止状态落到 draft_copied */
+      }
+    }
+  }
+  view.copyFallback = fallback;
+  view.deliveryState = 'draft_copied';
+  if (view.status !== 'draft_seeded' && view.status !== 'sent') view.status = 'draft_copied';
+  const status = dialog && typeof dialog.querySelector === 'function'
+    ? dialog.querySelector('[data-handoff-copy-status]')
+    : null;
+  if (status) {
+    if (typeof status.setAttribute === 'function') {
+      status.setAttribute('data-handoff-copy-status', 'draft_copied');
+      status.setAttribute('data-handoff-status', 'draft_copied');
+    }
+    status.textContent = `交付状态：${handoffCopyStatusLabel('draft_copied')}`;
+  }
+  showToast(clipboardOk
+    ? '续接草稿已复制（draft_copied）'
+    : '剪贴板不可用，已退回只读文本框并全选（draft_copied）');
+  return true;
+}
+
+function handoffArchiveArgs(view, archived = true) {
+  return {
+    action: 'hostArchive',
+    sessionId: String(view?.sourceSessionId || '').trim(),
+    value: archived !== false,
+  };
+}
+
+function applyHandoffArchiveState(view, archived) {
+  const next = archived === true;
+  view.oldSessionArchived = next;
+  view.archiveOldSession = next;
+  view.archiveState = next ? 'archived' : 'restored';
+}
+
+async function updateHandoffArchive(view, dialog, archived = true, options = {}) {
+  const args = handoffArchiveArgs(view, archived);
+  if (!args.sessionId) {
+    showToast('缺少来源会话，无法归档');
+    return false;
+  }
+  if (state.handoffBusy) return false;
+  state.handoffBusy = true;
+  try {
+    const res = await app.callServerTool({ name: 'dsh_session_manage', arguments: args });
+    if (res?.isError === true) throw new Error('会话管理接口不可用');
+    const sc = res?.structuredContent;
+    if (sc && typeof sc === 'object' && sc.ok === false) {
+      throw new Error(sc.error || sc.code || '服务端拒绝该操作');
+    }
+    const pref = sc && typeof sc === 'object' && sc.displayPreference && typeof sc.displayPreference === 'object'
+      ? sc.displayPreference
+      : null;
+    const applied = pref && typeof pref.hostArchived === 'boolean'
+      ? pref.hostArchived
+      : archived === true;
+    applyHandoffArchiveState(view, applied);
+    if (dialog) {
+      dialog.innerHTML = renderHandoffDialogHtml(view);
+      bindHandoffDialogActions(dialog, view);
+    }
+    if (applied) {
+      showToast('已一键归档旧会话（原会话记录保留）');
+    } else {
+      showToast('已取消归档并返回');
+      if (options.closeOnUnarchive !== false && dialog && typeof dialog.close === 'function') {
+        try {
+          dialog.close();
+        } catch {
+          /* 关闭失败时保留面板 */
+        }
+      }
+      if (typeof render === 'function') render();
+    }
+    return true;
+  } catch (e) {
+    showToast(`归档操作失败: ${e?.message || e}`);
+    return false;
+  } finally {
+    state.handoffBusy = false;
+  }
+}
+
+function bindHandoffDialogActions(dialog, view) {
+  if (!dialog || typeof dialog.querySelector !== 'function') return;
   const close = () => {
     try {
-      dialog.close();
+      if (typeof dialog.close === 'function') dialog.close();
+      else if (typeof dialog.remove === 'function') dialog.remove();
     } catch {
-      dialog.remove();
+      if (typeof dialog.remove === 'function') dialog.remove();
     }
   };
-  const localButton = typeof dialog.querySelector === 'function'
-    ? dialog.querySelector('[data-handoff-action="local"]')
-    : null;
+  const localButton = dialog.querySelector('[data-handoff-action="local"]');
   if (localButton) {
     localButton.addEventListener('click', () => {
       close();
       showToast('已仅保留本地草稿（未创建会话，未计费）');
     });
   }
-  const createButton = typeof dialog.querySelector === 'function'
-    ? dialog.querySelector('[data-handoff-action="create"]')
-    : null;
+  const createButton = dialog.querySelector('[data-handoff-action="create"]');
   if (createButton) {
     createButton.addEventListener('click', () => {
       void continueHandoffDraft(view, dialog);
     });
   }
+  const copyButton = dialog.querySelector('[data-handoff-action="copy"]');
+  if (copyButton) {
+    copyButton.addEventListener('click', () => {
+      void copyHandoffBrief(view, dialog);
+    });
+  }
+  const archiveButton = dialog.querySelector('[data-handoff-action="archive"]');
+  if (archiveButton) {
+    archiveButton.addEventListener('click', () => {
+      void updateHandoffArchive(view, dialog, true);
+    });
+  }
+  const unarchiveButton = dialog.querySelector('[data-handoff-action="unarchive"]');
+  if (unarchiveButton) {
+    unarchiveButton.addEventListener('click', () => {
+      void updateHandoffArchive(view, dialog, false);
+    });
+  }
+}
+
+function openHandoffPreviewDialog(view) {
+  const dialog = document.createElement('dialog');
+  dialog.className = 'handoff-dialog';
+  dialog.setAttribute('aria-labelledby', 'handoff-dialog-title');
+  dialog.onclose = () => dialog.remove();
+  dialog.innerHTML = renderHandoffDialogHtml(view);
+  bindHandoffDialogActions(dialog, view);
   document.body.append(dialog);
   try {
     dialog.showModal();

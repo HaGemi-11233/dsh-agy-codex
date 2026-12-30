@@ -25,13 +25,48 @@
  * 按 read 域注入 `x-bridge-secret` 对应授权。仅使用 Node.js >= 22 内置模块，不含任何本机绝对路径。
  */
 
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { callBridge } from './lib/bridge-client.mjs';
 import { compactResponse } from './lib/sparse-response.mjs';
+import {
+  WAIT_DEADLINE_DEFAULTS,
+  classifyWaitToolBudget,
+  deriveWaitGeneration,
+  resolveCacheDeadlineInfo,
+  resolvePostEffectiveDeadlineAt,
+  resolveSliceBudget,
+  resolveWaitStartedAtInfo,
+} from './lib/wait-policy.mjs';
+import {
+  SteerInterruptError,
+  clearSteerSignal,
+  consumeSteerInterruptSignal,
+  createSteerWatcher,
+  isSteerInterruptError,
+  readSteerInterruptEntry,
+  readSteerInterruptSignal,
+  resolveSteerSignalPath,
+  sanitizeSteerSignal,
+  writeSteerInterruptSignal,
+  writeSteerSignal,
+} from './lib/steer-signal.mjs';
+
+export {
+  SteerInterruptError,
+  clearSteerSignal,
+  consumeSteerInterruptSignal,
+  createSteerWatcher,
+  isSteerInterruptError,
+  readSteerInterruptEntry,
+  readSteerInterruptSignal,
+  resolveSteerSignalPath,
+  sanitizeSteerSignal,
+  writeSteerInterruptSignal,
+  writeSteerSignal,
+};
 
 const WAIT_CONTINUE_DISABLED = new Set(['off', '0', 'false', 'no', 'disabled']);
 const ALLOWED_SERVERS = new Set(['dsh-bridge_dsh', 'dsh-agy-bridge_dsh', 'dsh']);
@@ -126,6 +161,14 @@ export function readWaitContinueConfig(env = process.env) {
 
 function asText(value) {
   return typeof value === 'string' ? value.trim() : '';
+}
+
+function firstNonEmptyText(...values) {
+  for (const value of values) {
+    const text = asText(value);
+    if (text !== '') return text;
+  }
+  return '';
 }
 
 function asObject(value) {
@@ -307,35 +350,33 @@ export function resolveSharedCacheDeadlineInfo(
   startedAt,
   extraDeadlineAtMs,
 ) {
-  const candidates = [];
-  const add = (value) => {
-    const deadline = readEpochMs(value);
-    if (deadline !== null) candidates.push(deadline);
-  };
-  add(effectiveArgs && effectiveArgs.deadlineAtMs);
-  add(effectiveArgs && effectiveArgs.cacheDeadlineAt);
-  add(outerArgs && outerArgs.deadlineAtMs);
-  add(outerArgs && outerArgs.cacheDeadlineAt);
-  add(opts && opts.deadlineAtMs);
-  add(opts && opts.cacheDeadlineAt);
-  add(extraDeadlineAtMs);
   const stateEntry = readWaitDeadlineStateEntry(env, opts, waitId);
-  if (stateEntry) add(stateEntry.deadlineAtMs);
-  add(env && env.DSH_BRIDGE_CACHE_DEADLINE_AT);
-  add(env && env.DSH_BRIDGE_DEADLINE_AT);
-  if (candidates.length > 0) {
-    return { deadlineAtMs: Math.min(...candidates), source: 'explicit', fromState: Boolean(stateEntry) };
-  }
   const stateDocument = readWaitDeadlineStateDocument(env, opts);
-  if (stateDocument && Object.keys(stateDocument).length > 0) {
-    return { deadlineAtMs: null, source: 'missing', fromState: false };
-  }
+  const stateDocumentHasEntries = Boolean(stateDocument && Object.keys(stateDocument).length > 0);
   const ttlSec = Number(config && config.defaultCacheTtlSec);
-  const safeTtl = Number.isFinite(ttlSec) && ttlSec > 0 ? ttlSec : WAIT_CONTINUE_DEFAULTS.defaultCacheTtlSec;
+  const safeTtl =
+    Number.isFinite(ttlSec) && ttlSec > 0 ? ttlSec : WAIT_CONTINUE_DEFAULTS.defaultCacheTtlSec;
+  // The pass-through deadline on an MCP result is the *call* deadline (240s
+  // cap), not the whole-wait cache deadline. Never let it shorten a shared
+  // 270s state deadline; it is only a fallback when no cache deadline exists.
+  const info = resolveCacheDeadlineInfo({
+    effectiveArgs,
+    outerArgs,
+    stateEntry,
+    stateDocumentHasEntries,
+    opts,
+    env,
+    startedAtMs: startedAt,
+    defaultTtlSec: safeTtl,
+    extraCallDeadlineAtMs: extraDeadlineAtMs,
+  });
   return {
-    deadlineAtMs: Math.floor(startedAt + safeTtl * 1000),
-    source: 'legacy-default',
-    fromState: false,
+    deadlineAtMs: info.deadlineAtMs,
+    cacheDeadlineAt: info.cacheDeadlineAt,
+    callDeadlineAtMs: info.callDeadlineAtMs,
+    source: info.source,
+    fromState: info.fromState,
+    stateEntry: info.stateEntry,
   };
 }
 
@@ -419,225 +460,207 @@ function resolveSteerIdentity(source, effectiveArgs, outerArgs, env, opts) {
   };
 }
 
-function parseSignalTimestamp(value) {
-  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
-  if (typeof value === 'string') {
-    const text = value.trim();
-    if (text === '') return null;
-    const numeric = Number(text);
-    if (Number.isFinite(numeric)) return numeric;
-    const parsed = Date.parse(text);
-    return Number.isFinite(parsed) ? parsed : null;
-  }
-  if (value && typeof value === 'object' && !Array.isArray(value)) {
-    for (const key of ['timestamp', 'ts', 'at', 'time', 'createdAt', 'steerAt', 'epochMs', 'signalAt', 'interruptedAt']) {
-      if (value[key] !== undefined && value[key] !== null && value[key] !== '') {
-        const ts = parseSignalTimestamp(value[key]);
-        if (ts !== null) return ts;
+/** Extract the first structured tool payload from a hook input/output. */
+function extractToolPayload(input) {
+  const source = asObject(input) || {};
+  const candidates = [
+    source.result,
+    source.toolResult,
+    source.toolResponse,
+    source.output,
+    source.response,
+    source,
+  ];
+  for (const candidate of candidates) {
+    if (candidate === undefined || candidate === null) continue;
+    let value = candidate;
+    if (typeof value === 'string') {
+      const text = value.trim();
+      if (text === '') continue;
+      try {
+        value = JSON.parse(text);
+      } catch {
+        continue;
       }
     }
-  }
-  return null;
-}
-
-/** Resolve the explicit scope (session | wait | global), inferring legacy shapes. */
-function resolveSignalScope(entry) {
-  const raw = asText(entry && entry.scope).toLowerCase();
-  if (raw === 'session' || raw === 'wait' || raw === 'global') return raw;
-  const hasWait = asText(entry && entry.waitId) !== '';
-  const hasConversation = asText(entry && (entry.conversationId || entry.conversation_id)) !== '';
-  if (hasWait) return 'wait';
-  if (hasConversation) return 'session';
-  return 'global';
-}
-
-function signalEntryMatches(entry, context = {}) {
-  const scope = resolveSignalScope(entry);
-  if (scope === 'global') return true;
-  const conversationId = asText(context.conversationId || context.conversation_id);
-  if (scope === 'session') {
-    const target = asText(entry.conversationId || entry.conversation_id);
-    return conversationId !== '' && target === conversationId;
-  }
-  if (scope === 'wait') {
-    const targetWait = asText(context.waitId);
-    if (targetWait === '' || asText(entry.waitId) !== targetWait) return false;
-    const targetConversation = asText(entry.conversationId || entry.conversation_id);
-    return targetConversation === '' || targetConversation === conversationId;
-  }
-  return false;
-}
-
-function signalEntryBootMatches(entry, context = {}) {
-  const entryBoot = asText(entry && entry.bootId);
-  const contextBoot = asText(context.bootId);
-  return entryBoot === '' || contextBoot === '' || entryBoot === contextBoot;
-}
-
-function isUnconsumedSignal(entry, context = {}) {
-  if (entry.consumed === true || entry.acknowledged === true || entry.handled === true || entry.dismissed === true) {
-    return false;
-  }
-  const consumedBy = Array.isArray(entry.consumedBy) ? entry.consumedBy : [];
-  if (consumedBy.length > 0) {
-    const waitId = asText(context.waitId);
-    const conversationId = asText(context.conversationId);
-    if (waitId !== '' && consumedBy.some((item) => item && asText(item.waitId) === waitId)) {
-      return false;
+    const obj = asObject(value);
+    if (!obj) continue;
+    const structured = asObject(obj.structuredContent);
+    if (structured && Object.keys(structured).length > 0) return structured;
+    if (Array.isArray(obj.content)) {
+      for (const part of obj.content) {
+        if (part && part.type === 'text' && typeof part.text === 'string') {
+          try {
+            const parsed = asObject(JSON.parse(part.text));
+            if (
+              parsed &&
+              (parsed.waitStatus ||
+                parsed.jobId ||
+                parsed.status ||
+                parsed.waitId ||
+                parsed.results ||
+                parsed.targetCursors ||
+                parsed.messages ||
+                parsed.sessionId)
+            ) {
+              return parsed;
+            }
+          } catch {
+            /* not JSON text */
+          }
+        }
+      }
     }
     if (
-      conversationId !== '' &&
-      consumedBy.some((item) => item && asText(item.conversationId) === conversationId)
+      obj.waitStatus ||
+      obj.jobId ||
+      obj.status ||
+      obj.waitId ||
+      obj.results ||
+      obj.targetCursors ||
+      obj.messages ||
+      obj.sessionId
     ) {
-      return false;
+      return obj;
     }
-    return true;
-  }
-  for (const key of ['consumedAt', 'acknowledgedAt', 'handledAt']) {
-    if (entry[key] !== undefined && entry[key] !== null && entry[key] !== '') return false;
-  }
-  return true;
-}
-
-export function resolveSteerSignalPath(env = process.env, opts = {}) {
-  const o = asObject(opts) || {};
-  for (const candidate of [o.steerSignalFile, o.steerSignalPath, o.steerInterruptFile]) {
-    if (typeof candidate === 'string' && candidate.trim() !== '') return candidate.trim();
-  }
-  if (env && typeof env.DSH_BRIDGE_STEER_SIGNAL_FILE === 'string') {
-    const fromEnv = env.DSH_BRIDGE_STEER_SIGNAL_FILE.trim();
-    if (fromEnv !== '') return fromEnv;
-  }
-  return join(homedir(), '.dsh', STEER_SIGNAL_FILE);
-}
-
-function steerConsumedPath(signalPath) {
-  return `${String(signalPath).trim()}.consumed.json`;
-}
-
-function readSteerConsumedLedger(signalPath) {
-  try {
-    const parsed = JSON.parse(readFileSync(steerConsumedPath(signalPath), 'utf8'));
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
-  } catch {
-    return {};
-  }
-}
-
-function steerConsumptionKey(entry, context = {}) {
-  const scope = resolveSignalScope(entry);
-  const ts = parseSignalTimestamp(entry);
-  const entryConversation = asText(entry.conversationId || entry.conversation_id);
-  const entryWait = asText(entry.waitId);
-  const target = asText(context.waitId) || asText(context.conversationId);
-  return [scope, ts === null ? '' : String(ts), entryConversation, entryWait, target].join('|');
-}
-
-function findSteerSignal(signalPath, startedAt, context = {}) {
-  if (typeof signalPath !== 'string' || signalPath.trim() === '') return null;
-  const raw = readFileSync(signalPath.trim(), 'utf8');
-  if (raw.trim() === '') return null;
-  const parsed = JSON.parse(raw);
-  const threshold = Number(startedAt);
-  if (!Number.isFinite(threshold)) return null;
-  const entries = Array.isArray(parsed)
-    ? parsed
-    : Array.isArray(parsed && parsed.signals)
-      ? parsed.signals
-      : [parsed];
-  const ledger = readSteerConsumedLedger(signalPath.trim());
-  for (const rawEntry of entries) {
-    const entry =
-      rawEntry && typeof rawEntry === 'object' && !Array.isArray(rawEntry)
-        ? rawEntry
-        : { timestamp: rawEntry, scope: 'global' };
-    if (!isUnconsumedSignal(entry, context)) continue;
-    if (!signalEntryBootMatches(entry, context)) continue;
-    if (!signalEntryMatches(entry, context)) continue;
-    const ts = parseSignalTimestamp(entry);
-    if (ts === null || ts < threshold) continue;
-    if (Object.prototype.hasOwnProperty.call(ledger, steerConsumptionKey(entry, context))) continue;
-    return entry;
   }
   return null;
 }
 
-/** 读取轻量中断标志文件；不存在或解析失败静默视为无中断。 */
-export function readSteerInterruptSignal(signalPath, startedAt, context = {}) {
-  try {
-    return findSteerSignal(signalPath, startedAt, context) !== null;
-  } catch {
+/** True when the MCP call already returned a Steer stop (never resume). */
+function hasSteerInterruptedResult(input) {
+  const source = asObject(input) || {};
+  const seen = new Set();
+  const check = (value, depth) => {
+    if (value === null || value === undefined || depth > 5) return false;
+    if (typeof value === 'string') {
+      const text = value.trim();
+      if (!text.startsWith('{') && !text.startsWith('[')) return false;
+      try {
+        return check(JSON.parse(text), depth + 1);
+      } catch {
+        return false;
+      }
+    }
+    if (Array.isArray(value)) return value.some((item) => check(item, depth + 1));
+    if (typeof value !== 'object' || seen.has(value)) return false;
+    seen.add(value);
+    if (value.waitStatus === 'steer_interrupted' || value.steerInterrupted === true) return true;
+    for (const key of [
+      'structuredContent',
+      'content',
+      'result',
+      'toolResult',
+      'toolResponse',
+      'output',
+      'response',
+      'data',
+    ]) {
+      if (check(value[key], depth + 1)) return true;
+    }
     return false;
-  }
+  };
+  return (
+    check(source.result, 0) ||
+    check(source.toolResult, 0) ||
+    check(source.toolResponse, 0) ||
+    check(source.output, 0) ||
+    check(source.response, 0) ||
+    check(source, 0)
+  );
 }
 
 /**
- * Read + record the consumed marker (scope, timestamp, conversationId, waitId,
- * bootId) so repeated reads or a restarted bridge cannot replay a steer signal.
+ * Call a bridge implementation while racing it against the watcher's
+ * AbortSignal. The extra `signal` option is additive and ignored by older
+ * callBridge implementations, so backward compatibility is preserved.
  */
-export function consumeSteerInterruptSignal(signalPath, startedAt, context = {}) {
-  try {
-    const path = signalPath.trim();
-    const entry = findSteerSignal(path, startedAt, context);
-    if (!entry) return false;
-    const ledger = readSteerConsumedLedger(path);
-    const key = steerConsumptionKey(entry, context);
-    const now = Date.now();
-    ledger[key] = {
-      consumed: true,
-      consumedAt: now,
-      bootId: asText(context.bootId),
-      waitId: asText(context.waitId),
-      conversationId: asText(context.conversationId || context.conversation_id),
-      scope: resolveSignalScope(entry),
-      signalTimestamp: parseSignalTimestamp(entry),
-    };
-    const retained = Object.entries(ledger)
-      .filter(([, item]) => {
-        const at = Number(item && item.consumedAt);
-        return !Number.isFinite(at) || now - at < 3_600_000;
-      })
-      .sort((left, right) => Number(left[1]?.consumedAt || 0) - Number(right[1]?.consumedAt || 0))
-      .slice(-500);
-    const nextLedger = {};
-    for (const [ledgerKey, item] of retained) nextLedger[ledgerKey] = item;
-    nextLedger[key] = ledger[key];
-    const ledgerPath = steerConsumedPath(path);
-    mkdirSync(dirname(ledgerPath), { recursive: true });
-    const temporary = `${ledgerPath}.${process.pid}.${randomUUID()}.tmp`;
-    writeFileSync(temporary, `${JSON.stringify(nextLedger, null, 2)}\n`, { mode: 0o600 });
-    renameSync(temporary, ledgerPath);
-    return true;
-  } catch {
-    return false;
+async function callBridgeWithSignal(callBridgeImpl, route, bridgeOptions, signal) {
+  const call = Promise.resolve().then(() =>
+    callBridgeImpl(route, signal ? { ...bridgeOptions, signal } : bridgeOptions),
+  );
+  if (!signal) return call;
+  if (signal.aborted) {
+    call.catch(() => {});
+    throw new SteerInterruptError();
   }
+  return await new Promise((resolvePromise, rejectPromise) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      call.catch(() => {});
+      rejectPromise(new SteerInterruptError());
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    call.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        resolvePromise(value);
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        rejectPromise(error);
+      },
+    );
+  });
 }
 
-async function detectSteerInterrupt(opts, env, context) {
-  if (opts && typeof opts.checkSteerInterrupt === 'function') {
-    try {
-      const verdict = await opts.checkSteerInterrupt(context);
-      if (verdict === true) return true;
-      if (verdict === false || verdict === undefined || verdict === null) return false;
-      if (typeof verdict === 'object') {
-        return (
-          verdict.interrupted === true ||
-          verdict.interrupt === true ||
-          verdict.steer === true ||
-          verdict.stop === true
-        );
-      }
-      return Boolean(verdict);
-    } catch {
-      return false;
+function numericSeq(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric) || numeric < 0) return null;
+  return Math.floor(numeric);
+}
+
+/** Only ever return a cursor the bridge actually confirmed; never lastSeq+1. */
+function resolveSafeNextSeq(receipt, effectiveArgs, sourcePayload) {
+  for (const cursor of receiptCursors(receipt)) {
+    const value = numericSeq(cursor && cursor.nextSeq);
+    if (value !== null) return value;
+  }
+  const sourceCursors = [
+    sourcePayload && sourcePayload.targetCursors,
+    sourcePayload && sourcePayload.latestSnapshot && sourcePayload.latestSnapshot.targetCursors,
+    sourcePayload && sourcePayload.structuredContent && sourcePayload.structuredContent.targetCursors,
+  ];
+  for (const cursors of sourceCursors) {
+    if (!Array.isArray(cursors)) continue;
+    for (const cursor of cursors) {
+      const value = numericSeq(cursor && cursor.nextSeq);
+      if (value !== null) return value;
     }
   }
-  const bootId =
-    asText(context && context.bootId) ||
-    asText(opts && opts.bootId) ||
-    asText(env && env.DSH_BRIDGE_BOOT_ID);
-  const signalPath = resolveSteerSignalPath(env, opts);
-  return consumeSteerInterruptSignal(signalPath, context.startedAt, { ...context, bootId });
+  const candidates = [
+    receipt && receipt.nextSeq,
+    receipt && receipt.latestSnapshot && receipt.latestSnapshot.nextSeq,
+    sourcePayload && sourcePayload.nextSeq,
+    sourcePayload && sourcePayload.structuredContent && sourcePayload.structuredContent.nextSeq,
+    effectiveArgs && effectiveArgs.sinceSeq,
+  ];
+  for (const candidate of candidates) {
+    const value = numericSeq(candidate);
+    if (value !== null) return value;
+  }
+  return null;
+}
+
+function resolveConfirmedSessionId(receipt, effectiveArgs, sourcePayload) {
+  for (const cursor of receiptCursors(receipt)) {
+    const value = asText(cursor && cursor.sessionId);
+    if (value !== '') return value;
+  }
+  return firstNonEmptyText(
+    receipt && receipt.sessionId,
+    receipt && receipt.latestSnapshot && receipt.latestSnapshot.sessionId,
+    sourcePayload && sourcePayload.sessionId,
+    sourcePayload && sourcePayload.structuredContent && sourcePayload.structuredContent.sessionId,
+    effectiveArgs && effectiveArgs.sessionId,
+  );
 }
 
 /** 按 seq 去重、升序合并消息（无 seq 的按到达顺序追加；incoming 覆盖同 seq）。 */
@@ -735,21 +758,29 @@ function nextSeqFor(cursor, fallback) {
  * Bridge calls
  * ------------------------------------------------------------------ */
 
-async function readWaitReceipt(waitId, { env, timeoutMs, callBridgeImpl }) {
+async function readWaitReceipt(waitId, { env, timeoutMs, callBridgeImpl, signal }) {
   try {
-    const response = await callBridgeImpl('/bridge/wait/receipt', {
-      scope: 'read',
-      method: 'POST',
-      body: { waitId },
-      timeoutMs,
-      env,
-    });
+    const response = await callBridgeWithSignal(
+      callBridgeImpl,
+      '/bridge/wait/receipt',
+      {
+        scope: 'read',
+        method: 'POST',
+        body: { waitId },
+        timeoutMs,
+        env,
+      },
+      signal,
+    );
     if (!response || typeof response !== 'object' || response.ok === false) return null;
     const receipt = response.receipt;
     if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) return null;
     if (normalizeWaitId(receipt.waitId) !== waitId) return null;
     return receipt;
-  } catch {
+  } catch (error) {
+    if (isSteerInterruptError(error) || (signal && signal.aborted)) {
+      throw error instanceof Error ? error : new SteerInterruptError();
+    }
     return null;
   }
 }
@@ -1067,18 +1098,26 @@ function isCodexJobRunning(statusView) {
   return true;
 }
 
-async function readCodexJobStatus(jobId, { env, timeoutMs, callBridgeImpl }) {
+async function readCodexJobStatus(jobId, { env, timeoutMs, callBridgeImpl, signal }) {
   try {
-    const response = await callBridgeImpl('/bridge/peer/codex/status', {
-      scope: 'consult',
-      method: 'POST',
-      body: { jobId },
-      timeoutMs,
-      env,
-    });
+    const response = await callBridgeWithSignal(
+      callBridgeImpl,
+      '/bridge/peer/codex/status',
+      {
+        scope: 'consult',
+        method: 'POST',
+        body: { jobId },
+        timeoutMs,
+        env,
+      },
+      signal,
+    );
     if (!response || typeof response !== 'object' || response.ok === false) return null;
     return response;
-  } catch {
+  } catch (error) {
+    if (isSteerInterruptError(error) || (signal && signal.aborted)) {
+      throw error instanceof Error ? error : new SteerInterruptError();
+    }
     return null;
   }
 }
@@ -1094,6 +1133,98 @@ function mergeCodexWaitPayload(initial, latest, jobId) {
     jobId: last.jobId || first.jobId || jobId,
     hookContinued: true,
   };
+}
+
+/**
+ * Unified Steer stop payload. Required contract fields are restored after
+ * sparse compaction, because the compactor intentionally drops batch
+ * `targetCursors` and may fold `waitStatus` into `status`.
+ */
+function buildSteerOverwritePayload(input = {}) {
+  const source = asObject(input) || {};
+  const mode = source.mode === 'codex' ? 'codex' : 'dsh';
+  const waitId = asText(source.waitId);
+  const jobId = asText(source.jobId);
+  const receipt = asObject(source.receipt);
+  const effectiveArgs = asObject(source.effectiveArgs) || {};
+  const outerArgs = asObject(source.outerArgs) || {};
+  const sourcePayload = asObject(source.sourcePayload) || {};
+  const identity = asObject(source.identity) || {};
+  const batch = source.batch === true;
+  const completedContinues = Number(source.completedContinues) > 0 ? Number(source.completedContinues) : 0;
+  const cacheDeadlineAt = source.cacheDeadlineAt;
+
+  let base = {};
+  if (mode === 'codex') {
+    base = mergeCodexWaitPayload(source.initial, source.latest, jobId);
+  } else if (source.receipt) {
+    base = batch
+      ? buildMergedBatchPayload(receipt, waitId)
+      : buildMergedSinglePayload(receipt, waitId);
+  } else if (Object.keys(sourcePayload).length > 0) {
+    base = { ...sourcePayload };
+  }
+
+  const sessionId =
+    mode === 'codex'
+      ? firstNonEmptyText(identity.conversationId, effectiveArgs.sessionId, base.sessionId)
+      : resolveConfirmedSessionId(receipt, effectiveArgs, sourcePayload);
+  const nextSeq = resolveSafeNextSeq(receipt, effectiveArgs, sourcePayload);
+  let targetCursors;
+  if (batch) {
+    if (Array.isArray(base.targetCursors)) targetCursors = base.targetCursors;
+    else if (receipt && Array.isArray(receipt.targetCursors)) targetCursors = receipt.targetCursors;
+    else if (receipt && receipt.latestSnapshot && Array.isArray(receipt.latestSnapshot.targetCursors)) {
+      targetCursors = receipt.latestSnapshot.targetCursors;
+    } else if (Array.isArray(sourcePayload.targetCursors)) targetCursors = sourcePayload.targetCursors;
+    else targetCursors = [];
+  }
+
+  const payload = {
+    ...base,
+    ok: true,
+    waitStatus: 'steer_interrupted',
+    reason: 'user_input_steer',
+    steerInterrupted: true,
+    backgroundRunning: true,
+    ...(mode === 'codex' ? { jobId: jobId || base.jobId } : {}),
+    ...(waitId !== '' ? { waitId } : base.waitId ? { waitId: base.waitId } : {}),
+    ...(sessionId !== '' ? { sessionId } : {}),
+    ...(nextSeq !== null ? { nextSeq } : {}),
+    ...(batch ? { targetCursors, results: Array.isArray(base.results) ? base.results : [] } : {}),
+    hookContinued: completedContinues > 0,
+    _hookContinue: {
+      ...(asObject(base._hookContinue)),
+      stoppedReason: 'user_steer_interrupt',
+      hookContinued: completedContinues > 0,
+      ...(cacheDeadlineAt !== null && cacheDeadlineAt !== undefined ? { cacheDeadlineAt } : {}),
+    },
+  };
+  const verbose = effectiveArgs.verbose === true || outerArgs.verbose === true;
+  const compacted = compactResponse(payload, { verbose, env: source.env || process.env });
+  const required = [
+    'ok',
+    'waitStatus',
+    'reason',
+    'steerInterrupted',
+    'backgroundRunning',
+    'waitId',
+    'sessionId',
+    'nextSeq',
+    'targetCursors',
+    'results',
+    'jobId',
+    'hookContinued',
+    '_hookContinue',
+  ];
+  for (const key of required) {
+    if (payload[key] !== undefined) compacted[key] = payload[key];
+  }
+  if (batch) {
+    if (!Array.isArray(compacted.targetCursors)) compacted.targetCursors = targetCursors || [];
+    if (!Array.isArray(compacted.results)) compacted.results = Array.isArray(base.results) ? base.results : [];
+  }
+  return compacted;
 }
 
 async function runCodexWaitContinuation(
@@ -1116,139 +1247,213 @@ async function runCodexWaitContinuation(
       return {};
     }
   }
-  const startedAt = Number(now());
+  const controlWaitId = `${CODEX_WAIT_STATE_PREFIX}${jobId}`;
+  const nowMs = Number(now());
+  const postStartedAtMs = Number.isFinite(nowMs) && nowMs > 0 ? Math.floor(nowMs) : Date.now();
+  const stateEntry = readWaitDeadlineStateEntry(env, opts, controlWaitId);
+  const startedInfo = resolveWaitStartedAtInfo({
+    stateEntry,
+    effectiveArgs,
+    outerArgs,
+    opts,
+    env,
+    fallbackMs: postStartedAtMs,
+  });
+  const waitStartedAt = startedInfo.startedAtMs;
+  const generation = deriveWaitGeneration({
+    generation:
+      (stateEntry && stateEntry.generation) ||
+      effectiveArgs.generation ||
+      outerArgs.generation,
+    waitId: controlWaitId,
+    startedAtMs: waitStartedAt,
+  });
   const deadlineInfo = resolveSharedCacheDeadlineInfo(
     effectiveArgs,
     outerArgs,
-    `${CODEX_WAIT_STATE_PREFIX}${jobId}`,
+    controlWaitId,
     env,
     opts,
     config,
-    startedAt,
+    waitStartedAt,
     extractPassThroughDeadlineAtMs(source),
   );
   const identity = resolveSteerIdentity(source, effectiveArgs, outerArgs, env, opts);
-  if (deadlineInfo.deadlineAtMs === null) {
-    // F5: never invent a new future deadline after the shared entry was
-    // evicted. Stop auto-continue and keep the handle for the model.
-    const base = initial || {};
-    const stopped = {
-      ...mergeCodexWaitPayload(initial, null, jobId),
-      waitStatus: normalizeCodexWaitStatus(base.waitStatus) || 'timeout',
-      taskStatus: asText(base.taskStatus) || 'running',
-      hookContinued: false,
-      deadlineMissing: true,
-      backgroundRunning: true,
-      _hookContinue: { stoppedReason: 'deadline_missing', hookContinued: false },
-    };
-    const verbose = effectiveArgs.verbose === true || outerArgs.verbose === true;
-    return { overwriteResult: JSON.stringify(compactResponse(stopped, { verbose, env })) };
-  }
-  const cacheDeadlineAt = deadlineInfo.deadlineAtMs;
-  const deadlineByConfig = startedAt + config.deadlineSec * 1000;
-  const effectiveDeadlineMs = Math.min(deadlineByConfig, cacheDeadlineAt);
-  const cacheDeadlineBinding = cacheDeadlineAt <= deadlineByConfig;
-
-  const steerContext = (round) => ({
-    waitId: `${CODEX_WAIT_STATE_PREFIX}${jobId}`,
+  const steerContext = {
+    waitId: controlWaitId,
     jobId,
-    startedAt,
-    now: Number(now()),
+    startedAt: waitStartedAt,
+    now: postStartedAtMs,
     toolName: 'codex_wait',
-    round,
     conversationId: identity.conversationId,
+    sessionId: identity.conversationId,
     bootId: identity.bootId,
-  });
+    generation,
+  };
+  const watcher = config.steerCheckEnabled
+    ? createSteerWatcher({
+        signalPath: resolveSteerSignalPath(env, opts),
+        startedAt: waitStartedAt,
+        context: steerContext,
+        env,
+        opts,
+        checkSteerInterrupt: opts.checkSteerInterrupt,
+        pollMs: opts.steerPollMs,
+      })
+    : null;
+  if (watcher) watcher.start();
+  const steerEnabled = Boolean(watcher);
+  const signal = watcher ? watcher.signal : undefined;
 
-  if (
-    initial &&
-    normalizeCodexWaitStatus(initial.waitStatus) === 'timeout' &&
-    config.steerCheckEnabled &&
-    (await detectSteerInterrupt(opts, env, steerContext(0)))
-  ) {
-    const steerPayload = {
-      ...mergeCodexWaitPayload(initial, null, jobId),
-      waitStatus: 'steer_interrupted',
-      taskStatus: asText(initial.taskStatus) || 'running',
-      steerInterrupted: true,
-      _hookContinue: { stoppedReason: 'user_steer_interrupt', hookContinued: false },
-    };
-    const verbose = effectiveArgs.verbose === true || outerArgs.verbose === true;
-    return { overwriteResult: JSON.stringify(compactResponse(steerPayload, { verbose, env })) };
-  }
+  try {
+    if (deadlineInfo.deadlineAtMs === null) {
+      // F5: never invent a new future deadline after the shared entry was
+      // evicted. Stop auto-continue and keep the handle for the model.
+      const base = initial || {};
+      const stopped = {
+        ...mergeCodexWaitPayload(initial, null, jobId),
+        waitStatus: normalizeCodexWaitStatus(base.waitStatus) || 'timeout',
+        taskStatus: asText(base.taskStatus) || 'running',
+        hookContinued: false,
+        deadlineMissing: true,
+        backgroundRunning: true,
+        _hookContinue: { stoppedReason: 'deadline_missing', hookContinued: false },
+      };
+      const verbose = effectiveArgs.verbose === true || outerArgs.verbose === true;
+      return { overwriteResult: JSON.stringify(compactResponse(stopped, { verbose, env })) };
+    }
+    const cacheDeadlineAt = deadlineInfo.deadlineAtMs;
+    const deadlineByConfig = postStartedAtMs + config.deadlineSec * 1000;
+    const effectiveDeadlineMs = resolvePostEffectiveDeadlineAt({
+      cacheDeadlineAt,
+      postStartedAtMs,
+      deadlineSec: config.deadlineSec,
+    });
+    const cacheDeadlineBinding = cacheDeadlineAt <= deadlineByConfig;
 
-  const statusView = await readCodexJobStatus(jobId, {
-    env,
-    timeoutMs: Math.max(1_000, config.receiptTimeoutMs),
-    callBridgeImpl,
-  });
-  if (!statusView || !isCodexJobRunning(statusView)) return {};
+    const steerResult = (latest, completedContinues) => ({
+      overwriteResult: JSON.stringify(
+        buildSteerOverwritePayload({
+          mode: 'codex',
+          jobId,
+          waitId: controlWaitId,
+          effectiveArgs,
+          outerArgs,
+          identity,
+          initial,
+          latest,
+          sourcePayload: latest || initial,
+          completedContinues,
+          cacheDeadlineAt,
+          env,
+        }),
+      ),
+    });
 
-  let latest = initial || null;
-  let completedContinues = 0;
-  let stoppedReason = null;
+    if (
+      initial &&
+      normalizeCodexWaitStatus(initial.waitStatus) === 'timeout' &&
+      steerEnabled &&
+      (await watcher.check())
+    ) {
+      return steerResult(null, 0);
+    }
 
-  for (let round = 0; round < config.maxContinues; round += 1) {
-    if (config.steerCheckEnabled) {
-      const interrupted = await detectSteerInterrupt(opts, env, steerContext(round));
-      if (interrupted) {
+    let statusView;
+    try {
+      statusView = await readCodexJobStatus(jobId, {
+        env,
+        timeoutMs: Math.max(1_000, config.receiptTimeoutMs),
+        callBridgeImpl,
+        signal,
+      });
+    } catch (error) {
+      if (isSteerInterruptError(error) || (steerEnabled && watcher.isInterrupted())) {
+        return steerResult(null, 0);
+      }
+      statusView = null;
+    }
+    if (steerEnabled && watcher.isInterrupted()) return steerResult(null, 0);
+    if (!statusView || !isCodexJobRunning(statusView)) return {};
+
+    let latest = initial || null;
+    let completedContinues = 0;
+    let stoppedReason = null;
+
+    for (let round = 0; round < config.maxContinues; round += 1) {
+      if (steerEnabled && (await watcher.check())) {
+        stoppedReason = 'user_steer_interrupt';
+        break;
+      }
+      const loopNow = Number(now());
+      const sliceBudget = resolveSliceBudget({
+        effectiveDeadlineMs,
+        nowMs: loopNow,
+        marginMs: config.marginSec * 1000,
+        sliceSec: config.sliceSec,
+      });
+      if (!sliceBudget.feasible) {
+        if (cacheDeadlineBinding) stoppedReason = 'cache_deadline';
+        break;
+      }
+      const sliceSec = sliceBudget.sliceSec;
+      const httpMs = Math.min(
+        Math.max(5_000, (sliceSec + 15) * 1000),
+        Math.max(1_000, sliceBudget.remainingMs),
+      );
+      let response;
+      try {
+        response = await callBridgeWithSignal(
+          callBridgeImpl,
+          '/bridge/peer/codex/wait',
+          {
+            scope: 'consult',
+            method: 'POST',
+            body: { jobId, timeoutMs: sliceSec * 1000, timeoutSec: sliceSec },
+            timeoutMs: httpMs,
+            env,
+          },
+          signal,
+        );
+      } catch (error) {
+        if (isSteerInterruptError(error) || (steerEnabled && watcher.isInterrupted())) {
+          stoppedReason = 'user_steer_interrupt';
+        }
+        break;
+      }
+      if (!response || typeof response !== 'object' || response.ok === false) break;
+      completedContinues += 1;
+      latest = response;
+      const waitStatus = normalizeCodexWaitStatus(response.waitStatus);
+      if (waitStatus === 'steer_interrupted' || response.steerInterrupted === true) {
+        stoppedReason = 'user_steer_interrupt';
+        break;
+      }
+      if (waitStatus !== 'timeout' && waitStatus !== 'still_running') break;
+      if (steerEnabled && (await watcher.check())) {
         stoppedReason = 'user_steer_interrupt';
         break;
       }
     }
-    const loopNow = Number(now());
-    const remainingSec = (effectiveDeadlineMs - loopNow) / 1000;
-    if (!(remainingSec > config.marginSec)) {
-      if (cacheDeadlineBinding) stoppedReason = 'cache_deadline';
-      break;
-    }
-    const sliceSec = Math.max(1, Math.min(config.sliceSec, Math.floor(remainingSec - config.marginSec)));
-    const httpMs = Math.min(
-      Math.max(5_000, (sliceSec + 15) * 1000),
-      Math.max(2_000, effectiveDeadlineMs - loopNow),
-    );
-    let response;
-    try {
-      response = await callBridgeImpl('/bridge/peer/codex/wait', {
-        scope: 'consult',
-        method: 'POST',
-        body: { jobId, timeoutMs: sliceSec * 1000, timeoutSec: sliceSec },
-        timeoutMs: httpMs,
-        env,
-      });
-    } catch {
-      break;
-    }
-    if (!response || typeof response !== 'object' || response.ok === false) break;
-    completedContinues += 1;
-    latest = response;
-    const waitStatus = normalizeCodexWaitStatus(response.waitStatus);
-    if (waitStatus !== 'timeout' && waitStatus !== 'still_running') break;
-  }
 
-  if (stoppedReason === 'user_steer_interrupt') {
-    const steerPayload = {
-      ...mergeCodexWaitPayload(initial, latest, jobId),
-      waitStatus: 'steer_interrupted',
-      taskStatus: asText(latest && latest.taskStatus) || asText(initial && initial.taskStatus) || 'running',
-      steerInterrupted: true,
-      _hookContinue: { stoppedReason: 'user_steer_interrupt', hookContinued: completedContinues > 0 },
-    };
+    if (stoppedReason === 'user_steer_interrupt' || (steerEnabled && watcher.isInterrupted())) {
+      return steerResult(latest, completedContinues);
+    }
+
+    if (completedContinues === 0) return {};
+    const merged = mergeCodexWaitPayload(initial, latest, jobId);
+    if (stoppedReason) {
+      merged._hookContinue = {
+        stoppedReason,
+        ...(stoppedReason === 'cache_deadline' ? { cacheDeadlineAt } : {}),
+        hookContinued: true,
+      };
+    }
     const verbose = effectiveArgs.verbose === true || outerArgs.verbose === true;
-    return { overwriteResult: JSON.stringify(compactResponse(steerPayload, { verbose, env })) };
+    return { overwriteResult: JSON.stringify(compactResponse(merged, { verbose, env })) };
+  } finally {
+    if (watcher) watcher.dispose();
   }
-
-  if (completedContinues === 0) return {};
-  const merged = mergeCodexWaitPayload(initial, latest, jobId);
-  if (stoppedReason) {
-    merged._hookContinue = {
-      stoppedReason,
-      ...(stoppedReason === 'cache_deadline' ? { cacheDeadlineAt } : {}),
-      hookContinued: true,
-    };
-  }
-  const verbose = effectiveArgs.verbose === true || outerArgs.verbose === true;
-  return { overwriteResult: JSON.stringify(compactResponse(merged, { verbose, env })) };
 }
 
 /* ------------------------------------------------------------------ *
@@ -1275,6 +1480,13 @@ export async function runPostToolUse(input, options = {}) {
   const matched = matchWaitTool(source.toolCall);
   if (!matched) return {};
 
+  // Zero-second hard guard: intercept before any receipt read and before the
+  // Codex branch, even when the caller manually supplied a waitId.
+  if (!classifyWaitToolBudget(source.toolCall, matched).shouldContinue) return {};
+
+  // If the MCP call itself already returned steer_interrupted, never resume.
+  if (hasSteerInterruptedResult(source)) return {};
+
   const context = extractWaitContext(source.toolCall, matched);
   const waitId = context.waitId;
   const effectiveArgs = asObject(context.effectiveArgs) || {};
@@ -1293,7 +1505,27 @@ export async function runPostToolUse(input, options = {}) {
     );
   }
   if (waitId === '') return {};
-  const startedAt = Number(now());
+
+  const nowMs = Number(now());
+  const postStartedAtMs = Number.isFinite(nowMs) && nowMs > 0 ? Math.floor(nowMs) : Date.now();
+  const stateEntry = readWaitDeadlineStateEntry(env, opts, waitId);
+  const startedInfo = resolveWaitStartedAtInfo({
+    stateEntry,
+    effectiveArgs,
+    outerArgs,
+    opts,
+    env,
+    fallbackMs: postStartedAtMs,
+  });
+  const waitStartedAt = startedInfo.startedAtMs;
+  const generation = deriveWaitGeneration({
+    generation:
+      (stateEntry && stateEntry.generation) ||
+      effectiveArgs.generation ||
+      outerArgs.generation,
+    waitId,
+    startedAtMs: waitStartedAt,
+  });
   const deadlineInfo = resolveSharedCacheDeadlineInfo(
     effectiveArgs,
     outerArgs,
@@ -1301,154 +1533,222 @@ export async function runPostToolUse(input, options = {}) {
     env,
     opts,
     config,
-    startedAt,
+    waitStartedAt,
     extractPassThroughDeadlineAtMs(source),
   );
   const identity = resolveSteerIdentity(source, effectiveArgs, outerArgs, env, opts);
-  if (deadlineInfo.deadlineAtMs === null) {
-    // F5: state entry evicted and no pass-through deadline — stop only, keep
-    // the waitId handle. Never synthesize a fresh future deadline.
-    const stopped = {
-      ok: true,
-      waitId,
-      waitStatus: 'timeout',
-      taskStatus: 'running',
-      running: true,
-      backgroundRunning: true,
-      deadlineMissing: true,
-      _hookContinue: { stoppedReason: 'deadline_missing', hookContinued: false },
-    };
-    const verbose = effectiveArgs.verbose === true || outerArgs.verbose === true;
-    return { overwriteResult: JSON.stringify(compactResponse(stopped, { verbose, env })) };
-  }
-  const cacheDeadlineAt = deadlineInfo.deadlineAtMs;
-  const deadlineByConfig = startedAt + config.deadlineSec * 1000;
-  const effectiveDeadlineMs = Math.min(deadlineByConfig, cacheDeadlineAt);
-  const cacheDeadlineBinding = cacheDeadlineAt <= deadlineByConfig;
+  const sourcePayload = extractToolPayload(source);
+  const steerContext = {
+    waitId,
+    startedAt: waitStartedAt,
+    now: postStartedAtMs,
+    toolName: matched.tool,
+    conversationId: identity.conversationId,
+    sessionId: identity.conversationId,
+    bootId: identity.bootId,
+    generation,
+  };
+  const watcher = config.steerCheckEnabled
+    ? createSteerWatcher({
+        signalPath: resolveSteerSignalPath(env, opts),
+        startedAt: waitStartedAt,
+        context: steerContext,
+        env,
+        opts,
+        checkSteerInterrupt: opts.checkSteerInterrupt,
+        pollMs: opts.steerPollMs,
+      })
+    : null;
+  if (watcher) watcher.start();
+  const steerEnabled = Boolean(watcher);
+  const signal = watcher ? watcher.signal : undefined;
 
-  let currentReceipt = await readWaitReceipt(waitId, {
-    env,
-    timeoutMs: config.receiptTimeoutMs,
-    callBridgeImpl,
-  });
-  if (!currentReceipt || currentReceipt.receiptStatus !== 'still_running_budget') return {};
-
-  let completedContinues = 0;
-  let stoppedReason = null;
-
-  for (let round = 0; round < config.maxContinues; round += 1) {
-    if (!currentReceipt || currentReceipt.receiptStatus !== 'still_running_budget') break;
-
-    const loopNow = Number(now());
-    if (config.steerCheckEnabled) {
-      const interrupted = await detectSteerInterrupt(opts, env, {
+  try {
+    if (deadlineInfo.deadlineAtMs === null) {
+      // F5: state entry evicted and no pass-through deadline — stop only, keep
+      // the waitId handle. Never synthesize a fresh future deadline.
+      const stopped = {
+        ok: true,
         waitId,
-        startedAt,
-        now: loopNow,
-        toolName: matched.tool,
-        round,
-        conversationId: identity.conversationId,
-        bootId: identity.bootId,
+        waitStatus: 'timeout',
+        taskStatus: 'running',
+        running: true,
+        backgroundRunning: true,
+        deadlineMissing: true,
+        _hookContinue: { stoppedReason: 'deadline_missing', hookContinued: false },
+      };
+      const verbose = effectiveArgs.verbose === true || outerArgs.verbose === true;
+      return { overwriteResult: JSON.stringify(compactResponse(stopped, { verbose, env })) };
+    }
+    const cacheDeadlineAt = deadlineInfo.deadlineAtMs;
+    const deadlineByConfig = postStartedAtMs + config.deadlineSec * 1000;
+    const effectiveDeadlineMs = resolvePostEffectiveDeadlineAt({
+      cacheDeadlineAt,
+      postStartedAtMs,
+      deadlineSec: config.deadlineSec,
+    });
+    const cacheDeadlineBinding = cacheDeadlineAt <= deadlineByConfig;
+    const isBatchFor = (receipt) =>
+      matched.tool === 'dsh_create_session'
+        ? false
+        : (Array.isArray(effectiveArgs.targets) && effectiveArgs.targets.length > 0) ||
+          Boolean(receipt && receipt.kind === 'wait-batch');
+    const steerResult = (receipt, completedContinues) => ({
+      overwriteResult: JSON.stringify(
+        buildSteerOverwritePayload({
+          mode: 'dsh',
+          waitId,
+          receipt,
+          effectiveArgs,
+          outerArgs,
+          sourcePayload,
+          completedContinues,
+          cacheDeadlineAt,
+          identity,
+          batch: isBatchFor(receipt),
+          env,
+        }),
+      ),
+    });
+
+    // Check before the first receipt as well as during its HTTP call.
+    if (steerEnabled && (await watcher.check())) return steerResult(null, 0);
+
+    let currentReceipt = null;
+    try {
+      currentReceipt = await readWaitReceipt(waitId, {
+        env,
+        timeoutMs: config.receiptTimeoutMs,
+        callBridgeImpl,
+        signal,
       });
-      if (interrupted) {
+    } catch (error) {
+      if (isSteerInterruptError(error) || (steerEnabled && watcher.isInterrupted())) {
+        return steerResult(null, 0);
+      }
+      currentReceipt = null;
+    }
+    if (steerEnabled && watcher.isInterrupted()) return steerResult(currentReceipt, 0);
+    if (!currentReceipt || currentReceipt.receiptStatus !== 'still_running_budget') return {};
+
+    let completedContinues = 0;
+    let stoppedReason = null;
+
+    for (let round = 0; round < config.maxContinues; round += 1) {
+      if (!currentReceipt || currentReceipt.receiptStatus !== 'still_running_budget') break;
+      if (steerEnabled && (await watcher.check())) {
+        stoppedReason = 'user_steer_interrupt';
+        break;
+      }
+
+      const loopNow = Number(now());
+      const sliceBudget = resolveSliceBudget({
+        effectiveDeadlineMs,
+        nowMs: loopNow,
+        marginMs: config.marginSec * 1000,
+        sliceSec: config.sliceSec,
+      });
+      if (!sliceBudget.feasible) {
+        if (cacheDeadlineBinding) stoppedReason = 'cache_deadline';
+        break;
+      }
+      const sliceSec = sliceBudget.sliceSec;
+      const httpMs = Math.min(
+        Math.max(5_000, (sliceSec + 15) * 1000),
+        Math.max(1_000, sliceBudget.remainingMs),
+      );
+
+      const isBatch = isBatchFor(currentReceipt);
+      let route;
+      let body;
+      if (isBatch) {
+        const built = buildBatchContinuationBody(effectiveArgs, currentReceipt, waitId, sliceSec);
+        if (built.targets.length === 0) break;
+        route = '/bridge/wait-batch';
+        body = built.body;
+      } else {
+        route = '/bridge/wait';
+        body = buildSingleContinuationBody(effectiveArgs, currentReceipt, waitId, sliceSec, matched.tool);
+      }
+
+      let response;
+      try {
+        response = await callBridgeWithSignal(
+          callBridgeImpl,
+          route,
+          {
+            scope: 'read',
+            method: 'POST',
+            body,
+            timeoutMs: httpMs,
+            env,
+          },
+          signal,
+        );
+      } catch (error) {
+        if (isSteerInterruptError(error) || (steerEnabled && watcher.isInterrupted())) {
+          stoppedReason = 'user_steer_interrupt';
+        }
+        break;
+      }
+      if (!response || typeof response !== 'object' || response.ok === false) break;
+
+      completedContinues += 1;
+      const fallbackReceipt = synthesizeReceipt(currentReceipt, response, isBatch, waitId);
+      if (
+        response.waitStatus === 'steer_interrupted' ||
+        response.steerInterrupted === true ||
+        (steerEnabled && (await watcher.check()))
+      ) {
+        currentReceipt = fallbackReceipt;
+        stoppedReason = 'user_steer_interrupt';
+        break;
+      }
+
+      // Post-shard receipt re-read, raced against Steer as well.
+      let refreshed = null;
+      try {
+        refreshed = await readWaitReceipt(waitId, {
+          env,
+          timeoutMs: config.receiptTimeoutMs,
+          callBridgeImpl,
+          signal,
+        });
+      } catch (error) {
+        if (isSteerInterruptError(error) || (steerEnabled && watcher.isInterrupted())) {
+          currentReceipt = fallbackReceipt;
+          stoppedReason = 'user_steer_interrupt';
+          break;
+        }
+      }
+      currentReceipt = refreshed || fallbackReceipt;
+      if (steerEnabled && (await watcher.check())) {
         stoppedReason = 'user_steer_interrupt';
         break;
       }
     }
 
-    const remainingSec = (effectiveDeadlineMs - loopNow) / 1000;
-    if (!(remainingSec > config.marginSec)) {
-      if (cacheDeadlineBinding) stoppedReason = 'cache_deadline';
-      break;
+    if (stoppedReason === 'user_steer_interrupt' || (steerEnabled && watcher.isInterrupted())) {
+      return steerResult(currentReceipt, completedContinues);
     }
+    if (completedContinues === 0) return {};
 
-    const sliceSec = Math.max(1, Math.min(config.sliceSec, Math.floor(remainingSec - config.marginSec)));
-    const httpMs = Math.min(
-      Math.max(5_000, (sliceSec + 15) * 1000),
-      Math.max(2_000, effectiveDeadlineMs - loopNow),
-    );
-
-    const isBatch =
-      matched.tool === 'dsh_create_session'
-        ? false
-        : (Array.isArray(effectiveArgs.targets) && effectiveArgs.targets.length > 0) ||
-          currentReceipt.kind === 'wait-batch';
-
-    let route;
-    let body;
-    if (isBatch) {
-      const built = buildBatchContinuationBody(effectiveArgs, currentReceipt, waitId, sliceSec);
-      if (built.targets.length === 0) break;
-      route = '/bridge/wait-batch';
-      body = built.body;
-    } else {
-      route = '/bridge/wait';
-      body = buildSingleContinuationBody(effectiveArgs, currentReceipt, waitId, sliceSec, matched.tool);
-    }
-
-    let response;
-    try {
-      response = await callBridgeImpl(route, {
-        scope: 'read',
-        method: 'POST',
-        body,
-        timeoutMs: httpMs,
-        env,
-      });
-    } catch {
-      break;
-    }
-    if (!response || typeof response !== 'object' || response.ok === false) break;
-
-    completedContinues += 1;
-    const refreshed = await readWaitReceipt(waitId, {
-      env,
-      timeoutMs: config.receiptTimeoutMs,
-      callBridgeImpl,
-    });
-    if (refreshed) {
-      currentReceipt = refreshed;
-    } else {
-      // 回执重读失败时用本次 wait 响应回退，保留已收到的消息。
-      currentReceipt = synthesizeReceipt(currentReceipt, response, isBatch, waitId);
-    }
-  }
-
-  if (completedContinues === 0) {
-    if (stoppedReason === 'user_steer_interrupt') {
-      const steerPayload = {
-        ok: true,
-        waitId,
-        waitStatus: 'steer_interrupted',
-        taskStatus: 'running',
-        steerInterrupted: true,
-        backgroundRunning: true,
-        _hookContinue: { stoppedReason: 'user_steer_interrupt', hookContinued: false },
-      };
-      const verbose = effectiveArgs.verbose === true || outerArgs.verbose === true;
-      return {
-        overwriteResult: JSON.stringify(compactResponse(steerPayload, { verbose, env })),
+    const finalIsBatch = isBatchFor(currentReceipt);
+    const mergedPayload = finalIsBatch
+      ? buildMergedBatchPayload(currentReceipt, waitId)
+      : buildMergedSinglePayload(currentReceipt, waitId);
+    if (stoppedReason) {
+      mergedPayload._hookContinue = {
+        stoppedReason,
+        ...(stoppedReason === 'cache_deadline' ? { cacheDeadlineAt } : {}),
       };
     }
-    return {};
+    const verbose = effectiveArgs.verbose === true || outerArgs.verbose === true;
+    const finalPayload = compactResponse(mergedPayload, { verbose, env });
+    return { overwriteResult: JSON.stringify(finalPayload) };
+  } finally {
+    if (watcher) watcher.dispose();
   }
-
-  const finalIsBatch =
-    matched.tool !== 'dsh_create_session' &&
-    (currentReceipt.kind === 'wait-batch' ||
-      (Array.isArray(effectiveArgs.targets) && effectiveArgs.targets.length > 0));
-  const mergedPayload = finalIsBatch
-    ? buildMergedBatchPayload(currentReceipt, waitId)
-    : buildMergedSinglePayload(currentReceipt, waitId);
-  if (stoppedReason) {
-    mergedPayload._hookContinue = {
-      stoppedReason,
-      ...(stoppedReason === 'cache_deadline' ? { cacheDeadlineAt } : {}),
-    };
-  }
-  const verbose = effectiveArgs.verbose === true || outerArgs.verbose === true;
-  const finalPayload = compactResponse(mergedPayload, { verbose, env });
-  return { overwriteResult: JSON.stringify(finalPayload) };
 }
 
 /* ------------------------------------------------------------------ *

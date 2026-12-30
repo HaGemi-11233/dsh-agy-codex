@@ -52,6 +52,9 @@ export const REQUIRED_IDS = Object.freeze({
     'vendor-agy-fast',
     'progress-rules',
     'l2-worker-supervisor',
+    'pilot-policy',
+    'archive-policy',
+    'conversation-service',
   ]),
   projection: Object.freeze([
     'wait-contract',
@@ -63,7 +66,7 @@ export const REQUIRED_IDS = Object.freeze({
     'ui-cli-sessions',
     'ui-src',
   ]),
-  contract: Object.freeze(['tool-catalog', 'doctor']),
+  contract: Object.freeze(['tool-catalog', 'doctor', 'plugin-settings']),
   forbidden: Object.freeze([
     'peer-forbidden-codex-tools',
     'peer-forbidden-peer-codex-route',
@@ -81,7 +84,11 @@ const KNOWN_PROJECTIONS = new Set([
   'ui-product-markers',
   'ui-source-product',
 ]);
-const KNOWN_CONTRACTS = new Set(['doctor-production-live-fast-probe', 'tool-catalog-dual-precision']);
+const KNOWN_CONTRACTS = new Set([
+  'doctor-production-live-fast-probe',
+  'tool-catalog-dual-precision',
+  'plugin-settings-dual-protocol',
+]);
 const SKIP_DIRS = new Set(['node_modules', '.git', 'build', '.gate-logs', 'dist']);
 const READ_GUARD_DISCOVERY_MARKER = '/*__READ_GUARD_DISCOVERY_PROBE__*/\n';
 

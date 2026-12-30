@@ -27,6 +27,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+// 保持 Shared Core 静态导入边界（仅 Node 内置模块）：账本实现通过动态 import
+// 载入，但仍使用与 BridgeStore / DshHostAdapter 相同的 CallbackDeliveryLedger
+// 类与同一 JSON 文件真源。
+const { CallbackDeliveryLedger } = await import('./callback-delivery.mjs');
+
 /* ------------------------------------------------------------------ *
  * 常量与状态机
  * ------------------------------------------------------------------ */
@@ -200,6 +205,41 @@ function normalizeExecutionPolicy(input = {}, metadata = {}) {
   };
 }
 
+/**
+ * 可信因果执行上下文：只从服务端显式传入的 `trustedCausalContext` 读取。
+ * 顶层参数或 metadata 中伪造的 `causalHopCount` / `causalChainId` 一律忽略。
+ * 缺少 `causalChainId` 或 `causalHopCount` 不是非负整数时，保持 null，使旧事件
+ * 只能被动领取、不能主动唤醒。
+ */
+function normalizeTrustedCausalContext(value) {
+  const source = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+  const hop = source.causalHopCount;
+  return {
+    causalChainId: trimString(source.causalChainId) || null,
+    causalHopCount: Number.isInteger(hop) && hop >= 0 ? hop : null,
+    parentJobId: trimString(source.parentJobId) || null,
+    originSessionId: trimString(source.originSessionId) || null,
+    originTurnId: trimString(source.originTurnId) || null,
+  };
+}
+
+/**
+ * 收紧后的自动唤醒授权推导：
+ *   - 缺少 callerSessionId 一律 false；
+ *   - 显式服务端 `autoWakeAllowed: true/false` 保持旧工具调用兼容（优先）；
+ *   - 否则只有可信 `dshPeerCallMode === 'async_event'`（可选显式
+ *     `autoWakeAuthorized === true`）才允许主动唤醒。
+ */
+function resolveAutoWakeAllowed(options, callerSessionId) {
+  if (callerSessionId === null) return false;
+  const opts = options && typeof options === 'object' ? options : {};
+  if (opts.autoWakeAllowed === true) return true;
+  if (opts.autoWakeAllowed === false) return false;
+  if (trimString(opts.dshPeerCallMode) !== 'async_event') return false;
+  if (opts.autoWakeAuthorized === false) return false;
+  return true;
+}
+
 /* ------------------------------------------------------------------ *
  * 目录、原子落盘与 ID 安全
  * ------------------------------------------------------------------ */
@@ -354,6 +394,7 @@ export function computeRequestHash(input = {}) {
       ? input.normalizedWorkspace
       : normalizeWorkspaceRoot(input.workspaceRoot);
   const policy = normalizeExecutionPolicy(input, input.metadata);
+  const causal = normalizeTrustedCausalContext(input.trustedCausalContext);
   const payload = JSON.stringify({
     provider,
     action,
@@ -366,6 +407,11 @@ export function computeRequestHash(input = {}) {
     approvalPolicy: policy.approvalPolicy || '',
     conversationId: policy.conversationId || '',
     threadId: policy.threadId || '',
+    causalChainId: causal.causalChainId || '',
+    causalHopCount: causal.causalHopCount === null ? '' : causal.causalHopCount,
+    parentJobId: causal.parentJobId || '',
+    originSessionId: causal.originSessionId || '',
+    originTurnId: causal.originTurnId || '',
     budgets: {
       submitTimeoutSec: policy.budgets.submitTimeoutSec,
       waitTimeoutSec: policy.budgets.waitTimeoutSec,
@@ -453,6 +499,11 @@ function serializeMeta(record) {
       record.executionPolicy && typeof record.executionPolicy === 'object' ? { ...record.executionPolicy } : null,
     callerSessionId: record.callerSessionId ?? null,
     autoWakeAllowed: record.autoWakeAllowed === true,
+    causalChainId: record.causalChainId ?? null,
+    causalHopCount: Number.isInteger(record.causalHopCount) && record.causalHopCount >= 0 ? record.causalHopCount : null,
+    parentJobId: record.parentJobId ?? null,
+    originSessionId: record.originSessionId ?? null,
+    originTurnId: record.originTurnId ?? null,
     prompt: typeof record.prompt === 'string' ? record.prompt : '',
     promptSha256: sha256(record.prompt),
     metadata: record.metadata ?? {},
@@ -716,6 +767,24 @@ export class JobRuntime {
     this.logger = options.logger && typeof options.logger === 'object' ? options.logger : null;
     this.heartbeatAt = this.now();
 
+    // D-1: 投递账本与 BridgeStore / DshHostAdapter 共享同一租约真源。
+    this.callbackDelivery =
+      options.callbackDelivery && typeof options.callbackDelivery.claimForContext === 'function'
+        ? options.callbackDelivery
+        : new CallbackDeliveryLedger({
+            jobsRoot: this.jobsRoot,
+            jobRuntime: this,
+            now: this.now,
+            leaseOwner: options.callbackLeaseOwner,
+          });
+    if (this.callbackDelivery && typeof this.callbackDelivery === 'object' && !this.callbackDelivery.jobRuntime) {
+      try {
+        this.callbackDelivery.jobRuntime = this;
+      } catch {
+        /* 冻结的注入账本保持只读；调用方需自行确保 jobRuntime 联动 */
+      }
+    }
+
     this.jobs = new Map(); // jobId -> record
     this.activeJobs = new Set(); // 非终态 jobId
     this.sessionLocks = new Map(); // session lock key -> jobId
@@ -794,7 +863,8 @@ export class JobRuntime {
     const metadata = sanitizeMetadata(options.metadata);
     const executionPolicy = normalizeExecutionPolicy(options, metadata);
     const callerSessionId = trimString(options.callerSessionId) || trimString(metadata.callerSessionId) || null;
-    const autoWakeAllowed = callerSessionId !== null && options.autoWakeAllowed !== false;
+    const autoWakeAllowed = resolveAutoWakeAllowed(options, callerSessionId);
+    const trustedCausalContext = normalizeTrustedCausalContext(options.trustedCausalContext);
     const requestHash = computeRequestHash({
       provider,
       action,
@@ -807,6 +877,7 @@ export class JobRuntime {
       approvalPolicy: executionPolicy.approvalPolicy || undefined,
       conversationId: executionPolicy.conversationId || undefined,
       threadId: executionPolicy.threadId || undefined,
+      trustedCausalContext: options.trustedCausalContext,
       budgets,
     });
 
@@ -887,6 +958,11 @@ export class JobRuntime {
       executionPolicy,
       callerSessionId,
       autoWakeAllowed,
+      causalChainId: trustedCausalContext.causalChainId,
+      causalHopCount: trustedCausalContext.causalHopCount,
+      parentJobId: trustedCausalContext.parentJobId,
+      originSessionId: trustedCausalContext.originSessionId,
+      originTurnId: trustedCausalContext.originTurnId,
       prompt,
       metadata,
       budgets,
@@ -1648,6 +1724,11 @@ export class JobRuntime {
         meta.executionPolicy && typeof meta.executionPolicy === 'object' ? { ...meta.executionPolicy } : null,
       callerSessionId: trimString(meta.callerSessionId) || null,
       autoWakeAllowed: meta.autoWakeAllowed === true,
+      causalChainId: trimString(meta.causalChainId) || null,
+      causalHopCount: Number.isInteger(meta.causalHopCount) && meta.causalHopCount >= 0 ? meta.causalHopCount : null,
+      parentJobId: trimString(meta.parentJobId) || null,
+      originSessionId: trimString(meta.originSessionId) || null,
+      originTurnId: trimString(meta.originTurnId) || null,
       prompt: typeof meta.prompt === 'string' ? meta.prompt : '',
       metadata: sanitizeMetadata(meta.metadata),
       budgets: mergeBudgets(meta.budgets),
@@ -1727,6 +1808,15 @@ export class JobRuntime {
       event.acknowledgedAtMs = previous.acknowledgedAtMs;
       return { ok: false, code: 'EVENT_PERSIST_FAILED', eventId: id, detail: String(error && error.message) };
     }
+    try {
+      this.callbackDelivery?.acknowledge?.({
+        deliveryId: event.deliveryId || event.eventId,
+        eventId: event.eventId,
+        now: event.acknowledgedAtMs ?? undefined,
+      });
+    } catch {
+      /* 账本确认失败不得回滚已确认的终态事件 */
+    }
     return { ok: true, alreadyAcknowledged: false, event: { ...event } };
   }
 
@@ -1772,6 +1862,11 @@ export class JobRuntime {
       return { ok: false, code: 'EVENT_PERSIST_FAILED', deliveryId: id, detail: String(error && error.message) };
     }
     this.#applyDeliveryToJob(event, now);
+    try {
+      this.callbackDelivery?.syncHostDelivered?.(event.deliveryId || id, now);
+    } catch {
+      /* 账本同步失败不改变宿主已确认的投递事实 */
+    }
     return {
       ok: true,
       alreadyDelivered: false,
@@ -1801,6 +1896,12 @@ export class JobRuntime {
         if (includeAcknowledged) return true;
         if (event.acknowledgedAt) return false;
         if (!includeDelivered && event.type === EVENT_TYPE_JOB_CALLBACK && event.deliveredAt) return false;
+        if (!includeDelivered && event.type === EVENT_TYPE_JOB_CALLBACK) {
+          const state = this.callbackDelivery?.getState?.(event.deliveryId || event.eventId);
+          // `uncertain` stays visible in the inbox so the next delivery can
+          // report DELIVERY_UNCERTAIN; only actively leased/claimed events leave.
+          if (state && state !== 'pending' && state !== 'uncertain') return false;
+        }
         return true;
       })
       .filter((event) => (jobId ? event.jobId === jobId : true))
@@ -1861,6 +1962,7 @@ export class JobRuntime {
         record.hostAccepted = existing.hostAccepted === true;
         record.deliveredAt = existing.deliveredAt ?? null;
         record.deliveredAtMs = existing.deliveredAtMs ?? null;
+        this.#ingestCallbackEvent(existing);
         if (entry.record) {
           entry.record.eventId = record.eventId;
           entry.record.eventSeq = record.eventSeq;
@@ -2137,6 +2239,11 @@ export class JobRuntime {
     if (event.autoResumeBlocked === undefined) setIf('autoResumeBlocked', record.autoResumeBlocked === true);
     if (event.callerSessionId === undefined) setIf('callerSessionId', record.callerSessionId ?? null);
     if (event.autoWakeAllowed === undefined) setIf('autoWakeAllowed', record.autoWakeAllowed === true);
+    if (event.causalChainId === undefined) setIf('causalChainId', record.causalChainId ?? null);
+    if (event.causalHopCount === undefined) setIf('causalHopCount', record.causalHopCount ?? null);
+    if (event.parentJobId === undefined) setIf('parentJobId', record.parentJobId ?? null);
+    if (event.originSessionId === undefined) setIf('originSessionId', record.originSessionId ?? null);
+    if (event.originTurnId === undefined) setIf('originTurnId', record.originTurnId ?? null);
     if (event.eventPersisted !== true) setIf('eventPersisted', true);
     if (event.hostAccepted === undefined) setIf('hostAccepted', false);
     if (event.userRead === undefined) setIf('userRead', false);
@@ -2169,6 +2276,7 @@ export class JobRuntime {
       record.hostAccepted = existing.hostAccepted === true;
       record.deliveredAt = existing.deliveredAt ?? null;
       record.deliveredAtMs = existing.deliveredAtMs ?? null;
+      this.#ingestCallbackEvent(existing);
       return existing;
     }
     const snapshot = snapshotFromRecord(record);
@@ -2190,6 +2298,11 @@ export class JobRuntime {
       threadId: record.threadId ?? null,
       callerSessionId: record.callerSessionId ?? null,
       autoWakeAllowed: record.autoWakeAllowed === true,
+      causalChainId: record.causalChainId ?? null,
+      causalHopCount: Number.isInteger(record.causalHopCount) && record.causalHopCount >= 0 ? record.causalHopCount : null,
+      parentJobId: record.parentJobId ?? null,
+      originSessionId: record.originSessionId ?? null,
+      originTurnId: record.originTurnId ?? null,
       title: formatJobNotification(snapshot),
       resultPath: record.resultPath ?? null,
       durationMs: record.durationMs ?? null,
@@ -2214,7 +2327,34 @@ export class JobRuntime {
     record.eventId = event.eventId;
     record.eventSeq = event.eventSeq;
     record.eventPersisted = true;
+    this.#ingestCallbackEvent(event);
     return event;
+  }
+
+  #ingestCallbackEvent(event) {
+    const ledger = this.callbackDelivery;
+    if (!ledger || typeof ledger.ingestJobEvent !== 'function') return;
+    if (!event || typeof event !== 'object') return;
+    try {
+      ledger.ingestJobEvent({
+        type: event.type,
+        deliveryId: event.deliveryId,
+        eventId: event.eventId,
+        jobId: event.jobId,
+        callerSessionId: event.callerSessionId,
+        workspaceRoot: event.workspaceRoot,
+        causalChainId: event.causalChainId,
+        causalHopCount: event.causalHopCount,
+        parentJobId: event.parentJobId,
+        originSessionId: event.originSessionId,
+        originTurnId: event.originTurnId,
+        title: event.title,
+        summaryText: event.title,
+        createdAt: event.createdAt,
+      });
+    } catch {
+      /* 账本登记失败不得影响终态事件持久化 */
+    }
   }
 
   #applyDeliveryToJob(event, now) {
@@ -2606,6 +2746,8 @@ export function getSharedRuntime(options = {}) {
       killPid: options.killPid,
       now: options.now,
       logger: options.logger,
+      callbackDelivery: options.callbackDelivery,
+      callbackLeaseOwner: options.callbackLeaseOwner,
     });
     sharedRuntimes.set(jobsRoot, runtime);
   }

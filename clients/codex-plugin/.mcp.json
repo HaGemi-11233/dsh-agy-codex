@@ -121,6 +121,18 @@
         },
         "cli_app_continue": {
           "approval_mode": "prompt"
+        },
+        "dsh_settings": {
+          "approval_mode": "prompt"
+        },
+        "dsh_session_manage": {
+          "approval_mode": "prompt"
+        },
+        "dsh_handoff_draft": {
+          "approval_mode": "prompt"
+        },
+        "dsh_pilots": {
+          "approval_mode": "prompt"
         }
       }
     }

@@ -318,6 +318,23 @@ test('Batch C UI contract: tool names, DOM hooks, CSS classes and dual-repo mirr
     ]) {
       assert.match(html, marker, `cli-sessions.html missing product marker: ${marker}`);
     }
+    for (const batchMarker of [
+      'dsh_settings',
+      'dsh_session_manage',
+      'dsh_handoff_draft',
+      'dsh_pilots',
+      'data-preset-select',
+      'data-manager-action',
+      'data-attention-session',
+      'data-handoff-action',
+      'data-handoff-brief',
+    ]) {
+      assert.ok(
+        html.includes(batchMarker),
+        `cli-sessions.html missing Batch C/D emitted marker: ${batchMarker}`,
+      );
+    }
+    assert.equal(/codex_[A-Za-z0-9_]+/.test(html), false, 'compiled cli-sessions.html must carry zero codex_ residue');
   }
 });
 

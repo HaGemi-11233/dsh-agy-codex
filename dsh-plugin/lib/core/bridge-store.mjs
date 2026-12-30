@@ -238,6 +238,41 @@ function clampWaitMs(value, fallback = DEFAULT_WAIT_MS) {
   return Math.max(0, Math.min(MAX_WAIT_MS, Math.floor(numeric)));
 }
 
+function signalReasonText(signal) {
+  if (!signal || !('reason' in signal)) return null;
+  const reason = signal.reason;
+  if (typeof reason === 'string' && reason.trim() !== '') return reason;
+  if (reason && typeof reason.message === 'string' && reason.message.trim() !== '') return reason.message;
+  return null;
+}
+
+/**
+ * D-1 取消结果：外部 AbortSignal 触发时快速返回，不取消底层会话回合。
+ * 字段保持对既有 wait 调用方兼容（ok/waitStatus/...）。
+ */
+function cancelledWaitResult(options, extra = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const sessionId = asText(opts.sessionId).trim();
+  const askId = asText(opts.askId).trim();
+  const approvalId = asText(opts.approvalId).trim();
+  return {
+    ok: false,
+    code: 'WAIT_CANCELLED',
+    cancelled: true,
+    waitStatus: 'cancelled',
+    exitReason: 'client_cancelled',
+    sessionId,
+    ...(askId !== '' ? { askId } : {}),
+    ...(approvalId !== '' ? { approvalId } : {}),
+    messages: [],
+    replyReceived: false,
+    timedOut: false,
+    stalled: false,
+    failed: false,
+    ...extra,
+  };
+}
+
 function stallBudget(opts, fallback = DEFAULT_STALL_MS) {
   const value = opts.stallTimeoutMs ?? (Number.isFinite(opts.stallTimeoutSec) && opts.stallTimeoutSec >= 0
     ? opts.stallTimeoutSec * 1000 : fallback);
@@ -445,6 +480,20 @@ export class BridgeStore {
    */
   constructor(options = {}) {
     const opts = options && typeof options === 'object' ? options : {};
+
+    // D-1: 可选共享投递账本。绑定后所有 job callback 消费都经同一 CAS
+    // claimForContext 领取并标记 context_claimed，与主动唤醒严格互斥。
+    this.callbackDelivery =
+      opts.callbackDelivery && typeof opts.callbackDelivery.claimForContext === 'function'
+        ? opts.callbackDelivery
+        : opts.callbackDeliveryLedger && typeof opts.callbackDeliveryLedger.claimForContext === 'function'
+          ? opts.callbackDeliveryLedger
+          : null;
+    this.callbackDeliveryLeaseOwner =
+      asText(opts.callbackDeliveryLeaseOwner).trim() ||
+      `bridge-store-${process.pid}-${randomUUID().slice(0, 8)}`;
+    this.claimJobCallbackHook =
+      typeof opts.claimJobCallback === 'function' ? opts.claimJobCallback : null;
 
     /** @type {Set<string>} registered exec workspace roots (display form, insertion-ordered) */
     this.workspaces = new Set();
@@ -1794,6 +1843,30 @@ export class BridgeStore {
   }
 
   /**
+   * D-1 兼容入口：等同 `waitForActivity`，但外部 `AbortSignal` 触发时返回
+   * 明确的取消失败结构（ok:false + cancelled:true + waitStatus:'cancelled'）。
+   * 底层 waiter / 定时器 / 监听器由 waitForActivity 的 park 统一清理，且绝不
+   * 取消会话回合。
+   *
+   * @param {object} [options] 与 waitForActivity 相同，额外支持 `signal`
+   */
+  async wait(options = {}) {
+    const opts = options && typeof options === 'object' ? options : {};
+    const signal = opts.signal && typeof opts.signal.aborted === 'boolean' ? opts.signal : null;
+    const extra = {
+      ...(signalReasonText(signal) ? { signalReason: signalReasonText(signal) } : {}),
+    };
+    if (signal && signal.aborted === true) {
+      return cancelledWaitResult(opts, extra);
+    }
+    const result = await this.waitForActivity(opts);
+    if (signal && signal.aborted === true) {
+      return cancelledWaitResult(opts, extra);
+    }
+    return result;
+  }
+
+  /**
    * Wait for activity on a session (or for one ask/approval to settle).
    *
    * Exactly one of these settles the wait:
@@ -1844,6 +1917,9 @@ export class BridgeStore {
     // opt-in so single-target waits keep the legacy timing byte-for-byte.
     const signal = opts.signal && typeof opts.signal.addEventListener === 'function' ? opts.signal : null;
     const urgentWake = opts.urgentWake === true;
+    // waitBatch 内部用 signal 终止兄弟目标以交回当前快照；外部调用方直接传
+    // signal 时则返回 cancelled 结构。两者语义必须分开，不能破坏 urgent-wake。
+    const batchSnapshotOnAbort = opts._batchCancelSnapshot === true;
 
     const base = { sessionId, sinceSeq: 0, messages: [], messagesMode, roles, replyReceived: false };
 
@@ -1882,6 +1958,13 @@ export class BridgeStore {
     const waitingOnInbox = askId !== '' || approvalId !== '';
     const waitForTurnEnd = opts.waitForTurnEnd !== false;
     const startedAt = Date.now();
+    if (signal && signal.aborted === true && !batchSnapshotOnAbort) {
+      return cancelledWaitResult(opts, {
+        traceId,
+        sinceSeq,
+        nextSeq: session?.lastSeq ?? 0,
+      });
+    }
     // A user-question tool is a host-level block, so it only applies to a
     // session wait: an independent askId/approvalId keeps its original
     // inbox semantics and must never be re-classified as waiting_for_user.
@@ -2020,6 +2103,16 @@ export class BridgeStore {
         ? Math.min(remainingTotal, Math.max(1, stallTimeoutMs - silencedMs))
         : remainingTotal;
       await this.#park(Math.max(1, Math.min(remainingTotal, remainingStall)), signal, sessionId);
+    }
+
+    if (signal && signal.aborted === true && !batchSnapshotOnAbort) {
+      return cancelledWaitResult(opts, {
+        traceId,
+        sinceSeq,
+        nextSeq: session?.lastSeq ?? 0,
+        ...(runId ? { runId } : {}),
+        ...(chunkId ? { chunkId } : {}),
+      });
     }
 
     // A deadline / sibling-abort exit can land while the tool is still active:
@@ -2173,12 +2266,49 @@ export class BridgeStore {
     const startedAt = Date.now();
     const deadline = startedAt + timeoutMs;
     const traceId = asText(opts.traceId).trim() || randomUUID();
+    const externalSignal =
+      opts.signal && typeof opts.signal.addEventListener === 'function' && typeof opts.signal.aborted === 'boolean'
+        ? opts.signal
+        : null;
+    const cancelledBatch = (extra = {}) => ({
+      ok: false,
+      code: 'WAIT_CANCELLED',
+      cancelled: true,
+      waitStatus: 'cancelled',
+      exitReason: 'client_cancelled',
+      traceId,
+      targets: targets.length,
+      results: [],
+      summary: { ...emptySummary, total: targets.length },
+      maxConcurrency,
+      timeoutMs,
+      stallTimeoutMs,
+      messagesMode,
+      returnWhen,
+      wakeReason: 'client_cancelled',
+      ...(externalSignal && signalReasonText(externalSignal)
+        ? { signalReason: signalReasonText(externalSignal) }
+        : {}),
+      ...extra,
+    });
+    if (externalSignal && externalSignal.aborted === true) {
+      return cancelledBatch();
+    }
 
     // V2.1 early wake: one shared AbortController. The first urgent target aborts
     // every sibling, and each aborted wait hands back its current snapshot at once
-    // instead of parking until the shared deadline.
+    // instead of parking until the shared deadline. D-1: an external caller signal
+    // also drives this controller so every waiter / timer / listener is released.
     const earlyWake = returnWhen !== 'all';
-    const batchController = earlyWake ? new AbortController() : null;
+    const batchController = earlyWake || externalSignal ? new AbortController() : null;
+    let externalCancelled = false;
+    const onExternalAbort = externalSignal
+      ? () => {
+          externalCancelled = true;
+          if (batchController && !batchController.signal.aborted) batchController.abort();
+        }
+      : null;
+    if (externalSignal) externalSignal.addEventListener('abort', onExternalAbort, { once: true });
     // Every target must be listening from the first millisecond: a queued target
     // cannot report an approval / ask / stall it was never watching. `targets` is
     // already bounded by MAX_BATCH_TARGETS, so fanning out costs nothing.
@@ -2230,10 +2360,11 @@ export class BridgeStore {
           stallTimeoutMs: perTargetStall,
           signal: batchController ? batchController.signal : undefined,
           urgentWake: earlyWake,
+          _batchCancelSnapshot: true,
         });
         // The abort guard sits outside, so a sibling that was already aborted can
         // never overwrite the reason that caused the abort.
-        if (batchController && !batchController.signal.aborted) {
+        if (earlyWake && batchController && !batchController.signal.aborted) {
           const reason = urgentReasonFor(result);
           if (reason !== null) noteWake(reason);
           else if (returnWhen === 'any' && result.replyReceived === true) noteWake('any_completed');
@@ -2255,7 +2386,15 @@ export class BridgeStore {
       }
     };
 
-    const results = await runOrdered(targets, effectiveConcurrency, runOne);
+    let results;
+    try {
+      results = await runOrdered(targets, effectiveConcurrency, runOne);
+    } finally {
+      if (externalSignal && onExternalAbort) externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+    if (externalCancelled || (externalSignal && externalSignal.aborted === true)) {
+      return cancelledBatch();
+    }
     const finalResults = results.map(
       (result, index) =>
         result || {
@@ -2427,10 +2566,20 @@ export class BridgeStore {
       sessionId,
       workspaceRoot: session ? session.workspaceRoot : asText(opts.workspaceRoot),
       clientId: session ? session.clientId : asText(opts.clientId),
+      // D-1 可信因果字段：随 callback 事件透传到投递账本。
+      causalChainId: asText(opts.causalChainId).trim() || null,
+      causalHopCount: Number.isInteger(opts.causalHopCount) && opts.causalHopCount >= 0 ? opts.causalHopCount : null,
+      parentJobId: asText(opts.parentJobId).trim() || null,
+      originSessionId: asText(opts.originSessionId).trim() || null,
+      originTurnId: asText(opts.originTurnId).trim() || null,
+      summaryText: asText(
+        opts.summaryText !== undefined ? opts.summaryText : opts.title !== undefined ? opts.title : opts.text,
+      ).trim(),
       read: false,
       createdAt: Number.isFinite(createdAt) ? createdAt : Date.now(),
     };
     this.#pushInbox(item);
+    this.#ingestJobCallbackLedger(item);
     this.#audit({
       type: JOB_CALLBACK_KIND,
       seq,
@@ -2455,6 +2604,94 @@ export class BridgeStore {
 
   addCallbackEvent(payload = {}) {
     return this.addJobCallback(payload);
+  }
+
+  /**
+   * Ingest one callback into the shared delivery ledger (idempotent).
+   * @returns {string|null} the ledger deliveryId
+   */
+  #ingestJobCallbackLedger(raw) {
+    const ledger = this.callbackDelivery;
+    if (!ledger || typeof ledger.ingestJobEvent !== 'function' || !raw || typeof raw !== 'object') return null;
+    const deliveryId = asText(raw.deliveryId).trim();
+    const jobId = asText(raw.jobId).trim();
+    if (deliveryId === '' && jobId === '') return null;
+    try {
+      const result = ledger.ingestJobEvent({
+        deliveryId: deliveryId || undefined,
+        jobId: jobId || undefined,
+        callerSessionId: asText(raw.sessionId).trim() || asText(raw.callerSessionId).trim() || undefined,
+        workspaceRoot: asText(raw.workspaceRoot).trim() || undefined,
+        causalChainId: raw.causalChainId,
+        causalHopCount: raw.causalHopCount,
+        parentJobId: raw.parentJobId,
+        originSessionId: raw.originSessionId,
+        originTurnId: raw.originTurnId,
+        title: raw.title,
+        summaryText: raw.summaryText || raw.text || raw.title,
+        createdAt: raw.createdAt,
+      });
+      return result && result.ok === true ? result.deliveryId : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * One atomic CAS claim through the shared ledger. When no ledger is bound,
+   * an injected hook may veto/claim; otherwise legacy inbox semantics apply.
+   *
+   * @returns {{ claimed: boolean, deliveryId?: string, deliveryState?: string }}
+   */
+  #claimJobCallbackForContext(raw) {
+    const hook = this.claimJobCallbackHook;
+    const invokeHook = () => {
+      if (typeof hook !== 'function') return { claimed: true };
+      try {
+        const result = hook(raw);
+        if (result === false) return { claimed: false };
+        if (result && typeof result === 'object' && result.ok === false) {
+          return { claimed: false, code: result.code || 'CLAIM_REJECTED' };
+        }
+        return { claimed: true, ...(result && typeof result === 'object' ? result : {}) };
+      } catch {
+        return { claimed: false, code: 'CLAIM_HOOK_FAILED' };
+      }
+    };
+    const ledger = this.callbackDelivery;
+    if (!ledger) return invokeHook();
+    const deliveryId =
+      asText(raw && raw.deliveryId).trim() ||
+      (asText(raw && raw.jobId).trim() !== '' ? `job_callback:${asText(raw.jobId).trim()}` : '');
+    if (deliveryId === '') return invokeHook();
+    this.#ingestJobCallbackLedger(raw);
+    const lease = ledger.claimForContext({
+      deliveryId,
+      leaseOwner: this.callbackDeliveryLeaseOwner,
+    });
+    if (!lease || lease.ok !== true) {
+      return { claimed: false, code: lease && lease.code ? lease.code : 'CLAIM_FAILED', deliveryId };
+    }
+    if (typeof ledger.markContextClaimed === 'function') {
+      const marked = ledger.markContextClaimed({
+        deliveryId: lease.deliveryId || deliveryId,
+        leaseToken: lease.leaseToken,
+      });
+      if (!marked || marked.ok !== true) {
+        return {
+          claimed: false,
+          code: marked && marked.code ? marked.code : 'CONTEXT_CLAIM_FAILED',
+          deliveryId,
+        };
+      }
+      return {
+        claimed: true,
+        deliveryId: lease.deliveryId || deliveryId,
+        deliveryState: marked.deliveryState || 'context_claimed',
+        leaseToken: lease.leaseToken,
+      };
+    }
+    return { claimed: true, deliveryId: lease.deliveryId || deliveryId, deliveryState: lease.deliveryState, leaseToken: lease.leaseToken };
   }
 
   /**
@@ -2488,9 +2725,16 @@ export class BridgeStore {
       }
       const item = this.#materializeInboxItem(raw);
       if (!item) continue;
+      let claim = null;
+      if (markRead) {
+        claim = this.#claimJobCallbackForContext(raw);
+        if (!claim || claim.claimed !== true) continue;
+      }
       if (markRead) {
         raw.read = true;
         raw.claimedAt = Date.now();
+        if (claim && claim.deliveryState) raw.deliveryState = claim.deliveryState;
+        if (claim && claim.deliveryId) raw.ledgerDeliveryId = claim.deliveryId;
       }
       items.push({ ...item, claimed: markRead });
       if (items.length >= limit) break;
@@ -2504,6 +2748,74 @@ export class BridgeStore {
 
   listJobCallbacks(filter = {}) {
     return this.listInbox({ ...filter, kind: JOB_CALLBACK_KIND });
+  }
+
+  /**
+   * D-1 自动唤醒候选查询。与普通收件箱的全局匹配语义不同，这里要求
+   * **非空 `callerSessionId` 精确匹配**（绝不把空 session 的广播消息当成
+   * 某个会话的唤醒候选），并过滤工作区、`autoWakeAllowed` 与因果链资格。
+   * 普通 `listInbox` / `listJobCallbacks` 的既有语义保持不变。
+   *
+   * @param {{ callerSessionId?: string, sessionId?: string, workspaceRoot?: string, limit?: number }} [filter]
+   */
+  listJobCallbackWakeCandidates(filter = {}) {
+    const opts = filter && typeof filter === 'object' ? filter : {};
+    const callerSessionId = asText(opts.callerSessionId ?? opts.sessionId).trim();
+    if (callerSessionId === '') {
+      return { ok: false, code: 'CALLER_SESSION_REQUIRED', items: [], count: 0 };
+    }
+    const rawRoot = asText(opts.workspaceRoot).trim();
+    const workspaceKey = rawRoot !== '' ? this.normalizeWorkspaceKey(rawRoot) : '';
+    const limit = Math.max(
+      1,
+      Math.min(MAX_INBOX_RETURN, Math.floor(asCount(opts.limit, DEFAULT_INBOX_LIMIT))),
+    );
+    const ledger = this.callbackDelivery;
+    if (ledger && typeof ledger.listWakeCandidates === 'function') {
+      let ledgerResult;
+      try {
+        ledgerResult = ledger.listWakeCandidates({
+          callerSessionId,
+          ...(rawRoot !== '' ? { workspaceRoot: rawRoot } : {}),
+        });
+      } catch {
+        ledgerResult = { ok: false, code: 'LEDGER_LOOKUP_FAILED' };
+      }
+      if (!ledgerResult || ledgerResult.ok !== true) {
+        return { ok: false, code: (ledgerResult && ledgerResult.code) || 'LEDGER_LOOKUP_FAILED', items: [], count: 0 };
+      }
+      const allowed = new Set(
+        (Array.isArray(ledgerResult.records) ? ledgerResult.records : []).map((record) => record.deliveryId),
+      );
+      const items = [];
+      for (const raw of this.inbox) {
+        if (!raw || raw.kind !== JOB_CALLBACK_KIND || raw.read === true) continue;
+        const deliveryId =
+          asText(raw.deliveryId).trim() || (asText(raw.jobId).trim() ? `job_callback:${asText(raw.jobId).trim()}` : '');
+        if (deliveryId === '' || !allowed.has(deliveryId)) continue;
+        const item = this.#materializeInboxItem(raw);
+        if (item) items.push(item);
+        if (items.length >= limit) break;
+      }
+      return { ok: true, items, count: items.length, callerSessionId };
+    }
+    const items = [];
+    for (const raw of this.inbox) {
+      if (!raw || raw.kind !== JOB_CALLBACK_KIND || raw.read === true) continue;
+      if (asText(raw.sessionId).trim() !== callerSessionId) continue; // 严格精确匹配，空 session 不匹配
+      if (raw.autoWakeAllowed === false) continue;
+      if (workspaceKey !== '') {
+        const itemRoot = asText(raw.workspaceRoot).trim();
+        if (itemRoot === '' || this.normalizeWorkspaceKey(itemRoot) !== workspaceKey) continue;
+      }
+      const chainId = asText(raw.causalChainId).trim();
+      const hop = raw.causalHopCount;
+      if (chainId === '' || !Number.isInteger(hop) || hop < 0 || hop >= 2) continue;
+      const item = this.#materializeInboxItem(raw);
+      if (item) items.push(item);
+      if (items.length >= limit) break;
+    }
+    return { ok: true, items, count: items.length, callerSessionId };
   }
 
   #jobCallbackLines(items) {

@@ -46,8 +46,8 @@
 | 工具 | 默认行为要点 | 核心签名 |
 | :--- | :--- | :--- |
 | `dsh_create_session` | 建/复用会话（`cwd` 必填，自动注册工作区；**已知 `cwd` 直接派，失败再查 `tri_status`**） | `dsh_create_session({ cwd, title?, prompt?, sessionId? })` |
-| `dsh_dispatch_chunks` | 校验分块契约并并发派发 Wave 0（≤3 路）；返回 `targets` 可直接喂给 `dsh_wait`；Wave 0 每块 `prompt` 必填 | `dsh_dispatch_chunks({ cwd?, workspaceRoot?, titlePrefix?, maxConcurrency?, chunks:[{chunkId, ownedFiles, readOnlyRefs?, verifyCmd?, dependsOn?, prompt, title?, sessionId?}] })` |
-| `dsh_wait` | 等回合或收延迟回复；**非空 `targets` 自动走批量**（≤8 路，共享 deadline；`returnWhen` 决定收口策略：`all`（默认）/ `any` / `all_or_urgent`） | `dsh_wait({ sessionId?, sinceSeq?, targets?:[{chunkId?,sessionId,sinceSeq?}], mode?:"all", returnWhen?:"all"\|"any"\|"all_or_urgent", runId?, timeoutSec? })` |
+| `dsh_dispatch_chunks` | 校验分块契约并并发派发 Wave 0（≤3 路）；返回 `targets` 可直接喂给 `dsh_wait`；Wave 0 每块 `prompt` 必填；可选合并首等 `waitTimeoutSec` / `returnWhen` / `waitMode` 一次完成派发+等待 | `dsh_dispatch_chunks({ cwd?, workspaceRoot?, titlePrefix?, maxConcurrency?, waitTimeoutSec?, returnWhen?, waitMode?, chunks:[{chunkId, ownedFiles, readOnlyRefs?, verifyCmd?, dependsOn?, prompt, title?, sessionId?}] })` |
+| `dsh_wait` | 等回合或收延迟回复；**非空 `targets` 自动走批量**（≤8 路，共享绝对截止默认 ≤260s 保 5 分钟缓存档；`returnWhen` 决定收口策略：`all`（默认）/ `any` / `all_or_urgent`）；`timeoutSec: 0` 为真零秒快照，立即返回且不触发自动续等 | `dsh_wait({ sessionId?, sinceSeq?, targets?:[{chunkId?,sessionId,sinceSeq?}], mode?:"all", returnWhen?:"all"\|"any"\|"all_or_urgent", runId?, timeoutSec? })` |
 | `codex_consult` / `codex_review` | **复杂分析/评审一律异步**：默认 `async: true`（可被环境变量退回），调用方给 `requestId`（缺省客户端自动补齐幂等键）立即拿 `jobId`；显式 `async: false` 仅保留极短同步兼容；异步绝不回填 120/180 同步预算；纯文本/架构问诊（不读具体仓库文件）调 `codex_consult` 可省略 `cwd`（服务端自动走隔离空沙箱 + `--skip-git-repo-check`） | `codex_consult({ question, cwd?, files?, async?: true, requestId? })` / `codex_review({ requirementText?, diffText?, files?, cwd?, async?: true, requestId? })` |
 | `codex_status` / `codex_wait` / `codex_cancel` | 句柄查询 / 阻塞等待（默认 `timeoutSec: 210`；建议 `210–240s`，上限 `600s`，给顶级推理模型留足单次思考时间且不击穿 AGY 5 分钟 KV Cache 窗口；支持 `timeoutSec` 与 `timeoutMs`）/ 显式取消。**超时只返 `waitStatus:"timeout"` + `jobId`，绝不取消后台任务、绝不重发第二次 consult**；Steer 中断 ≤2s 返回 `waitStatus:"steer_interrupted"` 且保留 `jobId` 供后续领取 | `codex_wait({ jobId, timeoutSec?, timeoutMs? })` |
 | `dsh_exec` | 宿主执行；**优先 `{file, args, cwd}`**（`file` 传绝对路径），按 `exitCode` 判成败 | `dsh_exec({ file, args?, cwd?, timeoutSec? })` |
@@ -80,6 +80,8 @@
 210s < 240s 上限，理论下限 **1 次推理**即可收口；同批完成合并成一次唤醒，异常 / 审批 / 提问 **秒醒**（不等满 210s）；
 阻塞期间不产生额外推理，**100% 保护 KV Cache 前缀**。
 **不再需要**两段式 `schedule(DurationSeconds=220)` + 到点 `dsh_wait`；也禁止用重复游标 `dsh_context` 轮询进度。
+
+**零秒快照 / 260s 共享截止 / Steer 秒断**：`dsh_wait({ timeoutSec: 0 })` 为真零秒快照——立即返回当前状态且不触发自动续等；批量等待共享绝对截止默认 ≤260s（留在 AGY 5 分钟缓存档内，绝不拉长到击穿缓存窗口）；用户 Steer 时 ≤2s 返回 `waitStatus:"steer_interrupted"` 并保留 `jobId`，绝不取消后台任务。
 
 **优先增量游标与摘要**：`dsh_context({ sessionId, sinceSeq })` 只取新增正文；单条回包过大时传 `maxMessageChars`
 取摘要（附 `truncated` / `originalChars`），确需全文再显式 `full: true` 展开。`dsh_wait` 可加 `waitMode: 'turn_end'`
