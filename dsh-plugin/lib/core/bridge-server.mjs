@@ -62,6 +62,19 @@ import {
   CALLER_TICKET_HEADER,
   verifyCallerTicket,
 } from './caller-ticket.mjs';
+import {
+  applyPresetSwitch,
+  normalizeEndpointStates,
+  patchSharedSettings,
+  pinSettingValue,
+  previewPresetSwitch,
+  readSharedSettings,
+  resolveSettingsPaths,
+  resolveSettingsView,
+  restoreSettingsInheritance,
+} from './plugin-settings.mjs';
+import { BridgeSessionManager } from './session-manager.mjs';
+import { HandoffDraftManager } from './handoff-draft.mjs';
 
 export const SERVICE_NAME = '@local/dsh-agy-codex';
 export const DEFAULT_BRIDGE_PORT = 47821;
@@ -956,6 +969,137 @@ export async function startUnifiedBridgeServer(options = {}) {
     }
   }
   syncWorkspacePolicyRoots();
+
+  // ---- Batch C: shared settings, bridge sessions and handoff drafts ----
+  const settingsPathInput = asText(opts.settingsPath).trim();
+  const explicitSettingsPath = settingsPathInput !== '' ? path.resolve(settingsPathInput) : '';
+  const settingsOptions = explicitSettingsPath !== '' ? { settingsPath: explicitSettingsPath } : {};
+  const settingsRoot = resolveSettingsPaths(process.env).directory;
+  const customSettingsRoot =
+    explicitSettingsPath !== '' || asText(opts.stateDir).trim() !== '';
+  const stateDir =
+    asText(opts.stateDir).trim() !== ''
+      ? path.resolve(asText(opts.stateDir).trim())
+      : path.join(explicitSettingsPath !== '' ? path.dirname(explicitSettingsPath) : settingsRoot, 'bridge-state');
+
+  const sessionManager =
+    opts.sessionManager && typeof opts.sessionManager === 'object'
+      ? opts.sessionManager
+      : new BridgeSessionManager(
+          customSettingsRoot ? { statePath: path.join(stateDir, 'bridge-session-manager.json') } : {},
+        );
+
+  /**
+   * Locate an optional host conversation service. Without one the handoff
+   * manager never creates a conversation; drafts stay `draft_local_only`.
+   */
+  function resolveConversationBinding() {
+    const candidates = [];
+    if (opts.conversationService && typeof opts.conversationService === 'object') {
+      candidates.push(opts.conversationService);
+    }
+    if (hostAdapter && typeof hostAdapter === 'object') {
+      if (typeof hostAdapter.getService === 'function') {
+        for (const name of ['conversationService', 'conversations', 'conversation']) {
+          try {
+            const service = hostAdapter.getService(name);
+            if (service && typeof service === 'object') candidates.push(service);
+          } catch {
+            /* a missing service is a deployment fact */
+          }
+        }
+      }
+      for (const name of ['conversationService', 'conversations']) {
+        if (hostAdapter[name] && typeof hostAdapter[name] === 'object') candidates.push(hostAdapter[name]);
+      }
+      if (typeof hostAdapter.createConversation === 'function') candidates.push(hostAdapter);
+    }
+    for (const service of candidates) {
+      for (const name of [
+        'createConversation',
+        'newConversation',
+        'createSession',
+        'create',
+        'startConversation',
+      ]) {
+        if (typeof service[name] === 'function') return { service, createMethod: name };
+      }
+    }
+    return null;
+  }
+  const conversationBinding = resolveConversationBinding();
+
+  function handoffWorkspaceResolver(root) {
+    if (!conversationBinding) {
+      return { ok: false, reason: 'CONVERSATION_SERVICE_UNAVAILABLE' };
+    }
+    try {
+      const verdict = workspacePolicy.authorizePath({
+        permission: 'read',
+        targetPath: root,
+        workspaceRoot: root,
+      });
+      if (verdict && verdict.ok === true) return { ok: true };
+      return { ok: false, reason: asText(verdict && verdict.code) || 'WORKSPACE_NOT_AUTHORIZED' };
+    } catch {
+      return { ok: false, reason: 'WORKSPACE_POLICY_ERROR' };
+    }
+  }
+
+  function buildConversationCallbacks(binding) {
+    const { service, createMethod } = binding;
+    const seedMethod = ['seedDraft', 'appendDraft', 'addDraft', 'seedConversationDraft'].find(
+      (name) => typeof service[name] === 'function',
+    );
+    const sendMethod = ['sendFirstMessage', 'sendMessage', 'send'].find(
+      (name) => typeof service[name] === 'function',
+    );
+    const unavailable = (message, code) => {
+      const error = new Error(message);
+      error.code = code;
+      throw error;
+    };
+    return {
+      createSession: async (payload) => {
+        const roots = Array.isArray(payload.workspaceRoots) ? payload.workspaceRoots : [];
+        return service[createMethod]({
+          workspaceRoots: [...roots],
+          workspaceRoot: roots[0] || '',
+          cwd: roots[0] || '',
+          title: `Handoff ${payload.handoffId}`,
+          draft: payload.draft,
+          brief: payload.draft,
+          sourceSessionId: payload.sourceSessionId,
+          idempotencyKey: payload.idempotencyKey,
+        });
+      },
+      seedDraft: async (payload) => {
+        if (!seedMethod) return unavailable('conversation service cannot seed a draft', 'CONVERSATION_SEED_UNAVAILABLE');
+        return service[seedMethod]({
+          ...payload,
+          targetSessionId: payload.targetSessionId,
+          draft: payload.draft,
+        });
+      },
+      sendFirstMessage: async (payload) => {
+        if (!sendMethod) return unavailable('conversation service cannot send a message', 'CONVERSATION_SEND_UNAVAILABLE');
+        return service[sendMethod]({
+          ...payload,
+          targetSessionId: payload.targetSessionId,
+          message: payload.draft,
+        });
+      },
+    };
+  }
+
+  const handoffDraftManager =
+    opts.handoffDraftManager && typeof opts.handoffDraftManager === 'object'
+      ? opts.handoffDraftManager
+      : new HandoffDraftManager({
+          stateDir,
+          resolver: handoffWorkspaceResolver,
+          ...(conversationBinding ? buildConversationCallbacks(conversationBinding) : {}),
+        });
 
   function workspacePolicyCaller(caller) {
     const source = caller && typeof caller === 'object' ? caller : {};
@@ -5130,6 +5274,500 @@ export async function startUnifiedBridgeServer(options = {}) {
     return readonlySearch(body, readonlyOptions(ctx, body, roots));
   }
 
+  /* ---------------- Batch C: shared settings ---------------- */
+
+  const SETTINGS_ACTION_SET = new Set(['patch', 'pin', 'restore', 'switchPreset']);
+  const SETTINGS_PRESET_SET = new Set(['economy', 'balanced', 'turbo']);
+  const SETTINGS_RESERVED_KEYS = new Set(['schemaVersion', 'revision', 'updatedAt', 'presetVersion']);
+  const SETTINGS_GROUP_CONTAINERS = new Set(['modeBudget', 'collabWait', 'modelScene', 'securityPerms']);
+
+  function settingsRequestOptions() {
+    return explicitSettingsPath !== '' ? { settingsPath: explicitSettingsPath } : {};
+  }
+
+  function currentEndpointStates(settings) {
+    const stored = settings && typeof settings === 'object' ? settings.endpointStates : null;
+    if (stored && typeof stored === 'object' && !Array.isArray(stored)) {
+      return normalizeEndpointStates(stored);
+    }
+    return normalizeEndpointStates({
+      dsh: true,
+      agy: { installed: Boolean(agyDriver) },
+      codex: { installed: Boolean(codexDriver) },
+    });
+  }
+
+  function settingsSnapshotPayload() {
+    const settings = readSharedSettings(settingsRequestOptions());
+    const endpointStates = currentEndpointStates(settings);
+    const view = resolveSettingsView(settings, process.env, endpointStates, null);
+    return {
+      revision: Number.isInteger(settings.revision) ? settings.revision : 0,
+      settings,
+      view,
+      endpointStates,
+    };
+  }
+
+  function settingsConflict(expectedRevision, actualRevision) {
+    return {
+      ok: false,
+      code: 'REVISION_CONFLICT',
+      expectedRevision,
+      actualRevision,
+      revision: actualRevision,
+      error: `settings revision conflict: expected ${expectedRevision}, found ${actualRevision}`,
+    };
+  }
+
+  function settingsUpdateFailure(result) {
+    const payload = result && typeof result === 'object' ? result : { ok: false, code: 'SETTINGS_UPDATE_FAILED' };
+    const code = asText(payload.code) || 'SETTINGS_UPDATE_FAILED';
+    if (code === 'REVISION_CONFLICT') return { status: 409, body: { ...payload, ok: false, code } };
+    if (code === 'INVALID_PATCH' || code === 'INVALID_VALUE' || code === 'INVALID_REVISION') {
+      return { status: 400, body: { ...payload, ok: false, code } };
+    }
+    return { status: 500, body: { ...payload, ok: false, code } };
+  }
+
+  function derivedSettingsPatch(current, derived) {
+    const patch = {};
+    for (const key of Object.keys(derived)) {
+      if (SETTINGS_RESERVED_KEYS.has(key)) continue;
+      const unchanged =
+        Object.prototype.hasOwnProperty.call(current, key)
+        && JSON.stringify(current[key]) === JSON.stringify(derived[key]);
+      if (!unchanged) patch[key] = derived[key];
+    }
+    for (const key of Object.keys(current)) {
+      if (SETTINGS_RESERVED_KEYS.has(key) || Object.prototype.hasOwnProperty.call(derived, key)) continue;
+      if (!SETTINGS_GROUP_CONTAINERS.has(key)) continue;
+      const value = current[key];
+      if (value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length > 0) {
+        patch[key] = {};
+      }
+    }
+    return patch;
+  }
+
+  async function handleSettingsGet(ctx) {
+    return { status: 200, body: { ok: true, ...settingsSnapshotPayload() } };
+  }
+
+  async function handleSettingsPost(ctx) {
+    const body = ctx.body && typeof ctx.body === 'object' && !Array.isArray(ctx.body) ? ctx.body : {};
+    const action = asText(body.action).trim() || 'patch';
+    if (!SETTINGS_ACTION_SET.has(action)) {
+      return {
+        status: 400,
+        body: { ok: false, code: 'INVALID_ACTION', error: `unsupported settings action: ${action}` },
+      };
+    }
+    const hasExpected =
+      body.expectedRevision !== undefined
+      && body.expectedRevision !== null
+      && body.expectedRevision !== '';
+    if (hasExpected) {
+      const expected = Number(body.expectedRevision);
+      if (!Number.isInteger(expected) || expected < 0) {
+        return {
+          status: 400,
+          body: { ok: false, code: 'INVALID_REVISION', error: 'expectedRevision must be a non-negative integer' },
+        };
+      }
+    }
+
+    if (action === 'patch') {
+      const patch = body.patch;
+      if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+        return { status: 400, body: { ok: false, code: 'INVALID_PATCH', error: 'patch must be a JSON object' } };
+      }
+      const options = { ...settingsRequestOptions() };
+      if (hasExpected) options.expectedRevision = body.expectedRevision;
+      const result = patchSharedSettings(patch, options);
+      if (result.ok !== true) return settingsUpdateFailure(result);
+      return { status: 200, body: { ok: true, ...settingsSnapshotPayload(), changed: true } };
+    }
+
+    const current = readSharedSettings(settingsRequestOptions());
+    if (current.valid === false && current.source === 'settings') {
+      return {
+        status: 400,
+        body: { ok: false, code: 'INVALID_SETTINGS', error: current.error || 'settings file is invalid' },
+      };
+    }
+    const currentRevision = Number.isInteger(current.revision) ? current.revision : 0;
+    if (hasExpected) {
+      const expected = Number(body.expectedRevision);
+      if (expected !== currentRevision) return { status: 409, body: settingsConflict(expected, currentRevision) };
+    }
+
+    let derived;
+    if (action === 'pin') {
+      const key = asText(body.key).trim();
+      if (key === '') return { status: 400, body: { ok: false, code: 'KEY_REQUIRED', error: 'key is required' } };
+      derived = pinSettingValue(current, key, body.value);
+    } else if (action === 'restore') {
+      const key = asText(body.key).trim();
+      if (key === '') return { status: 400, body: { ok: false, code: 'KEY_REQUIRED', error: 'key is required' } };
+      derived = restoreSettingsInheritance(current, key);
+    } else {
+      const preset = (asText(body.preset).trim() || asText(body.nextPreset).trim()).toLowerCase();
+      if (!SETTINGS_PRESET_SET.has(preset)) {
+        return {
+          status: 400,
+          body: {
+            ok: false,
+            code: 'INVALID_VALUE',
+            field: 'preset',
+            error: 'preset must be one of economy / balanced / turbo',
+          },
+        };
+      }
+      derived = applyPresetSwitch(current, preset);
+    }
+
+    const patch = derivedSettingsPatch(current, derived);
+    if (Object.keys(patch).length === 0) {
+      return { status: 200, body: { ok: true, ...settingsSnapshotPayload(), changed: false } };
+    }
+    const result = patchSharedSettings(patch, {
+      ...settingsRequestOptions(),
+      expectedRevision: currentRevision,
+      replaceFields: Object.keys(patch),
+    });
+    if (result.ok !== true) return settingsUpdateFailure(result);
+    return { status: 200, body: { ok: true, ...settingsSnapshotPayload(), changed: true } };
+  }
+
+  async function handleSettingsPreview(ctx) {
+    const body = ctx.body && typeof ctx.body === 'object' && !Array.isArray(ctx.body) ? ctx.body : {};
+    const nextPreset = (asText(body.nextPreset).trim() || asText(body.preset).trim()).toLowerCase();
+    if (!SETTINGS_PRESET_SET.has(nextPreset)) {
+      return {
+        status: 400,
+        body: {
+          ok: false,
+          code: 'INVALID_VALUE',
+          field: 'nextPreset',
+          error: 'nextPreset must be one of economy / balanced / turbo',
+        },
+      };
+    }
+    const current = readSharedSettings(settingsRequestOptions());
+    return {
+      status: 200,
+      body: { ok: true, preview: previewPresetSwitch(current, nextPreset, process.env) },
+    };
+  }
+
+  /* ---------------- Batch C: bridge session management ---------------- */
+
+  function requestSource(ctx) {
+    const query = ctx.query && typeof ctx.query === 'object' ? ctx.query : {};
+    const body = ctx.body && typeof ctx.body === 'object' && !Array.isArray(ctx.body) ? ctx.body : {};
+    return { ...query, ...body };
+  }
+
+  function syncSessionManagerState() {
+    for (const root of currentWorkspaceRoots()) sessionManager.registerWorkspaceRoot(root);
+    for (const root of currentReadonlyWorkspaceRoots()) sessionManager.registerWorkspaceRoot(root);
+
+    let listed = [];
+    try {
+      const value = store.listSessions({ compact: false, limit: 1_000_000 });
+      listed = Array.isArray(value) ? value : Array.isArray(value?.sessions) ? value.sessions : [];
+    } catch {
+      listed = [];
+    }
+    for (const entry of listed) {
+      if (!entry || typeof entry !== 'object') continue;
+      const sessionId = asText(entry.sessionId).trim();
+      if (sessionId === '') continue;
+      try {
+        sessionManager.upsertSession({
+          sessionId,
+          provider: asText(entry.clientId).trim() || 'dsh',
+          cwd: asText(entry.cwd).trim() || asText(entry.workspaceRoot).trim(),
+          workspaceRoot: asText(entry.workspaceRoot).trim(),
+          title: asText(entry.title),
+        });
+        const status = entry.running === true ? 'running' : 'completed';
+        const progress =
+          entry.running === true
+            ? {
+                phase: asText(entry.phase).trim() || null,
+                activeToolName: asText(entry.activeToolName).trim() || null,
+              }
+            : {};
+        const snapshot = sessionManager.getSession(sessionId);
+        const sameStatus = snapshot && snapshot.lastStatus === status;
+        const sameProgress = snapshot && JSON.stringify(snapshot.progress) === JSON.stringify(progress);
+        const sameActivity = snapshot && snapshot.lastActivityAt === entry.updatedAt;
+        if (!sameStatus || !sameProgress || !sameActivity) {
+          sessionManager.recordMachineActivity(sessionId, {
+            status,
+            running: status === 'running',
+            progress,
+            ...(Number.isFinite(entry.updatedAt) ? { at: entry.updatedAt } : {}),
+          });
+        }
+      } catch {
+        /* one malformed session must not break the overview */
+      }
+    }
+    try {
+      sessionManager.syncDispatchHistory(jobRuntime);
+    } catch {
+      /* dispatch history sync is best-effort */
+    }
+  }
+
+  function sessionAuthorizedRoots(ctx, requestedWorkspace) {
+    const roots = [];
+    const seen = new Set();
+    const push = (root) => {
+      const value = asText(root).trim();
+      if (value === '') return;
+      const key = process.platform === 'win32' ? value.toLowerCase() : value;
+      if (seen.has(key)) return;
+      seen.add(key);
+      roots.push(value);
+    };
+    const caller = callerFromRequest(ctx);
+    if (requestedWorkspace !== '') {
+      const verdict = authorizeWorkspacePolicy('read', {
+        targetPath: requestedWorkspace,
+        workspaceRoot: requestedWorkspace,
+        caller,
+      });
+      if (verdict.ok !== true) return null;
+      push(requestedWorkspace);
+      return roots;
+    }
+    for (const root of currentReadonlyWorkspaceRoots()) push(root);
+    try {
+      for (const lease of workspacePolicy.leases.values()) {
+        if (!lease || lease.bootId !== bootId) continue;
+        if (lease.policyVersion !== workspacePolicy.policyVersion) continue;
+        if (!Number.isFinite(lease.expiresAt) || lease.expiresAt <= Date.now()) continue;
+        if (lease.type !== 'read' && lease.type !== 'exec') continue;
+        if (lease.clientId !== caller.clientId || lease.callerSessionId !== caller.callerSessionId) continue;
+        push(lease.workspaceRoot);
+      }
+    } catch {
+      /* session leases are best-effort */
+    }
+    return roots;
+  }
+
+  async function handleSessionsManageGet(ctx) {
+    const source = requestSource(ctx);
+    const workspaceRoot = asText(source.workspaceRoot).trim() || asText(source.cwd).trim();
+    const status = asText(source.status).trim().toLowerCase();
+    const provider = asText(source.provider).trim().toLowerCase();
+    syncSessionManagerState();
+    const authorizedRoots = sessionAuthorizedRoots(ctx, workspaceRoot);
+    if (authorizedRoots === null) {
+      return {
+        status: 403,
+        body: {
+          ok: false,
+          code: 'WORKSPACE_NOT_ALLOWED',
+          error: 'workspace is not authorized for this caller',
+        },
+      };
+    }
+    let sessions = sessionManager.listSessions({
+      ...(workspaceRoot !== '' ? { workspaceRoot } : {}),
+      ...(provider !== '' ? { provider } : {}),
+    });
+    if (status !== '' && status !== 'all') {
+      sessions = sessions.filter((item) => {
+        if (status === 'active') return item.lastStatus === 'running' || item.attentionState?.running === true;
+        if (status === 'terminal') return item.lastStatus !== 'running';
+        return item.lastStatus === status;
+      });
+    }
+    const dispatchHistory = sessionManager.listDispatchHistory({
+      ...(workspaceRoot !== '' ? { workspaceRoot } : {}),
+      ...(provider !== '' ? { provider } : {}),
+      ...(status !== '' && status !== 'all' ? { status } : {}),
+    });
+    const allGroups = sessionManager.listWorkspaceGroups();
+    let groups = allGroups;
+    if (workspaceRoot !== '') {
+      const ids = new Set(sessions.map((item) => item.sessionId));
+      groups = allGroups
+        .map((group) => ({
+          ...group,
+          sessionIds: group.sessionIds.filter((id) => ids.has(id)),
+          sessions: group.sessions.filter((item) => ids.has(item.sessionId)),
+        }))
+        .filter((group) => group.sessionIds.length > 0);
+    }
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        groups,
+        sessions,
+        dispatchHistory,
+        attentionAlerts: sessionManager.buildAttentionAlerts(authorizedRoots),
+      },
+    };
+  }
+
+  async function handleSessionsManagePost(ctx) {
+    const body = ctx.body && typeof ctx.body === 'object' && !Array.isArray(ctx.body) ? ctx.body : {};
+    const sessionId = asText(body.sessionId).trim();
+    const action = asText(body.action).trim();
+    if (sessionId === '') {
+      return {
+        status: 400,
+        body: { ok: false, code: 'SESSION_ID_REQUIRED', error: 'sessionId is required' },
+      };
+    }
+    if (!['pin', 'unpin', 'autoFold', 'hostArchive', 'manualTakeover'].includes(action)) {
+      return {
+        status: 400,
+        body: { ok: false, code: 'INVALID_ACTION', error: `unsupported session action: ${action}` },
+      };
+    }
+    syncSessionManagerState();
+    const value = body.value === false ? false : true;
+    let displayPreference;
+    try {
+      if (action === 'pin') displayPreference = sessionManager.pin(sessionId, value);
+      else if (action === 'unpin') displayPreference = sessionManager.pin(sessionId, false);
+      else if (action === 'autoFold') displayPreference = sessionManager.setAutoFold(sessionId, value);
+      else if (action === 'hostArchive') displayPreference = sessionManager.setHostArchived(sessionId, value);
+      else displayPreference = sessionManager.markManualTakeover(sessionId, value);
+    } catch (error) {
+      return {
+        status: 400,
+        body: {
+          ok: false,
+          code: 'SESSION_PREFERENCE_FAILED',
+          error: error && error.message ? String(error.message) : String(error),
+        },
+      };
+    }
+    return { status: 200, body: { ok: true, sessionId, displayPreference } };
+  }
+
+  /* ---------------- Batch C: manual handoff draft ---------------- */
+
+  const HANDOFF_ACTION_METHODS = Object.freeze({
+    prepare: 'prepareDraft',
+    continue: 'continueHandoff',
+    send: 'sendHandoff',
+    reassign: 'reassignInFlightJob',
+  });
+
+  function buildHandoffSourceSession(body, sourceSessionId) {
+    const source =
+      body.sourceSession && typeof body.sourceSession === 'object' && !Array.isArray(body.sourceSession)
+        ? { ...body.sourceSession }
+        : {};
+    if (!Array.isArray(source.workspaceRoots)) {
+      if (Array.isArray(body.workspaceRoots)) source.workspaceRoots = body.workspaceRoots;
+      else if (asText(body.workspaceRoot).trim() !== '') source.workspaceRoots = [body.workspaceRoot];
+    }
+    if (source.workspaceMetadata === undefined && body.workspaceMetadata !== undefined) {
+      source.workspaceMetadata = body.workspaceMetadata;
+    }
+    const completion = body.workspaceRootsComplete ?? body.workspaceMetadataComplete;
+    if (source.workspaceRootsComplete === undefined && completion !== undefined) {
+      source.workspaceRootsComplete = completion;
+    }
+    if (source.id === undefined && source.sessionId === undefined && sourceSessionId !== '') {
+      source.id = sourceSessionId;
+    }
+    return source;
+  }
+
+  async function resolveHandoffSourceSession(body, sourceSessionId) {
+    const source = buildHandoffSourceSession(body, sourceSessionId);
+    if (Array.isArray(source.workspaceRoots) && source.workspaceRoots.length > 0) return source;
+    if (dialogueResolver && typeof dialogueResolver.resolveSession === 'function' && sourceSessionId !== '') {
+      try {
+        const descriptor = await dialogueResolver.resolveSession({
+          sessionId: sourceSessionId,
+          provider: 'dsh',
+        });
+        if (descriptor && descriptor.ok === true) {
+          const roots = Array.isArray(descriptor.workspaceRoots)
+            ? descriptor.workspaceRoots
+            : asText(descriptor.workspaceRoot).trim() !== ''
+              ? [descriptor.workspaceRoot]
+              : [];
+          if (roots.length > 0) {
+            source.workspaceRoots = roots;
+            if (descriptor.metadataComplete === false) {
+              source.workspaceRootsComplete = false;
+            } else if (descriptor.metadataComplete === true && source.workspaceMetadata === undefined) {
+              source.workspaceMetadata = { complete: true, roots };
+            }
+          }
+        }
+      } catch {
+        /* unresolved metadata keeps the draft local-only */
+      }
+    }
+    return source;
+  }
+
+  async function handleHandoffDraft(ctx) {
+    const body = ctx.body && typeof ctx.body === 'object' && !Array.isArray(ctx.body) ? ctx.body : {};
+    const action = asText(body.action).trim() || 'prepare';
+    const method = HANDOFF_ACTION_METHODS[action];
+    if (method === undefined) {
+      return {
+        status: 400,
+        body: { ok: false, code: 'INVALID_ACTION', error: `unsupported handoff action: ${action}` },
+      };
+    }
+    if (!handoffDraftManager || typeof handoffDraftManager[method] !== 'function') {
+      return {
+        status: 503,
+        body: {
+          ok: false,
+          code: 'HANDOFF_MANAGER_UNAVAILABLE',
+          error: 'handoff draft manager is not available',
+        },
+      };
+    }
+    const sourceSessionId = asText(body.sourceSessionId ?? body.sourceId).trim();
+    const handoffKey = asText(body.handoffKey ?? body.key).trim() || 'default';
+    const sourceSession = await resolveHandoffSourceSession(body, sourceSessionId);
+    const input = { ...body, handoffKey, sourceSessionId, sourceSession };
+    delete input.action;
+    try {
+      const outcome = await handoffDraftManager[method](input);
+      if (
+        outcome
+        && typeof outcome === 'object'
+        && outcome.ok === false
+        && (asText(outcome.code) === 'SOURCE_SESSION_ID_REQUIRED'
+          || asText(outcome.code) === 'HANDOFF_KEY_REQUIRED')
+      ) {
+        return { status: 400, body: { ok: false, ...outcome } };
+      }
+      return { status: 200, body: { ok: true, handoff: outcome } };
+    } catch (error) {
+      const code = asText(error && error.code) || 'HANDOFF_FAILED';
+      return {
+        status: 500,
+        body: {
+          ok: false,
+          code,
+          error: error && error.message ? String(error.message) : String(error),
+        },
+      };
+    }
+  }
+
   /** @param {unknown} fn @param {unknown} fallback */
   function safeCall(fn, fallback) {
     try {
@@ -5176,6 +5814,14 @@ export async function startUnifiedBridgeServer(options = {}) {
   define('POST', '/bridge/dialogue-library/search', 'read', handleDialogueSearch);
   define('GET', '/bridge/dialogue-library/status', 'read', handleDialogueStatus);
   define('POST', '/bridge/dialogue-library/sync', 'exec', handleDialogueSync);
+
+  // Batch C: shared settings, managed sessions and manual handoff drafts.
+  define('GET', '/bridge/settings', 'read', handleSettingsGet);
+  define('POST', '/bridge/settings', 'exec', handleSettingsPost);
+  define('POST', '/bridge/settings/preview', 'read', handleSettingsPreview);
+  define('GET', '/bridge/sessions/manage', 'read', handleSessionsManageGet);
+  define('POST', '/bridge/sessions/manage', 'exec', handleSessionsManagePost);
+  define('POST', '/bridge/handoff/draft', 'exec', handleHandoffDraft);
 
   // Chunk A: read-scope read-only file I/O (hard-locked, deterministic, no writes).
   define('POST', '/bridge/readonly/read-batch', 'read', handleReadonlyReadBatch);
@@ -5516,6 +6162,10 @@ export async function startUnifiedBridgeServer(options = {}) {
     jobReconcile,
     dialogueLibrary,
     dialogueSyncScheduler,
+    sessionManager,
+    handoffDraftManager,
+    settingsPath: explicitSettingsPath || resolveSettingsPaths(process.env).settingsPath,
+    bridgeStateDir: stateDir,
     engine,
     hostAdapter,
     codexDriver,

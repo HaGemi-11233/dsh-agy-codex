@@ -12,7 +12,8 @@
  *             dsh_quote_session / dsh_cli_sessions / dsh_dialogue_library / tri_status
  *   consult → codex_consult / codex_review / bridge_plan_chunks   （零 DSH LLM 跳数直连）
  *   exec    → dsh_exec / dsh_create_session / dsh_dispatch_chunks / dsh_send_message /
- *             dsh_cancel_turn / dsh_dialogue_sync
+ *             dsh_cancel_turn / dsh_dialogue_sync / dsh_settings / dsh_session_manage /
+ *             dsh_handoff_draft
  *
  * 模型永远看不到密钥，也选不了域：域由工具名决定，密钥由发现文件提供。
  */
@@ -68,7 +69,7 @@ function callBridge(routePath, options = {}) {
 const MAX_TEXT_CHARS = 12_000;
 
 /* ------------------------------------------------------------------ *
- * 工具表（21 个：9 read + 6 consult + 6 exec）
+ * 工具表（26 个：含 Batch C 的设置 / 会话管理 / 手动续接草稿）
  * ------------------------------------------------------------------ */
 
 const TOOLS = [
@@ -611,6 +612,86 @@ const TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'dsh_settings',
+    description:
+      'Read, preview, or update shared bridge settings (presets, sparse overrides, pinned keys). get/preview use read scope; patch uses exec. Pinning or restoring a preset-controlled value is atomic and revision-checked.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['get', 'preview', 'patch'], description: 'get / preview / patch.' },
+        expectedRevision: { type: 'number', description: 'Optimistic concurrency revision for writes.' },
+        patch: { type: 'object', description: 'Leaf patch for action=patch (e.g. { overrides, pinnedKeys, basePreset }).' },
+        preset: {
+          type: 'string',
+          enum: ['economy', 'balanced', 'turbo'],
+          description: 'For action=patch: switch the base preset atomically.',
+        },
+        key: {
+          type: 'string',
+          description: 'For action=patch: pin key with value, or restore inheritance when value is omitted.',
+        },
+        value: { description: 'For action=patch with key: value to pin (omit to restore inheritance).' },
+        nextPreset: {
+          type: 'string',
+          enum: ['economy', 'balanced', 'turbo'],
+          description: 'For action=preview: preset to preview.',
+        },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dsh_session_manage',
+    description:
+      'List bridge workspace groups, sessions and DSH -> AGY/Codex dispatch history, or set a session display preference (pin/unpin/autoFold/hostArchive/manualTakeover).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['list', 'pin', 'unpin', 'autoFold', 'hostArchive', 'manualTakeover'],
+        },
+        sessionId: { type: 'string', description: 'Bridge-derived session id for preference actions.' },
+        value: {
+          type: 'boolean',
+          description: 'For autoFold/hostArchive/manualTakeover: false undoes the action (default true).',
+        },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dsh_handoff_draft',
+    description:
+      'Prepare, continue, send, or reassign a manual new-session handoff draft. Workspace metadata stays local-only when it cannot be verified or no host conversation service is available.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['prepare', 'continue', 'send', 'reassign'] },
+        sourceSessionId: { type: 'string', description: 'Old session id to continue from.' },
+        handoffKey: { type: 'string', description: 'Stable idempotency key for this handoff.' },
+        sourceSession: { type: 'object', description: 'Optional source-session snapshot (workspaceRoots, decisions, ...).' },
+        workspaceRoot: { type: 'string' },
+        workspaceRoots: { type: 'array', items: { type: 'string' } },
+        workspaceMetadata: { type: 'object' },
+        workspaceRootsComplete: { type: 'boolean' },
+        decisions: { type: 'array' },
+        openItems: { type: 'array' },
+        fileAnchors: { type: 'array' },
+        inFlightJobRefs: { type: 'array' },
+        inFlightJobs: { type: 'array' },
+        jobId: { type: 'string', description: 'For action=reassign: in-flight job id.' },
+        targetSessionId: { type: 'string' },
+        reason: { type: 'string' },
+        archiveOldSession: { type: 'boolean' },
+      },
+      required: ['action', 'sourceSessionId'],
+      additionalProperties: false,
+    },
+  },
 ];
 
 /*
@@ -658,6 +739,11 @@ const ROUTES = Object.freeze({
   dsh_dispatch_chunks: { scope: 'exec', method: 'POST', path: '/bridge/chunks/dispatch' },
   dsh_send_message: { scope: 'exec', method: 'POST', path: '/bridge/session/send' },
   dsh_cancel_turn: { scope: 'exec', method: 'POST', path: '/bridge/session/cancel' },
+  // Batch C: action-dependent routes are dispatched below; these entries keep
+  // the default (read) route discoverable without changing existing tools.
+  dsh_settings: { scope: 'read', method: 'GET', path: '/bridge/settings' },
+  dsh_session_manage: { scope: 'read', method: 'GET', path: '/bridge/sessions/manage' },
+  dsh_handoff_draft: { scope: 'exec', method: 'POST', path: '/bridge/handoff/draft' },
 });
 
 /* ------------------------------------------------------------------ *
@@ -1388,6 +1474,177 @@ export async function dispatchTool(toolName, args) {
     });
     const sparse = compactResponse(result, { verbose });
     return okResult({ ...sparse, _route: routePath, _scope: 'read' });
+  }
+
+  // --- Batch C: shared settings (read for get/preview, exec for patch) ---
+  if (toolName === 'dsh_settings') {
+    const action =
+      typeof payload.action === 'string' && payload.action.trim() !== ''
+        ? payload.action.trim().toLowerCase()
+        : 'get';
+    delete payload.action;
+    if (action === 'get') {
+      const result = await callBridge('/bridge/settings', {
+        scope: 'read',
+        method: 'GET',
+        timeoutMs: 15_000,
+        ...(callerTicket !== '' ? { callerTicket } : {}),
+      });
+      const sparse = compactResponse(result, { verbose });
+      return okResult({ ...sparse, _route: '/bridge/settings', _scope: 'read' });
+    }
+    if (action === 'preview') {
+      const nextPreset =
+        typeof payload.nextPreset === 'string' && payload.nextPreset.trim() !== ''
+          ? payload.nextPreset.trim()
+          : typeof payload.preset === 'string' && payload.preset.trim() !== ''
+            ? payload.preset.trim()
+            : '';
+      if (nextPreset === '') {
+        return failResult({
+          tool: toolName,
+          code: 'NEXT_PRESET_REQUIRED',
+          error: 'action="preview" requires nextPreset (economy / balanced / turbo)',
+        });
+      }
+      const result = await callBridge('/bridge/settings/preview', {
+        scope: 'read',
+        method: 'POST',
+        body: { nextPreset },
+        timeoutMs: 15_000,
+        ...(callerTicket !== '' ? { callerTicket } : {}),
+      });
+      const sparse = compactResponse(result, { verbose });
+      return okResult({ ...sparse, _route: '/bridge/settings/preview', _scope: 'read' });
+    }
+    if (action === 'patch') {
+      const expected = payload.expectedRevision;
+      const revision = expected === undefined ? {} : { expectedRevision: expected };
+      let backendAction = 'patch';
+      let body;
+      if (payload.preset !== undefined) {
+        backendAction = 'switchPreset';
+        body = { ...revision, preset: payload.preset };
+      } else if (payload.key !== undefined) {
+        const key = typeof payload.key === 'string' ? payload.key.trim() : '';
+        if (key === '') {
+          return failResult({
+            tool: toolName,
+            code: 'KEY_REQUIRED',
+            error: 'key must be a non-empty string',
+          });
+        }
+        if (payload.value !== undefined) {
+          backendAction = 'pin';
+          body = { ...revision, key, value: payload.value };
+        } else {
+          backendAction = 'restore';
+          body = { ...revision, key };
+        }
+      } else {
+        if (!payload.patch || typeof payload.patch !== 'object' || Array.isArray(payload.patch)) {
+          return failResult({
+            tool: toolName,
+            code: 'PATCH_REQUIRED',
+            error: 'action="patch" requires patch, preset, or key',
+          });
+        }
+        body = { ...revision, patch: payload.patch };
+      }
+      body.action = backendAction;
+      const result = await callBridge('/bridge/settings', {
+        scope: 'exec',
+        method: 'POST',
+        body,
+        timeoutMs: 20_000,
+        ...(callerTicket !== '' ? { callerTicket } : {}),
+      });
+      const sparse = compactResponse(result, { verbose });
+      return okResult({ ...sparse, _route: '/bridge/settings', _scope: 'exec' });
+    }
+    return failResult({
+      tool: toolName,
+      code: 'INVALID_ACTION',
+      error: `unsupported dsh_settings action: ${action}`,
+    });
+  }
+
+  // --- Batch C: bridge session management --------------------------------
+  if (toolName === 'dsh_session_manage') {
+    const action =
+      typeof payload.action === 'string' && payload.action.trim() !== ''
+        ? payload.action.trim()
+        : 'list';
+    if (!['list', 'pin', 'unpin', 'autoFold', 'hostArchive', 'manualTakeover'].includes(action)) {
+      return failResult({
+        tool: toolName,
+        code: 'INVALID_ACTION',
+        error: `unsupported dsh_session_manage action: ${action}`,
+      });
+    }
+    if (action === 'list') {
+      const result = await callBridge('/bridge/sessions/manage', {
+        scope: 'read',
+        method: 'GET',
+        timeoutMs: 30_000,
+        ...(callerTicket !== '' ? { callerTicket } : {}),
+      });
+      const sparse = compactResponse(result, { verbose });
+      return okResult({ ...sparse, _route: '/bridge/sessions/manage', _scope: 'read' });
+    }
+    const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId.trim() : '';
+    if (sessionId === '') {
+      return failResult({
+        tool: toolName,
+        code: 'SESSION_ID_REQUIRED',
+        error: `action="${action}" requires sessionId`,
+      });
+    }
+    const body = { action, sessionId };
+    if (payload.value !== undefined) body.value = payload.value;
+    const result = await callBridge('/bridge/sessions/manage', {
+      scope: 'exec',
+      method: 'POST',
+      body,
+      timeoutMs: 20_000,
+      ...(callerTicket !== '' ? { callerTicket } : {}),
+    });
+    const sparse = compactResponse(result, { verbose });
+    return okResult({ ...sparse, _route: '/bridge/sessions/manage', _scope: 'exec' });
+  }
+
+  // --- Batch C: manual handoff draft -------------------------------------
+  if (toolName === 'dsh_handoff_draft') {
+    const action =
+      typeof payload.action === 'string' && payload.action.trim() !== ''
+        ? payload.action.trim()
+        : 'prepare';
+    if (!['prepare', 'continue', 'send', 'reassign'].includes(action)) {
+      return failResult({
+        tool: toolName,
+        code: 'INVALID_ACTION',
+        error: `unsupported dsh_handoff_draft action: ${action}`,
+      });
+    }
+    const sourceSessionId =
+      typeof payload.sourceSessionId === 'string' ? payload.sourceSessionId.trim() : '';
+    if (sourceSessionId === '') {
+      return failResult({
+        tool: toolName,
+        code: 'SOURCE_SESSION_ID_REQUIRED',
+        error: 'sourceSessionId is required',
+      });
+    }
+    const body = { ...payload, action, sourceSessionId };
+    const result = await callBridge('/bridge/handoff/draft', {
+      scope: 'exec',
+      method: 'POST',
+      body,
+      timeoutMs: 30_000,
+      ...(callerTicket !== '' ? { callerTicket } : {}),
+    });
+    const sparse = compactResponse(result, { verbose });
+    return okResult({ ...sparse, _route: '/bridge/handoff/draft', _scope: 'exec' });
   }
 
   let route = ROUTES[toolName];

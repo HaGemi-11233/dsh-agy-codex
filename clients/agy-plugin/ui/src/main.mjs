@@ -1,4 +1,9 @@
-import { loadSettings, saveSettings, openBridgeSettings } from './bridge-settings.mjs';
+import {
+  loadSettings,
+  saveSettings,
+  openBridgeSettings,
+  renderPresetSwitchPreview,
+} from './bridge-settings.mjs';
 import {
   App,
   applyDocumentTheme,
@@ -48,6 +53,19 @@ const state = {
   collapsedGroups: new Set(), // 用户手动切换过的分组键（与 groupToggleState 同步维护）
   // groupKey -> boolean（true=展开）；只记录用户真正点过的分组，未记录的走默认规则。
   groupToggleState: new Map(),
+  // Batch C Wave 1：统一设置视图 / 双向桥会话管理器 / 手动续接草稿。
+  settingsView: null,
+  settingsUnifiedSupported: null,
+  settingsLoading: false,
+  managerSessions: [],
+  workspaceGroups: [],
+  attentionAlerts: [],
+  dispatchHistory: [],
+  managerSupported: null, // null=未探测 | true=可用 | false=已降级为现有列表
+  managerLoaded: false,
+  managerPending: false,
+  showArchivedBridge: false,
+  handoffBusy: false,
 };
 
 let toastTimer = null;
@@ -652,6 +670,985 @@ async function submitContinue(prompt, model) {
   }
 }
 
+/* ===================== Batch C Wave 1 front-end wiring ===================== */
+
+const HANDOFF_FALLBACK_BILLING_NOTICE =
+  '本地零费用整理草稿：仅整理与预览草稿，不自动发送消息；向新会话发送首条消息将开始模型计费。仅传引用不等于自动获得旧会话读取权。';
+const HANDOFF_MAX_BRIEF_BYTES = 4096;
+const HANDOFF_LOCAL_ONLY_CODE = 'WORKSPACE_METADATA_UNVERIFIED';
+const PANEL_LOCAL_SETTING_KEYS = new Set(['automatic', 'metrics', 'groupBy']);
+const SETTINGS_TOOL_TIMEOUT_MS = 1200;
+let lastManagerSlotHtml = '';
+
+function safeArray(value) {
+  return Array.isArray(value) ? value.filter((item) => item !== null && item !== undefined) : [];
+}
+
+function sessionKeyOf(session) {
+  return String(session?.conversationId || session?.sessionId || session?.id || '').trim();
+}
+
+function directoryLabel(pathValue) {
+  const text = String(pathValue || '').trim();
+  if (text === '') return '';
+  const parts = text.split(/[\\/]+/).filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1] : text;
+}
+
+function formatManagerValue(value) {
+  if (value === undefined || value === null || value === '') return '—';
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
+/* ------------------------- 双向桥会话管理器 ------------------------- */
+
+function deriveWorkspaceGroupsFromSessions(sessions) {
+  const buckets = new Map();
+  for (const session of safeArray(sessions)) {
+    const id = sessionKeyOf(session);
+    if (!id) continue;
+    const key = String(session.workspaceKey || session.workspaceRoot || session.cwd || `unknown:${id}`);
+    if (!buckets.has(key)) {
+      buckets.set(key, {
+        workspaceRoot: String(session.workspaceRoot || session.cwd || ''),
+        workspaceKey: String(session.workspaceKey || key),
+        registered: session.registeredWorkspace === true,
+        sessionIds: [],
+        sessions: [],
+      });
+    }
+    const group = buckets.get(key);
+    group.sessionIds.push(id);
+    group.sessions.push(session);
+  }
+  return [...buckets.values()];
+}
+
+function normalizeManagerSession(session) {
+  if (!session || typeof session !== 'object') return null;
+  const id = sessionKeyOf(session);
+  if (!id) return null;
+  const pref = session.displayPreference && typeof session.displayPreference === 'object'
+    ? session.displayPreference
+    : {};
+  const attention = session.attentionState && typeof session.attentionState === 'object'
+    ? session.attentionState
+    : {};
+  const pinned = pref.pinned === true || session.pinned === true;
+  const manualTakeover = pref.manualTakeover === true || session.manualTakeover === true;
+  const autoFold = (pref.autoFold === true || session.autoFold === true) && !pinned && !manualTakeover;
+  const pendingAsk = attention.pendingAsk === true || session.pendingAsk === true;
+  const pendingApproval = attention.pendingApproval === true || session.pendingApproval === true;
+  const hiddenByAutoFold = session.hiddenByAutoFold === true
+    || (autoFold && !pendingAsk && !pendingApproval);
+  return {
+    ...session,
+    sessionId: id,
+    displayPreference: {
+      autoFold,
+      pinned,
+      hostArchived: pref.hostArchived === true || session.hostArchived === true,
+      manualTakeover,
+    },
+    hiddenByAutoFold,
+  };
+}
+
+function deriveAttentionAlertsFromSessions(sessions) {
+  const alerts = [];
+  for (const session of safeArray(sessions)) {
+    const id = sessionKeyOf(session);
+    if (!id) continue;
+    const attention = session.attentionState && typeof session.attentionState === 'object'
+      ? session.attentionState
+      : {};
+    if (attention.pendingAsk === true || session.pendingAsk === true) {
+      alerts.push({
+        sessionId: id,
+        actionType: 'ask',
+        workspaceRoot: String(session.workspaceRoot || ''),
+        pendingId: '',
+        targetAnchor: '',
+      });
+    }
+    if (attention.pendingApproval === true || session.pendingApproval === true) {
+      alerts.push({
+        sessionId: id,
+        actionType: 'approval',
+        workspaceRoot: String(session.workspaceRoot || ''),
+        pendingId: '',
+        targetAnchor: '',
+      });
+    }
+  }
+  return alerts;
+}
+
+function normalizeManagerPayload(payload) {
+  if (!payload || typeof payload !== 'object' || payload.isError === true) return null;
+  const sc = payload.structuredContent && typeof payload.structuredContent === 'object'
+    ? payload.structuredContent
+    : payload;
+  if (!sc || typeof sc !== 'object' || sc.ok === false) return null;
+  const root = sc.manager && typeof sc.manager === 'object'
+    ? sc.manager
+    : sc.data && typeof sc.data === 'object'
+      ? sc.data
+      : sc;
+  const rawSessions = safeArray(root.sessions || sc.sessions);
+  const rawGroups = safeArray(root.workspaceGroups || root.groups || sc.workspaceGroups);
+  const rawAlerts = safeArray(root.attentionAlerts || root.alerts || sc.attentionAlerts);
+  const rawHistory = safeArray(
+    root.dispatchHistory || root.dispatches || sc.dispatchHistory || sc.dispatches,
+  );
+  const recognized = Array.isArray(root.sessions)
+    || Array.isArray(root.workspaceGroups)
+    || Array.isArray(root.attentionAlerts)
+    || Array.isArray(root.dispatchHistory)
+    || Array.isArray(sc.sessions)
+    || Array.isArray(sc.workspaceGroups)
+    || Array.isArray(sc.attentionAlerts)
+    || Array.isArray(sc.dispatchHistory);
+  if (!recognized) return null;
+  const sessions = rawSessions.map(normalizeManagerSession).filter(Boolean);
+  const sourceGroups = rawGroups.length > 0 ? rawGroups : deriveWorkspaceGroupsFromSessions(sessions);
+  const workspaceGroups = sourceGroups
+    .filter((group) => group && typeof group === 'object')
+    .map((group) => {
+      const groupSessions = safeArray(group.sessions).map(normalizeManagerSession).filter(Boolean);
+      const sessionIds = safeArray(group.sessionIds).map(String);
+      return {
+        ...group,
+        sessionIds: sessionIds.length > 0 ? sessionIds : groupSessions.map((item) => item.sessionId),
+        sessions: groupSessions,
+      };
+    });
+  return {
+    sessions,
+    workspaceGroups,
+    attentionAlerts: rawAlerts.length > 0 ? rawAlerts : deriveAttentionAlertsFromSessions(sessions),
+    dispatchHistory: rawHistory,
+  };
+}
+
+function applyManagerPayload(data) {
+  if (!data || typeof data !== 'object') return false;
+  state.managerSessions = safeArray(data.sessions);
+  state.workspaceGroups = safeArray(data.workspaceGroups);
+  state.attentionAlerts = safeArray(data.attentionAlerts);
+  state.dispatchHistory = safeArray(data.dispatchHistory);
+  return true;
+}
+
+async function refreshSessionManager(opts = {}) {
+  if (!state.caps?.serverTools) return false;
+  if (state.managerPending) return false;
+  if (!opts.force && state.managerSupported === false) return false;
+  state.managerPending = true;
+  try {
+    const args = { action: 'list' };
+    if (state.showArchivedBridge) args.includeArchived = true;
+    const res = await app.callServerTool({ name: 'dsh_session_manage', arguments: args });
+    const data = normalizeManagerPayload(res);
+    if (!data) {
+      state.managerSupported = false;
+      state.managerLoaded = true;
+      return false;
+    }
+    state.managerSupported = true;
+    state.managerLoaded = true;
+    applyManagerPayload(data);
+    return true;
+  } catch {
+    state.managerSupported = false;
+    state.managerLoaded = true;
+    return false;
+  } finally {
+    state.managerPending = false;
+    if (state.caps?.serverTools) renderSidebar();
+  }
+}
+
+function maybeRefreshSessionManager() {
+  if (!state.caps?.serverTools) return;
+  if (state.managerSupported === false || state.managerLoaded || state.managerPending) return;
+  void refreshSessionManager();
+}
+
+async function manualRefreshSessionManager() {
+  state.managerSupported = null;
+  state.managerLoaded = false;
+  const ok = await refreshSessionManager({ force: true });
+  showToast(ok ? '桥会话管理数据已刷新' : '会话管理器不可用，继续使用基础会话列表');
+  return ok;
+}
+
+function managerDisplayOf(sessionId) {
+  const id = String(sessionId || '');
+  const entry = id
+    ? safeArray(state.managerSessions).find(
+        (item) => item && String(item.sessionId || item.conversationId || item.id || '') === id,
+      )
+    : null;
+  const pref = entry && entry.displayPreference && typeof entry.displayPreference === 'object'
+    ? entry.displayPreference
+    : {};
+  const attention = entry && entry.attentionState && typeof entry.attentionState === 'object'
+    ? entry.attentionState
+    : {};
+  const pinned = pref.pinned === true || entry?.pinned === true;
+  const manualTakeover = pref.manualTakeover === true || entry?.manualTakeover === true;
+  const pendingAsk = attention.pendingAsk === true || entry?.pendingAsk === true;
+  const pendingApproval = attention.pendingApproval === true || entry?.pendingApproval === true;
+  const rawFolded = pref.autoFold === true || entry?.autoFold === true;
+  return {
+    known: Boolean(entry),
+    entry,
+    pinned,
+    manualTakeover,
+    folded: !pinned && !manualTakeover && (rawFolded || entry?.hiddenByAutoFold === true)
+      && !pendingAsk && !pendingApproval,
+    archived: pref.hostArchived === true || entry?.hostArchived === true,
+    pendingAsk,
+    pendingApproval,
+    cwd: String(entry?.cwd || ''),
+    workspaceRoot: String(entry?.workspaceRoot || ''),
+    workspaceKey: String(entry?.workspaceKey || ''),
+  };
+}
+
+function managerSessionVisible(sessionId) {
+  if (state.showArchivedBridge) return true;
+  return !managerDisplayOf(sessionId).archived;
+}
+
+function managerGroupForSession(sessionId) {
+  const id = String(sessionId || '');
+  if (!id) return null;
+  for (const group of safeArray(state.workspaceGroups)) {
+    if (!group || typeof group !== 'object') continue;
+    const ids = [
+      ...safeArray(group.sessionIds).map(String),
+      ...safeArray(group.sessions).map(sessionKeyOf),
+    ];
+    if (ids.includes(id)) return group;
+  }
+  return null;
+}
+
+function sessionTitleOf(sessionId) {
+  const id = String(sessionId || '');
+  if (!id) return '';
+  const found = safeArray(state.sessions).find((session) => sessionKeyOf(session) === id);
+  return String(found?.title || found?.shortId || id);
+}
+
+function applyManagerPreferenceLocally(sessionId, action, next) {
+  const entry = safeArray(state.managerSessions).find((item) => item && item.sessionId === sessionId);
+  if (!entry) return;
+  const pref = { ...(entry.displayPreference || {}) };
+  if (action === 'pin') {
+    pref.pinned = Boolean(next);
+    if (next) pref.autoFold = false;
+  } else if (action === 'fold') {
+    pref.autoFold = Boolean(next) && pref.pinned !== true && pref.manualTakeover !== true;
+  } else if (action === 'archive') {
+    pref.hostArchived = Boolean(next);
+  }
+  entry.displayPreference = pref;
+  const attention = entry.attentionState || {};
+  entry.hiddenByAutoFold = pref.autoFold === true
+    && pref.pinned !== true
+    && pref.manualTakeover !== true
+    && attention.pendingAsk !== true
+    && attention.pendingApproval !== true;
+}
+
+function buildSessionManagerAction(action, sessionId, next) {
+  const id = String(sessionId || '').trim();
+  if (!id) return null;
+  if (action === 'pin') return { action: 'pin', sessionId: id, pinned: Boolean(next) };
+  if (action === 'fold') return { action: 'fold', sessionId: id, folded: Boolean(next) };
+  if (action === 'archive') return { action: 'archive', sessionId: id, archived: Boolean(next) };
+  return null;
+}
+
+async function updateSessionManagerPreference(action, sessionId, next) {
+  if (state.managerSupported !== true) return false;
+  const args = buildSessionManagerAction(action, sessionId, next);
+  if (!args) return false;
+  try {
+    const res = await app.callServerTool({ name: 'dsh_session_manage', arguments: args });
+    if (res?.isError === true) throw new Error('会话管理接口不可用');
+    const sc = res?.structuredContent;
+    if (sc && typeof sc === 'object' && sc.ok === false) {
+      throw new Error(sc.error || sc.code || '服务端拒绝该操作');
+    }
+    applyManagerPreferenceLocally(String(sessionId), action, next);
+    const data = normalizeManagerPayload(sc);
+    if (data) applyManagerPayload(data);
+    const label = action === 'pin'
+      ? (next ? '已固定会话（Pin）' : '已取消固定')
+      : action === 'fold'
+        ? (next ? '已从桥列表折叠（Fold）' : '已取消折叠')
+        : (next ? '已宿主归档（Archived）' : '已取消归档');
+    showToast(label);
+    return true;
+  } catch (e) {
+    showToast(`会话操作失败: ${e?.message || e}`);
+    return false;
+  } finally {
+    renderSidebar();
+  }
+}
+
+function renderAttentionAlertsHtml() {
+  const alerts = safeArray(state.attentionAlerts);
+  if (alerts.length === 0) return '';
+  const rows = alerts.map((alert) => {
+    const sessionId = String(alert?.sessionId || alert?.session?.sessionId || '');
+    const actionType = String(alert?.actionType || alert?.type || '').toLowerCase();
+    const kind = actionType === 'approval' ? '待审批' : actionType === 'ask' ? '待回答' : '待处理';
+    const title = sessionTitleOf(sessionId) || sessionId || '未知会话';
+    const workspace = String(alert?.workspaceRoot || '').trim();
+    return `<button type="button" class="attention-alert ${escHtml(actionType || 'unknown')}" data-attention-session="${escHtml(sessionId)}" data-attention-type="${escHtml(actionType)}" title="点击直达对应会话">
+      <span class="attention-kind">${escHtml(kind)}</span>
+      <span class="attention-title">${escHtml(title)}</span>
+      ${workspace ? `<span class="attention-workspace">${escHtml(workspace)}</span>` : ''}
+    </button>`;
+  }).join('');
+  return `<div class="attention-alerts" data-attention-alerts role="region" aria-label="待处理注意提醒">
+    <div class="attention-alerts-head"><strong>待处理注意</strong><span class="attention-count">${alerts.length}</span></div>
+    <div class="attention-alerts-list">${rows}</div>
+  </div>`;
+}
+
+function formatDispatchResultRef(job) {
+  const ref = job?.resultRef;
+  if (typeof ref === 'string' && ref.trim() !== '') return ref.trim();
+  if (ref && typeof ref === 'object') {
+    const value = ref.resultPath || ref.path || ref.resultId || ref.jobId || ref.id;
+    if (typeof value === 'string' && value.trim() !== '') return value.trim();
+  }
+  if (typeof job?.resultPath === 'string' && job.resultPath.trim() !== '') return job.resultPath.trim();
+  return '—';
+}
+
+function dispatchHistoryHtml() {
+  const jobs = safeArray(state.dispatchHistory);
+  const rows = jobs.slice(0, 20).map((job) => {
+    const taskId = String(job?.taskId || job?.jobId || job?.id || '—');
+    const status = String(job?.status || 'unknown');
+    const progress = formatManagerValue(job?.progress);
+    const resultRef = formatDispatchResultRef(job);
+    const source = String(
+      job?.callerSessionId || job?.sourceSessionId || job?.originSessionId || job?.ownerSessionId || '—',
+    );
+    return `<li class="dispatch-item" data-dispatch-job="${escHtml(taskId)}">
+      <div class="dispatch-row">
+        <span class="dispatch-id" data-dispatch-task-id>${escHtml(taskId)}</span>
+        <span class="badge dispatch-status" data-dispatch-status>${escHtml(status)}</span>
+        <span class="dispatch-progress" data-dispatch-progress>${escHtml(progress)}</span>
+      </div>
+      <div class="dispatch-meta">
+        <span>结果引用: <code data-dispatch-result>${escHtml(resultRef)}</code></span>
+        <span>原会话: <code data-dispatch-source>${escHtml(source)}</code></span>
+      </div>
+    </li>`;
+  }).join('');
+  const body = jobs.length > 0
+    ? `<ul class="dispatch-list">${rows}</ul>${jobs.length > 20 ? `<p class="dispatch-more">另有 ${jobs.length - 20} 条历史未显示</p>` : ''}`
+    : '<p class="dispatch-empty">暂无外派任务历史</p>';
+  return `<details class="dispatch-history" data-dispatch-history>
+    <summary>外派任务历史 <span data-dispatch-count="${jobs.length}">${jobs.length}</span></summary>
+    ${body}
+  </details>`;
+}
+
+function sessionManagerActionsHtml(session) {
+  if (state.managerSupported !== true) return '';
+  const sessionId = sessionKeyOf(session);
+  if (!sessionId) return '';
+  const display = managerDisplayOf(sessionId);
+  const foldDisabled = display.pinned ? ' disabled title="已固定，先取消固定再折叠（Fold）"' : '';
+  return `<div class="session-card-actions" data-manager-actions="${escHtml(sessionId)}">
+    <button type="button" class="btn btn-sm${display.pinned ? ' active' : ''}" data-manager-action="pin" data-manager-session="${escHtml(sessionId)}" data-manager-next="${display.pinned ? 'false' : 'true'}" title="${display.pinned ? '取消固定（Unpin）' : '固定（Pin）'}">${display.pinned ? '取消固定' : '固定'}</button>
+    <button type="button" class="btn btn-sm${display.folded ? ' active' : ''}" data-manager-action="fold" data-manager-session="${escHtml(sessionId)}" data-manager-next="${display.folded ? 'false' : 'true'}" title="${display.folded ? '取消折叠（Unfold）' : '从桥列表折叠（Fold）'}"${foldDisabled}>${display.folded ? '取消折叠' : '折叠'}</button>
+    <button type="button" class="btn btn-sm${display.archived ? ' active' : ''}" data-manager-action="archive" data-manager-session="${escHtml(sessionId)}" data-manager-next="${display.archived ? 'false' : 'true'}" title="${display.archived ? '取消归档（Unarchive）' : '宿主归档（Archived）'}">${display.archived ? '取消归档' : '归档'}</button>
+  </div>`;
+}
+
+function renderManagerSlotHtml() {
+  const supported = state.managerSupported === true;
+  const alerts = renderAttentionAlertsHtml();
+  const toolbar = supported
+    ? `<div class="manager-toolbar" data-manager-toolbar>
+        <label class="manager-archived-toggle" title="显示/隐藏已归档桥会话">
+          <input type="checkbox" data-toggle-archived${state.showArchivedBridge ? ' checked' : ''}/> 显示已归档桥会话
+        </label>
+        <button type="button" class="btn btn-sm" data-manager-refresh title="重新拉取双向桥会话管理数据">刷新桥管理</button>
+        <span class="manager-summary" data-manager-summary>工作区 ${safeArray(state.workspaceGroups).length} · 会话 ${safeArray(state.managerSessions).length}</span>
+      </div>`
+    : '';
+  return `${alerts}${toolbar}${supported ? dispatchHistoryHtml() : ''}`;
+}
+
+function renderSessionManagerSlot() {
+  const slot = document.getElementById('session-manager-slot');
+  if (!slot) return;
+  const html = renderManagerSlotHtml();
+  if (html === lastManagerSlotHtml) return;
+  lastManagerSlotHtml = html;
+  slot.innerHTML = html;
+}
+
+/* --------------------------- 统一设置页接线 --------------------------- */
+
+async function callSettingsTool(args, timeoutMs = SETTINGS_TOOL_TIMEOUT_MS) {
+  if (!state.caps?.serverTools) return null;
+  let timer = null;
+  try {
+    const request = Promise.resolve(app.callServerTool({ name: 'dsh_settings', arguments: args }));
+    const timeout = new Promise((resolve) => {
+      timer = setTimeout(() => resolve(null), timeoutMs);
+    });
+    const res = await Promise.race([request, timeout]);
+    if (!res || res.isError === true) return null;
+    const sc = res.structuredContent && typeof res.structuredContent === 'object'
+      ? res.structuredContent
+      : res;
+    if (!sc || typeof sc !== 'object' || sc.ok === false) return null;
+    return sc;
+  } catch {
+    return null;
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
+function settingsViewFromPayload(payload) {
+  if (!payload || typeof payload !== 'object') return null;
+  const sc = payload.structuredContent && typeof payload.structuredContent === 'object'
+    ? payload.structuredContent
+    : payload;
+  if (!sc || typeof sc !== 'object' || sc.ok === false) return null;
+  const candidates = [sc.view, sc.unified, sc.settingsView, sc.data?.view, sc.data, sc];
+  for (const candidate of candidates) {
+    if (!candidate || typeof candidate !== 'object') continue;
+    if (!Array.isArray(candidate.groups) && !Array.isArray(candidate.fields)) continue;
+    if (!Number.isInteger(candidate.revision) && Number.isInteger(sc.revision)) {
+      candidate.revision = sc.revision;
+    }
+    if (!candidate.overrides && sc.overrides && typeof sc.overrides === 'object') {
+      candidate.overrides = sc.overrides;
+    }
+    if (!candidate.overrides && sc.document && typeof sc.document.overrides === 'object') {
+      candidate.overrides = sc.document.overrides;
+    }
+    return candidate;
+  }
+  return null;
+}
+
+function previewFromSettingsPayload(payload) {
+  if (!payload || typeof payload !== 'object') return null;
+  const sc = payload.structuredContent && typeof payload.structuredContent === 'object'
+    ? payload.structuredContent
+    : payload;
+  if (!sc || typeof sc !== 'object' || sc.ok === false) return null;
+  const candidates = [sc.preview, sc.result, sc.previewView, sc.view?.preview, sc];
+  for (const preview of candidates) {
+    if (!preview || typeof preview !== 'object') continue;
+    if (preview.fromPreset || preview.toPreset || Array.isArray(preview.willChange)) return preview;
+  }
+  return null;
+}
+
+async function fetchUnifiedSettingsPreview(view, nextPreset) {
+  const sc = await callSettingsTool({ action: 'preview', nextPreset });
+  const fromServer = previewFromSettingsPayload(sc);
+  if (fromServer) return fromServer;
+  return view?.presets?.previews?.[nextPreset] || null;
+}
+
+function findUnifiedField(view, fieldKey) {
+  const key = String(fieldKey || '');
+  if (!key || !view) return null;
+  for (const field of safeArray(view.fields)) {
+    if (field && field.key === key) return field;
+  }
+  for (const group of safeArray(view.groups)) {
+    for (const field of safeArray(group?.fields)) {
+      if (field && field.key === key) return field;
+    }
+  }
+  return null;
+}
+
+function buildUnifiedSettingsPatch(view, meta) {
+  if (!view || typeof view !== 'object') return null;
+  const unifiedMeta = meta && typeof meta === 'object' && meta.unified ? meta.unified : {};
+  const actions = Array.isArray(unifiedMeta.actions) ? unifiedMeta.actions : [];
+  const currentPreset = String(view.currentPreset || view.presets?.current || 'balanced');
+  const preset = typeof unifiedMeta.preset === 'string' && unifiedMeta.preset !== ''
+    ? unifiedMeta.preset
+    : currentPreset;
+  const currentPinned = safeArray(view.pinnedKeys).map(String);
+  let pinnedKeys = currentPinned.slice();
+  const fieldActions = [];
+  const hasOverrides = Boolean(
+    view.overrides && typeof view.overrides === 'object' && !Array.isArray(view.overrides),
+  );
+  const overrides = hasOverrides ? { ...view.overrides } : null;
+  for (const action of actions) {
+    const type = action?.type === 'pin' || action?.type === 'restore' ? action.type : '';
+    const key = String(action?.key || '').trim();
+    if (!type || !key || PANEL_LOCAL_SETTING_KEYS.has(key)) continue;
+    if (type === 'pin') {
+      const field = findUnifiedField(view, key);
+      const value = field && field.savedValue !== undefined ? field.savedValue : field?.effectiveValue;
+      fieldActions.push(value === undefined ? { type, key } : { type, key, value });
+      if (!pinnedKeys.includes(key)) pinnedKeys.push(key);
+      if (overrides && value !== undefined) overrides[key] = value;
+    } else {
+      fieldActions.push({ type, key });
+      pinnedKeys = pinnedKeys.filter((item) => item !== key);
+      if (overrides) delete overrides[key];
+    }
+  }
+  const presetChanged = preset !== currentPreset;
+  if (!presetChanged && fieldActions.length === 0) return null;
+  const payload = { action: 'patch' };
+  if (presetChanged) payload.basePreset = preset;
+  if (fieldActions.length > 0) {
+    payload.pinnedKeys = pinnedKeys;
+    if (overrides) payload.overrides = overrides;
+    payload.fieldActions = fieldActions;
+  }
+  if (Number.isInteger(view.revision)) payload.expectedRevision = view.revision;
+  return payload;
+}
+
+async function saveUnifiedSettings(payload) {
+  if (!payload) return false;
+  const sc = await callSettingsTool(payload);
+  if (!sc) {
+    showToast('共享设置保存失败：服务端暂不支持或写入未成功（本地面板偏好已保存）');
+    return false;
+  }
+  showToast('共享设置已保存');
+  state.settingsView = null;
+  return true;
+}
+
+function attachUnifiedSettingsPreview(dialog, view) {
+  if (!dialog || typeof dialog.querySelector !== 'function') return;
+  const select = dialog.querySelector('[data-preset-select]');
+  const host = dialog.querySelector('[data-preset-preview-host]');
+  if (!select || !host) return;
+  let sequence = 0;
+  select.onchange = async () => {
+    const nextPreset = String(select.value || '');
+    if (!nextPreset) return;
+    const request = ++sequence;
+    host.innerHTML = '<p class="settings-preview-loading" data-preset-preview-loading>正在预览预设变更...</p>';
+    const preview = await fetchUnifiedSettingsPreview(view, nextPreset);
+    if (request !== sequence || select.value !== nextPreset) return;
+    if (preview) {
+      host.innerHTML = renderPresetSwitchPreview(preview);
+    } else {
+      const fallback = view?.presets?.previews?.[nextPreset];
+      host.innerHTML = fallback
+        ? renderPresetSwitchPreview(fallback)
+        : '<p class="settings-preview-unavailable" data-preset-preview-unavailable>预览暂不可用，保存后将按所选预设生效。</p>';
+    }
+  };
+}
+
+async function openSettingsDialog() {
+  if (state.settingsLoading) return;
+  state.settingsLoading = true;
+  let view = null;
+  try {
+    const sc = await callSettingsTool({ action: 'get' });
+    view = settingsViewFromPayload(sc);
+  } catch {
+    view = null;
+  }
+  state.settingsLoading = false;
+  state.settingsView = view;
+  state.settingsUnifiedSupported = Boolean(view);
+  const apply = (next, meta) => {
+    const enableMetrics = !settings.metrics && next.metrics;
+    if (settings.groupBy !== next.groupBy) state.groupBy = next.groupBy;
+    settings = next;
+    if (!settings.metrics) clearMetrics();
+    const saved = saveSettings(window, settings);
+    updatePolling();
+    render();
+    if (enableMetrics) void refreshQuota();
+    if (view && meta && meta.unified) {
+      const payload = buildUnifiedSettingsPatch(view, meta);
+      if (payload) void saveUnifiedSettings(payload);
+    }
+    showToast(saved ? '插件设置已保存' : '宿主限制存储，仅本次面板生效');
+  };
+  if (view) {
+    openBridgeSettings(document, settings, apply, { unified: view });
+    const dialog = typeof document.querySelector === 'function'
+      ? document.querySelector('dialog.bridge-settings')
+      : null;
+    if (dialog) attachUnifiedSettingsPreview(dialog, view);
+  } else {
+    openBridgeSettings(document, settings, apply);
+  }
+}
+
+/* ------------------------- 手动新会话续接草稿 ------------------------- */
+
+function utf8ByteLength(text) {
+  const value = String(text ?? '');
+  let bytes = 0;
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && index + 1 < value.length) {
+      const next = value.charCodeAt(index + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        index += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function truncateUtf8(text, maxBytes) {
+  const value = String(text ?? '');
+  const limit = Math.max(0, Number(maxBytes) || 0);
+  if (utf8ByteLength(value) <= limit) return value;
+  let bytes = 0;
+  let output = '';
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    let char = value[index];
+    let size = 3;
+    if (code < 0x80) {
+      size = 1;
+    } else if (code < 0x800) {
+      size = 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && index + 1 < value.length) {
+      const next = value.charCodeAt(index + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        char = value.slice(index, index + 2);
+        size = 4;
+      }
+    }
+    if (bytes + size > limit) break;
+    output += char;
+    bytes += size;
+    if (size === 4) index += 1;
+  }
+  return output;
+}
+
+function deriveHandoffKey(sourceSessionId) {
+  const text = String(sourceSessionId || '').trim();
+  if (text === '') return '';
+  let first = 0x811c9dc5;
+  let second = 0x9e3779b9;
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    first = Math.imul(first ^ code, 0x01000193);
+    second = Math.imul(second ^ (code + index + 0x85ebca6b), 0xc2b2ae35);
+  }
+  const a = (first >>> 0).toString(16).padStart(8, '0');
+  const b = (second >>> 0).toString(16).padStart(8, '0');
+  return `ui-handoff-${a}${b}`;
+}
+
+function currentHandoffSourceId() {
+  return String(state.selectedSession?.conversationId || state.selectedId || '').trim();
+}
+
+function handoffPrepareArgs(sourceSessionId, handoffKey) {
+  return { action: 'prepare', sourceSessionId, handoffKey };
+}
+
+function handoffContinueArgs(view) {
+  const args = {
+    action: 'continue',
+    sourceSessionId: String(view?.sourceSessionId || ''),
+    handoffKey: String(view?.handoffKey || ''),
+  };
+  if (view?.handoffId) args.handoffId = String(view.handoffId);
+  return args;
+}
+
+function handoffViewFromResult(result) {
+  const sc = result?.structuredContent && typeof result.structuredContent === 'object'
+    ? result.structuredContent
+    : result;
+  if (!sc || typeof sc !== 'object' || sc.isError === true) return null;
+  const briefRaw = typeof sc.brief === 'string'
+    ? sc.brief
+    : typeof sc.draft === 'string'
+      ? sc.draft
+      : typeof sc.brief?.brief === 'string'
+        ? sc.brief.brief
+        : '';
+  if (briefRaw === '') return null;
+  const meta = sc.briefMeta && typeof sc.briefMeta === 'object' ? sc.briefMeta : {};
+  const serverTruncated = sc.truncated === true || meta.truncated === true;
+  const rawOriginal = Number(meta.originalBytes ?? sc.originalBytes);
+  const rawFinal = Number(meta.finalBytes ?? sc.finalBytes);
+  const originalBytes = Number.isFinite(rawOriginal) && rawOriginal > 0
+    ? rawOriginal
+    : utf8ByteLength(briefRaw);
+  const serverFinalBytes = Number.isFinite(rawFinal) && rawFinal > 0
+    ? rawFinal
+    : utf8ByteLength(briefRaw);
+  let brief = briefRaw;
+  let localTruncated = false;
+  if (utf8ByteLength(brief) > HANDOFF_MAX_BRIEF_BYTES) {
+    brief = truncateUtf8(brief, HANDOFF_MAX_BRIEF_BYTES);
+    localTruncated = true;
+  }
+  const finalBytes = utf8ByteLength(brief);
+  const truncated = serverTruncated || localTruncated;
+  const code = typeof sc.code === 'string' ? sc.code : '';
+  const step = typeof sc.step === 'string' ? sc.step : '';
+  const status = typeof sc.status === 'string' ? sc.status : '';
+  const localOnly = step === 'draft_local_only'
+    || code === HANDOFF_LOCAL_ONLY_CODE
+    || sc.workspaceVerification?.ok === false
+    || sc.record?.status === 'draft_local_only';
+  const truncationNotice = typeof sc.truncationNotice === 'string' && sc.truncationNotice.trim() !== ''
+    ? sc.truncationNotice.trim()
+    : typeof meta.truncationNotice === 'string' && meta.truncationNotice.trim() !== ''
+      ? meta.truncationNotice.trim()
+      : truncated
+        ? `简报已截断：原始 ${originalBytes} 字节，超过 4KB（${HANDOFF_MAX_BRIEF_BYTES} 字节）上限，当前 ${finalBytes} 字节。未展示内容请回旧会话重新核实。`
+        : '';
+  const billingNotice = typeof sc.billingNotice === 'string' && sc.billingNotice.trim() !== ''
+    ? sc.billingNotice.trim()
+    : typeof meta.billingNotice === 'string' && meta.billingNotice.trim() !== ''
+      ? meta.billingNotice.trim()
+      : HANDOFF_FALLBACK_BILLING_NOTICE;
+  return {
+    ok: sc.ok !== false,
+    code,
+    step,
+    status,
+    handoffId: typeof sc.handoffId === 'string' ? sc.handoffId : '',
+    sourceSessionId: String(sc.sourceSessionId || state.selectedId || ''),
+    handoffKey: String(sc.handoffKey || ''),
+    targetSessionId: typeof sc.targetSessionId === 'string' ? sc.targetSessionId : '',
+    brief,
+    originalBytes,
+    serverFinalBytes,
+    finalBytes,
+    maxBytes: HANDOFF_MAX_BRIEF_BYTES,
+    truncated,
+    truncationNotice,
+    billingNotice,
+    localOnly,
+    createAllowed: !localOnly && sc.ok !== false,
+    workspaceVerification: sc.workspaceVerification || null,
+    unsentDraftPreserved: sc.unsentDraftPreserved === true,
+  };
+}
+
+function renderHandoffDialogHtml(view) {
+  if (!view) return '';
+  const metaRows = [
+    ['来源会话', view.sourceSessionId || '—'],
+    ['交接键', view.handoffKey || '—'],
+    ['交接 ID', view.handoffId || '—'],
+    ['当前状态', view.step || view.status || '—'],
+    ['目标会话', view.targetSessionId || '—'],
+    ['简报大小', `${view.finalBytes} / ${view.maxBytes} 字节`],
+    ['工作区校验', view.localOnly ? '未验证（仅本地草稿）' : '已验证'],
+  ].map(([label, value]) => `<div><dt>${escHtml(label)}</dt><dd>${escHtml(value)}</dd></div>`).join('');
+  const truncationHtml = view.truncated
+    ? `<p class="handoff-truncation" data-handoff-truncated="true">${escHtml(view.truncationNotice || '简报超过 4KB，已截断。')}</p>`
+    : `<p class="handoff-truncation" data-handoff-truncated="false">简报未截断（${view.finalBytes} / ${view.maxBytes} 字节）。</p>`;
+  const localOnlyHtml = view.localOnly
+    ? '<p class="handoff-local-only" data-handoff-local-only>工作区元数据未通过验证，只能保留本地草稿，不能创建目标会话。</p>'
+    : '';
+  return `<small>手动新会话续接</small>
+    <h2 id="handoff-dialog-title">续接草稿</h2>
+    <p class="handoff-billing" data-handoff-billing>${escHtml(view.billingNotice)}</p>
+    <p class="handoff-billing-strong" data-billing-notice><strong>本地零费用整理草稿</strong>：仅整理与预览，不自动发送消息；<strong>发送首条消息开始计费</strong>。</p>
+    <dl class="handoff-meta">${metaRows}</dl>
+    ${localOnlyHtml}
+    ${truncationHtml}
+    <div class="handoff-brief-wrap">
+      <div class="handoff-brief-label">简报预览（≤4KB / ${view.maxBytes} 字节）</div>
+      <pre class="handoff-brief" data-handoff-brief>${escHtml(view.brief)}</pre>
+    </div>
+    <footer class="handoff-actions">
+      <button type="button" class="btn" data-handoff-action="local">仅保留本地草稿</button>
+      <button type="button" class="btn btn-primary" data-handoff-action="create"${view.createAllowed ? '' : ' disabled'}>创建并注入草稿（不发送）</button>
+    </footer>`;
+}
+
+function openHandoffPreviewDialog(view) {
+  const dialog = document.createElement('dialog');
+  dialog.className = 'handoff-dialog';
+  dialog.setAttribute('aria-labelledby', 'handoff-dialog-title');
+  dialog.innerHTML = renderHandoffDialogHtml(view);
+  dialog.onclose = () => dialog.remove();
+  const close = () => {
+    try {
+      dialog.close();
+    } catch {
+      dialog.remove();
+    }
+  };
+  const localButton = typeof dialog.querySelector === 'function'
+    ? dialog.querySelector('[data-handoff-action="local"]')
+    : null;
+  if (localButton) {
+    localButton.addEventListener('click', () => {
+      close();
+      showToast('已仅保留本地草稿（未创建会话，未计费）');
+    });
+  }
+  const createButton = typeof dialog.querySelector === 'function'
+    ? dialog.querySelector('[data-handoff-action="create"]')
+    : null;
+  if (createButton) {
+    createButton.addEventListener('click', () => {
+      void continueHandoffDraft(view, dialog);
+    });
+  }
+  document.body.append(dialog);
+  try {
+    dialog.showModal();
+  } catch {
+    /* 宿主不支持 showModal 时保留已插入的对话框 */
+  }
+  return dialog;
+}
+
+async function continueHandoffDraft(view, dialog) {
+  if (!view || !view.createAllowed) {
+    showToast('当前工作区未通过验证，只能保留本地草稿');
+    return false;
+  }
+  if (state.handoffBusy) return false;
+  state.handoffBusy = true;
+  const createButton = typeof dialog?.querySelector === 'function'
+    ? dialog.querySelector('[data-handoff-action="create"]')
+    : null;
+  const localButton = typeof dialog?.querySelector === 'function'
+    ? dialog.querySelector('[data-handoff-action="local"]')
+    : null;
+  if (createButton) {
+    createButton.disabled = true;
+    createButton.textContent = '正在创建并注入...';
+  }
+  if (localButton) localButton.disabled = true;
+  try {
+    const res = await app.callServerTool({
+      name: 'dsh_handoff_draft',
+      arguments: handoffContinueArgs(view),
+    });
+    if (res?.isError === true) {
+      showToast('创建失败：续接草稿接口不可用');
+      return false;
+    }
+    const sc = res?.structuredContent;
+    if (!sc || typeof sc !== 'object' || sc.ok === false) {
+      showToast(`创建失败: ${sc?.error || sc?.code || '未知错误'}`);
+      return false;
+    }
+    const targetSessionId = String(sc.targetSessionId || view.targetSessionId || '');
+    if (dialog) {
+      try {
+        dialog.close();
+      } catch {
+        dialog.remove();
+      }
+    }
+    showToast(targetSessionId ? '已创建目标会话并注入草稿（未发送，未计费）' : '草稿已注入（未发送，未计费）');
+    await refreshList();
+    if (targetSessionId) await openSession(targetSessionId);
+    return true;
+  } catch (e) {
+    showToast(`创建失败: ${e?.message || e}`);
+    return false;
+  } finally {
+    state.handoffBusy = false;
+    if (createButton) {
+      createButton.disabled = false;
+      createButton.textContent = '创建并注入草稿（不发送）';
+    }
+    if (localButton) localButton.disabled = false;
+  }
+}
+
+async function openHandoffDraft() {
+  if (state.handoffBusy) return;
+  const sourceSessionId = currentHandoffSourceId();
+  if (!sourceSessionId) {
+    showToast('请先选择一个会话再准备续接草稿');
+    return;
+  }
+  const handoffKey = deriveHandoffKey(sourceSessionId);
+  if (!handoffKey) return;
+  state.handoffBusy = true;
+  const button = document.getElementById('btn-handoff-draft');
+  if (button) {
+    button.disabled = true;
+    button.textContent = '准备草稿...';
+  }
+  try {
+    const res = await app.callServerTool({
+      name: 'dsh_handoff_draft',
+      arguments: handoffPrepareArgs(sourceSessionId, handoffKey),
+    });
+    if (res?.isError === true) {
+      showToast('续接草稿接口不可用或调用失败');
+      return;
+    }
+    const view = handoffViewFromResult(res);
+    if (!view) {
+      const sc = res?.structuredContent;
+      showToast(`续接草稿准备失败: ${sc?.error || sc?.code || '未知错误'}`);
+      return;
+    }
+    if (!view.sourceSessionId) view.sourceSessionId = sourceSessionId;
+    if (!view.handoffKey) view.handoffKey = handoffKey;
+    openHandoffPreviewDialog(view);
+  } catch (e) {
+    showToast(`续接草稿准备失败: ${e?.message || e}`);
+  } finally {
+    state.handoffBusy = false;
+    const liveButton = document.getElementById('btn-handoff-draft');
+    if (liveButton) {
+      liveButton.disabled = false;
+      liveButton.textContent = '续接草稿';
+    }
+  }
+}
+
+/* =================== end Batch C Wave 1 front-end wiring ================== */
+
 function quoteSessionSummary(sess) {
   if (!sess) return;
   const md =
@@ -802,8 +1799,10 @@ function availableSources() {
 
 function visibleSessions() {
   const list = Array.isArray(state.sessions) ? state.sessions : [];
-  if (state.sourceFilter === 'all') return list;
-  return list.filter((s) => sourceAppOf(s) === state.sourceFilter);
+  return list.filter((s) => {
+    if (state.sourceFilter !== 'all' && sourceAppOf(s) !== state.sourceFilter) return false;
+    return managerSessionVisible(sessionKeyOf(s));
+  });
 }
 
 function sourceBadgeHtml(s) {
@@ -815,6 +1814,8 @@ function sourceBadgeHtml(s) {
 
 function sessionCardHtml(s) {
   const active = s.conversationId === state.selectedId ? 'active' : '';
+  const sessionId = sessionKeyOf(s);
+  const managed = managerDisplayOf(sessionId);
   // 紧凑卡片不再单开 preview 行：完整标题、短 id、最后回复都收进 tooltip。
   const tip = [s.title, s.shortId, s.lastReplyPreview ? `最后回复: ${s.lastReplyPreview}` : '']
     .map((part) => String(part || '').trim())
@@ -822,6 +1823,7 @@ function sessionCardHtml(s) {
     .join(' · ');
   const showSource = state.sourceFilter === 'all' && Boolean(sourceAppOf(s));
   const showWorkspace = state.groupBy !== 'workspace' && Boolean(s.workspaceName);
+  const showDirectory = state.managerSupported === true && Boolean(managed.cwd);
   return `
         <div class="session-card ${active}" data-open-id="${escHtml(s.conversationId)}">
           <div class="session-card-head">
@@ -833,9 +1835,14 @@ function sessionCardHtml(s) {
             ${showWorkspace ? `<span class="badge">${escHtml(s.workspaceName)}</span>` : ''}
             ${channelBadgeHtml(s)}
             ${downgradedBadgeHtml(s)}
+            ${managed.pinned ? '<span class="badge manager-pinned-badge" title="已固定（Pin）">已固定</span>' : ''}
+            ${managed.folded ? '<span class="badge manager-folded-badge" title="已从桥列表折叠（Fold）">已折叠</span>' : ''}
+            ${managed.archived ? '<span class="badge manager-archived-badge" title="宿主已归档（Archived）">已归档</span>' : ''}
+            ${showDirectory ? `<span class="badge directory-badge" title="执行目录: ${escHtml(managed.cwd)}（仅展示，不改变 cwd）">${escHtml(directoryLabel(managed.cwd))}</span>` : ''}
             <span>${s.turnCount || 0} 轮</span>
             <span>${compactTimeLabel(s)}</span>
           </div>
+          ${sessionManagerActionsHtml(s)}
         </div>
       `;
 }
@@ -880,17 +1887,47 @@ function buildTimeGroups(rows, searching, nowMs) {
 function buildWorkspaceGroups(rows, searching) {
   const buckets = new Map();
   for (const s of rows) {
-    const name = String(s?.workspaceName || '').trim() || '未归类';
-    if (!buckets.has(name)) buckets.set(name, []);
-    buckets.get(name).push(s);
+    const sessionId = sessionKeyOf(s);
+    const managerGroup = managerGroupForSession(sessionId);
+    const managerKey = managerGroup
+      ? String(managerGroup.workspaceKey || managerGroup.workspaceRoot || '')
+      : '';
+    const fallbackName = String(s?.workspaceName || '').trim() || '未归类';
+    const name = managerGroup
+      ? String(managerGroup.workspaceRoot || managerGroup.workspaceKey || fallbackName)
+      : fallbackName;
+    // 归组键只用于展示与折叠；会话对象的 cwd 永远原样保留。
+    const key = managerGroup && managerKey ? `manager:${managerKey}` : `ws:${name}`;
+    if (!buckets.has(key)) {
+      buckets.set(key, {
+        key,
+        label: name,
+        sessions: [],
+        directories: new Set(),
+        managerGrouped: Boolean(managerGroup),
+      });
+    }
+    const bucket = buckets.get(key);
+    bucket.sessions.push(s);
+    const display = managerDisplayOf(sessionId);
+    if (display.cwd) bucket.directories.add(display.cwd);
+    if (managerGroup) {
+      for (const member of safeArray(managerGroup.sessions)) {
+        const cwd = String(member?.cwd || '').trim();
+        if (cwd) bucket.directories.add(cwd);
+      }
+    }
   }
-  return [...buckets.entries()]
-    .map(([name, list]) => ({
-      key: `ws:${name}`,
-      label: name,
-      sessions: list.slice().sort((a, b) => sessionTimeMs(b) - sessionTimeMs(a)),
-      latest: Math.max(0, ...list.map(sessionTimeMs)),
-    }))
+  return [...buckets.values()]
+    .map((group) => {
+      const list = group.sessions.slice().sort((a, b) => sessionTimeMs(b) - sessionTimeMs(a));
+      return {
+        ...group,
+        sessions: list,
+        directories: [...group.directories].sort(),
+        latest: Math.max(0, ...list.map(sessionTimeMs)),
+      };
+    })
     // 组内按时间倒序、组间按组内最新会话倒序：最该被看的那组永远在最上面。
     .sort((a, b) => b.latest - a.latest)
     .map((group, index) => finalizeGroup(group, searching || index < WORKSPACE_DEFAULT_OPEN));
@@ -901,17 +1938,37 @@ function buildSessionGroups() {
   if (rows.length === 0) return [];
   const searching = Boolean(state.query.trim());
   const nowMs = Date.now();
-  return state.groupBy === 'workspace'
-    ? buildWorkspaceGroups(rows, searching)
-    : buildTimeGroups(rows, searching, nowMs);
+  const active = [];
+  const folded = [];
+  for (const s of rows) {
+    const display = managerDisplayOf(sessionKeyOf(s));
+    if (state.managerSupported === true && display.folded) folded.push(s);
+    else active.push(s);
+  }
+  const groups = state.groupBy === 'workspace'
+    ? buildWorkspaceGroups(active, searching)
+    : buildTimeGroups(active, searching, nowMs);
+  if (folded.length > 0) {
+    const sorted = folded.slice().sort((a, b) => sessionTimeMs(b) - sessionTimeMs(a));
+    groups.push(finalizeGroup(
+      { key: 'manager:folded', label: '已从桥列表折叠', sessions: sorted, foldedGroup: true },
+      searching,
+    ));
+  }
+  return groups;
 }
 
 function sessionGroupHtml(group) {
+  const directories = safeArray(group.directories);
+  const dirsHint = directories.length > 1
+    ? `<span class="session-group-dirs" title="${escHtml(directories.join('\n'))}">${directories.length} 个目录</span>`
+    : '';
   return `
         <div class="session-group${group.collapsed ? ' collapsed' : ''}">
           <button type="button" class="session-group-header" data-toggle-group="${escHtml(group.key)}">
             <span class="session-group-chevron">${group.collapsed ? '▸' : '▾'}</span>
             <span class="session-group-label">${escHtml(group.label)}</span>
+            ${dirsHint}
             <span class="session-group-count">${group.sessions.length}</span>
           </button>
           ${
@@ -966,10 +2023,12 @@ function renderSidebar() {
           <button type="button" class="group-btn" data-group-by="workspace" title="按项目目录分组">按项目</button>
         </div>
       </div>
+      <div id="session-manager-slot"></div>
       <div class="session-list"></div>
     `;
     lastSidebarHtml = ''; // 外层骨架刚重建过，列表必须重新落盘
     lastFilterPillsHtml = '';
+    lastManagerSlotHtml = '';
     bindSidebarEvents();
   }
 
@@ -979,6 +2038,8 @@ function renderSidebar() {
   if (refresh) refresh.disabled = state.loadingList;
 
   renderSidebarControls();
+  maybeRefreshSessionManager();
+  renderSessionManagerSlot();
 
   const list = slot.querySelector('.session-list');
   if (!list) return;
@@ -1009,21 +2070,36 @@ function bindSidebarEvents() {
   document.getElementById('btn-refresh')?.addEventListener('click', () => {
     void refreshQuota();
     void refreshList();
+    state.managerLoaded = false;
+    void refreshSessionManager({ force: true });
     if (state.selectedId && !state.creatingNew) void openSession(state.selectedId, { silent: true });
   });
   document.getElementById('btn-bridge-settings')?.addEventListener('click', () => {
-    openBridgeSettings(document, settings, (next) => {
-      const enableMetrics = !settings.metrics && next.metrics;
-      if (settings.groupBy !== next.groupBy) state.groupBy = next.groupBy;
-      settings = next;
-      if (!settings.metrics) clearMetrics();
-      const saved = saveSettings(window, settings);
-      updatePolling();
-      render();
-      if (enableMetrics) void refreshQuota();
-      showToast(saved ? '插件设置已保存' : '宿主限制存储，仅本次面板生效');
-    });
+    void openSettingsDialog();
   });
+  const managerSlot = document.getElementById('session-manager-slot');
+  if (managerSlot) {
+    managerSlot.addEventListener('change', (e) => {
+      const toggle = e.target.closest('[data-toggle-archived]');
+      if (!toggle) return;
+      state.showArchivedBridge = Boolean(toggle.checked);
+      renderSidebar();
+      void refreshSessionManager({ force: true });
+    });
+    managerSlot.addEventListener('click', (e) => {
+      const alertButton = e.target.closest('[data-attention-session]');
+      if (alertButton) {
+        const sessionId = alertButton.getAttribute('data-attention-session') || '';
+        if (sessionId) {
+          state.narrowView = 'detail';
+          void openSession(sessionId);
+        }
+        return;
+      }
+      const managerRefresh = e.target.closest('[data-manager-refresh]');
+      if (managerRefresh) void manualRefreshSessionManager();
+    });
+  }
 
   // 工具条：来源筛选 / 分组切换。骨架重建时才会重新绑定，一次点击只改偏好再重绘。
   const controls = document.querySelector('#sidebar-slot .sidebar-controls');
@@ -1065,6 +2141,15 @@ function bindSidebarEvents() {
       if (collapsedNow) state.collapsedGroups.delete(key);
       else state.collapsedGroups.add(key);
       renderSidebar();
+      return;
+    }
+    const managerAction = e.target.closest('[data-manager-action]');
+    if (managerAction) {
+      e.stopPropagation();
+      const action = managerAction.getAttribute('data-manager-action') || '';
+      const targetSessionId = managerAction.getAttribute('data-manager-session') || '';
+      const next = managerAction.getAttribute('data-manager-next') === 'true';
+      void updateSessionManagerPreference(action, targetSessionId, next);
       return;
     }
     const quoteBtn = e.target.closest('[data-quote-card]');
@@ -1179,6 +2264,7 @@ function renderDetail() {
                  <button type="button" class="btn btn-sm" id="btn-ide-export-ledger">导出 Token 账单</button>`
               : ''
           }
+          <button type="button" class="btn btn-sm" id="btn-handoff-draft" title="准备手动新会话续接草稿（本地零费用）">续接草稿</button>
           <button type="button" class="btn btn-sm btn-primary" id="btn-quote-summary">
             ${canQuoteContext() ? '@[Quote] 引用摘要' : '复制 @[Quote]'}
           </button>
@@ -1214,6 +2300,9 @@ function bindDetailHeaderEvents() {
   document.getElementById('btn-back')?.addEventListener('click', () => {
     state.narrowView = 'list';
     render();
+  });
+  document.getElementById('btn-handoff-draft')?.addEventListener('click', () => {
+    void openHandoffDraft();
   });
   document.getElementById('btn-quote-summary')?.addEventListener('click', () => {
     quoteSessionSummary(state.selectedSession);

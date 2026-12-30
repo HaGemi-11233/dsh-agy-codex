@@ -640,6 +640,8 @@ function validatePatch(patch, options) {
   if (!isPlainObject(patch)) {
     return { ok: false, code: 'INVALID_PATCH', error: 'patch must be a JSON object' };
   }
+  const unifiedValidation = validateUnifiedSettingsPatch(patch);
+  if (!unifiedValidation.ok) return unifiedValidation;
   const keys = Object.keys(patch);
   if (keys.length === 0) {
     return { ok: false, code: 'INVALID_PATCH', error: 'patch must contain at least one leaf field' };
@@ -744,7 +746,20 @@ export function patchSharedSettings(patch, options = {}) {
   }
 
   const nextDocument = cloneValue(baseline.raw);
-  mergeLeafPatch(nextDocument, validation.clean);
+  const replaceFields = new Set(['overrides']);
+  if (Array.isArray(normalized.replaceFields)) {
+    for (const field of normalized.replaceFields) {
+      if (typeof field === 'string' && field.trim() !== '') replaceFields.add(field.trim());
+    }
+  }
+  const leafPatch = { ...validation.clean };
+  for (const field of replaceFields) {
+    if (!Object.prototype.hasOwnProperty.call(leafPatch, field)) continue;
+    if (RESERVED_PATCH_KEYS.has(field)) continue;
+    nextDocument[field] = cloneValue(leafPatch[field]);
+    delete leafPatch[field];
+  }
+  mergeLeafPatch(nextDocument, leafPatch);
   nextDocument.schemaVersion = SETTINGS_SCHEMA_VERSION;
   nextDocument.revision = currentRevision + 1;
   nextDocument.presetVersion = Number.isInteger(baseline.raw.presetVersion) && baseline.raw.presetVersion >= 0
@@ -936,4 +951,1503 @@ export function rebuildSharedSettingsSnapshot(options = {}) {
     reason: 'rebuilt',
     snapshot,
   };
+}
+
+/* ------------------------------------------------------------------ *
+ * C1 unified settings model
+ *
+ * Self-contained (no extra imports) and kept byte-identical with the
+ * plugin-settings module of the sibling bridge repository.
+ *
+ * Document shape additions (all optional, legacy documents keep working):
+ *   basePreset   'economy' | 'balanced' | 'turbo'
+ *   overrides    sparse leaf overrides keyed by field key (object form kept
+ *                as-is so `progressRules` and unknown fields are not flattened)
+ *   pinnedKeys   string[] of field keys that survive a preset switch even
+ *                when their value equals the current preset value
+ *
+ * Resolution precedence for field views: env > override > preset > default.
+ * `previewPresetSwitch` previews a switch without writing anything.
+ * ------------------------------------------------------------------ */
+
+const UNIFIED_PRESET_ORDER = Object.freeze(['economy', 'balanced', 'turbo']);
+const UNIFIED_GROUP_ORDER = Object.freeze([
+  'mode_budget',
+  'collab_wait',
+  'model_scene',
+  'security_perms',
+  'diagnostics',
+]);
+const UNIFIED_GROUP_META = Object.freeze({
+  mode_budget: Object.freeze({
+    id: 'mode_budget',
+    label: '工作模式与预算',
+    description: '行为预设、上下文预算、读去重/工具打包/思考轮次与端级预算。',
+    advanced: false,
+  }),
+  collab_wait: Object.freeze({
+    id: 'collab_wait',
+    label: '协作与等待',
+    description: '等待、轮询、提问防抖、互审超时与进度通报规则。',
+    advanced: false,
+  }),
+  model_scene: Object.freeze({
+    id: 'model_scene',
+    label: '模型与场景',
+    description: '默认模型、端级模型与场景路由。',
+    advanced: false,
+  }),
+  security_perms: Object.freeze({
+    id: 'security_perms',
+    label: '安全与权限',
+    description: '审批、沙箱、工作区边界与只读根策略；预设不会放宽这些字段。',
+    advanced: false,
+  }),
+  diagnostics: Object.freeze({
+    id: 'diagnostics',
+    label: '连接与诊断',
+    description: '端点安装/可用状态、双端文案与诊断开关。',
+    advanced: true,
+  }),
+});
+const UNIFIED_ENDPOINT_ORDER = Object.freeze(['dsh', 'agy', 'codex']);
+const UNIFIED_ENDPOINT_LABELS = Object.freeze({ dsh: 'DSH', agy: 'AGY', codex: 'Codex' });
+const UNIFIED_ENDPOINT_STATUSES = Object.freeze([
+  'installed',
+  'not_installed',
+  'offline',
+  'unauthorized',
+  'unsupported',
+]);
+const UNIFIED_STATUS_LABELS = Object.freeze({
+  installed: '已安装可用',
+  not_installed: '未安装',
+  offline: '离线',
+  unauthorized: '未授权',
+  unsupported: '不受支持',
+});
+const UNIFIED_STATUS_MESSAGES = Object.freeze({
+  installed: '端点已安装并可正常调用。',
+  not_installed: '未检测到该端点，相关设置已自适应隐藏或降级。',
+  offline: '端点已安装但当前离线或不可达。',
+  unauthorized: '端点已安装但尚未完成授权。',
+  unsupported: '端点版本或能力暂不受支持。',
+});
+const UNIFIED_APPLIES_WHEN = Object.freeze(['immediate', 'next_turn', 'restart']);
+const UNIFIED_TOKEN_USAGE_MODES = Object.freeze(['both', 'turn', 'step', 'off']);
+const UNIFIED_SOURCE_VALUES = Object.freeze(['env', 'override', 'preset', 'default']);
+
+const UNIFIED_PRESET_VALUES = Object.freeze({
+  economy: Object.freeze({
+    'modeBudget.maxRounds': 3,
+    'modeBudget.maxToolCallsPerTurn': 8,
+    'modeBudget.maxContextTokens': 80000,
+    'modeBudget.softWarnTokens': 40000,
+    'modeBudget.readDedupe': true,
+    'modeBudget.toolPacking': true,
+    'modeBudget.reduceThinkingRounds': true,
+    'modeBudget.rateLimitNudgeAfterCalls': 4,
+    'modeBudget.repoSwitchNudgeAfterTokens': 30000,
+    'collabWait.maxWaitMs': 60000,
+    'collabWait.pollIntervalMs': 1500,
+    'collabWait.autoContinue': false,
+    'collabWait.peerReviewTimeoutMs': 30000,
+    'modelScene.defaultModel': 'auto',
+    'modelScene.agyModel': 'auto',
+    'modelScene.codexModel': 'auto',
+    'modelScene.sceneRouting': 'economy',
+    'modelScene.fallbackToOtherEndpoint': false,
+    'securityPerms.approvalPolicy': 'never',
+    'securityPerms.sandboxMode': 'read-only',
+    'securityPerms.allowWriteOutsideWorkspace': false,
+    'securityPerms.requireExplicitGrant': true,
+    'securityPerms.allowedWorkspacesMode': 'registered_only',
+    'securityPerms.readOnlyRootsMode': 'strict',
+  }),
+  balanced: Object.freeze({
+    'modeBudget.maxRounds': 6,
+    'modeBudget.maxToolCallsPerTurn': 16,
+    'modeBudget.maxContextTokens': 120000,
+    'modeBudget.softWarnTokens': 65000,
+    'modeBudget.readDedupe': true,
+    'modeBudget.toolPacking': true,
+    'modeBudget.reduceThinkingRounds': true,
+    'modeBudget.rateLimitNudgeAfterCalls': 8,
+    'modeBudget.repoSwitchNudgeAfterTokens': 65000,
+    'collabWait.maxWaitMs': 120000,
+    'collabWait.pollIntervalMs': 2000,
+    'collabWait.autoContinue': false,
+    'collabWait.peerReviewTimeoutMs': 60000,
+    'modelScene.defaultModel': 'auto',
+    'modelScene.agyModel': 'auto',
+    'modelScene.codexModel': 'auto',
+    'modelScene.sceneRouting': 'balanced',
+    'modelScene.fallbackToOtherEndpoint': false,
+    'securityPerms.approvalPolicy': 'never',
+    'securityPerms.sandboxMode': 'read-only',
+    'securityPerms.allowWriteOutsideWorkspace': false,
+    'securityPerms.requireExplicitGrant': true,
+    'securityPerms.allowedWorkspacesMode': 'registered_only',
+    'securityPerms.readOnlyRootsMode': 'strict',
+  }),
+  turbo: Object.freeze({
+    'modeBudget.maxRounds': 10,
+    'modeBudget.maxToolCallsPerTurn': 24,
+    'modeBudget.maxContextTokens': 150000,
+    'modeBudget.softWarnTokens': 80000,
+    'modeBudget.readDedupe': true,
+    'modeBudget.toolPacking': true,
+    'modeBudget.reduceThinkingRounds': true,
+    'modeBudget.rateLimitNudgeAfterCalls': 16,
+    'modeBudget.repoSwitchNudgeAfterTokens': 120000,
+    'collabWait.maxWaitMs': 300000,
+    'collabWait.pollIntervalMs': 3000,
+    'collabWait.autoContinue': false,
+    'collabWait.peerReviewTimeoutMs': 120000,
+    'modelScene.defaultModel': 'auto',
+    'modelScene.agyModel': 'auto',
+    'modelScene.codexModel': 'auto',
+    'modelScene.sceneRouting': 'turbo',
+    'modelScene.fallbackToOtherEndpoint': true,
+    'securityPerms.approvalPolicy': 'never',
+    'securityPerms.sandboxMode': 'read-only',
+    'securityPerms.allowWriteOutsideWorkspace': false,
+    'securityPerms.requireExplicitGrant': true,
+    'securityPerms.allowedWorkspacesMode': 'registered_only',
+    'securityPerms.readOnlyRootsMode': 'strict',
+  }),
+});
+
+/**
+ * Behavior presets. The high-speed preset relaxes rate-limit / repo-switch
+ * nudges only; the cost-reduction basics (`readDedupe`, `toolPacking`,
+ * `reduceThinkingRounds`) stay forced-on in every preset.
+ *
+ * @type {Record<'economy'|'balanced'|'turbo', { id: string, label: string, name: string, description: string, values: Readonly<Record<string, unknown>> }>}
+ */
+export const SETTINGS_PRESETS = Object.freeze({
+  economy: Object.freeze({
+    id: 'economy',
+    label: '省流',
+    name: '省流',
+    description: '更小上下文与更少轮次，优先降低成本。',
+    values: UNIFIED_PRESET_VALUES.economy,
+  }),
+  balanced: Object.freeze({
+    id: 'balanced',
+    label: '均衡',
+    name: '均衡',
+    description: '默认平衡档：过程提醒与成本控制并重。',
+    values: UNIFIED_PRESET_VALUES.balanced,
+  }),
+  turbo: Object.freeze({
+    id: 'turbo',
+    label: '全速',
+    name: '全速',
+    description: '放宽限流/换仓催促，但保留读去重、工具打包与减少思考轮次。',
+    values: UNIFIED_PRESET_VALUES.turbo,
+  }),
+});
+
+/**
+ * Field catalog. Labels/types/options are display metadata; the public field
+ * view objects keep exactly the seven required enumerable keys and expose this
+ * metadata through non-enumerable properties and `resolveSettingsView().meta`.
+ */
+const UNIFIED_FIELD_DEFINITIONS = Object.freeze([
+  Object.freeze({
+    key: 'basePreset',
+    group: 'mode_budget',
+    label: '行为预设',
+    description: '基础预设。单字段覆盖写入 overrides，跨预设固定值写入 pinnedKeys。',
+    type: 'select',
+    default: 'balanced',
+    options: UNIFIED_PRESET_ORDER,
+    env: Object.freeze(['DSH_BRIDGE_PRESET', 'DSH_BRIDGE_BASE_PRESET']),
+    envKind: 'preset',
+    appliesWhen: 'next_turn',
+    storage: 'shared',
+  }),
+  Object.freeze({
+    key: 'modeBudget.maxRounds',
+    group: 'mode_budget',
+    label: '最大思考轮次',
+    description: '单轮任务允许的最大推理轮次。',
+    type: 'number',
+    default: 6,
+    appliesWhen: 'next_turn',
+    storage: 'shared',
+  }),
+  Object.freeze({
+    key: 'modeBudget.maxToolCallsPerTurn',
+    group: 'mode_budget',
+    label: '每轮工具调用上限',
+    description: 'Limit repeated tool calls in one turn to keep cost bounded.',
+    type: 'number',
+    default: 16,
+    appliesWhen: 'next_turn',
+    storage: 'shared',
+  }),
+  Object.freeze({
+    key: 'modeBudget.maxContextTokens',
+    group: 'mode_budget',
+    label: '上下文硬上限 (tokens)',
+    description: '上下文硬停止阈值。',
+    type: 'number',
+    default: 120000,
+    env: Object.freeze([
+      'DSH_BRIDGE_CONTEXT_HARD_TOKENS',
+      'DSH_BRIDGE_CONTEXT_HARD_STOP_TOKENS',
+      'DSH_BRIDGE_CONTEXT_HARD_THRESHOLD',
+    ]),
+    appliesWhen: 'immediate',
+    storage: 'shared',
+  }),
+  Object.freeze({
+    key: 'modeBudget.softWarnTokens',
+    group: 'mode_budget',
+    label: '上下文预警阈值 (tokens)',
+    description: '上下文软预警阈值。',
+    type: 'number',
+    default: 65000,
+    env: Object.freeze([
+      'DSH_BRIDGE_CONTEXT_SOFT_TOKENS',
+      'DSH_BRIDGE_CONTEXT_SOFT_WARN_TOKENS',
+      'DSH_BRIDGE_CONTEXT_SOFT_THRESHOLD',
+    ]),
+    appliesWhen: 'immediate',
+    storage: 'shared',
+  }),
+  Object.freeze({
+    key: 'modeBudget.readDedupe',
+    group: 'mode_budget',
+    label: '读文件去重',
+    description: '命中缓存的读文件请求不重复发给模型；所有预设强制开启。',
+    type: 'boolean',
+    default: true,
+    appliesWhen: 'next_turn',
+    storage: 'shared',
+  }),
+  Object.freeze({
+    key: 'modeBudget.toolPacking',
+    group: 'mode_budget',
+    label: '工具结果打包',
+    description: '相近工具结果合并投递；所有预设强制开启。',
+    type: 'boolean',
+    default: true,
+    appliesWhen: 'next_turn',
+    storage: 'shared',
+  }),
+  Object.freeze({
+    key: 'modeBudget.reduceThinkingRounds',
+    group: 'mode_budget',
+    label: '减少思考轮次',
+    description: '抑制无进展的重复思考轮次；所有预设强制开启。',
+    type: 'boolean',
+    default: true,
+    appliesWhen: 'next_turn',
+    storage: 'shared',
+  }),
+  Object.freeze({
+    key: 'modeBudget.rateLimitNudgeAfterCalls',
+    group: 'mode_budget',
+    label: '限流提醒触发（调用次数）',
+    description: '达到该调用次数后才提示限流；数值越大提醒越宽松。',
+    type: 'number',
+    default: 8,
+    appliesWhen: 'next_turn',
+    storage: 'shared',
+  }),
+  Object.freeze({
+    key: 'modeBudget.repoSwitchNudgeAfterTokens',
+    group: 'mode_budget',
+    label: '换仓催促阈值 (tokens)',
+    description: '达到该 token 量后提示换仓/新会话；高配预设放宽该阈值。',
+    type: 'number',
+    default: 65000,
+    appliesWhen: 'next_turn',
+    storage: 'shared',
+  }),
+  Object.freeze({
+    key: 'endpointQuota.agy.tokenBudget',
+    group: 'mode_budget',
+    label: 'AGY 本机 token 预算',
+    description: '仅为本机调用预算上限（0=不设限），不改变账号订阅或开通状态。',
+    type: 'number',
+    default: 0,
+    endpoint: 'agy',
+    appliesWhen: 'immediate',
+    storage: 'shared',
+  }),
+  Object.freeze({
+    key: 'endpointQuota.agy.requestSoftLimit',
+    group: 'mode_budget',
+    label: 'AGY 本机请求软上限',
+    description: '仅为本机请求数软上限（0=不设限），不改变账号订阅或开通状态。',
+    type: 'number',
+    default: 0,
+    endpoint: 'agy',
+    appliesWhen: 'immediate',
+    storage: 'shared',
+  }),
+  Object.freeze({
+    key: 'endpointQuota.codex.tokenBudget',
+    group: 'mode_budget',
+    label: 'Codex 本机 token 预算',
+    description: '仅为本机调用预算上限（0=不设限），不改变账号订阅或开通状态。',
+    type: 'number',
+    default: 0,
+    endpoint: 'codex',
+    appliesWhen: 'immediate',
+    storage: 'shared',
+  }),
+  Object.freeze({
+    key: 'endpointQuota.codex.requestSoftLimit',
+    group: 'mode_budget',
+    label: 'Codex 本机请求软上限',
+    description: '仅为本机请求数软上限（0=不设限），不改变账号订阅或开通状态。',
+    type: 'number',
+    default: 0,
+    endpoint: 'codex',
+    appliesWhen: 'immediate',
+    storage: 'shared',
+  }),
+  Object.freeze({
+    key: 'metrics',
+    group: 'mode_budget',
+    label: '面板查询额度与用量',
+    description: '面板本地偏好（localStorage）；与对话 Token 注入、后端账本互不联动。',
+    type: 'boolean',
+    default: true,
+    env: Object.freeze(['DSH_BRIDGE_PANEL_METRICS']),
+    appliesWhen: 'immediate',
+    storage: 'localStorage',
+  }),
+  Object.freeze({
+    key: 'tokenUsageMode',
+    group: 'mode_budget',
+    label: '对话内 Token 注入',
+    description: '对话内 Token 注入开关：both / turn / step / off；与面板 metrics 和后端账本相互独立。',
+    type: 'select',
+    default: 'both',
+    options: UNIFIED_TOKEN_USAGE_MODES,
+    env: Object.freeze(['DSH_BRIDGE_TOKEN_USAGE_MODE']),
+    envKind: 'tokenUsageMode',
+    appliesWhen: 'next_turn',
+    storage: 'shared',
+  }),
+  Object.freeze({
+    key: 'ledgerEnabled',
+    group: 'mode_budget',
+    label: '后端用量账本',
+    description: '后端用量账本开关；与面板 metrics、对话 Token 注入相互独立。',
+    type: 'boolean',
+    default: true,
+    env: Object.freeze(['DSH_BRIDGE_LEDGER_ENABLED', 'DSH_BRIDGE_ENABLE_LEDGER']),
+    appliesWhen: 'restart',
+    storage: 'shared',
+  }),
+  Object.freeze({
+    key: 'collabWait.maxWaitMs',
+    group: 'collab_wait',
+    label: '等待子任务上限 (ms)',
+    description: '协作/等待调用的最长等待时间。',
+    type: 'number',
+    default: 120000,
+    appliesWhen: 'immediate',
+    storage: 'shared',
+  }),
+  Object.freeze({
+    key: 'collabWait.pollIntervalMs',
+    group: 'collab_wait',
+    label: '协作轮询间隔 (ms)',
+    description: '轮询进度的间隔。',
+    type: 'number',
+    default: 2000,
+    appliesWhen: 'immediate',
+    storage: 'shared',
+  }),
+  Object.freeze({
+    key: 'collabWait.autoContinue',
+    group: 'collab_wait',
+    label: '等待超时后自动续跑',
+    description: '默认关闭；所有预设均保持关闭。',
+    type: 'boolean',
+    default: false,
+    appliesWhen: 'next_turn',
+    storage: 'shared',
+  }),
+  Object.freeze({
+    key: 'collabWait.userQuestionDebounceMs',
+    group: 'collab_wait',
+    label: '提问防抖 (ms)',
+    description: '用户提问工具的防抖时间。',
+    type: 'number',
+    default: 250,
+    env: Object.freeze(['DSH_BRIDGE_USER_QUESTION_DEBOUNCE_MS']),
+    appliesWhen: 'restart',
+    storage: 'shared',
+  }),
+  Object.freeze({
+    key: 'collabWait.peerReviewTimeoutMs',
+    group: 'collab_wait',
+    label: '互审等待上限 (ms)',
+    description: '对端评审/复核的最长等待时间。',
+    type: 'number',
+    default: 60000,
+    appliesWhen: 'immediate',
+    storage: 'shared',
+  }),
+  Object.freeze({
+    key: 'progressRules',
+    group: 'collab_wait',
+    label: '进度通报规则',
+    description: 'true / false 或对象；对象结构原样保留，不做扁平化。',
+    type: 'json',
+    default: true,
+    appliesWhen: 'restart',
+    storage: 'shared',
+  }),
+  Object.freeze({
+    key: 'modelScene.defaultModel',
+    group: 'model_scene',
+    label: '默认模型',
+    description: '未指定场景时的默认模型标识。',
+    type: 'text',
+    default: 'auto',
+    appliesWhen: 'next_turn',
+    storage: 'shared',
+  }),
+  Object.freeze({
+    key: 'modelScene.agyModel',
+    group: 'model_scene',
+    label: 'AGY 模型',
+    description: 'AGY 端模型标识。',
+    type: 'text',
+    default: 'auto',
+    endpoint: 'agy',
+    appliesWhen: 'next_turn',
+    storage: 'shared',
+  }),
+  Object.freeze({
+    key: 'modelScene.codexModel',
+    group: 'model_scene',
+    label: 'Codex 模型',
+    description: 'Codex 端模型标识。',
+    type: 'text',
+    default: 'auto',
+    endpoint: 'codex',
+    appliesWhen: 'next_turn',
+    storage: 'shared',
+  }),
+  Object.freeze({
+    key: 'modelScene.sceneRouting',
+    group: 'model_scene',
+    label: '场景路由',
+    description: '预设驱动的场景路由档位。',
+    type: 'select',
+    default: 'balanced',
+    options: UNIFIED_PRESET_ORDER,
+    appliesWhen: 'next_turn',
+    storage: 'shared',
+  }),
+  Object.freeze({
+    key: 'modelScene.fallbackToOtherEndpoint',
+    group: 'model_scene',
+    label: '允许跨端回退',
+    description: '首选端不可用时是否回退到另一可用端点。',
+    type: 'boolean',
+    default: false,
+    appliesWhen: 'next_turn',
+    storage: 'shared',
+  }),
+  Object.freeze({
+    key: 'securityPerms.approvalPolicy',
+    group: 'security_perms',
+    label: '审批策略',
+    description: '所有预设保持 never；不因预设切换放宽。',
+    type: 'select',
+    default: 'never',
+    options: Object.freeze(['never', 'on-request', 'untrusted']),
+    appliesWhen: 'next_turn',
+    storage: 'shared',
+  }),
+  Object.freeze({
+    key: 'securityPerms.sandboxMode',
+    group: 'security_perms',
+    label: '沙箱模式',
+    description: '所有预设保持 read-only；不因预设切换放宽。',
+    type: 'select',
+    default: 'read-only',
+    options: Object.freeze(['read-only', 'workspace-write', 'danger-full-access']),
+    appliesWhen: 'next_turn',
+    storage: 'shared',
+  }),
+  Object.freeze({
+    key: 'securityPerms.allowWriteOutsideWorkspace',
+    group: 'security_perms',
+    label: '允许写工作区外',
+    description: '默认禁止；不因预设切换放宽。',
+    type: 'boolean',
+    default: false,
+    appliesWhen: 'restart',
+    storage: 'shared',
+  }),
+  Object.freeze({
+    key: 'securityPerms.requireExplicitGrant',
+    group: 'security_perms',
+    label: '需要显式授权',
+    description: '敏感操作需要显式授权；默认开启。',
+    type: 'boolean',
+    default: true,
+    appliesWhen: 'restart',
+    storage: 'shared',
+  }),
+  Object.freeze({
+    key: 'securityPerms.allowedWorkspacesMode',
+    group: 'security_perms',
+    label: '允许工作区',
+    description: '工作区白名单策略。',
+    type: 'select',
+    default: 'registered_only',
+    options: Object.freeze(['registered_only', 'all']),
+    appliesWhen: 'restart',
+    storage: 'shared',
+  }),
+  Object.freeze({
+    key: 'securityPerms.readOnlyRootsMode',
+    group: 'security_perms',
+    label: '只读根目录策略',
+    description: '只读根目录的严格程度。',
+    type: 'select',
+    default: 'strict',
+    options: Object.freeze(['strict', 'allowlist']),
+    appliesWhen: 'restart',
+    storage: 'shared',
+  }),
+  Object.freeze({
+    key: 'diagnostics.dshStatus',
+    group: 'diagnostics',
+    label: 'DSH 状态',
+    description: 'DSH 端点实时状态。',
+    type: 'select',
+    default: 'not_installed',
+    options: UNIFIED_ENDPOINT_STATUSES,
+    runtime: 'endpointStatus',
+    endpointKey: 'dsh',
+    endpoint: 'dsh',
+    appliesWhen: 'immediate',
+    storage: 'runtime',
+  }),
+  Object.freeze({
+    key: 'diagnostics.agyStatus',
+    group: 'diagnostics',
+    label: 'AGY 状态',
+    description: 'AGY 端点实时状态。',
+    type: 'select',
+    default: 'not_installed',
+    options: UNIFIED_ENDPOINT_STATUSES,
+    runtime: 'endpointStatus',
+    endpointKey: 'agy',
+    endpoint: 'agy',
+    appliesWhen: 'immediate',
+    storage: 'runtime',
+  }),
+  Object.freeze({
+    key: 'diagnostics.codexStatus',
+    group: 'diagnostics',
+    label: 'Codex 状态',
+    description: 'Codex 端点实时状态。',
+    type: 'select',
+    default: 'not_installed',
+    options: UNIFIED_ENDPOINT_STATUSES,
+    runtime: 'endpointStatus',
+    endpointKey: 'codex',
+    endpoint: 'codex',
+    appliesWhen: 'immediate',
+    storage: 'runtime',
+  }),
+  Object.freeze({
+    key: 'diagnostics.dualModeCopy',
+    group: 'diagnostics',
+    label: '双端自适应文案',
+    description: '无 DSH 时为 true，文案切换为双端自适应。',
+    type: 'boolean',
+    default: true,
+    runtime: 'dualModeCopy',
+    appliesWhen: 'immediate',
+    storage: 'runtime',
+  }),
+  Object.freeze({
+    key: 'diagnostics.settingsRevision',
+    group: 'diagnostics',
+    label: '设置修订号',
+    description: '共享设置文档当前 revision。',
+    type: 'number',
+    default: 0,
+    runtime: 'documentRevision',
+    appliesWhen: 'immediate',
+    storage: 'runtime',
+  }),
+  Object.freeze({
+    key: 'diagnostics.verboseResponse',
+    group: 'diagnostics',
+    label: '冗长响应 (调试)',
+    description: '调试时返回未裁剪响应；也可用环境变量 DSH_BRIDGE_VERBOSE_RESPONSE=1。',
+    type: 'boolean',
+    default: false,
+    env: Object.freeze(['DSH_BRIDGE_VERBOSE_RESPONSE']),
+    appliesWhen: 'immediate',
+    storage: 'shared',
+  }),
+]);
+
+const UNIFIED_PRESET_CONTROLLED_KEYS = Object.freeze([
+  ...new Set(
+    UNIFIED_PRESET_ORDER.flatMap((presetId) => Object.keys(UNIFIED_PRESET_VALUES[presetId])),
+  ),
+]);
+const UNIFIED_PRESET_CONTROLLED_SET = new Set(UNIFIED_PRESET_CONTROLLED_KEYS);
+
+/** @param {unknown} value */
+function unifiedIsPlainObject(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+/** @param {unknown} value */
+function unifiedAsObject(value) {
+  return unifiedIsPlainObject(value) ? value : {};
+}
+
+/** @param {object} target @param {string} key */
+function unifiedHasOwn(target, key) {
+  return Object.prototype.hasOwnProperty.call(target, key);
+}
+
+/** @param {unknown} value */
+function unifiedClone(value) {
+  if (Array.isArray(value)) return value.map(unifiedClone);
+  if (unifiedIsPlainObject(value)) {
+    const copy = {};
+    for (const key of Object.keys(value)) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+      copy[key] = unifiedClone(value[key]);
+    }
+    return copy;
+  }
+  return value;
+}
+
+/** @param {unknown} a @param {unknown} b */
+function unifiedDeepEqual(a, b) {
+  if (Object.is(a, b)) return true;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((item, index) => unifiedDeepEqual(item, b[index]));
+  }
+  if (unifiedIsPlainObject(a) && unifiedIsPlainObject(b)) {
+    const keysA = Object.keys(a);
+    const keysB = Object.keys(b);
+    if (keysA.length !== keysB.length) return false;
+    return keysA.every(
+      (key) => unifiedHasOwn(b, key) && unifiedDeepEqual(a[key], b[key]),
+    );
+  }
+  return false;
+}
+
+/**
+ * @param {Record<string, unknown>|undefined|null} env
+ * @param {readonly string[]} names
+ */
+function unifiedReadEnvRaw(env, names) {
+  if (!env || typeof env !== 'object') return '';
+  for (const name of names) {
+    if (!unifiedHasOwn(env, name)) continue;
+    const value = env[name];
+    if (typeof value === 'string' && value.trim() !== '') return value.trim();
+    if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  }
+  const wanted = new Set(names.map((name) => name.toLowerCase()));
+  for (const key of Object.keys(env)) {
+    if (!wanted.has(key.toLowerCase())) continue;
+    const value = env[key];
+    if (typeof value === 'string' && value.trim() !== '') return value.trim();
+    if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  }
+  return '';
+}
+
+/** @param {unknown} raw */
+function unifiedParseBoolean(raw) {
+  const text = String(raw).trim().toLowerCase();
+  if (['1', 'true', 'on', 'yes', 'enabled'].includes(text)) return true;
+  if (['0', 'false', 'off', 'no', 'disabled'].includes(text)) return false;
+  return null;
+}
+
+/** @param {unknown} raw */
+function unifiedParseNumber(raw) {
+  const numeric = Number(String(raw).trim());
+  return Number.isFinite(numeric) ? numeric : null;
+}
+
+/** @param {unknown} raw */
+function unifiedTokenUsageModeFromEnv(raw) {
+  const text = String(raw).trim().toLowerCase();
+  if (UNIFIED_TOKEN_USAGE_MODES.includes(text)) return text;
+  if (['0', 'false', 'no', 'disabled'].includes(text)) return 'off';
+  return 'both';
+}
+
+/** @param {unknown} env @param {object} definition */
+function unifiedReadEnvHit(env, definition) {
+  if (!definition || !Array.isArray(definition.env) || definition.env.length === 0) {
+    return { active: false, value: undefined };
+  }
+  const raw = unifiedReadEnvRaw(env, definition.env);
+  if (raw === '') return { active: false, value: undefined };
+  const kind = definition.envKind || definition.type || 'text';
+  if (kind === 'preset') {
+    const id = raw.trim().toLowerCase();
+    if (!UNIFIED_PRESET_ORDER.includes(id)) return { active: false, value: undefined };
+    return { active: true, value: id };
+  }
+  if (kind === 'tokenUsageMode') {
+    return { active: true, value: unifiedTokenUsageModeFromEnv(raw) };
+  }
+  if (kind === 'boolean') {
+    const parsed = unifiedParseBoolean(raw);
+    return parsed === null ? { active: false, value: undefined } : { active: true, value: parsed };
+  }
+  if (kind === 'number') {
+    const parsed = unifiedParseNumber(raw);
+    return parsed === null ? { active: false, value: undefined } : { active: true, value: parsed };
+  }
+  if (kind === 'select') {
+    if (Array.isArray(definition.options) && !definition.options.includes(raw)) {
+      return { active: false, value: undefined };
+    }
+    return { active: true, value: raw };
+  }
+  return { active: true, value: raw };
+}
+
+/** @param {unknown} value @param {string} [fallback] */
+function unifiedNormalizePresetId(value, fallback = 'balanced') {
+  if (typeof value === 'string') {
+    const id = value.trim().toLowerCase();
+    if (UNIFIED_PRESET_ORDER.includes(id)) return id;
+  }
+  return fallback;
+}
+
+/** @param {unknown} document */
+function unifiedReadBasePreset(document) {
+  const doc = unifiedAsObject(document);
+  if (typeof doc.basePreset === 'string') {
+    const id = doc.basePreset.trim().toLowerCase();
+    if (UNIFIED_PRESET_ORDER.includes(id)) return { value: id, explicit: true };
+  }
+  if (typeof doc.preset === 'string') {
+    const id = doc.preset.trim().toLowerCase();
+    if (UNIFIED_PRESET_ORDER.includes(id)) return { value: id, explicit: true };
+  }
+  if (unifiedIsPlainObject(doc.presets) && typeof doc.presets.basePreset === 'string') {
+    const id = doc.presets.basePreset.trim().toLowerCase();
+    if (UNIFIED_PRESET_ORDER.includes(id)) return { value: id, explicit: true };
+  }
+  return { value: 'balanced', explicit: false };
+}
+
+/** @param {unknown} document */
+function unifiedReadPinnedKeys(document) {
+  const doc = unifiedAsObject(document);
+  const raw = Array.isArray(doc.pinnedKeys)
+    ? doc.pinnedKeys
+    : Array.isArray(doc.pins)
+      ? doc.pins
+      : [];
+  const keys = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const key = item.trim();
+    if (key === '' || keys.includes(key)) continue;
+    keys.push(key);
+  }
+  return keys;
+}
+
+/** @param {unknown} document */
+function unifiedReadOverrides(document) {
+  const doc = unifiedAsObject(document);
+  if (unifiedIsPlainObject(doc.overrides)) return doc.overrides;
+  if (unifiedIsPlainObject(doc.presetOverrides)) return doc.presetOverrides;
+  return null;
+}
+
+/**
+ * @param {Record<string, unknown>} target
+ * @param {string} key
+ * @param {boolean} [exactFirst]
+ */
+function unifiedReadNested(target, key) {
+  if (!unifiedIsPlainObject(target)) return { found: false, value: undefined };
+  if (unifiedHasOwn(target, key)) return { found: true, value: target[key] };
+  const parts = key.split('.');
+  let cursor = target;
+  for (const part of parts) {
+    if (!unifiedIsPlainObject(cursor) || !unifiedHasOwn(cursor, part)) {
+      return { found: false, value: undefined };
+    }
+    cursor = cursor[part];
+  }
+  return { found: true, value: cursor };
+}
+
+/** @param {unknown} document @param {string} key */
+function unifiedLookupOverride(document, key) {
+  const doc = unifiedAsObject(document);
+  const overrides = unifiedReadOverrides(doc);
+  if (overrides) {
+    const found = unifiedReadNested(overrides, key);
+    if (found.found) return found;
+  }
+  if (unifiedHasOwn(doc, key)) return { found: true, value: doc[key] };
+  return unifiedReadNested(doc, key);
+}
+
+/**
+ * @param {Record<string, unknown>} target
+ * @param {string[]} parts
+ * @param {number} index
+ */
+function unifiedDeleteNested(target, parts, index) {
+  if (!unifiedIsPlainObject(target)) return false;
+  const part = parts[index];
+  if (!unifiedHasOwn(target, part)) return false;
+  if (index === parts.length - 1) {
+    delete target[part];
+    return true;
+  }
+  const child = target[part];
+  if (!unifiedDeleteNested(child, parts, index + 1)) return false;
+  if (unifiedIsPlainObject(child) && Object.keys(child).length === 0) delete target[part];
+  return true;
+}
+
+/** @param {Record<string, unknown>} document @param {string} key */
+function unifiedDeleteOverride(document, key) {
+  for (const containerKey of ['overrides', 'presetOverrides']) {
+    const overrides = document[containerKey];
+    if (!unifiedIsPlainObject(overrides)) continue;
+    if (unifiedHasOwn(overrides, key)) {
+      delete overrides[key];
+      continue;
+    }
+    if (key.includes('.')) unifiedDeleteNested(overrides, key.split('.'), 0);
+  }
+}
+
+/** @param {Record<string, unknown>} document @param {string} key */
+function unifiedDeleteDocumentPath(document, key) {
+  if (unifiedHasOwn(document, key)) {
+    delete document[key];
+    return;
+  }
+  if (key.includes('.')) unifiedDeleteNested(document, key.split('.'), 0);
+}
+
+/** @param {string} key */
+function unifiedFindFieldDefinition(key) {
+  return UNIFIED_FIELD_DEFINITIONS.find((definition) => definition.key === key) || null;
+}
+
+/**
+ * @param {Record<string, unknown>} document
+ * @param {string} key
+ * @param {{ value: string, explicit: boolean }} baseInfo
+ */
+function unifiedResolveSavedValue(document, key, baseInfo) {
+  const definition = unifiedFindFieldDefinition(key);
+  if (key === 'basePreset') {
+    return { value: baseInfo.value, source: baseInfo.explicit ? 'override' : 'default' };
+  }
+  const override = unifiedLookupOverride(document, key);
+  if (override.found) return { value: override.value, source: 'override' };
+  const presetValues = SETTINGS_PRESETS[baseInfo.value].values;
+  if (unifiedHasOwn(presetValues, key)) {
+    return { value: presetValues[key], source: 'preset' };
+  }
+  return { value: definition ? definition.default : undefined, source: 'default' };
+}
+
+/**
+ * @param {Record<string, unknown>} document
+ * @param {unknown} env
+ * @param {unknown} endpointStates
+ * @returns {Record<string, any>}
+ */
+function unifiedNormalizeEndpointStatus(raw) {
+  if (raw === true) return 'installed';
+  if (raw === false || raw === undefined || raw === null) return 'not_installed';
+  if (typeof raw === 'string') {
+    return unifiedNormalizeStatusText(raw) || 'not_installed';
+  }
+  if (typeof raw !== 'object') return 'not_installed';
+  const value = raw;
+  const direct =
+    unifiedNormalizeStatusText(value.status) ||
+    unifiedNormalizeStatusText(value.state) ||
+    (unifiedIsPlainObject(value.state) ? unifiedNormalizeStatusText(value.state.status) : null) ||
+    unifiedNormalizeStatusText(value.health);
+  if (direct) return direct;
+  if (typeof value.status === 'boolean') return value.status ? 'installed' : 'not_installed';
+  if (typeof value.state === 'boolean') return value.state ? 'installed' : 'not_installed';
+
+  const installed =
+    typeof value.installed === 'boolean'
+      ? value.installed
+      : typeof value.exists === 'boolean'
+        ? value.exists
+        : undefined;
+  const evidenceText = [value.code, value.errorCode, value.error, value.reason, value.message]
+    .filter((item) => typeof item === 'string')
+    .join(' ')
+    .toLowerCase();
+  if (evidenceText !== '') {
+    if (installed === false || /enoent|not[\s._-]*(?:found|installed)/.test(evidenceText)) {
+      return 'not_installed';
+    }
+    if (/unsupported|incompatible|version/.test(evidenceText)) return 'unsupported';
+    if (/unauthor|forbidden|401|not[\s._-]*logged|login|auth/.test(evidenceText)) return 'unauthorized';
+    if (/offline|econnrefused|econnreset|timeout|unreachable|disconnect/.test(evidenceText)) {
+      return 'offline';
+    }
+  }
+  if (installed === false) return 'not_installed';
+  if (value.supported === false || value.compatible === false || value.unsupported === true) {
+    return 'unsupported';
+  }
+  if (
+    value.authorized === false ||
+    value.authenticated === false ||
+    value.authorized === 'false' ||
+    value.authenticated === 'false' ||
+    value.unauthorized === true ||
+    value.authRequired === true ||
+    value.requiresAuth === true ||
+    value.loggedIn === false
+  ) {
+    return 'unauthorized';
+  }
+  const explicitlyOffline =
+    value.offline === true ||
+    value.online === false ||
+    value.reachable === false ||
+    value.connected === false ||
+    (installed === true &&
+      (value.available === false || value.running === false || value.ready === false));
+  if (explicitlyOffline) return 'offline';
+  if (installed === true) return 'installed';
+  if (
+    value.available === true ||
+    value.online === true ||
+    value.running === true ||
+    value.reachable === true ||
+    value.connected === true ||
+    value.ready === true
+  ) {
+    return 'installed';
+  }
+  return 'not_installed';
+}
+
+/** @param {unknown} raw */
+function unifiedNormalizeStatusText(raw) {
+  if (typeof raw !== 'string') return null;
+  const text = raw.trim().toLowerCase().replace(/-/g, '_');
+  if (UNIFIED_ENDPOINT_STATUSES.includes(text)) return text;
+  if (['ready', 'ok', 'installed', 'available', 'online', 'connected', 'running', 'up'].includes(text)) {
+    return 'installed';
+  }
+  if (['missing', 'not_installed', 'notinstalled', 'absent', 'none', 'uninstalled'].includes(text)) {
+    return 'not_installed';
+  }
+  if (['offline', 'disconnected', 'stopped', 'not_running', 'unreachable', 'down'].includes(text)) {
+    return 'offline';
+  }
+  if (
+    ['unauthorized', 'unauthenticated', 'forbidden', 'auth_required', 'login_required', 'expired', 'no_auth'].includes(text)
+  ) {
+    return 'unauthorized';
+  }
+  if (['unsupported', 'incompatible', 'version_unsupported', 'not_supported'].includes(text)) {
+    return 'unsupported';
+  }
+  return null;
+}
+
+/**
+ * Normalize endpoint probe data into the five strict states
+ * `installed` / `not_installed` / `offline` / `unauthorized` / `unsupported`.
+ *
+ * Accepts booleans, status strings, objects (`{ status }`, `{ installed,
+ * available, authorized, supported, ... }`), arrays of `{ id, ... }`, or a
+ * wrapper with an `endpoints` / `states` map. The returned object exposes the
+ * endpoints directly (`result.agy.status`) and under non-enumerable
+ * `endpoints` / `states` maps. `dualModeCopy` is true whenever DSH is not
+ * installed (so the UI switches to dual-end AGY / Codex copy).
+ *
+ * @param {unknown} raw
+ * @returns {Record<string, any>}
+ */
+export function normalizeEndpointStates(raw) {
+  let source = raw;
+  if (Array.isArray(source)) {
+    const mapped = {};
+    for (const item of source) {
+      if (!unifiedIsPlainObject(item)) continue;
+      const id =
+        typeof item.id === 'string'
+          ? item.id
+          : typeof item.key === 'string'
+            ? item.key
+            : typeof item.endpoint === 'string'
+              ? item.endpoint
+              : '';
+      if (id !== '') mapped[id.toLowerCase()] = item;
+    }
+    source = mapped;
+  }
+  if (!unifiedIsPlainObject(source)) source = {};
+  if (unifiedIsPlainObject(source.endpoints)) source = { ...source, ...source.endpoints };
+  else if (unifiedIsPlainObject(source.states)) source = { ...source.states };
+
+  const metaKeys = new Set([
+    'endpoints',
+    'states',
+    'dualModeCopy',
+    'mode',
+    'copy',
+    'labels',
+    'list',
+    'visible',
+  ]);
+  const endpointIds = [...UNIFIED_ENDPOINT_ORDER];
+  for (const key of Object.keys(source)) {
+    if (metaKeys.has(key) || endpointIds.includes(key)) continue;
+    endpointIds.push(key);
+  }
+  const result = {};
+  const statuses = {};
+  for (const id of endpointIds) {
+    const rawState = source[id];
+    const status = unifiedNormalizeEndpointStatus(rawState);
+    const label =
+      UNIFIED_ENDPOINT_LABELS[id] ||
+      (unifiedIsPlainObject(rawState) && typeof rawState.label === 'string' && rawState.label.trim() !== ''
+        ? rawState.label.trim()
+        : id);
+    const message =
+      unifiedIsPlainObject(rawState) &&
+      typeof rawState.message === 'string' &&
+      rawState.message.trim() !== ''
+        ? rawState.message.trim()
+        : UNIFIED_STATUS_MESSAGES[status];
+    result[id] = {
+      id,
+      label,
+      status,
+      statusLabel: UNIFIED_STATUS_LABELS[status],
+      message,
+    };
+    statuses[id] = status;
+  }
+  const dualModeCopy = statuses.dsh !== 'installed';
+  result.dualModeCopy = dualModeCopy;
+  result.mode = dualModeCopy ? 'dual' : 'tri';
+  result.copy = dualModeCopy
+    ? {
+        mode: 'dual',
+        title: '双端设置',
+        description: '未检测到 DSH，已切换为双端自适应文案（AGY / Codex）。',
+      }
+    : {
+        mode: 'tri',
+        title: '三端设置',
+        description: '已检测到 DSH，显示三端完整文案（DSH / AGY / Codex）。',
+      };
+  const endpointMap = {};
+  for (const id of endpointIds) endpointMap[id] = result[id];
+  try {
+    Object.defineProperties(result, {
+      endpoints: { value: endpointMap, enumerable: false, configurable: true },
+      states: { value: endpointMap, enumerable: false, configurable: true },
+      list: {
+        value: endpointIds.map((id) => result[id]),
+        enumerable: false,
+        configurable: true,
+      },
+    });
+  } catch {
+    /* metadata is only a convenience */
+  }
+  return result;
+}
+
+/**
+ * Resolve the saved source value and the effective (env-aware) value of one
+ * field. Kept private; `resolveSettingsView` exposes the flattened result.
+ *
+ * @param {object} definition
+ * @param {Record<string, any>} context
+ */
+function unifiedBuildFieldView(definition, context) {
+  const {
+    document,
+    environment,
+    baseInfo,
+    endpointStates,
+    panelSettings,
+    pinnedSet,
+  } = context;
+  let savedValue;
+  let savedSource;
+  if (definition.key === 'metrics') {
+    if (unifiedIsPlainObject(panelSettings) && typeof panelSettings.metrics === 'boolean') {
+      savedValue = panelSettings.metrics;
+      savedSource = 'override';
+    } else {
+      savedValue = definition.default;
+      savedSource = 'default';
+    }
+  } else if (definition.runtime === 'endpointStatus') {
+    const endpointKey = definition.endpointKey || definition.endpoint || '';
+    const state = endpointStates[endpointKey];
+    savedValue = state ? state.status : 'not_installed';
+    savedSource = 'default';
+  } else if (definition.runtime === 'dualModeCopy') {
+    savedValue = endpointStates.dualModeCopy === true;
+    savedSource = 'default';
+  } else if (definition.runtime === 'documentRevision') {
+    savedValue =
+      Number.isInteger(document.revision) && document.revision >= 0 ? document.revision : 0;
+    savedSource = 'default';
+  } else {
+    const resolved = unifiedResolveSavedValue(document, definition.key, baseInfo);
+    savedValue = resolved.value;
+    savedSource = resolved.source;
+  }
+  const envHit = unifiedReadEnvHit(environment, definition);
+  const effectiveValue = envHit.active ? envHit.value : savedValue;
+  const source = envHit.active ? 'env' : savedSource;
+  const field = {
+    key: definition.key,
+    group: definition.group,
+    savedValue: unifiedClone(savedValue),
+    effectiveValue: unifiedClone(effectiveValue),
+    source,
+    pinned: pinnedSet.has(definition.key),
+    appliesWhen: definition.appliesWhen,
+  };
+  const metadata = {
+    label: definition.label,
+    description: definition.description,
+    type: definition.type,
+    options: definition.options ? [...definition.options] : undefined,
+    storage: definition.storage || 'shared',
+    endpoint: definition.endpoint || null,
+    runtime: definition.runtime || null,
+    env: definition.env ? [...definition.env] : [],
+  };
+  for (const [name, value] of Object.entries(metadata)) {
+    try {
+      Object.defineProperty(field, name, {
+        value,
+        enumerable: false,
+        configurable: true,
+        writable: false,
+      });
+    } catch {
+      /* display metadata only */
+    }
+  }
+  return field;
+}
+
+/**
+ * Build the unified settings field view.
+ *
+ * Returns an object with `groups` (4 daily groups in fixed order followed by
+ * the collapsible `diagnostics` area), `fields` (flat list), `endpoints`
+ * (normalized endpoint states), `dualModeCopy`, and `presets` (current preset,
+ * options and per-preset `previews`). Every field carries exactly
+ * `{ key, group, savedValue, effectiveValue, source, pinned, appliesWhen }`;
+ * labels/options are exposed non-enumerably on fields and in `meta`.
+ *
+ * `panelSettings` is an optional fourth argument for the panel-local
+ * `metrics` switch (localStorage), keeping it independent from shared fields.
+ *
+ * @param {Record<string, any>} doc
+ * @param {Record<string, string|undefined>} [env]
+ * @param {unknown} [endpointStates]
+ * @param {{ metrics?: boolean }|null} [panelSettings]
+ */
+export function resolveSettingsView(doc, env, endpointStates, panelSettings = null) {
+  const document = unifiedAsObject(doc);
+  const environment = env && typeof env === 'object' ? env : process.env;
+  const states = normalizeEndpointStates(endpointStates);
+  const baseInfo = unifiedReadBasePreset(document);
+  const pinnedKeys = unifiedReadPinnedKeys(document);
+  const pinnedSet = new Set(pinnedKeys);
+  const context = {
+    document,
+    environment,
+    baseInfo,
+    endpointStates: states,
+    panelSettings,
+    pinnedSet,
+  };
+  const allFields = UNIFIED_FIELD_DEFINITIONS.map((definition) =>
+    unifiedBuildFieldView(definition, context),
+  );
+  const fieldsByGroup = new Map();
+  for (const field of allFields) {
+    if (!fieldsByGroup.has(field.group)) fieldsByGroup.set(field.group, []);
+    fieldsByGroup.get(field.group).push(field);
+  }
+  const groups = UNIFIED_GROUP_ORDER.map((groupId) => {
+    const meta = UNIFIED_GROUP_META[groupId];
+    return {
+      id: groupId,
+      label: meta.label,
+      description: meta.description,
+      advanced: meta.advanced,
+      fields: fieldsByGroup.get(groupId) || [],
+    };
+  });
+  const previews = {};
+  for (const presetId of UNIFIED_PRESET_ORDER) {
+    previews[presetId] = previewPresetSwitch(document, presetId, environment);
+  }
+  const definitions = {};
+  for (const definition of UNIFIED_FIELD_DEFINITIONS) {
+    definitions[definition.key] = {
+      key: definition.key,
+      group: definition.group,
+      label: definition.label,
+      description: definition.description,
+      type: definition.type,
+      options: definition.options ? [...definition.options] : undefined,
+      default: unifiedClone(definition.default),
+      env: definition.env ? [...definition.env] : [],
+      appliesWhen: definition.appliesWhen,
+      storage: definition.storage || 'shared',
+      endpoint: definition.endpoint || null,
+    };
+  }
+  return {
+    groups,
+    fields: allFields,
+    meta: definitions,
+    definitions,
+    endpoints: states,
+    endpointStates: states,
+    dualModeCopy: states.dualModeCopy,
+    currentPreset: baseInfo.value,
+    pinnedKeys: pinnedKeys.slice(),
+    presets: {
+      current: baseInfo.value,
+      options: UNIFIED_PRESET_ORDER.map((id) => ({
+        id,
+        label: SETTINGS_PRESETS[id].label,
+        description: SETTINGS_PRESETS[id].description,
+        current: id === baseInfo.value,
+      })),
+      previews,
+    },
+  };
+}
+
+/**
+ * Preview a preset switch without mutating or writing anything.
+ *
+ * - `willChange`: field keys whose effective value changes when the switch is
+ *   applied (unpinned preset-controlled overrides are dropped during a switch).
+ * - `envControlled`: field keys currently governed by a process env override
+ *   (these keep the env value and are never overwritten by the preset).
+ * - `pinnedKept`: field keys pinned in `pinnedKeys` (preserved by the switch).
+ *
+ * @param {Record<string, any>} doc
+ * @param {'economy'|'balanced'|'turbo'} nextPreset
+ * @param {Record<string, string|undefined>} [env]
+ * @returns {{ fromPreset: string, toPreset: string, willChange: string[], envControlled: string[], pinnedKept: string[] }}
+ */
+export function previewPresetSwitch(doc, nextPreset, env = process.env) {
+  const document = unifiedAsObject(doc);
+  const environment = env && typeof env === 'object' ? env : {};
+  const baseInfo = unifiedReadBasePreset(document);
+  const fromPreset = baseInfo.value;
+  const toPreset = unifiedNormalizePresetId(nextPreset, fromPreset);
+  const pinnedKeys = unifiedReadPinnedKeys(document);
+  const pinnedSet = new Set(pinnedKeys);
+  const willChange = [];
+  const envControlled = [];
+  const pinnedKept = [];
+  const fromValues = SETTINGS_PRESETS[fromPreset].values;
+  const toValues = SETTINGS_PRESETS[toPreset].values;
+  for (const definition of UNIFIED_FIELD_DEFINITIONS) {
+    if (definition.runtime) continue;
+    if (unifiedReadEnvHit(environment, definition).active) {
+      envControlled.push(definition.key);
+      continue;
+    }
+    if (definition.key === 'basePreset') continue;
+    if (pinnedSet.has(definition.key)) {
+      pinnedKept.push(definition.key);
+      continue;
+    }
+    if (definition.key === 'metrics') continue;
+    if (fromPreset === toPreset) continue;
+    const fromControlled = unifiedHasOwn(fromValues, definition.key);
+    const toControlled = unifiedHasOwn(toValues, definition.key);
+    if (!fromControlled && !toControlled) continue;
+    const override = unifiedLookupOverride(document, definition.key);
+    let currentValue;
+    if (override.found) currentValue = override.value;
+    else if (fromControlled) currentValue = fromValues[definition.key];
+    else currentValue = definition.default;
+    let nextValue;
+    if (toControlled) nextValue = toValues[definition.key];
+    else nextValue = definition.default;
+    if (!unifiedDeepEqual(currentValue, nextValue)) willChange.push(definition.key);
+  }
+  return { fromPreset, toPreset, willChange, envControlled, pinnedKept };
+}
+
+/**
+ * Pure preset switch: update `basePreset`, drop unpinned overrides for
+ * preset-controlled keys, keep pinned overrides and every non-preset field
+ * (including unknown end fields and the object shape of `progressRules`).
+ * The input document is never mutated and metadata (revision, updatedAt) is
+ * left to the single-writer patch layer.
+ *
+ * @param {Record<string, any>} doc
+ * @param {'economy'|'balanced'|'turbo'} nextPreset
+ * @returns {Record<string, any>}
+ */
+export function applyPresetSwitch(doc, nextPreset) {
+  const document = unifiedClone(unifiedAsObject(doc));
+  const baseInfo = unifiedReadBasePreset(document);
+  const toPreset = unifiedNormalizePresetId(nextPreset, baseInfo.value);
+  document.basePreset = toPreset;
+  const pinnedSet = new Set(unifiedReadPinnedKeys(document));
+  for (const key of UNIFIED_PRESET_CONTROLLED_KEYS) {
+    if (pinnedSet.has(key)) continue;
+    unifiedDeleteOverride(document, key);
+    unifiedDeleteDocumentPath(document, key);
+  }
+  return document;
+}
+
+/**
+ * Pin the current saved value of a field: always writes it to `overrides` and
+ * `pinnedKeys`, even when it already equals the current preset value, so a
+ * later preset switch keeps it. Environment overrides are not persisted.
+ *
+ * @param {Record<string, any>} doc
+ * @param {string} key
+ * @param {unknown} [value] explicit value (defaults to the saved value)
+ * @returns {Record<string, any>}
+ */
+export function pinSettingValue(doc, key, value) {
+  const source = unifiedAsObject(doc);
+  const document = unifiedClone(source);
+  const definition = unifiedFindFieldDefinition(key);
+  if (!definition || definition.runtime === 'endpointStatus') return document;
+  if (!unifiedIsPlainObject(document.overrides)) document.overrides = {};
+  let nextValue = value;
+  if (nextValue === undefined) {
+    if (key === 'metrics') {
+      nextValue = definition.default;
+    } else if (key === 'basePreset') {
+      nextValue = unifiedReadBasePreset(document).value;
+    } else {
+      const baseInfo = unifiedReadBasePreset(document);
+      nextValue = unifiedResolveSavedValue(document, key, baseInfo).value;
+    }
+  }
+  document.overrides[key] = unifiedClone(nextValue);
+  const pinned = unifiedReadPinnedKeys(document);
+  if (!pinned.includes(key)) pinned.push(key);
+  document.pinnedKeys = pinned;
+  return document;
+}
+
+/**
+ * Restore inheritance for one field: delete its override (flat or nested) and
+ * remove its pin. Unknown end fields and other object members stay intact.
+ *
+ * @param {Record<string, any>} doc
+ * @param {string} key
+ * @returns {Record<string, any>}
+ */
+export function restoreSettingsInheritance(doc, key) {
+  const document = unifiedClone(unifiedAsObject(doc));
+  if (typeof key !== 'string' || key.trim() === '') return document;
+  const cleanKey = key.trim();
+  unifiedDeleteOverride(document, cleanKey);
+  if (cleanKey !== 'basePreset') unifiedDeleteDocumentPath(document, cleanKey);
+  const pinned = unifiedReadPinnedKeys(document).filter((item) => item !== cleanKey);
+  if (Array.isArray(document.pinnedKeys)) {
+    document.pinnedKeys = pinned;
+  } else if (Array.isArray(document.pins)) {
+    document.pins = pinned;
+  } else if (pinned.length > 0) {
+    document.pinnedKeys = pinned;
+  }
+  return document;
+}
+
+/**
+ * Validate the C1 fields inside a leaf patch. Unknown fields stay permitted
+ * (for other ends / future fields) and are never flattened.
+ *
+ * @param {unknown} patch
+ */
+function validateUnifiedSettingsPatch(patch) {
+  if (!unifiedIsPlainObject(patch)) return { ok: true };
+  if (unifiedHasOwn(patch, 'basePreset')) {
+    const value = patch.basePreset;
+    if (typeof value !== 'string' || !UNIFIED_PRESET_ORDER.includes(value)) {
+      return {
+        ok: false,
+        code: 'INVALID_VALUE',
+        field: 'basePreset',
+        error: `basePreset must be one of ${UNIFIED_PRESET_ORDER.join(' / ')}`,
+      };
+    }
+  }
+  if (unifiedHasOwn(patch, 'overrides') && !unifiedIsPlainObject(patch.overrides)) {
+    return {
+      ok: false,
+      code: 'INVALID_VALUE',
+      field: 'overrides',
+      error: 'overrides must be a JSON object (sparse override map)',
+    };
+  }
+  if (unifiedHasOwn(patch, 'pinnedKeys')) {
+    const keys = patch.pinnedKeys;
+    if (!Array.isArray(keys) || keys.some((item) => typeof item !== 'string')) {
+      return {
+        ok: false,
+        code: 'INVALID_VALUE',
+        field: 'pinnedKeys',
+        error: 'pinnedKeys must be an array of field key strings',
+      };
+    }
+  }
+  return { ok: true };
 }

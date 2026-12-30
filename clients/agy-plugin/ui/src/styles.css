@@ -1026,3 +1026,405 @@ details.process-fold > .process-body {
 .bridge-settings footer { flex-wrap: wrap; }
 .bridge-settings [data-defaults] { margin-right: auto; }
 .search-bar .btn { flex-shrink: 0; }
+
+/* ---------------------------------------------------------------------------
+   Batch C Wave 1：统一设置页 / 双向桥会话管理器 / 手动续接草稿
+--------------------------------------------------------------------------- */
+.bridge-settings {
+  width: min(760px, 96vw);
+}
+
+.unified-settings {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--color-border-primary, rgba(128, 134, 150, 0.25));
+}
+.settings-mode-copy {
+  margin: 0 0 8px;
+}
+.settings-preset {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 8px 0 12px;
+}
+.settings-preset > label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 0;
+}
+.settings-preset select {
+  min-width: 140px;
+}
+.settings-preset-preview {
+  font-weight: 400;
+}
+.preset-switch-preview {
+  border: 1px solid var(--color-border-primary, rgba(128, 134, 150, 0.25));
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.preset-switch-preview p {
+  margin: 0 0 6px;
+}
+.preset-preview-section {
+  margin-top: 6px;
+}
+.preset-preview-section ul {
+  margin: 2px 0 0;
+  padding-left: 18px;
+}
+.settings-group {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--color-border-primary, rgba(128, 134, 150, 0.25));
+  border-radius: 8px;
+}
+.settings-group h3,
+.settings-group summary {
+  margin: 0 0 6px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.settings-group summary {
+  cursor: pointer;
+}
+.settings-group-advanced {
+  border-style: dashed;
+}
+.settings-endpoint-states {
+  margin: 4px 0 8px;
+  padding-left: 18px;
+  font-size: 12px;
+}
+.settings-field {
+  padding: 6px 0;
+  border-top: 1px dashed var(--color-border-primary, rgba(128, 134, 150, 0.22));
+}
+.settings-field:first-child {
+  border-top: none;
+}
+.settings-field-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.settings-field-head code {
+  font-size: 11px;
+  opacity: 0.75;
+  word-break: break-all;
+}
+.settings-field-head [data-pinned-badge="true"] {
+  margin-left: auto;
+  font-size: 11px;
+  opacity: 0.8;
+}
+.settings-field-values {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 4px 12px;
+  margin: 5px 0 0;
+}
+.settings-field-values div {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.settings-field-values dt {
+  font-size: 11px;
+  opacity: 0.65;
+}
+.settings-field-values dd {
+  margin: 0;
+  word-break: break-word;
+}
+.settings-field-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+.settings-preview-loading,
+.settings-preview-unavailable {
+  margin: 0;
+  opacity: 0.75;
+}
+
+/* 待处理注意提醒条：独立于会话列表筛选，始终显示。 */
+.attention-alerts {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 8px 10px 0;
+  padding: 8px;
+  border: 1px solid rgba(210, 153, 34, 0.55);
+  border-radius: 8px;
+  background: rgba(210, 153, 34, 0.08);
+}
+.attention-alerts-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+.attention-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: rgba(210, 153, 34, 0.22);
+  font-size: 11px;
+}
+.attention-alerts-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.attention-alert {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 6px 8px;
+  text-align: left;
+  border-color: rgba(210, 153, 34, 0.5);
+  background: rgba(210, 153, 34, 0.12);
+  color: inherit;
+}
+.attention-alert.approval {
+  border-color: rgba(248, 81, 73, 0.6);
+  background: rgba(248, 81, 73, 0.1);
+}
+.attention-kind {
+  font-size: 11px;
+  font-weight: 700;
+}
+.attention-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.attention-workspace {
+  margin-left: auto;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  opacity: 0.7;
+}
+
+.manager-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  margin: 6px 10px 0;
+  padding: 6px 8px;
+  border: 1px solid var(--color-border-primary, rgba(128, 134, 150, 0.25));
+  border-radius: 8px;
+  font-size: 12px;
+}
+.manager-toolbar label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+}
+.manager-toolbar input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+}
+.manager-summary {
+  margin-left: auto;
+  opacity: 0.75;
+}
+
+.dispatch-history {
+  margin: 6px 10px 0;
+  padding: 6px 8px;
+  border: 1px solid var(--color-border-primary, rgba(128, 134, 150, 0.25));
+  border-radius: 8px;
+  font-size: 12px;
+}
+.dispatch-history summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.dispatch-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.dispatch-item {
+  padding-top: 6px;
+  border-top: 1px dashed var(--color-border-primary, rgba(128, 134, 150, 0.22));
+}
+.dispatch-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.dispatch-id {
+  font-family: var(--font-mono, ui-monospace, monospace);
+}
+.dispatch-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  margin-top: 2px;
+  opacity: 0.8;
+}
+.dispatch-meta code {
+  word-break: break-all;
+}
+.dispatch-empty,
+.dispatch-more {
+  margin: 4px 0 0;
+  opacity: 0.7;
+}
+
+.session-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 6px;
+}
+.session-card-actions .btn {
+  padding: 2px 6px;
+  font-size: 11px;
+}
+.session-card-actions .btn.active {
+  border-color: var(--color-accent-primary, #4493f8);
+}
+.manager-pinned-badge {
+  border-color: rgba(63, 185, 80, 0.55);
+}
+.manager-folded-badge,
+.manager-archived-badge {
+  opacity: 0.8;
+}
+.directory-badge {
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.session-group-dirs {
+  margin-left: auto;
+  font-size: 11px;
+  opacity: 0.65;
+  white-space: nowrap;
+}
+
+.handoff-dialog {
+  box-sizing: border-box;
+  width: min(760px, 96vw);
+  max-height: 92vh;
+  padding: 18px;
+  overflow: auto;
+  border: 1px solid var(--color-border-primary, #7776);
+  border-radius: 14px;
+  background: var(--color-background-primary, Canvas);
+  color: var(--color-text-primary, CanvasText);
+}
+.handoff-dialog::backdrop {
+  background: #080d1c80;
+}
+.handoff-dialog h2 {
+  margin: 2px 0 10px;
+  font-size: 18px;
+}
+.handoff-dialog small {
+  opacity: 0.7;
+}
+.handoff-billing {
+  margin: 8px 0;
+  padding: 8px 10px;
+  line-height: 1.6;
+  border: 1px solid rgba(210, 153, 34, 0.45);
+  border-radius: 8px;
+  background: rgba(210, 153, 34, 0.08);
+}
+.handoff-billing-strong {
+  margin: 6px 0 10px;
+  line-height: 1.6;
+}
+.handoff-meta {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 4px 12px;
+  margin: 8px 0;
+}
+.handoff-meta div {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.handoff-meta dt {
+  font-size: 11px;
+  opacity: 0.65;
+}
+.handoff-meta dd {
+  margin: 0;
+  word-break: break-all;
+}
+.handoff-truncation {
+  margin: 8px 0;
+  padding: 6px 8px;
+  border-left: 3px solid var(--color-accent-primary, #4493f8);
+  background: rgba(68, 147, 248, 0.08);
+}
+.handoff-truncation[data-handoff-truncated="true"] {
+  border-left-color: #d29922;
+  background: rgba(210, 153, 34, 0.1);
+}
+.handoff-local-only {
+  margin: 8px 0;
+  padding: 6px 8px;
+  border-left: 3px solid #f85149;
+  background: rgba(248, 81, 73, 0.08);
+}
+.handoff-brief-wrap {
+  margin-top: 10px;
+}
+.handoff-brief-label {
+  margin-bottom: 4px;
+  font-size: 12px;
+  opacity: 0.7;
+}
+.handoff-brief {
+  max-height: 42vh;
+  margin: 0;
+  padding: 10px;
+  overflow: auto;
+  border: 1px solid var(--color-border-primary, rgba(128, 134, 150, 0.25));
+  border-radius: 8px;
+  background: var(--color-background-secondary, #171a21);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.handoff-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 14px;
+}

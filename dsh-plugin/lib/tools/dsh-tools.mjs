@@ -41,6 +41,7 @@ export const TOOL_NAMES = Object.freeze({
   agyJobStatus: 'agy_status',
   agyJobWait: 'agy_wait',
   agyJobCancel: 'agy_cancel',
+  sessionsManage: 'bridge_sessions_manage',
 });
 
 const SANDBOX_MODES = Object.freeze(['read-only', 'workspace-write', 'danger-full-access']);
@@ -647,6 +648,159 @@ function jobWaitView(waited, provider) {
   return { ...waited, provider, taskStatus, waitStatus: outcome.waitStatus, isNormalTimeout: outcome.isNormalTimeout };
 }
 
+const SESSION_MANAGE_ACTIONS = Object.freeze([
+  'list',
+  'history',
+  'pin',
+  'unpin',
+  'autoFold',
+  'hostArchive',
+  'manualTakeover',
+]);
+
+function sessionManageToolSchema() {
+  return {
+    type: 'object',
+    additionalProperties: false,
+    required: ['action'],
+    properties: {
+      action: {
+        type: 'string',
+        enum: [...SESSION_MANAGE_ACTIONS],
+        description:
+          'list/history overview, or pin/unpin/autoFold/hostArchive/manualTakeover a bridge-derived session preference.',
+      },
+      sessionId: { type: 'string', description: 'Bridge-derived session id for preference actions.' },
+      workspaceRoot: { type: 'string', description: 'Optional workspace filter for list/history.' },
+      status: {
+        type: 'string',
+        description: 'Optional status filter (active/terminal or one exact status) for sessions and dispatch history.',
+      },
+      value: {
+        type: 'boolean',
+        description: 'For pin/autoFold/hostArchive/manualTakeover: false undoes the action (default true).',
+      },
+    },
+  };
+}
+
+/** @param {object|null} options @param {object|null} serverHandle */
+function resolveSessionManager(options, serverHandle) {
+  if (options && options.sessionManager && typeof options.sessionManager === 'object') {
+    return options.sessionManager;
+  }
+  if (serverHandle && serverHandle.sessionManager && typeof serverHandle.sessionManager === 'object') {
+    return serverHandle.sessionManager;
+  }
+  return null;
+}
+
+/** @param {object|null} store @param {object|null} serverHandle */
+function sessionManagerRoots(store, serverHandle) {
+  const roots = [];
+  const push = (root) => {
+    const value = asText(root).trim();
+    if (value !== '' && !roots.includes(value)) roots.push(value);
+  };
+  for (const root of workspaceRoots(store)) push(root);
+  if (store && typeof store.listReadonlyRoots === 'function') {
+    try {
+      for (const root of store.listReadonlyRoots()) push(root);
+    } catch {
+      /* a disposed store contributes no roots */
+    }
+  }
+  const policy =
+    serverHandle && serverHandle.workspacePolicy && typeof serverHandle.workspacePolicy === 'object'
+      ? serverHandle.workspacePolicy
+      : null;
+  if (policy) {
+    if (typeof policy.listExecRoots === 'function') {
+      try {
+        for (const root of policy.listExecRoots()) push(root);
+      } catch {
+        /* policy roots degrade to the store view */
+      }
+    }
+    if (typeof policy.listReadonlyRoots === 'function') {
+      try {
+        for (const root of policy.listReadonlyRoots()) push(root);
+      } catch {
+        /* policy roots degrade to the store view */
+      }
+    }
+  }
+  return roots;
+}
+
+function storeSessionSnapshots(store) {
+  if (!store || typeof store.listSessions !== 'function') return [];
+  try {
+    const value = store.listSessions({ compact: false, limit: 1_000_000 });
+    if (Array.isArray(value)) return value;
+    if (value && Array.isArray(value.sessions)) return value.sessions;
+  } catch {
+    /* degrade to an empty overview */
+  }
+  return [];
+}
+
+function syncDshSessionManager(manager, store, serverHandle, runtime) {
+  for (const root of sessionManagerRoots(store, serverHandle)) manager.registerWorkspaceRoot(root);
+  for (const entry of storeSessionSnapshots(store)) {
+    if (!entry || typeof entry !== 'object') continue;
+    const sessionId = asText(entry.sessionId).trim();
+    if (sessionId === '') continue;
+    try {
+      manager.upsertSession({
+        sessionId,
+        provider: asText(entry.clientId).trim() || 'dsh',
+        cwd: asText(entry.cwd).trim() || asText(entry.workspaceRoot).trim(),
+        workspaceRoot: asText(entry.workspaceRoot).trim(),
+        title: asText(entry.title),
+      });
+      const status = entry.running === true ? 'running' : 'completed';
+      const progress =
+        entry.running === true
+          ? {
+              phase: asText(entry.phase).trim() || null,
+              activeToolName: asText(entry.activeToolName).trim() || null,
+            }
+          : {};
+      const snapshot = typeof manager.getSession === 'function' ? manager.getSession(sessionId) : null;
+      const sameStatus = snapshot && snapshot.lastStatus === status;
+      const sameProgress = snapshot && JSON.stringify(snapshot.progress) === JSON.stringify(progress);
+      const sameActivity = snapshot && snapshot.lastActivityAt === entry.updatedAt;
+      if (!sameStatus || !sameProgress || !sameActivity) {
+        manager.recordMachineActivity(sessionId, {
+          status,
+          running: status === 'running',
+          progress,
+          ...(Number.isFinite(entry.updatedAt) ? { at: entry.updatedAt } : {}),
+        });
+      }
+    } catch {
+      /* one malformed session must not break the overview */
+    }
+  }
+  if (runtime && typeof runtime.listJobs === 'function') {
+    try {
+      manager.syncDispatchHistory(runtime);
+    } catch {
+      /* dispatch history sync is best-effort */
+    }
+  }
+}
+
+function filterSessionByStatus(sessions, status) {
+  if (status === '' || status === 'all') return sessions;
+  return sessions.filter((item) => {
+    if (status === 'active') return item.lastStatus === 'running' || item.attentionState?.running === true;
+    if (status === 'terminal') return item.lastStatus !== 'running';
+    return item.lastStatus === status;
+  });
+}
+
 /** @param {object|null} store */
 function workspaceRoots(store) {
   if (!store || typeof store.listWorkspaces !== 'function') return [];
@@ -844,6 +998,83 @@ export async function registerUnifiedDshTools(ctx, deps = {}) {
       if (askId !== '') return store.replyAsk(askId, args.reply ?? args.answer ?? '');
       if (approvalId !== '') return store.resolveApproval(approvalId, args.decision, { reason: asText(args.reason) });
       return { ok: false, code: 'REPLY_TARGET_REQUIRED', error: 'either askId or approvalId is required' };
+    },
+  });
+
+  // ---- bridge_sessions_manage ---------------------------------------------
+  mount({
+    name: TOOL_NAMES.sessionsManage,
+    description:
+      'Inspect bridge workspace groups, sessions and DSH -> AGY/Codex dispatch history (progress, result refs, caller session), or control a bridge-derived session: pin/unpin, autoFold, hostArchive (hide/show in host) and manualTakeover.',
+    parameters: sessionManageToolSchema(),
+    inputSchema: sessionManageToolSchema(),
+    async handler(input) {
+      const args = asObject(input);
+      const action = asText(args.action).trim() || 'list';
+      if (!SESSION_MANAGE_ACTIONS.includes(action)) {
+        return { ok: false, code: 'INVALID_ACTION', error: `unsupported session action: ${action}` };
+      }
+      const sessionManager = resolveSessionManager(options, serverHandle);
+      if (!sessionManager) {
+        return {
+          ok: false,
+          code: 'SESSION_MANAGER_UNAVAILABLE',
+          error: 'no BridgeSessionManager is attached to this tool mount',
+        };
+      }
+      const sessionId = asText(args.sessionId).trim();
+      if (action !== 'list' && action !== 'history') {
+        if (sessionId === '') {
+          return { ok: false, code: 'SESSION_ID_REQUIRED', error: 'sessionId is required' };
+        }
+        const value = args.value === false ? false : true;
+        const displayPreference =
+          action === 'pin'
+            ? sessionManager.pin(sessionId, value)
+            : action === 'unpin'
+              ? sessionManager.pin(sessionId, false)
+              : action === 'autoFold'
+                ? sessionManager.setAutoFold(sessionId, value)
+                : action === 'hostArchive'
+                  ? sessionManager.setHostArchived(sessionId, value)
+                  : sessionManager.markManualTakeover(sessionId, value);
+        return { ok: true, sessionId, displayPreference };
+      }
+
+      const runtimeCandidates = [options.jobRuntime, serverHandle?.jobRuntime];
+      const runtime =
+        runtimeCandidates.find((candidate) => candidate && typeof candidate.listJobs === 'function') || null;
+      syncDshSessionManager(sessionManager, store, serverHandle, runtime);
+
+      const workspaceRoot = asText(args.workspaceRoot).trim();
+      const status = asText(args.status).trim().toLowerCase();
+      const allSessions = sessionManager.listSessions(workspaceRoot !== '' ? { workspaceRoot } : {});
+      const sessions = filterSessionByStatus(allSessions, status);
+      const dispatchHistory = sessionManager.listDispatchHistory({
+        ...(workspaceRoot !== '' ? { workspaceRoot } : {}),
+        ...(status !== '' && status !== 'all' ? { status } : {}),
+      });
+      const allGroups = sessionManager.listWorkspaceGroups();
+      let groups = allGroups;
+      if (workspaceRoot !== '') {
+        const ids = new Set(sessions.map((item) => item.sessionId));
+        groups = allGroups
+          .map((group) => ({
+            ...group,
+            sessionIds: group.sessionIds.filter((id) => ids.has(id)),
+            sessions: group.sessions.filter((item) => ids.has(item.sessionId)),
+          }))
+          .filter((group) => group.sessionIds.length > 0);
+      }
+      const authorizedRoots =
+        workspaceRoot !== '' ? [workspaceRoot] : sessionManagerRoots(store, serverHandle);
+      return {
+        ok: true,
+        groups,
+        sessions,
+        dispatchHistory,
+        attentionAlerts: sessionManager.buildAttentionAlerts(authorizedRoots),
+      };
     },
   });
 

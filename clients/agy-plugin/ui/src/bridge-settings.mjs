@@ -1,5 +1,60 @@
 const key = 'dsh-agy-bridge.panel.v1';
 
+const UNIFIED_PRESET_LABELS = Object.freeze({
+  economy: '省流',
+  balanced: '均衡',
+  turbo: '全速',
+});
+
+const UNIFIED_DEFAULT_PRESET_OPTIONS = Object.freeze([
+  Object.freeze({ id: 'economy', label: '省流', description: '更小上下文与更少轮次，优先降低成本。' }),
+  Object.freeze({ id: 'balanced', label: '均衡', description: '默认平衡档：过程提醒与成本控制并重。' }),
+  Object.freeze({ id: 'turbo', label: '全速', description: '放宽限流/换仓催促，但保留读去重、工具打包与减少思考轮次。' }),
+]);
+
+const UNIFIED_GROUP_ORDER = Object.freeze([
+  'mode_budget',
+  'collab_wait',
+  'model_scene',
+  'security_perms',
+  'diagnostics',
+]);
+
+const UNIFIED_GROUP_LABELS = Object.freeze({
+  mode_budget: '工作模式与预算',
+  collab_wait: '协作与等待',
+  model_scene: '模型与场景',
+  security_perms: '安全与权限',
+  diagnostics: '连接与诊断',
+});
+
+const UNIFIED_SOURCE_LABELS = Object.freeze({
+  env: '环境变量',
+  override: '用户覆盖',
+  preset: '预设',
+  default: '默认',
+});
+
+const UNIFIED_APPLIES_LABELS = Object.freeze({
+  immediate: '立即生效',
+  next_turn: '下一轮生效',
+  restart: '重启生效',
+});
+
+const UNIFIED_ENDPOINT_LABELS = Object.freeze({
+  dsh: 'DSH',
+  agy: 'AGY',
+  codex: 'Codex',
+});
+
+const UNIFIED_STATUS_LABELS = Object.freeze({
+  installed: '已安装可用',
+  not_installed: '未安装',
+  offline: '离线',
+  unauthorized: '未授权',
+  unsupported: '不受支持',
+});
+
 export function normalizeSettings(value) {
   return {
     automatic: value?.automatic !== false,
@@ -25,7 +80,427 @@ export function saveSettings(host, value) {
   }
 }
 
-export function openBridgeSettings(doc, current, apply) {
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function formatUnifiedValue(value) {
+  if (value === undefined) return '—';
+  if (value === null) return 'null';
+  if (typeof value === 'string') return value === '' ? '""' : value;
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
+function unwrapUnifiedInput(input) {
+  if (!input || typeof input !== 'object') return null;
+  if (input.unified && typeof input.unified === 'object' && !Array.isArray(input.unified)) {
+    return input.unified;
+  }
+  return input;
+}
+
+function normalizeGroupsFromView(input) {
+  if (!input || typeof input !== 'object') return [];
+  const direct = Array.isArray(input.groups)
+    ? input.groups
+    : Array.isArray(input)
+      ? input
+      : null;
+  if (direct) return direct.filter((group) => group && typeof group === 'object');
+  if (!Array.isArray(input.fields)) return [];
+  const byGroup = new Map();
+  for (const field of input.fields) {
+    if (!field || typeof field !== 'object') continue;
+    const id = typeof field.group === 'string' ? field.group : 'mode_budget';
+    if (!byGroup.has(id)) {
+      byGroup.set(id, {
+        id,
+        label: UNIFIED_GROUP_LABELS[id] || id,
+        advanced: id === 'diagnostics',
+        fields: [],
+      });
+    }
+    byGroup.get(id).fields.push(field);
+  }
+  return [...byGroup.values()];
+}
+
+function sortGroups(groups) {
+  return groups
+    .map((group, index) => ({ group, index }))
+    .sort((a, b) => {
+      const aId = typeof a.group.id === 'string' ? a.group.id : '';
+      const bId = typeof b.group.id === 'string' ? b.group.id : '';
+      const aRank = UNIFIED_GROUP_ORDER.indexOf(aId);
+      const bRank = UNIFIED_GROUP_ORDER.indexOf(bId);
+      const rankA = aRank < 0 ? UNIFIED_GROUP_ORDER.length : aRank;
+      const rankB = bRank < 0 ? UNIFIED_GROUP_ORDER.length : bRank;
+      return rankA - rankB || a.index - b.index;
+    })
+    .map((entry) => entry.group);
+}
+
+function groupLabel(group) {
+  if (group && typeof group.label === 'string' && group.label.trim() !== '') {
+    return group.label.trim();
+  }
+  const id = group && typeof group.id === 'string' ? group.id : '';
+  return UNIFIED_GROUP_LABELS[id] || id || '设置';
+}
+
+function endpointStatesFromInput(input) {
+  if (!input || typeof input !== 'object') return null;
+  const raw = input.endpoints || input.endpointStates || input.states || null;
+  return raw && typeof raw === 'object' ? raw : null;
+}
+
+function endpointStatus(states, id) {
+  if (!states || typeof states !== 'object') return null;
+  let raw = states[id];
+  if (raw === undefined && states.endpoints && typeof states.endpoints === 'object') {
+    raw = states.endpoints[id];
+  }
+  if (raw === undefined && states.states && typeof states.states === 'object') {
+    raw = states.states[id];
+  }
+  if (raw === undefined) return null;
+  if (raw === true) return 'installed';
+  if (raw === false) return 'not_installed';
+  if (typeof raw === 'string') return raw;
+  if (raw && typeof raw === 'object' && typeof raw.status === 'string') return raw.status;
+  return 'not_installed';
+}
+
+function endpointVisible(states, id) {
+  if (!states) return true;
+  const status = endpointStatus(states, id);
+  if (status === null) return true;
+  return status !== 'not_installed';
+}
+
+function fieldMeta(input, meta, fieldKey) {
+  if (meta && typeof meta === 'object' && meta[fieldKey] && typeof meta[fieldKey] === 'object') {
+    return meta[fieldKey];
+  }
+  if (input && input.meta && typeof input.meta === 'object' && input.meta[fieldKey]) {
+    return input.meta[fieldKey];
+  }
+  if (input && input.definitions && typeof input.definitions === 'object' && input.definitions[fieldKey]) {
+    return input.definitions[fieldKey];
+  }
+  return null;
+}
+
+function fieldEndpoint(field, input, meta) {
+  if (field && typeof field.endpoint === 'string' && field.endpoint !== '') return field.endpoint;
+  const definition = fieldMeta(input, meta, field && field.key);
+  if (definition && typeof definition.endpoint === 'string' && definition.endpoint !== '') {
+    return definition.endpoint;
+  }
+  const fieldKey = field && typeof field.key === 'string' ? field.key : '';
+  const match =
+    /^endpointQuota\.(agy|codex)\./.exec(fieldKey) ||
+    /^modelScene\.(agy|codex)(?:Model)?$/.exec(fieldKey);
+  return match ? match[1] : null;
+}
+
+function fieldLabel(field, input, meta) {
+  if (field && typeof field.label === 'string' && field.label.trim() !== '') return field.label.trim();
+  const definition = fieldMeta(input, meta, field && field.key);
+  if (definition && typeof definition.label === 'string' && definition.label.trim() !== '') {
+    return definition.label.trim();
+  }
+  return field && typeof field.key === 'string' ? field.key : '';
+}
+
+function previewKey(item) {
+  if (typeof item === 'string') return item;
+  if (item && typeof item === 'object' && typeof item.key === 'string') return item.key;
+  return String(item ?? '');
+}
+
+function renderPreviewList(items, attribute) {
+  const list = Array.isArray(items) ? items : [];
+  const rows = list.length > 0
+    ? list.map((item) => `<li>${escapeHtml(previewKey(item))}</li>`).join('')
+    : '<li>无</li>';
+  return `<ul data-${attribute} data-count="${list.length}">${rows}</ul>`;
+}
+
+/**
+ * Render the preset-switch preview (pure string function).
+ *
+ * Lists the keys that will change, the env-controlled keys that keep their
+ * env value, and the pinned keys preserved across the switch.
+ */
+export function renderPresetSwitchPreview(preview) {
+  if (!preview || typeof preview !== 'object') return '';
+  const fromPreset = typeof preview.fromPreset === 'string' ? preview.fromPreset : '';
+  const toPreset = typeof preview.toPreset === 'string' ? preview.toPreset : '';
+  const fromLabel = UNIFIED_PRESET_LABELS[fromPreset] || fromPreset || '—';
+  const toLabel = UNIFIED_PRESET_LABELS[toPreset] || toPreset || '—';
+  const willChange = Array.isArray(preview.willChange) ? preview.willChange : [];
+  const envControlled = Array.isArray(preview.envControlled) ? preview.envControlled : [];
+  const pinnedKept = Array.isArray(preview.pinnedKept) ? preview.pinnedKept : [];
+  const empty = willChange.length === 0 && envControlled.length === 0 && pinnedKept.length === 0;
+  return `<div class="preset-switch-preview" data-preset-preview data-from-preset="${escapeHtml(fromPreset)}" data-to-preset="${escapeHtml(toPreset)}">
+    <p data-preview-summary>预设切换预览：${escapeHtml(fromLabel)} → ${escapeHtml(toLabel)}</p>
+    <div class="preset-preview-section" data-preview-category="will-change">
+      <strong>将变化（${willChange.length}）</strong>
+      ${renderPreviewList(willChange, 'will-change')}
+    </div>
+    <div class="preset-preview-section" data-preview-category="env-controlled">
+      <strong>环境覆盖（${envControlled.length}）</strong>
+      ${renderPreviewList(envControlled, 'env-controlled')}
+    </div>
+    <div class="preset-preview-section" data-preview-category="pinned-kept">
+      <strong>固定保留（${pinnedKept.length}）</strong>
+      ${renderPreviewList(pinnedKept, 'pinned-kept')}
+    </div>
+    ${empty ? '<p data-preview-empty>切换预设不会改变当前有效值。</p>' : ''}
+  </div>`;
+}
+
+function previewForPreset(input, target) {
+  if (!input || typeof input !== 'object') return null;
+  if (typeof input.previewPreset === 'function') {
+    try {
+      const computed = input.previewPreset(target);
+      if (computed && typeof computed === 'object') return computed;
+    } catch {
+      /* fall back to precomputed previews */
+    }
+  }
+  const presets = input.presets && typeof input.presets === 'object'
+    ? input.presets
+    : input.preset && typeof input.preset === 'object'
+      ? input.preset
+      : null;
+  if (presets && presets.previews && typeof presets.previews === 'object' && presets.previews[target]) {
+    return presets.previews[target];
+  }
+  if (input.previews && typeof input.previews === 'object' && input.previews[target]) {
+    return input.previews[target];
+  }
+  if (
+    input.preview &&
+    typeof input.preview === 'object' &&
+    (!input.preview.toPreset || input.preview.toPreset === target)
+  ) {
+    return input.preview;
+  }
+  if (
+    input.presetPreview &&
+    typeof input.presetPreview === 'object' &&
+    (!input.presetPreview.toPreset || input.presetPreview.toPreset === target)
+  ) {
+    return input.presetPreview;
+  }
+  return null;
+}
+
+function presetDataFromInput(input) {
+  const presets = input && input.presets && typeof input.presets === 'object'
+    ? input.presets
+    : input && input.preset && typeof input.preset === 'object'
+      ? input.preset
+      : {};
+  const rawOptions = Array.isArray(presets.options) && presets.options.length > 0
+    ? presets.options
+    : UNIFIED_DEFAULT_PRESET_OPTIONS;
+  const options = [];
+  for (const option of rawOptions) {
+    if (typeof option === 'string') {
+      options.push({ id: option, label: UNIFIED_PRESET_LABELS[option] || option, description: '' });
+      continue;
+    }
+    if (!option || typeof option !== 'object') continue;
+    const id = typeof option.id === 'string'
+      ? option.id
+      : typeof option.value === 'string'
+        ? option.value
+        : '';
+    if (id === '') continue;
+    const label = typeof option.label === 'string' && option.label.trim() !== ''
+      ? option.label.trim()
+      : typeof option.name === 'string' && option.name.trim() !== ''
+        ? option.name.trim()
+        : UNIFIED_PRESET_LABELS[id] || id;
+    options.push({
+      id,
+      label,
+      description: typeof option.description === 'string' ? option.description : '',
+    });
+  }
+  if (options.length === 0) {
+    for (const option of UNIFIED_DEFAULT_PRESET_OPTIONS) {
+      options.push({ id: option.id, label: option.label, description: option.description });
+    }
+  }
+  const current =
+    typeof presets.current === 'string' && presets.current !== ''
+      ? presets.current
+      : typeof input?.currentPreset === 'string' && input.currentPreset !== ''
+        ? input.currentPreset
+        : options[0].id;
+  return { options, current };
+}
+
+function renderEndpointSummary(states) {
+  if (!states || typeof states !== 'object') return '';
+  const ids = ['dsh', 'agy', 'codex'];
+  const extras = [];
+  for (const id of Object.keys(states)) {
+    if (ids.includes(id) || ['endpoints', 'states', 'dualModeCopy', 'mode', 'copy', 'labels', 'list', 'visible'].includes(id)) {
+      continue;
+    }
+    extras.push(id);
+  }
+  const allIds = [...ids, ...extras];
+  const rows = [];
+  for (const id of allIds) {
+    const status = endpointStatus(states, id);
+    if (status === null) continue;
+    const label = UNIFIED_ENDPOINT_LABELS[id] || id;
+    const statusLabel = UNIFIED_STATUS_LABELS[status] || status;
+    rows.push(
+      `<li data-endpoint="${escapeHtml(id)}" data-endpoint-status="${escapeHtml(status)}">${escapeHtml(label)} · ${escapeHtml(statusLabel)}</li>`,
+    );
+  }
+  if (rows.length === 0) return '';
+  return `<ul class="settings-endpoint-states" data-endpoint-states>${rows.join('')}</ul>`;
+}
+
+function renderUnifiedField(field, input, meta, states) {
+  if (!field || typeof field !== 'object') return '';
+  const fieldKey = typeof field.key === 'string' ? field.key : '';
+  const endpoint = fieldEndpoint(field, input, meta);
+  if (endpoint && !endpointVisible(states, endpoint)) return '';
+  const label = fieldLabel(field, input, meta);
+  const source = typeof field.source === 'string' ? field.source : 'default';
+  const appliesWhen = typeof field.appliesWhen === 'string' ? field.appliesWhen : 'immediate';
+  const pinned = field.pinned === true;
+  const saved = formatUnifiedValue(field.savedValue);
+  const effective = formatUnifiedValue(field.effectiveValue);
+  const sourceLabel = UNIFIED_SOURCE_LABELS[source] || source;
+  const appliesLabel = UNIFIED_APPLIES_LABELS[appliesWhen] || appliesWhen;
+  return `<div class="settings-field" data-field-key="${escapeHtml(fieldKey)}" data-key="${escapeHtml(fieldKey)}" data-field-source="${escapeHtml(source)}" data-source="${escapeHtml(source)}" data-field-applies-when="${escapeHtml(appliesWhen)}" data-applies-when="${escapeHtml(appliesWhen)}" data-field-pinned="${pinned ? 'true' : 'false'}">
+    <div class="settings-field-head">
+      <strong>${escapeHtml(label)}</strong>
+      <code>${escapeHtml(fieldKey)}</code>
+      ${pinned ? '<span data-pinned-badge="true">已固定</span>' : ''}
+    </div>
+    <dl class="settings-field-values">
+      <div><dt>保存值</dt><dd data-field-saved>${escapeHtml(saved)}</dd></div>
+      <div><dt>有效值</dt><dd data-field-effective>${escapeHtml(effective)}</dd></div>
+      <div><dt>来源</dt><dd data-field-source-label="${escapeHtml(source)}">${escapeHtml(sourceLabel)}</dd></div>
+      <div><dt>生效时机</dt><dd data-field-applies-label="${escapeHtml(appliesWhen)}">${escapeHtml(appliesLabel)}</dd></div>
+    </dl>
+    <div class="settings-field-actions">
+      <button type="button" class="btn btn-sm" data-field-action="restore" data-key="${escapeHtml(fieldKey)}">恢复继承</button>
+      <button type="button" class="btn btn-sm" data-field-action="pin" data-key="${escapeHtml(fieldKey)}">固定当前值</button>
+    </div>
+  </div>`;
+}
+
+/**
+ * Render the unified settings view (pure string function).
+ *
+ * First screen: four daily groups (`mode_budget`, `collab_wait`, `model_scene`,
+ * `security_perms`) followed by one collapsible `<details>` diagnostics area.
+ * Fields show saved/effective values, source and effective timing, plus the
+ * "恢复继承" and "固定当前值" actions. Endpoint-scoped fields are hidden when
+ * the endpoint is not installed, and the copy switches to dual-end copy when
+ * `dualModeCopy` is true / DSH is not installed.
+ */
+export function renderUnifiedSettingsView(view) {
+  const source = unwrapUnifiedInput(view);
+  if (!source || typeof source !== 'object') return '';
+  const groups = sortGroups(normalizeGroupsFromView(source));
+  const meta = source.meta && typeof source.meta === 'object'
+    ? source.meta
+    : source.definitions && typeof source.definitions === 'object'
+      ? source.definitions
+      : null;
+  const states = endpointStatesFromInput(source);
+  const dualModeCopy =
+    typeof source.dualModeCopy === 'boolean'
+      ? source.dualModeCopy
+      : states
+        ? endpointStatus(states, 'dsh') !== 'installed'
+        : false;
+  const copyText = dualModeCopy
+    ? '未检测到 DSH，已切换为双端自适应文案（AGY / Codex）。'
+    : '已检测到 DSH，显示三端完整文案（DSH / AGY / Codex）。';
+  const { options, current } = presetDataFromInput(source);
+  const initialPreview = source.preview || source.presetPreview || previewForPreset(source, current);
+  const optionsHtml = options
+    .map(
+      (option) =>
+        `<option value="${escapeHtml(option.id)}"${option.id === current ? ' selected' : ''}>${escapeHtml(option.label)}</option>`,
+    )
+    .join('');
+  const presetHtml = `<div class="settings-preset" data-preset-selector>
+    <label>行为预设
+      <select name="preset" data-preset-select>${optionsHtml}</select>
+    </label>
+    <div class="settings-preset-preview" data-preset-preview-host>${renderPresetSwitchPreview(initialPreview)}</div>
+  </div>`;
+  const groupHtml = groups
+    .map((group) => {
+      const id = typeof group.id === 'string' ? group.id : '';
+      const advanced = group.advanced === true || id === 'diagnostics';
+      const fields = Array.isArray(group.fields) ? group.fields : [];
+      const renderedFields = fields
+        .map((field) => renderUnifiedField(field, source, meta, states))
+        .join('');
+      const description =
+        typeof group.description === 'string' && group.description.trim() !== ''
+          ? `<p>${escapeHtml(group.description)}</p>`
+          : '';
+      if (advanced) {
+        return `<details class="settings-group settings-group-advanced" data-settings-group="${escapeHtml(id)}" data-advanced-section="true">
+          <summary>${escapeHtml(groupLabel(group))}</summary>
+          ${description}
+          ${renderEndpointSummary(states)}
+          <div class="settings-group-fields">${renderedFields}</div>
+        </details>`;
+      }
+      return `<section class="settings-group" data-settings-group="${escapeHtml(id)}" data-advanced-section="false">
+        <h3>${escapeHtml(groupLabel(group))}</h3>
+        ${description}
+        <div class="settings-group-fields">${renderedFields}</div>
+      </section>`;
+    })
+    .join('');
+  return `<div class="unified-settings" data-unified-settings>
+    <p class="settings-mode-copy" data-dual-mode-copy="${dualModeCopy ? 'true' : 'false'}">${escapeHtml(copyText)}</p>
+    ${presetHtml}
+    ${groupHtml}
+  </div>`;
+}
+
+export function openBridgeSettings(doc, current, apply, options) {
+  const panel = current && typeof current === 'object' ? current : {};
+  let unified = null;
+  if (options && typeof options === 'object') {
+    if (options.unified && typeof options.unified === 'object') unified = options.unified;
+    else if (Array.isArray(options) || Array.isArray(options.groups) || Array.isArray(options.fields)) {
+      unified = options;
+    }
+  }
+  if (!unified && panel.unified && typeof panel.unified === 'object') unified = panel.unified;
+  const unifiedMarkup = unified ? renderUnifiedSettingsView(unified) : '';
   const dialog = doc.createElement('dialog');
   dialog.className = 'bridge-settings';
   dialog.setAttribute('aria-labelledby', 'bridge-settings-title');
@@ -48,6 +523,7 @@ export function openBridgeSettings(doc, current, apply) {
         <p>桥默认放行会话列表、进度和等待。派发任务、执行脚本、引用历史等由 AGY 根据已有授权决定。DSH 会话另有审批规则。</p>
         <p>这里只改面板偏好，不修改全局权限。要查看已有放行项，请到 AGY 的 Settings → General → Global Permissions。</p>
       </details>
+      ${unifiedMarkup}
       <footer>
         <button type="button" class="btn" data-defaults>恢复默认</button>
         <button type="button" class="btn" data-cancel>取消</button>
@@ -57,21 +533,83 @@ export function openBridgeSettings(doc, current, apply) {
   const form = dialog.querySelector('form');
   const { automatic, metrics, groupBy } = form.elements;
   function populate(value) {
-    automatic.checked = value.automatic;
-    metrics.checked = value.metrics;
-    groupBy.value = value.groupBy;
+    const nextValue = normalizeSettings(value);
+    automatic.checked = nextValue.automatic;
+    metrics.checked = nextValue.metrics;
+    groupBy.value = nextValue.groupBy;
   }
-  populate(current);
+  populate(panel);
   dialog.querySelector('[data-defaults]').onclick = () => populate(normalizeSettings());
   dialog.querySelector('[data-cancel]').onclick = () => dialog.close();
   dialog.onclose = () => dialog.remove();
+  const pendingActions = [];
+  let presetSelect = null;
+  if (unified) {
+    presetSelect = typeof dialog.querySelector === 'function'
+      ? dialog.querySelector('[data-preset-select]')
+      : null;
+    const previewHost = typeof dialog.querySelector === 'function'
+      ? dialog.querySelector('[data-preset-preview-host]')
+      : null;
+    if (presetSelect) {
+      presetSelect.onchange = () => {
+        if (!previewHost) return;
+        const nextPreview = previewForPreset(unified, presetSelect.value);
+        previewHost.innerHTML = renderPresetSwitchPreview(nextPreview);
+      };
+    }
+    if (typeof dialog.querySelectorAll === 'function') {
+      const buttons = dialog.querySelectorAll('[data-field-action]');
+      for (const button of Array.from(buttons || [])) {
+        const handler = () => {
+          const action =
+            (button.dataset && typeof button.dataset.fieldAction === 'string' && button.dataset.fieldAction) ||
+            (typeof button.getAttribute === 'function' ? button.getAttribute('data-field-action') : '') ||
+            '';
+          const fieldKey =
+            (button.dataset && typeof button.dataset.key === 'string' && button.dataset.key) ||
+            (typeof button.getAttribute === 'function' ? button.getAttribute('data-key') : '') ||
+            '';
+          if (action === '' || fieldKey === '') return;
+          pendingActions.push({ type: action, key: fieldKey });
+          button.disabled = true;
+          if (typeof unified.onFieldAction === 'function') {
+            unified.onFieldAction({ type: action, key: fieldKey });
+          }
+        };
+        if (typeof button.addEventListener === 'function') {
+          button.addEventListener('click', handler);
+        } else {
+          button.onclick = handler;
+        }
+      }
+    }
+  }
   form.onsubmit = (event) => {
     event.preventDefault();
     const next = normalizeSettings({
-      automatic: automatic.checked, metrics: metrics.checked, groupBy: groupBy.value,
+      automatic: automatic.checked,
+      metrics: metrics.checked,
+      groupBy: groupBy.value,
     });
     dialog.close();
-    apply(next);
+    if (!unified) {
+      apply(next);
+      return;
+    }
+    const { current: fallbackPreset } = presetDataFromInput(unified);
+    const preset =
+      presetSelect && typeof presetSelect.value === 'string' && presetSelect.value !== ''
+        ? presetSelect.value
+        : fallbackPreset;
+    apply(next, {
+      unified: {
+        preset,
+        actions: pendingActions.slice(),
+        preview: previewForPreset(unified, preset),
+        pinnedKeys: Array.isArray(unified.pinnedKeys) ? unified.pinnedKeys.slice() : undefined,
+      },
+    });
   };
   doc.body.append(dialog);
   dialog.showModal();
