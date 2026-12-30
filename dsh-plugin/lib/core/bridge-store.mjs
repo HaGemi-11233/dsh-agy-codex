@@ -99,6 +99,8 @@ const AUDIT_ROTATE_EVERY = 50;
 export const DIALOGUE_EXPORT_ENV = 'DSH_BRIDGE_DIALOGUE_EXPORT';
 
 const NOTIFICATION_LEVELS = new Set(['info', 'warn', 'error']);
+/** Independent inbox kind for background-job completion callbacks. */
+export const JOB_CALLBACK_KIND = 'job_callback';
 const APPROVAL_DECISIONS = new Set(['allow', 'deny']);
 const STEER_MODES = new Set(['auto', 'user', 'system', 'terminate']);
 const MESSAGES_MODES = new Set(['final_only', 'any', 'all']);
@@ -215,10 +217,20 @@ function normalizeRoles(value, fallback = ['assistant']) {
 }
 
 // Legacy callers use seconds. Explicit milliseconds take precedence.
-function waitBudget(opts, fallback = DEFAULT_WAIT_MS) {
+//
+// A caller-supplied absolute `deadlineAtMs` can only TIGHTEN the budget; an
+// already-expired (or zero-balance) deadline stays at 0 and is never raised by
+// a minimum-wait constant. The server pre-computes the granted budget before
+// blocking, and direct store callers get the same guarantee here.
+function waitBudget(opts, fallback = DEFAULT_WAIT_MS, now = Date.now()) {
   const ms = opts.timeoutMs ?? (Number.isFinite(opts.timeoutSec) && opts.timeoutSec >= 0
     ? opts.timeoutSec * 1000 : fallback);
-  return clampWaitMs(ms, fallback);
+  let budget = clampWaitMs(ms, fallback);
+  const rawDeadline = opts.deadlineAtMs;
+  if (rawDeadline !== undefined && rawDeadline !== null && Number.isFinite(Number(rawDeadline))) {
+    budget = Math.min(budget, Math.max(0, Math.floor(Number(rawDeadline) - now)));
+  }
+  return budget;
 }
 
 function clampWaitMs(value, fallback = DEFAULT_WAIT_MS) {
@@ -2321,7 +2333,13 @@ export class BridgeStore {
    *           taskId?: string, workspaceRoot?: string, clientId?: string }} [payload]
    */
   addNotification(payload = {}) {
-    const opts = payload && typeof payload === 'object' ? payload : { text: asText(payload) };
+    const raw = payload && typeof payload === 'object' ? payload : { text: asText(payload) };
+    const declaredKind = asText(raw.kind).trim().toLowerCase();
+    const declaredType = asText(raw.type).trim().toLowerCase();
+    if (declaredKind === JOB_CALLBACK_KIND || declaredType === JOB_CALLBACK_KIND) {
+      return this.addJobCallback(raw);
+    }
+    const opts = raw;
     const sessionId = asText(opts.sessionId).trim();
     const session = sessionId !== '' ? this.sessions.get(sessionId) : null;
     const rawLevel = asText(opts.level).trim().toLowerCase();
@@ -2343,6 +2361,203 @@ export class BridgeStore {
     this.#pushInbox(item);
     this.#audit({ type: 'notification', seq, sessionId, level: item.level, title: item.title });
     return { ok: true, seq, id: item.id, item };
+  }
+
+  // -- inbox: job callbacks (independent of ordinary notifications) --------
+
+  /**
+   * Append a background-job completion callback.
+   *
+   * Callbacks live in the same append-only inbox for ordering, but carry
+   * `kind: 'job_callback'` so they are never mixed into ordinary notification
+   * rendering or listing. Re-adding the same `deliveryId` / `eventId` is
+   * idempotent: the original entry (read or unread) is returned untouched.
+   *
+   * @param {{ deliveryId?: string, eventId?: string, jobId?: string,
+   *           sessionId?: string, title?: string, text?: string, status?: string,
+   *           provider?: string, resultPath?: string, resultAvailability?: string,
+   *           autoResumeBlocked?: boolean, recoveryRequired?: boolean,
+   *           autoWakeAllowed?: boolean, createdAt?: number }} [payload]
+   */
+  addJobCallback(payload = {}) {
+    const opts = payload && typeof payload === 'object' ? payload : { text: asText(payload) };
+    const sessionId =
+      asText(opts.sessionId).trim() || asText(opts.callerSessionId).trim();
+    const session = sessionId !== '' ? this.sessions.get(sessionId) : null;
+    const deliveryId = asText(opts.deliveryId).trim();
+    const eventId = asText(opts.eventId).trim();
+    const jobId = asText(opts.jobId !== undefined ? opts.jobId : opts.taskId).trim();
+    const dedupeKey = deliveryId || eventId;
+    if (dedupeKey !== '') {
+      const existing = this.inbox.find(
+        (item) =>
+          item &&
+          item.kind === JOB_CALLBACK_KIND &&
+          asText(item.deliveryId || item.eventId).trim() === dedupeKey,
+      );
+      if (existing) {
+        return {
+          ok: true,
+          duplicate: true,
+          seq: existing.seq,
+          id: existing.id,
+          item: this.#materializeInboxItem(existing),
+        };
+      }
+    }
+    const seq = this.#nextInboxSeq();
+    const createdAt = Number(opts.createdAt);
+    const item = {
+      seq,
+      kind: JOB_CALLBACK_KIND,
+      id: `jcb_${randomUUID().slice(0, 12)}`,
+      deliveryId,
+      eventId,
+      jobId,
+      taskId: asText(opts.taskId !== undefined ? opts.taskId : jobId).trim(),
+      provider: asText(opts.provider).trim(),
+      status: asText(opts.status).trim(),
+      title: asText(opts.title !== undefined ? opts.title : opts.notification).trim(),
+      text: asText(opts.text !== undefined ? opts.text : opts.message),
+      resultPath: asText(opts.resultPath).trim(),
+      resultAvailability: asText(opts.resultAvailability).trim(),
+      autoResumeBlocked: opts.autoResumeBlocked === true,
+      recoveryRequired: opts.recoveryRequired === true,
+      autoWakeAllowed: opts.autoWakeAllowed !== false,
+      sessionId,
+      workspaceRoot: session ? session.workspaceRoot : asText(opts.workspaceRoot),
+      clientId: session ? session.clientId : asText(opts.clientId),
+      read: false,
+      createdAt: Number.isFinite(createdAt) ? createdAt : Date.now(),
+    };
+    this.#pushInbox(item);
+    this.#audit({
+      type: JOB_CALLBACK_KIND,
+      seq,
+      sessionId,
+      jobId,
+      status: item.status,
+    });
+    return { ok: true, seq, id: item.id, item: this.#materializeInboxItem(item) };
+  }
+
+  addJobCallbackEvent(payload = {}) {
+    return this.addJobCallback(payload);
+  }
+
+  addTaskCallback(payload = {}) {
+    return this.addJobCallback(payload);
+  }
+
+  recordJobCallback(payload = {}) {
+    return this.addJobCallback(payload);
+  }
+
+  addCallbackEvent(payload = {}) {
+    return this.addJobCallback(payload);
+  }
+
+  /**
+   * Atomically CLAIM unread job callbacks (mark them read) so a consecutive
+   * render never presents the same callback twice. Ordinary notifications are
+   * deliberately not claimable through this path.
+   *
+   * @param {{ sessionId?: string, clientId?: string, workspaceRoot?: string,
+   *           limit?: number, markRead?: boolean }} [filter]
+   */
+  claimJobCallbacks(filter = {}) {
+    const opts = filter && typeof filter === 'object' ? filter : {};
+    const sessionId = asText(opts.sessionId).trim();
+    const rawClient = asText(opts.clientId).trim();
+    const clientId = rawClient !== '' ? normalizeClientId(rawClient) : '';
+    const rawRoot = asText(opts.workspaceRoot).trim();
+    const workspaceKey = rawRoot !== '' ? this.normalizeWorkspaceKey(rawRoot) : '';
+    const limit = Math.max(
+      1,
+      Math.min(MAX_INBOX_RETURN, Math.floor(asCount(opts.limit, DEFAULT_INBOX_LIMIT))),
+    );
+    const markRead = opts.markRead !== false;
+    const items = [];
+    for (const raw of this.inbox) {
+      if (!raw || raw.kind !== JOB_CALLBACK_KIND || raw.read === true) continue;
+      if (sessionId !== '' && !matchesSessionScope(raw.sessionId, sessionId)) continue;
+      if (clientId !== '' && normalizeClientId(raw.clientId) !== clientId) continue;
+      if (workspaceKey !== '') {
+        const itemRoot = asText(raw.workspaceRoot).trim();
+        if (itemRoot !== '' && this.normalizeWorkspaceKey(itemRoot) !== workspaceKey) continue;
+      }
+      const item = this.#materializeInboxItem(raw);
+      if (!item) continue;
+      if (markRead) {
+        raw.read = true;
+        raw.claimedAt = Date.now();
+      }
+      items.push({ ...item, claimed: markRead });
+      if (items.length >= limit) break;
+    }
+    return { ok: true, items, count: items.length, lastSeq: this.inboxSeq };
+  }
+
+  claimJobCallbackEvents(filter = {}) {
+    return this.claimJobCallbacks(filter);
+  }
+
+  listJobCallbacks(filter = {}) {
+    return this.listInbox({ ...filter, kind: JOB_CALLBACK_KIND });
+  }
+
+  #jobCallbackLines(items) {
+    const lines = [];
+    for (const callback of items) {
+      const title =
+        sanitizeUntrustedText(asText(callback.title), 120) ||
+        sanitizeUntrustedText(
+          `[Job ${asText(callback.status) || 'terminal'}] ${asText(callback.jobId) || 'unknown'}`,
+          120,
+        );
+      const status = sanitizeUntrustedText(asText(callback.status), 40);
+      const jobId = sanitizeUntrustedText(asText(callback.jobId), 80);
+      const text = sanitizeUntrustedText(asText(callback.text), 180);
+      const resultPath = sanitizeUntrustedText(asText(callback.resultPath), 160);
+      const parts = [`- [${JOB_CALLBACK_KIND}${status ? `:${status}` : ''}${jobId ? ` ${jobId}` : ''}] ${title}`];
+      if (text !== '') parts.push(`: ${text}`);
+      if (resultPath !== '') parts.push(` (result: ${resultPath})`);
+      lines.push(parts.join(''));
+    }
+    if (lines.length > 0) {
+      lines.push(
+        'Job completion callbacks are informational: the job has already run and must not be rerun.',
+      );
+    }
+    return lines;
+  }
+
+  /**
+   * Independent callback presentation path. Claims (marks read) the selected
+   * callbacks as they are rendered, so a second render neither repeats them nor
+   * hides newly arrived ones. Ordinary notifications are never included here.
+   *
+   * @param {string} sessionId
+   * @param {{ maxChars?: number, limit?: number, clientId?: string,
+   *           workspaceRoot?: string }} [options]
+   * @returns {string} `''` when there is no unclaimed callback
+   */
+  renderJobCallbacks(sessionId, options = {}) {
+    const opts = options && typeof options === 'object' ? options : {};
+    const maxChars = Number.isFinite(Number(opts.maxChars)) ? Math.max(0, Math.floor(Number(opts.maxChars))) : 1400;
+    const claimed = this.claimJobCallbacks({
+      sessionId: asText(sessionId).trim(),
+      ...(opts.clientId !== undefined ? { clientId: opts.clientId } : {}),
+      ...(opts.workspaceRoot !== undefined ? { workspaceRoot: opts.workspaceRoot } : {}),
+      ...(opts.limit !== undefined ? { limit: opts.limit } : {}),
+    });
+    if (claimed.items.length === 0) return '';
+    const lines = [`Unclaimed job callbacks (${claimed.items.length}):`, ...this.#jobCallbackLines(claimed.items)];
+    return wrapUntrustedPayload(lines, { maxChars });
+  }
+
+  renderJobCallbackContext(sessionId, options = {}) {
+    return this.renderJobCallbacks(sessionId, options);
   }
 
   // -- inbox: questions ----------------------------------------------------
@@ -2706,6 +2921,7 @@ export class BridgeStore {
    *
    * @param {string} sessionId
    * @param {{ maxChars?: number, now?: number, includeNotifications?: boolean,
+   *           includeJobCallbacks?: boolean,
    *           includePromptedAsks?: boolean, includePromptedApprovals?: boolean }} [options]
    * @returns {string} `''` when nothing is pending
    */
@@ -2716,6 +2932,12 @@ export class BridgeStore {
     const includeNotifications = opts.includeNotifications === true;
     const includePromptedAsks = opts.includePromptedAsks === true;
     const includePromptedApprovals = opts.includePromptedApprovals === true;
+    // Job callbacks are a first-class, independently claimed stream: they are
+    // rendered by default, but ordinary notifications stay opt-in so enabling
+    // callback delivery never floods the prompt with unrelated notifications.
+    const jobCallbacks = opts.includeJobCallbacks === false
+      ? []
+      : this.claimJobCallbacks({ sessionId: id, limit: 6 }).items;
 
     const pendingApprovals = this.listPendingApprovals({ sessionId: id }).filter(
       (approval) => includePromptedApprovals || approval.prompted !== true,
@@ -2727,7 +2949,14 @@ export class BridgeStore {
       ? this.listInbox({ sessionId: id, unreadOnly: true, kind: 'notification', limit: 6 }).items
       : [];
 
-    if (pendingApprovals.length === 0 && pendingAsks.length === 0 && unread.length === 0) return '';
+    if (
+      pendingApprovals.length === 0 &&
+      pendingAsks.length === 0 &&
+      unread.length === 0 &&
+      jobCallbacks.length === 0
+    ) {
+      return '';
+    }
 
     const lines = [];
     if (pendingApprovals.length > 0) {
@@ -2746,6 +2975,10 @@ export class BridgeStore {
         const options = ask.options.map((option) => sanitizeUntrustedText(option, 80)).join(', ');
         lines.push(`- [${ask.askId}] ${question}${options ? ` [options: ${options}]` : ''}`);
       }
+    }
+    if (jobCallbacks.length > 0) {
+      lines.push(`Unclaimed job callbacks (${jobCallbacks.length}):`);
+      lines.push(...this.#jobCallbackLines(jobCallbacks));
     }
     if (unread.length > 0) {
       lines.push(`Unread peer notifications (${unread.length}):`);

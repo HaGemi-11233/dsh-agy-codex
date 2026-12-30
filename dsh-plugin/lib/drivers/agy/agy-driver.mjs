@@ -185,6 +185,58 @@ function toFailure(error, fallbackCode) {
   return { code, message };
 }
 
+/** @param {unknown} value */
+function modelText(value) {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+/**
+ * Extract a model actually reported by the executor. `confirmedModel` wins
+ * over the legacy `model` alias; anything absent yields `''`.
+ *
+ * @param {unknown} value
+ * @returns {string}
+ */
+function reportedModelOf(value) {
+  if (!value || typeof value !== 'object') return '';
+  const record = /** @type {Record<string, any>} */ (value);
+  return (
+    modelText(record.confirmedModel) ||
+    modelText(record.model) ||
+    modelText(record.actualModel) ||
+    modelText(record.modelId)
+  );
+}
+
+/**
+ * Distinguish the requested model from the model the executor actually
+ * reported. An unreported model is never backfilled from the request.
+ *
+ * @param {unknown} requestedRaw
+ * @param {unknown} turned
+ * @returns {{
+ *   requestedModel: string,
+ *   confirmedModel: string|null,
+ *   modelConfirmationStatus: 'confirmed'|'unconfirmed',
+ *   substitutionReason: string|null,
+ * }}
+ */
+function buildModelReceipt(requestedRaw, turned) {
+  const requestedModel = modelText(requestedRaw);
+  const reported = reportedModelOf(turned);
+  const confirmedModel = reported === '' ? null : reported;
+  const modelConfirmationStatus = confirmedModel === null ? 'unconfirmed' : 'confirmed';
+  let substitutionReason = null;
+  if (confirmedModel === null) {
+    substitutionReason = requestedModel === ''
+      ? 'executor did not report the model actually used'
+      : `executor did not report the model actually used; requested model "${requestedModel}" is unconfirmed`;
+  } else if (requestedModel !== '' && confirmedModel !== requestedModel) {
+    substitutionReason = `executor reported model "${confirmedModel}" instead of requested model "${requestedModel}"`;
+  }
+  return { requestedModel, confirmedModel, modelConfirmationStatus, substitutionReason };
+}
+
 /**
  * AGY peer driver.
  *
@@ -192,8 +244,9 @@ function toFailure(error, fallbackCode) {
  *   - `binPath` / `probeFn`: binary availability injection.
  *   - `runnerFn(input)`: fully injected turn runner for unit tests. Receives
  *     `{ binPath, args, cwd, env, prompt, sandboxMode, headlessDenyOnAsk,
- *     timeoutSec, mode }` and may return a string or
- *     `{ text, stdout, usage, conversationId, exitCode, stderr }`.
+ *     timeoutSec, mode, conversationId, model }` and may return a string or
+ *     `{ text, stdout, usage, conversationId, model, confirmedModel, exitCode,
+ *     stderr }`. Only an actually reported model counts as confirmed.
  *   - `ledger`: UnifiedLedger-compatible `{ record, recordQuota }`.
  *   - `handoffPool`: a `HandoffCasPool` or compatible `{ get, putCas }`.
  *   - `allowedWorkspaces`: explicit workspace roots for permission scoping.
@@ -373,6 +426,7 @@ export class AgyDriver {
 
     const text = String(turned && turned.text ? turned.text : '');
     const usage = normalizeUsageSafe(turned && turned.usage);
+    const modelReceipt = buildModelReceipt(options.model, turned);
     const result = {
       ok: true,
       code: 'OK',
@@ -380,8 +434,11 @@ export class AgyDriver {
       engine: (turned && turned.engine) || (this.runnerFn ? 'agy_runner' : this.engine === 'acp' ? 'acp' : 'agy_cli'),
       text,
       conversationId: String((turned && turned.conversationId) || conversationId),
-      model: String((turned && turned.model) || options.model || ''),
-      requestedModel: String(options.model || ''),
+      model: modelReceipt.confirmedModel,
+      requestedModel: modelReceipt.requestedModel,
+      confirmedModel: modelReceipt.confirmedModel,
+      modelConfirmationStatus: modelReceipt.modelConfirmationStatus,
+      substitutionReason: modelReceipt.substitutionReason,
       usage,
       tokenCountEventCount: null,
       rateLimits: null,
@@ -438,6 +495,7 @@ export class AgyDriver {
         timeoutSec,
         mode,
         conversationId,
+        model: modelText(options.model),
       });
       return this._normalizeRunnerResult(raw);
     }
@@ -473,6 +531,7 @@ export class AgyDriver {
         extraArgs: Array.isArray(options.extraArgs) ? options.extraArgs : [],
         env: this._baseEnv(),
         conversationId,
+        model: modelText(options.model),
         allowedWorkspaces: this.allowedWorkspaces.length > 0 ? this.allowedWorkspaces : [cwd],
         sandboxMode: 'read-only',
         headlessDenyOnAsk: true,
@@ -485,11 +544,13 @@ export class AgyDriver {
         if (acp && acp.code) error.code = acp.code;
         throw classifyAgyError(error);
       }
+      const acpConfirmedModel = modelText(acp.confirmedModel);
       return {
         text: String(acp.text || ''),
         usage: acp.usage && typeof acp.usage === 'object' ? acp.usage : null,
         conversationId: String(acp.conversationId || conversationId || ''),
         engine: 'acp',
+        ...(acpConfirmedModel !== '' ? { confirmedModel: acpConfirmedModel } : {}),
       };
     }
 
@@ -537,11 +598,15 @@ export class AgyDriver {
       throw classifyAgyError(error);
     }
     const text = String(record.text ?? record.stdout ?? record.output ?? '');
+    const reportedModel = reportedModelOf(record);
     return {
       text,
       usage: record.usage && typeof record.usage === 'object' ? record.usage : null,
       ...(record.conversationId ? { conversationId: String(record.conversationId) } : {}),
       ...(record.engine ? { engine: String(record.engine) } : {}),
+      ...(reportedModel !== ''
+        ? { model: reportedModel, confirmedModel: reportedModel }
+        : {}),
     };
   }
 

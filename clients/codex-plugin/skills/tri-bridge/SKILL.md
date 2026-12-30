@@ -78,6 +78,7 @@ dsh_cancel_turn({ sessionId, reason? })         → 只取消本桥拥有的在�
 - `requestId` 是幂等键：网络重试时带同一个 `requestId`，服务端复用已创建的会话/回合，不会重复建会话。
 - `waitId` 透传服务端用于关联一次等待，按回包原样带回即可。
 - **单任务或首轮建会话**：优先一步到位调用 `dsh_create_session({ cwd, prompt })`（不要先建空会话再多一轮 `dsh_send_message`，省 1 轮交互 + 1 次审批）。
+- **派发给 DSH 的 Prompt 防阻塞纪律（强制）**：派发给 DSH 的 `prompt` / `text` 必须附加「**写完即停、禁止多轮静态通读自检、禁止调用 `ask_user_question`、禁止触发 Ask user Approval 人工审批阻塞（如越界写工作区外路径、高危/需宿主弹窗确认的命令或阻塞式审批请求；遇范围冲突、歧义或需特权操作直接书面汇报并结束回合交由主控裁决）**」。
 - **多独立任务并行**：优先使用 `dsh_dispatch_chunks({ cwd, chunks: [{ chunkId, ownedFiles, verifyCmd, prompt, ... }], maxConcurrency: 3 })` 一轮完成契约校验 + Wave 0 并发派发（仅需 1 次审批，校验失败零副作用拒单）；随后把回包里的 `targets` 直接传给 `dsh_wait({ targets, timeoutSec: 210, returnWhen: 'all_or_urgent', waitMode: 'turn_end' })`。
 - 若确实需要分别调用多个互不依赖的工具（如多路 `dsh_create_session` / `dsh_send_message`），**同轮并发发出**而非串行拆轮。
 - 长任务等待优先长阻塞（`timeoutSec: 210`），**严禁** 2s 短等待高频轮询。

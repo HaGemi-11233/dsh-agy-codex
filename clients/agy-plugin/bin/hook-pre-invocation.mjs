@@ -374,7 +374,11 @@ function transcriptFileCandidates(input, env, deps, conversationId) {
 function latestUserTextFromHookPayload(input, env, deps) {
   if (!input || typeof input !== 'object') return '';
   const promptKeys = [
+    'lastUserInput',
+    'last_user_input',
     'prompt',
+    'message',
+    'text',
     'userPrompt',
     'user_prompt',
     'latestUserMessage',

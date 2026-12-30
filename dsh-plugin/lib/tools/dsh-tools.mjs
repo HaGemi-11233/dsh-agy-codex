@@ -86,6 +86,7 @@ const RUN_TOOL_MATRIX = Object.freeze([
       'workspaceRoot',
       'sandboxMode',
       'timeoutSec',
+      'model',
       'conversationId',
       'async',
       'requestId',
@@ -136,6 +137,89 @@ function asText(value) {
 /** @param {unknown} raw */
 function asObject(raw) {
   return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+}
+
+/**
+ * Trusted DSH tool execution identity. `execute(args, exec)` receives the
+ * executor-owned `ToolRunContext`; only `exec.agent.id` (the session-backed
+ * agent identity) is trusted. Args, cwd, focus or server-global state are never
+ * used to guess a caller session.
+ *
+ * @param {unknown} exec
+ * @returns {string}
+ */
+function trustedCallerSessionId(exec) {
+  const context = asObject(exec);
+  const agent = asObject(context.agent);
+  const session = asObject(agent.session);
+  const candidates = [
+    agent.id,
+    agent.sessionId,
+    session.id,
+    context.sessionId,
+    asObject(context.session).id,
+  ];
+  for (const candidate of candidates) {
+    const text = asText(candidate).trim();
+    if (text !== '') return text;
+  }
+  return '';
+}
+
+function jobRecordOf(value) {
+  const object = asObject(value);
+  return object.job && typeof object.job === 'object' && !Array.isArray(object.job)
+    ? object.job
+    : object;
+}
+
+/**
+ * A status/wait/cancel target must belong to the tool's provider and to the
+ * trusted caller session recorded at submit. Mismatch never exposes the job.
+ *
+ * @param {unknown} value
+ * @param {string} expectedProvider
+ * @param {unknown} exec
+ * @param {string} jobId
+ * @returns {Record<string, any>}
+ */
+function authorizeJobAccess(value, expectedProvider, exec, jobId) {
+  const record = jobRecordOf(value);
+  const envelope = asObject(value);
+  const actualProvider = asText(
+    record.provider !== undefined ? record.provider : envelope.provider,
+  )
+    .trim()
+    .toLowerCase();
+  if (actualProvider !== '' && actualProvider !== expectedProvider) {
+    return {
+      ok: false,
+      code: 'PROVIDER_MISMATCH',
+      provider: expectedProvider,
+      jobId,
+      actualProvider,
+      recoverable: false,
+      error: `job ${jobId} belongs to provider ${actualProvider}, not ${expectedProvider}`,
+    };
+  }
+  const metadata = asObject(record.metadata !== undefined ? record.metadata : envelope.metadata);
+  const owner = asText(
+    record.callerSessionId || metadata.callerSessionId || envelope.callerSessionId || '',
+  ).trim();
+  const callerSessionId = trustedCallerSessionId(exec);
+  if (owner !== '' && owner !== callerSessionId) {
+    return {
+      ok: false,
+      code: 'JOB_OWNERSHIP_MISMATCH',
+      provider: expectedProvider,
+      jobId,
+      owner,
+      callerSessionId: callerSessionId || null,
+      recoverable: false,
+      error: `job ${jobId} belongs to another caller session`,
+    };
+  }
+  return { ok: true, record, actualProvider, callerSessionId };
 }
 
 /** @param {unknown} value @returns {number} */
@@ -221,7 +305,7 @@ function withCordisShape(definition) {
   const definition_ = /** @type {any} */ (definition);
   const run = definition_.handler;
   definition_.output = { schema: OUT_SCHEMA, render: renderToolOutput };
-  definition_.execute = async (args = {}) => {
+  definition_.execute = async (args = {}, exec = null) => {
     const requested = asObject(args);
     const verboseRequested = requested.verbose === true;
     let input = requested;
@@ -229,7 +313,7 @@ function withCordisShape(definition) {
       input = { ...requested };
       delete input.verbose;
     }
-    const result = await run(input);
+    const result = await run(input, exec);
     if (isVerboseResponse({ verbose: verboseRequested })) return toToolResult(result);
     return toSparseToolResult(compactResponse(result, { verbose: false }));
   };
@@ -348,8 +432,10 @@ function runToolSchema(entry) {
     sessionKey: { type: 'string', description: 'Logical session lock key (one non-terminal Job per key).' },
     executionTimeoutSec: { type: 'number', description: 'Wall-clock budget for the async Job itself.' },
   };
-  if (entry.provider === 'codex') properties.model = { type: 'string', description: 'Optional model override.' };
-  else properties.conversationId = { type: 'string', description: 'Optional AGY conversation id to continue.' };
+  properties.model = { type: 'string', description: 'Optional model override.' };
+  if (entry.provider !== 'codex') {
+    properties.conversationId = { type: 'string', description: 'Optional AGY conversation id to continue.' };
+  }
   return { type: 'object', additionalProperties: false, required: ['prompt'], properties };
 }
 
@@ -857,7 +943,7 @@ export async function registerUnifiedDshTools(ctx, deps = {}) {
         description: `${entry.title}. Workspace-scoped and credential-path denied; approvalPolicy is forced to never.`,
         parameters: runToolSchema(entry),
         inputSchema: runToolSchema(entry),
-        async handler(input) {
+        async handler(input, exec) {
           const args = asObject(input);
           if (!driver) return unavailableResult(driver, entry.provider);
           if (!probe.available) return unavailableResult(driver, entry.provider);
@@ -888,6 +974,10 @@ export async function registerUnifiedDshTools(ctx, deps = {}) {
           const timeoutSec = asPositiveInt(args.timeoutSec, 240);
           const sandboxMode = asEnum(args.sandboxMode, SANDBOX_MODES, 'read-only');
           const taskId = asText(args.taskId).trim();
+          const model = asText(args.model).trim();
+          const conversationId = entry.provider === 'codex' ? '' : asText(args.conversationId).trim();
+          const callerSessionId = trustedCallerSessionId(exec);
+          const autoWakeAllowed = callerSessionId !== '';
           const workspaceRoot = asText(args.workspaceRoot).trim() || scoped.cwd;
 
           const payload = {
@@ -900,11 +990,8 @@ export async function registerUnifiedDshTools(ctx, deps = {}) {
             approvalPolicy: 'never',
             mode: entry.provider === 'codex' ? 'codex_run' : 'agy_run',
           };
-          if (entry.provider === 'codex') payload.model = asText(args.model).trim();
-          else {
-            const conversationId = asText(args.conversationId).trim();
-            if (conversationId !== '') payload.conversationId = conversationId;
-          }
+          payload.model = model;
+          if (conversationId !== '') payload.conversationId = conversationId;
 
           /**
            * One provider turn. `extra` only ever carries the Job signal/handle,
@@ -960,10 +1047,25 @@ export async function registerUnifiedDshTools(ctx, deps = {}) {
               provider: entry.provider,
               action: entry.provider === 'codex' ? 'codex_run' : 'agy_run',
               workspaceRoot,
+              model: model || undefined,
+              taskId: taskId || undefined,
+              sandboxMode,
+              approvalPolicy: 'never',
+              ...(conversationId !== '' ? { conversationId } : {}),
+              callerSessionId: callerSessionId || undefined,
+              autoWakeAllowed,
               sessionKey: asText(args.sessionKey).trim() || undefined,
               requestId: requestId === '' ? undefined : requestId,
               prompt,
-              metadata: { source: 'dsh-tools', tool: entry.name, sandboxMode, taskId },
+              metadata: {
+                source: 'dsh-tools',
+                tool: entry.name,
+                sandboxMode,
+                taskId,
+                ...(model !== '' ? { model } : {}),
+                ...(callerSessionId !== '' ? { callerSessionId } : {}),
+                autoWakeAllowed,
+              },
               ...(Object.keys(budgets).length > 0 ? { budgets } : {}),
               run: (jobCtx) =>
                 invokeTurn({
@@ -991,6 +1093,8 @@ export async function registerUnifiedDshTools(ctx, deps = {}) {
               jobId: submitted.jobId,
               requestId: asText(submitted.requestId) || null,
               reused: submitted.reused === true,
+              callerSessionId: asText(submitted.callerSessionId) || callerSessionId || null,
+              autoWakeAllowed: submitted.autoWakeAllowed === true,
               taskStatus,
               waitStatus: waitStatusForTask(taskStatus),
               job: submitted.job,
@@ -1028,7 +1132,7 @@ export async function registerUnifiedDshTools(ctx, deps = {}) {
         description: `Report the true status of one ${entry.provider} async job (shared JobRuntime first, legacy in-driver consult jobs second).`,
         parameters: jobToolSchema(),
         inputSchema: jobToolSchema(),
-        async handler(input) {
+        async handler(input, exec) {
           const args = asObject(input);
           const jobId = asText(args.jobId).trim();
           if (jobId === '') {
@@ -1037,13 +1141,19 @@ export async function registerUnifiedDshTools(ctx, deps = {}) {
           const runtime = resolveJobRuntime(options, serverHandle);
           const found = runtime ? runtime.getJob(jobId) : null;
           if (found && found.ok === true) {
+            const access = authorizeJobAccess(found, entry.provider, exec, jobId);
+            if (!access.ok) return access;
             const taskStatus = asText(found.status) || 'queued';
             return { ...found, provider: entry.provider, jobId, taskStatus, waitStatus: waitStatusForTask(taskStatus) };
           }
           if (driver && typeof driver.getConsultJob === 'function') {
             try {
               const legacy = driver.getConsultJob(jobId);
-              if (legacy && legacy.ok !== false) return legacy;
+              if (legacy && legacy.ok !== false) {
+                const access = authorizeJobAccess(legacy, entry.provider, exec, jobId);
+                if (!access.ok) return access;
+                return legacy;
+              }
             } catch {
               /* fall through to JOB_NOT_FOUND */
             }
@@ -1063,7 +1173,7 @@ export async function registerUnifiedDshTools(ctx, deps = {}) {
           timeoutMs: { type: 'number', description: 'How long to block, in milliseconds (floored at 1000).' },
           timeoutSec: { type: 'number', description: 'Same budget in seconds.' },
         }),
-        async handler(input) {
+        async handler(input, exec) {
           const args = asObject(input);
           const jobId = asText(args.jobId).trim();
           if (jobId === '') {
@@ -1077,6 +1187,13 @@ export async function registerUnifiedDshTools(ctx, deps = {}) {
               provider: entry.provider,
               error: 'no JobRuntime is attached to this tool mount',
             };
+          }
+          if (typeof runtime.getJob === 'function') {
+            const target = runtime.getJob(jobId, { includePrompt: false });
+            if (target && target.ok === true) {
+              const access = authorizeJobAccess(target, entry.provider, exec, jobId);
+              if (!access.ok) return access;
+            }
           }
 
           const budget = computeEffectiveWaitBudget({
@@ -1127,7 +1244,7 @@ export async function registerUnifiedDshTools(ctx, deps = {}) {
         description: `Cancel one ${entry.provider} async job: abort it, kill only its registered PIDs and release its session/thread locks.`,
         parameters: jobToolSchema({ reason: { type: 'string', description: 'Optional cancel reason.' } }),
         inputSchema: jobToolSchema({ reason: { type: 'string', description: 'Optional cancel reason.' } }),
-        async handler(input) {
+        async handler(input, exec) {
           const args = asObject(input);
           const jobId = asText(args.jobId).trim();
           if (jobId === '') {
@@ -1141,6 +1258,13 @@ export async function registerUnifiedDshTools(ctx, deps = {}) {
               provider: entry.provider,
               error: 'no JobRuntime is attached to this tool mount',
             };
+          }
+          if (typeof runtime.getJob === 'function') {
+            const target = runtime.getJob(jobId, { includePrompt: false });
+            if (target && target.ok === true) {
+              const access = authorizeJobAccess(target, entry.provider, exec, jobId);
+              if (!access.ok) return access;
+            }
           }
           const result = runtime.cancelJob(jobId, {
             reason: asText(args.reason).trim() || `${entry.provider}_cancel`,

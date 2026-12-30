@@ -38,6 +38,51 @@ import {
   resolveProgressRulesConfig,
   shouldMountProgressRules,
 } from './lib/progress-rules/index.mjs';
+import {
+  DEFAULT_TOKEN_USAGE_MODE,
+  TOKEN_USAGE_MODES,
+  ensureSharedSettingsSnapshot,
+  normalizeTokenUsageMode,
+  patchSharedSettings,
+  readSharedSettings,
+} from './lib/core/plugin-settings.mjs';
+
+/**
+ * `@deepseek-ai/schemastery` ships with the DSH host, not this zero-dependency
+ * package. Load it optionally: a missing module simply falls back to no Config
+ * schema (the bridge still boots), and a present module validates the exposed
+ * settings.
+ */
+let Schema = null;
+try {
+  const loaded = await import('@deepseek-ai/schemastery');
+  const candidate = loaded && (loaded.default ?? loaded.Schema);
+  if (
+    typeof candidate === 'function' &&
+    typeof candidate.object === 'function' &&
+    typeof candidate.union === 'function'
+  ) {
+    Schema = candidate;
+  }
+} catch {
+  Schema = null;
+}
+
+/**
+ * DSH plugin config schema. `progressRules` stays open (`any`) so existing
+ * boolean and object configurations keep working; `tokenUsageMode` exposes the
+ * four supported display modes.
+ */
+export const Config = Schema
+  ? Schema.object({
+      tokenUsageMode: Schema.union([...TOKEN_USAGE_MODES])
+        .default(DEFAULT_TOKEN_USAGE_MODE)
+        .description('Token usage display mode in the AGY native session UI (both / turn / step / off).'),
+      progressRules: Schema.any().description(
+        'Progress-rules configuration: true, false, or an object; object structure is preserved.',
+      ),
+    })
+  : undefined;
 
 export const name = SERVICE_NAME;
 export const inject = [];
@@ -126,7 +171,7 @@ function sessionIdOf(context) {
  *   allowedWorkspaces: string[], ledgerPath?: string,
  *   deltaLedgerPath: string, codexCompensateUserConfig: boolean, codexHome: string,
  *   peerTools: boolean, exposeUnavailablePeerTools: boolean,
- *   injectPromptContext: boolean, progressRules: unknown,
+ *   injectPromptContext: boolean, progressRules: unknown, tokenUsageMode: unknown,
  * }}
  */
 function normalizeConfig(rawConfig, ctx = null) {
@@ -183,6 +228,7 @@ function normalizeConfig(rawConfig, ctx = null) {
     exposeUnavailablePeerTools: cfg.exposeUnavailablePeerTools === true,
     injectPromptContext: cfg.injectPromptContext !== false,
     progressRules: cfg.progressRules,
+    tokenUsageMode: cfg.tokenUsageMode,
   };
 }
 
@@ -371,6 +417,84 @@ function injectPromptContext(ctx, store, options = {}) {
 }
 
 /**
+ * Public, JSON-shaped view of the shared preferences. Unknown fields stay in
+ * the authoritative document; this view only advertises the values this bridge
+ * consumes.
+ *
+ * @param {Record<string, any>} document
+ */
+function sharedSettingsView(document) {
+  const source = asObject(document);
+  const view = {
+    path: asText(source.settingsPath),
+    snapshotPath: asText(source.snapshotPath),
+    revision: Number.isInteger(source.revision) && source.revision >= 0 ? source.revision : 0,
+    schemaVersion:
+      Number.isInteger(source.schemaVersion) && source.schemaVersion >= 0 ? source.schemaVersion : 1,
+    presetVersion:
+      Number.isInteger(source.presetVersion) && source.presetVersion >= 0 ? source.presetVersion : 1,
+    tokenUsageMode: normalizeTokenUsageMode(source.tokenUsageMode),
+  };
+  if (Object.prototype.hasOwnProperty.call(source, 'progressRules')) {
+    view.progressRules = source.progressRules;
+  }
+  return view;
+}
+
+/**
+ * Explicit user change only: a leaf patch plus the revision the user saw.
+ * Startup and environment overrides never call this.
+ *
+ * @param {Record<string, any>} patch
+ * @param {{ expectedRevision?: number, env?: Record<string,string|undefined>, settingsPath?: string }} [options]
+ * @returns {Record<string, any>}
+ */
+function commitExplicitSharedSettings(patch, options = {}) {
+  const opts = asObject(options);
+  const expectedRevision = opts.expectedRevision;
+  if (!Number.isInteger(expectedRevision) || expectedRevision < 0) {
+    return {
+      ok: false,
+      code: 'REVISION_REQUIRED',
+      error: 'an explicit settings update must include a non-negative integer expectedRevision',
+    };
+  }
+  const candidate = asObject(patch);
+  const fields = Object.keys(candidate);
+  if (fields.length === 0) {
+    return { ok: false, code: 'INVALID_PATCH', error: 'a non-empty leaf patch is required' };
+  }
+  const allowed = new Set(['tokenUsageMode', 'progressRules']);
+  const unsupported = fields.filter((field) => !allowed.has(field));
+  if (unsupported.length > 0) {
+    return {
+      ok: false,
+      code: 'UNSUPPORTED_SETTING',
+      fields: unsupported,
+      error: `unsupported shared setting(s): ${unsupported.join(', ')}`,
+    };
+  }
+  return patchSharedSettings(candidate, {
+    expectedRevision,
+    ...(opts.env && typeof opts.env === 'object' ? { env: opts.env } : {}),
+    ...(typeof opts.settingsPath === 'string' && opts.settingsPath.trim() !== ''
+      ? { settingsPath: opts.settingsPath }
+      : {}),
+  });
+}
+
+/**
+ * Standalone explicit-update entry point (same contract as the service method).
+ *
+ * @param {Record<string, any>} patch
+ * @param {{ expectedRevision?: number, env?: Record<string,string|undefined>, settingsPath?: string }} [options]
+ * @returns {Record<string, any>}
+ */
+export function updateSharedSettings(patch, options = {}) {
+  return commitExplicitSharedSettings(patch, options);
+}
+
+/**
  * Bring the whole bridge up: one store, one ledger, one engine, one handoff pool,
  * one host adapter, one driver per peer, one server.
  *
@@ -379,6 +503,42 @@ function injectPromptContext(ctx, store, options = {}) {
  * @returns {Promise<object>} the bridge service
  */
 async function bootPlugin(ctx, config) {
+  // Startup is read-only with respect to user preferences: load the shared
+  // document, validate/rebuild only the derived snapshot, never rewrite the
+  // authoritative file or persist process-local environment overrides.
+  let sharedDocument;
+  try {
+    sharedDocument = readSharedSettings();
+  } catch (error) {
+    sharedDocument = {
+      schemaVersion: 1,
+      revision: 0,
+      presetVersion: 1,
+      updatedAt: null,
+      tokenUsageMode: DEFAULT_TOKEN_USAGE_MODE,
+    };
+    warn(ctx, `dsh-agy-codex: shared settings unreadable: ${asText(error && error.message) || String(error)}`);
+  }
+  try {
+    const ensured = ensureSharedSettingsSnapshot();
+    if (ensured && ensured.ok === false) {
+      warn(
+        ctx,
+        `dsh-agy-codex: shared settings snapshot not rebuilt: ${asText(ensured.error || ensured.code) || 'unknown error'}`,
+      );
+    }
+  } catch (error) {
+    warn(
+      ctx,
+      `dsh-agy-codex: shared settings snapshot unavailable: ${asText(error && error.message) || String(error)}`,
+    );
+  }
+  let sharedTokenUsageMode = normalizeTokenUsageMode(sharedDocument.tokenUsageMode);
+  let sharedSettingsInfo = sharedSettingsView(sharedDocument);
+  const sharedProgressRules = Object.prototype.hasOwnProperty.call(sharedDocument, 'progressRules')
+    ? sharedDocument.progressRules
+    : undefined;
+
   const store = new BridgeStore({ allowedWorkspaces: config.allowedWorkspaces });
   const ledger = new UnifiedLedger(config.ledgerPath ? { ledgerPath: config.ledgerPath } : {});
   const capabilityHealth = new CapabilityHealthRegistry();
@@ -464,8 +624,10 @@ async function bootPlugin(ctx, config) {
   );
 
   // 内置 progress-rules：默认开启（config.progressRules !== false），支持 true / false / 配置对象。
+  // 插件配置未显式给出时回退到共享设置里的 progressRules（只读，不回写）。
   // 挂载前先做自动避让，避免与独立安装的 @local/dsh-progress-rules 双重注入。
-  const progressRulesConfig = resolveProgressRulesConfig(config.progressRules);
+  const progressRulesInput = config.progressRules !== undefined ? config.progressRules : sharedProgressRules;
+  const progressRulesConfig = resolveProgressRulesConfig(progressRulesInput);
   let progressRulesDisposer = null;
   const mountProgressRules = (target) => {
     if (progressRulesConfig === null) return;
@@ -483,7 +645,7 @@ async function bootPlugin(ctx, config) {
               },
             })
           : target;
-      if (!shouldMountProgressRules(host, config.progressRules)) {
+      if (!shouldMountProgressRules(host, progressRulesInput)) {
         try {
           ctx?.logger?.info?.(
             '[dsh-agy-codex] standalone progress-rules detected, skipping built-in registration',
@@ -582,6 +744,25 @@ async function bootPlugin(ctx, config) {
     toolsMode: toolMount.mode,
     toolsReady: toolMount.ready,
     probes,
+    sharedSettings: sharedSettingsInfo,
+    get tokenUsageMode() {
+      return sharedTokenUsageMode;
+    },
+    /** Read the authoritative shared settings (live, read-only). */
+    getSharedSettings() {
+      return readSharedSettings();
+    },
+    /** Explicit user update: leaf patch + the revision the caller observed. */
+    updateSharedSettings(patch, options = {}) {
+      const result = commitExplicitSharedSettings(patch, options);
+      if (result && result.ok === true && result.document) {
+        sharedTokenUsageMode = normalizeTokenUsageMode(result.document.tokenUsageMode);
+        Object.assign(sharedSettingsInfo, sharedSettingsView(result.document));
+        sharedSettingsInfo.path = asText(result.settingsPath);
+        sharedSettingsInfo.snapshotPath = asText(result.snapshotPath);
+      }
+      return result;
+    },
     store,
     ledger,
     deltaLedger,

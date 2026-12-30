@@ -26,6 +26,7 @@ import { Transform } from 'node:stream';
 
 import { BridgeStore } from '../dsh-plugin/lib/core/bridge-store.mjs';
 import { startUnifiedBridgeServer } from '../dsh-plugin/lib/core/bridge-server.mjs';
+import { issueCallerTicket } from '../dsh-plugin/lib/core/caller-ticket.mjs';
 import { DIALOGUE_FILE, MANIFEST_FILE, readDialogueSlice } from '../dsh-plugin/lib/core/dialogue-exporter.mjs';
 import {
   createSessionResolver,
@@ -1024,7 +1025,17 @@ test('POST /bridge/quote requires host-confirmed challenge; once and workspace m
     assert.equal(onceConfirm.json.grantMode, 'once');
     assert.equal(onceConfirm.json.permission, 'dialogue');
 
-    const once = await requestJson(quoteUrl, { method: 'POST', headers: auth, body: bodyB });
+    const onceTicket = issueCallerTicket({
+      hookSecret: client.hookSecret,
+      bootId: client.bootId,
+      callerSessionId,
+      toolName: 'dsh_quote_session',
+    });
+    const once = await requestJson(quoteUrl, {
+      method: 'POST',
+      headers: { ...auth, 'x-bridge-caller-ticket': onceTicket },
+      body: bodyB,
+    });
     assert.equal(once.status, 200, once.text);
     assert.equal(once.json.ok, true);
     assert.match(once.json.text, /跨区B问题/);

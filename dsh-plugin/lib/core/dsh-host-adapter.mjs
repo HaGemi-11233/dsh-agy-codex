@@ -293,6 +293,7 @@ function hostSessionRoot(raw) {
 export class DshHostAdapter {
   #lifecycleDispose = null;
   #disposed = false;
+  #callbackInFlight = new Set();
 
   /**
    * @param {object} [ctx] Cordis context; may be `null` in unit tests
@@ -315,6 +316,11 @@ export class DshHostAdapter {
     };
     /** @type {Map<string, object>} sessionId -> session-scoped permission FSM state */
     this.permissionStates = new Map();
+    /** Optional shared JobRuntime used by the independent callback delivery path. */
+    this.jobRuntime =
+      opts.jobRuntime && typeof opts.jobRuntime === 'object' && typeof opts.jobRuntime.getPendingEvents === 'function'
+        ? opts.jobRuntime
+        : null;
   }
 
   /** @returns {object|null} */
@@ -986,6 +992,233 @@ export class DshHostAdapter {
       transport: delivery.ok ? 'host' : 'store', degraded: !delivery.ok,
       method: delivery.ok ? delivery.method : 'store.appendMessage', notes: delivery.notes,
     };
+  }
+
+  /** Attach (or replace) the shared JobRuntime used for callback delivery. */
+  attachJobRuntime(jobRuntime) {
+    if (jobRuntime && typeof jobRuntime === 'object' && typeof jobRuntime.getPendingEvents === 'function') {
+      this.jobRuntime = jobRuntime;
+    }
+    return this.jobRuntime;
+  }
+
+  setJobRuntime(jobRuntime) {
+    return this.attachJobRuntime(jobRuntime);
+  }
+
+  #resolveJobRuntime(options = {}) {
+    const opts = options && typeof options === 'object' && !Array.isArray(options) ? options : {};
+    for (const candidate of [opts.jobRuntime, this.jobRuntime, this.getService('jobRuntime')]) {
+      if (candidate && typeof candidate === 'object' && typeof candidate.getPendingEvents === 'function') {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  #callbackText(event) {
+    const title = asText(event.title || event.notification).trim();
+    const status = asText(event.status).trim();
+    const lines = [
+      title || `[Job ${status || 'terminal'}] ${asText(event.jobId, 'unknown')}`,
+    ];
+    if (event.resultAvailability && event.resultAvailability !== 'available') {
+      lines.push(`Result availability: ${asText(event.resultAvailability)}`);
+    }
+    const resultPath = asText(event.resultPath).trim();
+    if (resultPath !== '') lines.push(`Result: ${resultPath}`);
+    lines.push('This is a completion callback; the job has already run and must not be rerun.');
+    return lines.join('\n');
+  }
+
+  /**
+   * Drain pending `job_callback` events through the host's existing
+   * `sessionController.prompt(request, signal)` protocol.
+   *
+   * The receipt is the only delivery authority: an event is marked delivered
+   * (via `jobRuntime.markEventDelivered(deliveryId)`) only when the host returns
+   * `accepted === true`. Unknown/refused/unconfirmed outcomes leave the event
+   * claimable for the next pass and never re-run the job.
+   *
+   * @param {object|object} [optionsOrRuntime]
+   * @returns {Promise<Record<string, any>>}
+   */
+  async deliverJobCallbacks(optionsOrRuntime = {}) {
+    const isRuntime =
+      optionsOrRuntime &&
+      typeof optionsOrRuntime === 'object' &&
+      typeof optionsOrRuntime.getPendingEvents === 'function' &&
+      typeof optionsOrRuntime.markEventDelivered === 'function';
+    const opts = isRuntime
+      ? { jobRuntime: optionsOrRuntime }
+      : optionsOrRuntime && typeof optionsOrRuntime === 'object' && !Array.isArray(optionsOrRuntime)
+        ? optionsOrRuntime
+        : {};
+    const runtime = this.#resolveJobRuntime(opts);
+    const empty = {
+      attempted: 0,
+      pendingCount: 0,
+      delivered: [],
+      deliveredCount: 0,
+      skipped: [],
+      skippedCount: 0,
+      failed: [],
+      failedCount: 0,
+    };
+    if (!runtime) {
+      return { ok: false, code: 'JOB_RUNTIME_UNAVAILABLE', ...empty };
+    }
+    let pending;
+    try {
+      pending = runtime.getPendingEvents({ type: 'job_callback', includeDelivered: false, jobId: opts.jobId });
+    } catch (error) {
+      return {
+        ok: false,
+        code: 'JOB_EVENT_LIST_FAILED',
+        error: error && error.message ? String(error.message) : String(error),
+        ...empty,
+      };
+    }
+    const events = Array.isArray(pending)
+      ? pending
+      : Array.isArray(pending && pending.events)
+        ? pending.events
+        : [];
+    const requestedLimit = Number(opts.limit);
+    const limit = Number.isFinite(requestedLimit) && requestedLimit >= 0 ? Math.floor(requestedLimit) : events.length;
+    const delivered = [];
+    const skipped = [];
+    const failed = [];
+    let attempted = 0;
+    for (const event of events) {
+      if (attempted >= limit) break;
+      attempted += 1;
+      if (!event || typeof event !== 'object') {
+        skipped.push({ reason: 'INVALID_EVENT' });
+        continue;
+      }
+      const eventId = asText(event.eventId).trim();
+      const deliveryId = asText(event.deliveryId).trim();
+      const jobId = asText(event.jobId).trim();
+      const base = { deliveryId: deliveryId || null, eventId: eventId || null, jobId: jobId || null };
+      if (event.type && event.type !== 'job_callback') {
+        skipped.push({ ...base, reason: 'NOT_JOB_CALLBACK' });
+        continue;
+      }
+      const key = deliveryId || eventId;
+      if (key === '') {
+        skipped.push({ ...base, reason: 'DELIVERY_ID_MISSING' });
+        continue;
+      }
+      if (this.#callbackInFlight.has(key)) {
+        skipped.push({ ...base, reason: 'IN_FLIGHT' });
+        continue;
+      }
+      if (
+        event.autoResumeBlocked === true ||
+        event.recoveryRequired === true ||
+        (typeof event.resultAvailability === 'string' &&
+          event.resultAvailability !== '' &&
+          event.resultAvailability !== 'available')
+      ) {
+        skipped.push({ ...base, reason: 'AUTO_RESUME_BLOCKED', resultAvailability: event.resultAvailability ?? null });
+        continue;
+      }
+      if (event.autoWakeAllowed === false) {
+        skipped.push({ ...base, reason: 'AUTO_WAKE_DISALLOWED' });
+        continue;
+      }
+      const metadata = event.metadata && typeof event.metadata === 'object' ? event.metadata : {};
+      const sessionId = asText(event.callerSessionId || metadata.callerSessionId || opts.sessionId).trim();
+      if (sessionId === '') {
+        skipped.push({ ...base, reason: 'CALLER_SESSION_MISSING' });
+        continue;
+      }
+      const controller = this.getService('sessionController');
+      if (!controller || typeof controller.prompt !== 'function') {
+        failed.push({ ...base, sessionId, accepted: false, code: 'HOST_PROMPT_UNAVAILABLE' });
+        continue;
+      }
+      this.#callbackInFlight.add(key);
+      try {
+        const delivery = await this.#deliverPrompt({
+          sessionId,
+          text: this.#callbackText(event),
+          mode: 'queue',
+          timeoutMs: opts.timeoutMs,
+        });
+        const accepted =
+          delivery &&
+          delivery.ok === true &&
+          delivery.value &&
+          delivery.value.accepted === true;
+        if (!accepted) {
+          failed.push({
+            ...base,
+            sessionId,
+            accepted: false,
+            code: (delivery && delivery.code) || 'HOST_ACCEPTANCE_UNCONFIRMED',
+          });
+          continue;
+        }
+        let marked = null;
+        if (typeof runtime.markEventDelivered === 'function') {
+          marked = runtime.markEventDelivered(deliveryId || eventId);
+        }
+        if (!marked || marked.ok !== true) {
+          failed.push({
+            ...base,
+            sessionId,
+            accepted: true,
+            code: (marked && marked.code) || 'EVENT_MARK_FAILED',
+          });
+          continue;
+        }
+        delivered.push({
+          ...base,
+          sessionId,
+          accepted: true,
+          deliveredAt: marked.deliveredAt ?? event.deliveredAt ?? null,
+        });
+      } catch (error) {
+        failed.push({
+          ...base,
+          sessionId,
+          accepted: false,
+          code: 'JOB_CALLBACK_DELIVERY_FAILED',
+          error: error && error.message ? String(error.message) : String(error),
+        });
+      } finally {
+        this.#callbackInFlight.delete(key);
+      }
+    }
+    return {
+      ok: true,
+      attempted,
+      pendingCount: events.length,
+      delivered,
+      deliveredCount: delivered.length,
+      skipped,
+      skippedCount: skipped.length,
+      failed,
+      failedCount: failed.length,
+    };
+  }
+
+  deliverPendingJobCallbacks(optionsOrRuntime = {}) {
+    return this.deliverJobCallbacks(optionsOrRuntime);
+  }
+
+  flushJobCallbacks(optionsOrRuntime = {}) {
+    return this.deliverJobCallbacks(optionsOrRuntime);
+  }
+
+  drainJobCallbacks(optionsOrRuntime = {}) {
+    return this.deliverJobCallbacks(optionsOrRuntime);
+  }
+
+  processJobCallbacks(optionsOrRuntime = {}) {
+    return this.deliverJobCallbacks(optionsOrRuntime);
   }
 
   /**

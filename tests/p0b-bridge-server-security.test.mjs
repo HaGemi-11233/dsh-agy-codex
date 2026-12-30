@@ -21,6 +21,7 @@ import {
   startUnifiedBridgeServer,
 } from '../dsh-plugin/lib/core/bridge-server.mjs';
 import { POLICY_VERSION } from '../dsh-plugin/lib/core/workspace-policy.mjs';
+import { issueCallerTicket } from '../dsh-plugin/lib/core/caller-ticket.mjs';
 import { IMPORT_CODEX_TRUSTED_ENV, READONLY_WORKSPACES_FILE_ENV } from '../dsh-plugin/lib/core/readonly-roots.mjs';
 
 const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'dsh-plugin');
@@ -133,6 +134,16 @@ function hookAuth(discovery, source) {
     'x-bridge-hook-secret': discovery.hookSecret,
     'x-bridge-hook-source': source ?? HOOK_SOURCES[discovery.clientId] ?? '',
   };
+}
+
+function callerTicketAuth(discovery, callerSessionId, toolName = 'dsh_quote_session') {
+  const callerTicket = issueCallerTicket({
+    hookSecret: discovery.hookSecret,
+    bootId: discovery.bootId,
+    callerSessionId,
+    toolName,
+  });
+  return { ...auth(discovery.readSecret), 'x-bridge-caller-ticket': callerTicket };
 }
 
 function readDiscovery(server) {
@@ -375,7 +386,7 @@ test('D1 intent-grant unlocks one session dialogue/evidence view without touchin
   // Direct popup-free read for dialogue and evidence views.
   const quoted = await requestJson(`${server.url}/bridge/quote`, {
     method: 'POST',
-    headers: auth(discovery.readSecret),
+    headers: callerTicketAuth(discovery, 'caller-session-1'),
     body: { sessionId, provider: 'agy', view: 'dialogue', callerSessionId: 'caller-session-1' },
   });
   assert.equal(quoted.status, 200, quoted.text);
@@ -386,7 +397,7 @@ test('D1 intent-grant unlocks one session dialogue/evidence view without touchin
 
   const evidence = await requestJson(`${server.url}/bridge/quote`, {
     method: 'POST',
-    headers: auth(discovery.readSecret),
+    headers: callerTicketAuth(discovery, 'caller-session-1'),
     body: {
       sessionId,
       provider: 'agy',
@@ -403,7 +414,7 @@ test('D1 intent-grant unlocks one session dialogue/evidence view without touchin
   // Another caller session cannot ride the grant.
   const wrongCaller = await requestJson(`${server.url}/bridge/quote`, {
     method: 'POST',
-    headers: auth(discovery.readSecret),
+    headers: callerTicketAuth(discovery, 'caller-session-2'),
     body: { sessionId, provider: 'agy', view: 'dialogue', callerSessionId: 'caller-session-2' },
   });
   assert.equal(wrongCaller.status, 403, wrongCaller.text);
@@ -1355,7 +1366,7 @@ test('D1 full UUID grant, cross-session isolation and bootId change invalidation
 
   const ownQuote = await requestJson(`${first.server.url}/bridge/quote`, {
     method: 'POST',
-    headers: auth(first.discovery.readSecret),
+    headers: callerTicketAuth(first.discovery, 'caller-d1-full'),
     body: {
       sessionId,
       provider: 'agy',
@@ -1368,7 +1379,7 @@ test('D1 full UUID grant, cross-session isolation and bootId change invalidation
 
   const otherQuote = await requestJson(`${first.server.url}/bridge/quote`, {
     method: 'POST',
-    headers: auth(first.discovery.readSecret),
+    headers: callerTicketAuth(first.discovery, 'caller-d1-other'),
     body: {
       sessionId,
       provider: 'agy',
@@ -1385,7 +1396,7 @@ test('D1 full UUID grant, cross-session isolation and bootId change invalidation
 
   const afterRestart = await requestJson(`${second.server.url}/bridge/quote`, {
     method: 'POST',
-    headers: auth(second.discovery.readSecret),
+    headers: callerTicketAuth(second.discovery, 'caller-d1-full'),
     body: {
       sessionId,
       provider: 'agy',

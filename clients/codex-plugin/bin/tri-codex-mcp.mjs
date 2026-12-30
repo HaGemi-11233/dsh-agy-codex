@@ -35,7 +35,15 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { clampWaitSegmentMs, isWaitRoute, waitOptions, WAIT_SEGMENT_MAX_MS } from './lib/wait-timeout.mjs';
+import {
+  applyWaitFragmentBudget,
+  clampWaitSegmentMs,
+  isWaitRoute,
+  resolveWaitDeadlineAt,
+  resolveWaitFragmentBudget,
+  waitOptions,
+  WAIT_SEGMENT_MAX_MS,
+} from './lib/wait-timeout.mjs';
 import { compactResponse, isVerboseResponse } from './lib/sparse-response.mjs';
 import { getMcpAnnotations } from './lib/tool-catalog.mjs';
 import {
@@ -1442,6 +1450,7 @@ async function requestWaitWithAutoContinue(
   routePath,
   initialPayload,
   initialTimeoutMs,
+  incomingDeadlineAtMs,
 ) {
   const isBatch = routePath === '/bridge/wait-batch' || Array.isArray(initialPayload?.targets);
   // 中间轮次只推进本次续等用的临时游标；全局游标等最终分页结果确定后再提交，
@@ -1450,19 +1459,50 @@ async function requestWaitWithAutoContinue(
     cursors: new Map(economyState.cursors),
     lastPreviews: economyState.lastPreviews,
   };
-  const deadline = Date.now() + CLIENT_WAIT_TOTAL_BUDGET_MS;
-  let payload = initialPayload;
+  const safeInitialPayload =
+    initialPayload && typeof initialPayload === 'object' && !Array.isArray(initialPayload)
+      ? initialPayload
+      : {};
+  // B4: control fields are consumed locally and never reach the bridge schema.
+  const {
+    deadlineAtMs: payloadDeadlineAtMs,
+    conversationId: _payloadConversationId,
+    ...cleanInitialPayload
+  } = safeInitialPayload;
+  const lockedDeadline = resolveWaitDeadlineAt({
+    deadlineAtMs:
+      incomingDeadlineAtMs !== undefined ? incomingDeadlineAtMs : payloadDeadlineAtMs,
+    nowMs: Date.now(),
+    totalBudgetMs: CLIENT_WAIT_TOTAL_BUDGET_MS,
+  });
+  const deadline = lockedDeadline.deadlineAtMs;
+  let payload = cleanInitialPayload;
   let timeoutMs = initialTimeoutMs;
+  let requestedPayloadMs = Number(payload.timeoutMs);
+  if (!Number.isFinite(requestedPayloadMs) || requestedPayloadMs <= 0) {
+    requestedPayloadMs = 180_000;
+  }
   let prevPayload = null;
   let attempt = 0;
   let lastResponse = null;
+  let stoppedByDeadline = false;
   const rounds = [];
 
   for (;;) {
     const remainingBefore = deadline - Date.now();
-    const requestTimeoutMs = clampWaitSegmentMs(
-      Math.min(timeoutMs, remainingBefore > 0 ? remainingBefore : 1000),
-    );
+    const fragment = resolveWaitFragmentBudget({
+      remainingMs: remainingBefore,
+      requestedPayloadMs,
+      maxTransportMs: WAIT_SEGMENT_MAX_MS,
+    });
+    if (!fragment.feasible) {
+      stoppedByDeadline = rounds.length > 0;
+      break;
+    }
+    const applied = applyWaitFragmentBudget(payload, fragment);
+    payload = applied.payload;
+    timeoutMs = initialTimeoutMs;
+    const requestTimeoutMs = applied.httpMs;
     let response;
     try {
       response = await requestBridge(scope, method, routePath, payload, requestTimeoutMs);
@@ -1512,20 +1552,23 @@ async function requestWaitWithAutoContinue(
     }
 
     const nextRemaining = deadline - Date.now();
-    if (nextRemaining <= 0) break;
-    const requestedMs = Number(payload.timeoutMs);
-    const baseRequestedMs = Number.isFinite(requestedMs) && requestedMs > 0 ? requestedMs : 180_000;
-    nextPayload.timeoutMs = clampWaitSegmentMs(Math.min(baseRequestedMs, nextRemaining));
-    nextPayload.timeoutSec = Math.max(1, Math.round(nextPayload.timeoutMs / 1000));
+    if (nextRemaining <= 0) {
+      stoppedByDeadline = true;
+      break;
+    }
+    // Keep the caller's desired payload budget; the next round recomputes the
+    // legal cap from the same absolute deadline (never from a fresh timer).
+    nextPayload.timeoutMs = requestedPayloadMs;
+    nextPayload.timeoutSec = Math.max(1, Math.round(requestedPayloadMs / 1000));
     if (Number.isFinite(Number(nextPayload.stallTimeoutMs))) {
-      nextPayload.stallTimeoutMs = Math.min(Number(nextPayload.stallTimeoutMs), nextPayload.timeoutMs);
+      nextPayload.stallTimeoutMs = Math.min(Number(nextPayload.stallTimeoutMs), requestedPayloadMs);
     }
     if (isBatch && Array.isArray(nextPayload.targets)) {
       nextPayload.targets = nextPayload.targets.map((target) => {
         if (!target || typeof target !== 'object' || Array.isArray(target)) return target;
         const copy = { ...target };
         if (Number.isFinite(Number(copy.stallTimeoutMs))) {
-          copy.stallTimeoutMs = Math.min(Number(copy.stallTimeoutMs), nextPayload.timeoutMs);
+          copy.stallTimeoutMs = Math.min(Number(copy.stallTimeoutMs), requestedPayloadMs);
         }
         return copy;
       });
@@ -1533,17 +1576,39 @@ async function requestWaitWithAutoContinue(
 
     prevPayload = parsed;
     payload = nextPayload;
-    timeoutMs = clampWaitSegmentMs(Math.min(timeoutMs, nextRemaining));
+    timeoutMs = nextRemaining;
     attempt += 1;
   }
 
+  let finalResponse = lastResponse;
+  if (!finalResponse) {
+    finalResponse = {
+      status: 200,
+      text: JSON.stringify({
+        ok: true,
+        waitStatus: 'timeout',
+        taskStatus: 'running',
+        running: true,
+        isNormalTimeout: true,
+        backgroundRunning: true,
+        deadlineAtMs: deadline,
+      }),
+    };
+  }
   if (rounds.length > 1) {
     const merged = mergeWaitPayloads(rounds);
     if (merged && lastResponse) {
-      return { status: lastResponse.status, text: JSON.stringify(merged) };
+      finalResponse = {
+        status: lastResponse.status,
+        text: JSON.stringify(
+          stoppedByDeadline ? markWaitPayloadTimedOut(merged, deadline) : merged,
+        ),
+      };
     }
+  } else if (stoppedByDeadline && lastResponse) {
+    finalResponse = markWaitResponseTimedOut(lastResponse, deadline);
   }
-  return lastResponse;
+  return finalResponse;
 }
 
 /**
@@ -1576,6 +1641,51 @@ function parseBridgeJsonResponse(response) {
   } catch {
     return null;
   }
+}
+
+const WAIT_TERMINAL_WAIT_STATUSES = new Set([
+  'completed',
+  'error',
+  'stalled',
+  'interrupted',
+  'cancelled',
+  'failed',
+  'steer_interrupted',
+  'waiting_for_user',
+]);
+
+/**
+ * B4: a wait that stopped only because the absolute deadline ran out must
+ * still tell the caller where the background task lives.
+ */
+function markWaitPayloadTimedOut(payload, deadlineAtMs) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return payload;
+  const waitStatus = trimmedString(payload.waitStatus).toLowerCase();
+  if (WAIT_TERMINAL_WAIT_STATUSES.has(waitStatus)) return { ...payload, deadlineAtMs };
+  const running =
+    payload.running === true ||
+    trimmedString(payload.status).toLowerCase() === 'still_running' ||
+    payload.replyReceived !== true;
+  return {
+    ...payload,
+    waitStatus: 'timeout',
+    taskStatus:
+      trimmedString(payload.taskStatus) ||
+      trimmedString(payload.status) ||
+      (running ? 'running' : 'completed'),
+    isNormalTimeout: running,
+    backgroundRunning: running,
+    deadlineAtMs,
+  };
+}
+
+function markWaitResponseTimedOut(response, deadlineAtMs) {
+  const parsed = parseBridgeJsonResponse(response);
+  if (!parsed) return response;
+  return {
+    status: response.status,
+    text: JSON.stringify(markWaitPayloadTimedOut(parsed, deadlineAtMs)),
+  };
 }
 
 function maxSeqFromWaitPayload(payload) {
@@ -2094,6 +2204,12 @@ async function callTool(name, args) {
   // `/bridge/wait*` 在服务端阻塞到 `turn/end`，固定 READ_TIMEOUT_MS 会误报 BRIDGE_TIMEOUT。
   // `/bridge/peer/<p>/wait` 同理：HTTP 预算必须比服务端的等待预算更长。
   let payload = callArgs;
+  // B4: an explicit absolute deadline from the caller can only shorten the
+  // client wait budget; it is stripped before the HTTP payload leaves.
+  const waitDeadlineAtMs =
+    callArgs && typeof callArgs === 'object' && callArgs.deadlineAtMs !== undefined
+      ? callArgs.deadlineAtMs
+      : undefined;
   let timeoutMs = spec.timeoutMs;
   let autoContinueWaitBudgetMs = 0;
   let autoContinueKind = '';
@@ -2176,6 +2292,7 @@ async function callTool(name, args) {
         routePath,
         payload,
         timeoutMs,
+        waitDeadlineAtMs,
       );
     } else if (autoContinueKind === 'agy_wait' && autoContinueWaitBudgetMs > 0 && autoContinue) {
       response = await requestJobWaitWithAutoContinue(

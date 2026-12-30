@@ -25,9 +25,10 @@
  * 按 read 域注入 `x-bridge-secret` 对应授权。仅使用 Node.js >= 22 内置模块，不含任何本机绝对路径。
  */
 
-import { readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { callBridge } from './lib/bridge-client.mjs';
 import { compactResponse } from './lib/sparse-response.mjs';
@@ -257,32 +258,165 @@ function readWaitDeadlineStateEntry(env, opts, waitId) {
     }
     const entry = map[id];
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
-    const deadline = readEpochMs(entry.cacheDeadlineAt);
+    const deadline =
+      readEpochMs(entry.deadlineAtMs) ?? readEpochMs(entry.cacheDeadlineAt);
     if (deadline === null) return null;
-    return { ...entry, cacheDeadlineAt: deadline };
+    return {
+      ...entry,
+      cacheDeadlineAt: readEpochMs(entry.cacheDeadlineAt) ?? deadline,
+      deadlineAtMs: deadline,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function readWaitDeadlineStateDocument(env, opts) {
+  try {
+    const statePath = resolveWaitDeadlineStatePath(env, opts);
+    const parsed = JSON.parse(readFileSync(statePath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    for (const key of ['waitDeadlines', 'waitDeadlineState', 'entries', 'waits']) {
+      if (parsed[key] && typeof parsed[key] === 'object' && !Array.isArray(parsed[key])) {
+        return parsed[key];
+      }
+    }
+    return parsed;
   } catch {
     return null;
   }
 }
 
 /**
- * PostToolUse 侧解析同一把绝对 cacheDeadlineAt：
- * args.cacheDeadlineAt → options.cacheDeadlineAt → 共享状态文件 → 环境变量 → startedAt + defaultCacheTtlSec。
+ * PostToolUse 侧解析同一把绝对截止：
+ * args/options/回执透传 deadlineAtMs → 共享状态记录 → 环境变量 → 旧版
+ * startedAt + defaultCacheTtlSec（仅当状态文件从未存在时）。
+ *
+ * If the shared state file already exists but this waitId's entry is gone
+ * (e.g. evicted after 201 entries), there is NO safe future deadline. The
+ * caller must stop auto-continue and keep the handle instead of inventing a
+ * new 270s window.
  */
-export function resolveSharedCacheDeadlineAt(effectiveArgs, outerArgs, waitId, env, opts, config, startedAt) {
-  const fromArgs =
-    readEpochMs(effectiveArgs && effectiveArgs.cacheDeadlineAt) ??
-    readEpochMs(outerArgs && outerArgs.cacheDeadlineAt);
-  if (fromArgs !== null) return fromArgs;
-  const fromOptions = readEpochMs(opts && opts.cacheDeadlineAt);
-  if (fromOptions !== null) return fromOptions;
+export function resolveSharedCacheDeadlineInfo(
+  effectiveArgs,
+  outerArgs,
+  waitId,
+  env,
+  opts,
+  config,
+  startedAt,
+  extraDeadlineAtMs,
+) {
+  const candidates = [];
+  const add = (value) => {
+    const deadline = readEpochMs(value);
+    if (deadline !== null) candidates.push(deadline);
+  };
+  add(effectiveArgs && effectiveArgs.deadlineAtMs);
+  add(effectiveArgs && effectiveArgs.cacheDeadlineAt);
+  add(outerArgs && outerArgs.deadlineAtMs);
+  add(outerArgs && outerArgs.cacheDeadlineAt);
+  add(opts && opts.deadlineAtMs);
+  add(opts && opts.cacheDeadlineAt);
+  add(extraDeadlineAtMs);
   const stateEntry = readWaitDeadlineStateEntry(env, opts, waitId);
-  if (stateEntry && stateEntry.cacheDeadlineAt) return stateEntry.cacheDeadlineAt;
-  const fromEnv = readEpochMs(env && env.DSH_BRIDGE_CACHE_DEADLINE_AT);
-  if (fromEnv !== null) return fromEnv;
+  if (stateEntry) add(stateEntry.deadlineAtMs);
+  add(env && env.DSH_BRIDGE_CACHE_DEADLINE_AT);
+  add(env && env.DSH_BRIDGE_DEADLINE_AT);
+  if (candidates.length > 0) {
+    return { deadlineAtMs: Math.min(...candidates), source: 'explicit', fromState: Boolean(stateEntry) };
+  }
+  const stateDocument = readWaitDeadlineStateDocument(env, opts);
+  if (stateDocument && Object.keys(stateDocument).length > 0) {
+    return { deadlineAtMs: null, source: 'missing', fromState: false };
+  }
   const ttlSec = Number(config && config.defaultCacheTtlSec);
   const safeTtl = Number.isFinite(ttlSec) && ttlSec > 0 ? ttlSec : WAIT_CONTINUE_DEFAULTS.defaultCacheTtlSec;
-  return Math.floor(startedAt + safeTtl * 1000);
+  return {
+    deadlineAtMs: Math.floor(startedAt + safeTtl * 1000),
+    source: 'legacy-default',
+    fromState: false,
+  };
+}
+
+/** Backward-compatible numeric view; may be null when the deadline was lost. */
+export function resolveSharedCacheDeadlineAt(
+  effectiveArgs,
+  outerArgs,
+  waitId,
+  env,
+  opts,
+  config,
+  startedAt,
+  extraDeadlineAtMs,
+) {
+  return resolveSharedCacheDeadlineInfo(
+    effectiveArgs,
+    outerArgs,
+    waitId,
+    env,
+    opts,
+    config,
+    startedAt,
+    extraDeadlineAtMs,
+  ).deadlineAtMs;
+}
+
+/** Pull a pass-through absolute deadline out of the hook input / tool result. */
+function extractPassThroughDeadlineAtMs(source) {
+  const safe = asObject(source) || {};
+  const candidates = [safe.deadlineAtMs, safe.cacheDeadlineAt];
+  const outputs = [safe.result, safe.toolResult, safe.toolResponse, safe.output, safe.response];
+  for (const output of outputs) {
+    if (output === undefined || output === null) continue;
+    if (typeof output === 'string') {
+      try {
+        const parsed = asObject(JSON.parse(output));
+        if (parsed) candidates.push(parsed.deadlineAtMs, parsed.cacheDeadlineAt);
+      } catch {
+        /* not JSON */
+      }
+      continue;
+    }
+    const obj = asObject(output);
+    if (!obj) continue;
+    candidates.push(obj.deadlineAtMs, obj.cacheDeadlineAt);
+    const structured = asObject(obj.structuredContent);
+    if (structured) candidates.push(structured.deadlineAtMs, structured.cacheDeadlineAt);
+    if (Array.isArray(obj.content)) {
+      for (const part of obj.content) {
+        if (part && part.type === 'text' && typeof part.text === 'string') {
+          try {
+            const parsed = asObject(JSON.parse(part.text));
+            if (parsed) candidates.push(parsed.deadlineAtMs, parsed.cacheDeadlineAt);
+          } catch {
+            /* not JSON */
+          }
+        }
+      }
+    }
+  }
+  for (const value of candidates) {
+    const deadline = readEpochMs(value);
+    if (deadline !== null) return deadline;
+  }
+  return null;
+}
+
+/** Session scope + bridge boot identity for targeted Steer matching. */
+function resolveSteerIdentity(source, effectiveArgs, outerArgs, env, opts) {
+  return {
+    conversationId:
+      asText(source && source.conversationId) ||
+      asText(source && source.conversation_id) ||
+      asText(effectiveArgs && effectiveArgs.conversationId) ||
+      asText(outerArgs && outerArgs.conversationId) ||
+      asText(env && env.ANTIGRAVITY_CONVERSATION_ID),
+    bootId:
+      asText(source && source.bootId) ||
+      asText(opts && opts.bootId) ||
+      asText(env && env.DSH_BRIDGE_BOOT_ID),
+  };
 }
 
 function parseSignalTimestamp(value) {
@@ -306,9 +440,58 @@ function parseSignalTimestamp(value) {
   return null;
 }
 
-function isUnconsumedSignal(entry) {
+/** Resolve the explicit scope (session | wait | global), inferring legacy shapes. */
+function resolveSignalScope(entry) {
+  const raw = asText(entry && entry.scope).toLowerCase();
+  if (raw === 'session' || raw === 'wait' || raw === 'global') return raw;
+  const hasWait = asText(entry && entry.waitId) !== '';
+  const hasConversation = asText(entry && (entry.conversationId || entry.conversation_id)) !== '';
+  if (hasWait) return 'wait';
+  if (hasConversation) return 'session';
+  return 'global';
+}
+
+function signalEntryMatches(entry, context = {}) {
+  const scope = resolveSignalScope(entry);
+  if (scope === 'global') return true;
+  const conversationId = asText(context.conversationId || context.conversation_id);
+  if (scope === 'session') {
+    const target = asText(entry.conversationId || entry.conversation_id);
+    return conversationId !== '' && target === conversationId;
+  }
+  if (scope === 'wait') {
+    const targetWait = asText(context.waitId);
+    if (targetWait === '' || asText(entry.waitId) !== targetWait) return false;
+    const targetConversation = asText(entry.conversationId || entry.conversation_id);
+    return targetConversation === '' || targetConversation === conversationId;
+  }
+  return false;
+}
+
+function signalEntryBootMatches(entry, context = {}) {
+  const entryBoot = asText(entry && entry.bootId);
+  const contextBoot = asText(context.bootId);
+  return entryBoot === '' || contextBoot === '' || entryBoot === contextBoot;
+}
+
+function isUnconsumedSignal(entry, context = {}) {
   if (entry.consumed === true || entry.acknowledged === true || entry.handled === true || entry.dismissed === true) {
     return false;
+  }
+  const consumedBy = Array.isArray(entry.consumedBy) ? entry.consumedBy : [];
+  if (consumedBy.length > 0) {
+    const waitId = asText(context.waitId);
+    const conversationId = asText(context.conversationId);
+    if (waitId !== '' && consumedBy.some((item) => item && asText(item.waitId) === waitId)) {
+      return false;
+    }
+    if (
+      conversationId !== '' &&
+      consumedBy.some((item) => item && asText(item.conversationId) === conversationId)
+    ) {
+      return false;
+    }
+    return true;
   }
   for (const key of ['consumedAt', 'acknowledgedAt', 'handledAt']) {
     if (entry[key] !== undefined && entry[key] !== null && entry[key] !== '') return false;
@@ -328,31 +511,103 @@ export function resolveSteerSignalPath(env = process.env, opts = {}) {
   return join(homedir(), '.dsh', STEER_SIGNAL_FILE);
 }
 
-/** 读取轻量中断标志文件；不存在或解析失败静默视为无中断。 */
-export function readSteerInterruptSignal(signalPath, startedAt) {
+function steerConsumedPath(signalPath) {
+  return `${String(signalPath).trim()}.consumed.json`;
+}
+
+function readSteerConsumedLedger(signalPath) {
   try {
-    if (typeof signalPath !== 'string' || signalPath.trim() === '') return false;
-    const raw = readFileSync(signalPath.trim(), 'utf8');
-    if (raw.trim() === '') return false;
-    const parsed = JSON.parse(raw);
-    const threshold = Number(startedAt);
-    if (!Number.isFinite(threshold)) return false;
-    const entries = Array.isArray(parsed)
-      ? parsed
-      : Array.isArray(parsed && parsed.signals)
-        ? parsed.signals
-        : [parsed];
-    for (const entry of entries) {
-      if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
-        if (!isUnconsumedSignal(entry)) continue;
-        const ts = parseSignalTimestamp(entry);
-        if (ts !== null && ts >= threshold) return true;
-      } else {
-        const ts = parseSignalTimestamp(entry);
-        if (ts !== null && ts >= threshold) return true;
-      }
-    }
+    const parsed = JSON.parse(readFileSync(steerConsumedPath(signalPath), 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function steerConsumptionKey(entry, context = {}) {
+  const scope = resolveSignalScope(entry);
+  const ts = parseSignalTimestamp(entry);
+  const entryConversation = asText(entry.conversationId || entry.conversation_id);
+  const entryWait = asText(entry.waitId);
+  const target = asText(context.waitId) || asText(context.conversationId);
+  return [scope, ts === null ? '' : String(ts), entryConversation, entryWait, target].join('|');
+}
+
+function findSteerSignal(signalPath, startedAt, context = {}) {
+  if (typeof signalPath !== 'string' || signalPath.trim() === '') return null;
+  const raw = readFileSync(signalPath.trim(), 'utf8');
+  if (raw.trim() === '') return null;
+  const parsed = JSON.parse(raw);
+  const threshold = Number(startedAt);
+  if (!Number.isFinite(threshold)) return null;
+  const entries = Array.isArray(parsed)
+    ? parsed
+    : Array.isArray(parsed && parsed.signals)
+      ? parsed.signals
+      : [parsed];
+  const ledger = readSteerConsumedLedger(signalPath.trim());
+  for (const rawEntry of entries) {
+    const entry =
+      rawEntry && typeof rawEntry === 'object' && !Array.isArray(rawEntry)
+        ? rawEntry
+        : { timestamp: rawEntry, scope: 'global' };
+    if (!isUnconsumedSignal(entry, context)) continue;
+    if (!signalEntryBootMatches(entry, context)) continue;
+    if (!signalEntryMatches(entry, context)) continue;
+    const ts = parseSignalTimestamp(entry);
+    if (ts === null || ts < threshold) continue;
+    if (Object.prototype.hasOwnProperty.call(ledger, steerConsumptionKey(entry, context))) continue;
+    return entry;
+  }
+  return null;
+}
+
+/** 读取轻量中断标志文件；不存在或解析失败静默视为无中断。 */
+export function readSteerInterruptSignal(signalPath, startedAt, context = {}) {
+  try {
+    return findSteerSignal(signalPath, startedAt, context) !== null;
+  } catch {
     return false;
+  }
+}
+
+/**
+ * Read + record the consumed marker (scope, timestamp, conversationId, waitId,
+ * bootId) so repeated reads or a restarted bridge cannot replay a steer signal.
+ */
+export function consumeSteerInterruptSignal(signalPath, startedAt, context = {}) {
+  try {
+    const path = signalPath.trim();
+    const entry = findSteerSignal(path, startedAt, context);
+    if (!entry) return false;
+    const ledger = readSteerConsumedLedger(path);
+    const key = steerConsumptionKey(entry, context);
+    const now = Date.now();
+    ledger[key] = {
+      consumed: true,
+      consumedAt: now,
+      bootId: asText(context.bootId),
+      waitId: asText(context.waitId),
+      conversationId: asText(context.conversationId || context.conversation_id),
+      scope: resolveSignalScope(entry),
+      signalTimestamp: parseSignalTimestamp(entry),
+    };
+    const retained = Object.entries(ledger)
+      .filter(([, item]) => {
+        const at = Number(item && item.consumedAt);
+        return !Number.isFinite(at) || now - at < 3_600_000;
+      })
+      .sort((left, right) => Number(left[1]?.consumedAt || 0) - Number(right[1]?.consumedAt || 0))
+      .slice(-500);
+    const nextLedger = {};
+    for (const [ledgerKey, item] of retained) nextLedger[ledgerKey] = item;
+    nextLedger[key] = ledger[key];
+    const ledgerPath = steerConsumedPath(path);
+    mkdirSync(dirname(ledgerPath), { recursive: true });
+    const temporary = `${ledgerPath}.${process.pid}.${randomUUID()}.tmp`;
+    writeFileSync(temporary, `${JSON.stringify(nextLedger, null, 2)}\n`, { mode: 0o600 });
+    renameSync(temporary, ledgerPath);
+    return true;
   } catch {
     return false;
   }
@@ -377,7 +632,12 @@ async function detectSteerInterrupt(opts, env, context) {
       return false;
     }
   }
-  return readSteerInterruptSignal(resolveSteerSignalPath(env, opts), context.startedAt);
+  const bootId =
+    asText(context && context.bootId) ||
+    asText(opts && opts.bootId) ||
+    asText(env && env.DSH_BRIDGE_BOOT_ID);
+  const signalPath = resolveSteerSignalPath(env, opts);
+  return consumeSteerInterruptSignal(signalPath, context.startedAt, { ...context, bootId });
 }
 
 /** 按 seq 去重、升序合并消息（无 seq 的按到达顺序追加；incoming 覆盖同 seq）。 */
@@ -857,7 +1117,7 @@ async function runCodexWaitContinuation(
     }
   }
   const startedAt = Number(now());
-  const cacheDeadlineAt = resolveSharedCacheDeadlineAt(
+  const deadlineInfo = resolveSharedCacheDeadlineInfo(
     effectiveArgs,
     outerArgs,
     `${CODEX_WAIT_STATE_PREFIX}${jobId}`,
@@ -865,10 +1125,29 @@ async function runCodexWaitContinuation(
     opts,
     config,
     startedAt,
+    extractPassThroughDeadlineAtMs(source),
   );
+  const identity = resolveSteerIdentity(source, effectiveArgs, outerArgs, env, opts);
+  if (deadlineInfo.deadlineAtMs === null) {
+    // F5: never invent a new future deadline after the shared entry was
+    // evicted. Stop auto-continue and keep the handle for the model.
+    const base = initial || {};
+    const stopped = {
+      ...mergeCodexWaitPayload(initial, null, jobId),
+      waitStatus: normalizeCodexWaitStatus(base.waitStatus) || 'timeout',
+      taskStatus: asText(base.taskStatus) || 'running',
+      hookContinued: false,
+      deadlineMissing: true,
+      backgroundRunning: true,
+      _hookContinue: { stoppedReason: 'deadline_missing', hookContinued: false },
+    };
+    const verbose = effectiveArgs.verbose === true || outerArgs.verbose === true;
+    return { overwriteResult: JSON.stringify(compactResponse(stopped, { verbose, env })) };
+  }
+  const cacheDeadlineAt = deadlineInfo.deadlineAtMs;
   const deadlineByConfig = startedAt + config.deadlineSec * 1000;
-  const effectiveDeadlineMs = cacheDeadlineAt ? Math.min(deadlineByConfig, cacheDeadlineAt) : deadlineByConfig;
-  const cacheDeadlineBinding = Number.isFinite(cacheDeadlineAt) && cacheDeadlineAt <= deadlineByConfig;
+  const effectiveDeadlineMs = Math.min(deadlineByConfig, cacheDeadlineAt);
+  const cacheDeadlineBinding = cacheDeadlineAt <= deadlineByConfig;
 
   const steerContext = (round) => ({
     waitId: `${CODEX_WAIT_STATE_PREFIX}${jobId}`,
@@ -877,6 +1156,8 @@ async function runCodexWaitContinuation(
     now: Number(now()),
     toolName: 'codex_wait',
     round,
+    conversationId: identity.conversationId,
+    bootId: identity.bootId,
   });
 
   if (
@@ -1013,7 +1294,7 @@ export async function runPostToolUse(input, options = {}) {
   }
   if (waitId === '') return {};
   const startedAt = Number(now());
-  const cacheDeadlineAt = resolveSharedCacheDeadlineAt(
+  const deadlineInfo = resolveSharedCacheDeadlineInfo(
     effectiveArgs,
     outerArgs,
     waitId,
@@ -1021,12 +1302,29 @@ export async function runPostToolUse(input, options = {}) {
     opts,
     config,
     startedAt,
+    extractPassThroughDeadlineAtMs(source),
   );
+  const identity = resolveSteerIdentity(source, effectiveArgs, outerArgs, env, opts);
+  if (deadlineInfo.deadlineAtMs === null) {
+    // F5: state entry evicted and no pass-through deadline — stop only, keep
+    // the waitId handle. Never synthesize a fresh future deadline.
+    const stopped = {
+      ok: true,
+      waitId,
+      waitStatus: 'timeout',
+      taskStatus: 'running',
+      running: true,
+      backgroundRunning: true,
+      deadlineMissing: true,
+      _hookContinue: { stoppedReason: 'deadline_missing', hookContinued: false },
+    };
+    const verbose = effectiveArgs.verbose === true || outerArgs.verbose === true;
+    return { overwriteResult: JSON.stringify(compactResponse(stopped, { verbose, env })) };
+  }
+  const cacheDeadlineAt = deadlineInfo.deadlineAtMs;
   const deadlineByConfig = startedAt + config.deadlineSec * 1000;
-  const effectiveDeadlineMs = cacheDeadlineAt
-    ? Math.min(deadlineByConfig, cacheDeadlineAt)
-    : deadlineByConfig;
-  const cacheDeadlineBinding = Number.isFinite(cacheDeadlineAt) && cacheDeadlineAt <= deadlineByConfig;
+  const effectiveDeadlineMs = Math.min(deadlineByConfig, cacheDeadlineAt);
+  const cacheDeadlineBinding = cacheDeadlineAt <= deadlineByConfig;
 
   let currentReceipt = await readWaitReceipt(waitId, {
     env,
@@ -1049,6 +1347,8 @@ export async function runPostToolUse(input, options = {}) {
         now: loopNow,
         toolName: matched.tool,
         round,
+        conversationId: identity.conversationId,
+        bootId: identity.bootId,
       });
       if (interrupted) {
         stoppedReason = 'user_steer_interrupt';
@@ -1114,7 +1414,24 @@ export async function runPostToolUse(input, options = {}) {
     }
   }
 
-  if (completedContinues === 0) return {};
+  if (completedContinues === 0) {
+    if (stoppedReason === 'user_steer_interrupt') {
+      const steerPayload = {
+        ok: true,
+        waitId,
+        waitStatus: 'steer_interrupted',
+        taskStatus: 'running',
+        steerInterrupted: true,
+        backgroundRunning: true,
+        _hookContinue: { stoppedReason: 'user_steer_interrupt', hookContinued: false },
+      };
+      const verbose = effectiveArgs.verbose === true || outerArgs.verbose === true;
+      return {
+        overwriteResult: JSON.stringify(compactResponse(steerPayload, { verbose, env })),
+      };
+    }
+    return {};
+  }
 
   const finalIsBatch =
     matched.tool !== 'dsh_create_session' &&

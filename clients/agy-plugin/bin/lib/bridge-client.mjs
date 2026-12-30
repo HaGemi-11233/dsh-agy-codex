@@ -475,6 +475,7 @@ export function waitOptions(args = {}) {
  *   hookChannel?: boolean,
  *   hookSource?: string,
  *   callerSessionId?: string,
+ *   callerTicket?: string,
  * }} [options]
  * @returns {Promise<any>}
  */
@@ -648,11 +649,13 @@ function buildBridgeHeaders(discovery, scope, env, opts) {
     opts.callerSessionId,
     resolveCallerSessionId(env, discovery.clientId),
   );
+  const callerTicket = firstText(opts.callerTicket);
   return {
     authorization: `Bearer ${secretForScope(discovery, scope)}`,
     accept: 'application/json',
     'x-bridge-client': discovery.clientId,
     'x-bridge-caller-session': callerSessionId,
+    ...(callerTicket !== '' ? { 'x-bridge-caller-ticket': callerTicket } : {}),
     ...(opts.hookChannel === true
       ? {
           ...(discovery.hookSecret !== '' ? { 'x-bridge-hook-secret': discovery.hookSecret } : {}),
@@ -765,6 +768,17 @@ async function performBridgeRequest({ routePath, scope, method, env, opts, timeo
   }
 }
 
+/**
+ * Identity-sensitive read routes must never share in-flight/completed results:
+ * two conversations may send the same body while carrying different tickets.
+ */
+function isIdentitySensitiveBridgeRoute(routePath) {
+  const pathname = String(routePath || '').split('?')[0];
+  return pathname === '/bridge/quote' ||
+    pathname === '/bridge/dialogue-library' ||
+    pathname.startsWith('/bridge/dialogue-library/');
+}
+
 export async function callBridge(routePath, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   const env = opts.env && typeof opts.env === 'object' ? opts.env : process.env;
@@ -775,11 +789,13 @@ export async function callBridge(routePath, options = {}) {
   const idempotent = isIdempotentBridgeRequest({ method, scope, routePath, requestId });
   const file = resolveDiscoveryFile(env);
   const digest = bodyDigest(method, opts.body);
+  const callerTicket = firstText(opts.callerTicket);
+  const skipDedupe = callerTicket !== '' || isIdentitySensitiveBridgeRoute(routePath);
 
   let dedupeKey = '';
-  if (requestId !== '') {
+  if (!skipDedupe && requestId !== '') {
     dedupeKey = `rid|${file}|${requestId}|${method}|${routePath}|${digest}`;
-  } else if (idempotent) {
+  } else if (!skipDedupe && idempotent) {
     dedupeKey = `safe|${file}|${method}|${routePath}|${digest}`;
   }
 

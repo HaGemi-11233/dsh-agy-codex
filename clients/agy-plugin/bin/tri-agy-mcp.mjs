@@ -17,7 +17,7 @@
  * 模型永远看不到密钥，也选不了域：域由工具名决定，密钥由发现文件提供。
  */
 
-import { readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -32,6 +32,7 @@ import {
 import { startMcpStdioServer } from './lib/mcp-stdio.mjs';
 import { compactResponse, isVerboseResponse } from './lib/sparse-response.mjs';
 import { getMcpAnnotations } from './lib/tool-catalog.mjs';
+import { CALLER_TICKET_FIELD } from './lib/caller-ticket.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -151,6 +152,14 @@ const TOOLS = [
           type: 'string',
           description: 'Wait receipt id (opt): echoed/continued; read it back via GET/POST /bridge/wait/receipt.',
         },
+        deadlineAtMs: {
+          type: 'number',
+          description: 'Absolute total deadline (epoch ms) from the hook; can only shorten the wait.',
+        },
+        conversationId: {
+          type: 'string',
+          description: 'AGY conversation id for session-scoped Steer matching.',
+        },
       },
       additionalProperties: false,
     },
@@ -235,16 +244,11 @@ const TOOLS = [
         maxBytes: { type: 'number' },
         sinceSeq: { type: 'number' },
         workspaceRoot: { type: 'string', description: 'Cross-workspace guard (opt).' },
-        grantToken: {
-          type: 'string',
-          description:
-            'Single-use grant token from a prior WORKSPACE_SCOPE_DENIED 403 response; ONLY pass after explicit user confirmation in the host UI.',
-        },
         grantMode: {
           type: 'string',
           enum: ['once', 'workspace'],
           description:
-            'once = read this session once without widening whitelist; workspace = hot-register sessionWorkspaceRoot without restarting DSH.',
+            'Host-confirmed grant mode requested after a WORKSPACE_SCOPE_DENIED challenge; confirmed only through the host UI.',
         },
         verbose: {
           type: 'boolean',
@@ -395,6 +399,18 @@ const TOOLS = [
         jobId: { type: 'string', description: 'Job id returned by codex_consult / codex_review with async: true.' },
         timeoutMs: { type: 'number', description: 'Blocking budget in milliseconds (default 210000, recommended 210000-240000, capped at 600000).' },
         timeoutSec: { type: 'number', description: 'Same budget expressed in seconds (default 210, recommended 210-240, capped at 600).' },
+        deadlineAtMs: {
+          type: 'number',
+          description: 'Absolute total deadline (epoch ms) from the hook; fragments only consume the remainder.',
+        },
+        conversationId: {
+          type: 'string',
+          description: 'AGY conversation id for session-scoped Steer matching.',
+        },
+        waitId: {
+          type: 'string',
+          description: 'Stable wait handle (codex_wait:<jobId>) used by PostToolUse Steer matching.',
+        },
       },
       required: ['jobId'],
       additionalProperties: false,
@@ -518,6 +534,14 @@ const TOOLS = [
         waitId: {
           type: 'string',
           description: 'Optional wait receipt id for the synchronous wait (generated when omitted).',
+        },
+        deadlineAtMs: {
+          type: 'number',
+          description: 'Absolute total deadline (epoch ms) from the hook; can only shorten the wait.',
+        },
+        conversationId: {
+          type: 'string',
+          description: 'AGY conversation id for session-scoped Steer matching.',
         },
       },
       additionalProperties: false,
@@ -872,6 +896,8 @@ const DISABLED_SWITCH = new Set(['off', '0', 'false', 'no', 'disabled']);
 const CODEX_WAIT_DEFAULT_MS = 210_000;
 const CODEX_WAIT_MAX_MS = 600_000;
 const CODEX_WAIT_STEER_SLICE_MS = 1_500;
+/** B4/F5: AGY caller cap; incoming deadlineAtMs can only reduce this. */
+const AGY_WAIT_CALLER_CAP_MS = 240_000;
 const STEER_SIGNAL_FILE = 'steer-interrupt.json';
 
 function isDisabledSwitch(value) {
@@ -900,6 +926,10 @@ export function resolveSteerSignalPath(env = process.env) {
   return explicit !== '' ? explicit : join(homedir(), '.dsh', STEER_SIGNAL_FILE);
 }
 
+function signalText(value) {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
 function parseSignalTimestamp(value) {
   if (typeof value === 'number') return Number.isFinite(value) ? value : null;
   if (typeof value === 'string') {
@@ -921,9 +951,60 @@ function parseSignalTimestamp(value) {
   return null;
 }
 
-function isUnconsumedSignal(entry) {
+/** Resolve the explicit scope (session | wait | global), inferring legacy shapes. */
+function resolveSignalScope(entry) {
+  const raw = signalText(entry && entry.scope).toLowerCase();
+  if (raw === 'session' || raw === 'wait' || raw === 'global') return raw;
+  const hasWait = signalText(entry && entry.waitId) !== '';
+  const hasConversation =
+    signalText(entry && (entry.conversationId || entry.conversation_id)) !== '';
+  if (hasWait) return 'wait';
+  if (hasConversation) return 'session';
+  return 'global';
+}
+
+function signalEntryMatches(entry, context = {}) {
+  const scope = resolveSignalScope(entry);
+  if (scope === 'global') return true;
+  const conversationId = signalText(context.conversationId || context.conversation_id);
+  if (scope === 'session') {
+    const target = signalText(entry.conversationId || entry.conversation_id);
+    return conversationId !== '' && target === conversationId;
+  }
+  const targetWait = signalText(context.waitId);
+  const entryWait = signalText(entry.waitId);
+  if (scope === 'wait') {
+    if (targetWait === '' || entryWait !== targetWait) return false;
+    const targetConversation = signalText(entry.conversationId || entry.conversation_id);
+    return targetConversation === '' || targetConversation === conversationId;
+  }
+  return false;
+}
+
+function signalEntryBootMatches(entry, context = {}) {
+  const entryBoot = signalText(entry && entry.bootId);
+  const contextBoot = signalText(context.bootId);
+  return entryBoot === '' || contextBoot === '' || entryBoot === contextBoot;
+}
+
+function isUnconsumedSignal(entry, context = {}) {
   if (entry.consumed === true || entry.acknowledged === true || entry.handled === true || entry.dismissed === true) {
     return false;
+  }
+  const consumedBy = Array.isArray(entry.consumedBy) ? entry.consumedBy : [];
+  if (consumedBy.length > 0) {
+    const waitId = signalText(context.waitId);
+    const conversationId = signalText(context.conversationId);
+    if (waitId !== '' && consumedBy.some((item) => item && signalText(item.waitId) === waitId)) {
+      return false;
+    }
+    if (
+      conversationId !== '' &&
+      consumedBy.some((item) => item && signalText(item.conversationId) === conversationId)
+    ) {
+      return false;
+    }
+    return true;
   }
   for (const key of ['consumedAt', 'acknowledgedAt', 'handledAt']) {
     if (entry[key] !== undefined && entry[key] !== null && entry[key] !== '') return false;
@@ -931,31 +1012,106 @@ function isUnconsumedSignal(entry) {
   return true;
 }
 
-/** 读取轻量 Steer 中断标志文件；不存在/解析失败/已消费一律视为无中断。 */
-export function readSteerInterruptSignal(signalPath, startedAt) {
+function steerConsumedPath(signalPath) {
+  return `${String(signalPath).trim()}.consumed.json`;
+}
+
+function readSteerConsumedLedger(signalPath) {
   try {
-    if (typeof signalPath !== 'string' || signalPath.trim() === '') return false;
-    const raw = readFileSync(signalPath.trim(), 'utf8');
-    if (raw.trim() === '') return false;
-    const parsed = JSON.parse(raw);
-    const threshold = Number(startedAt);
-    if (!Number.isFinite(threshold)) return false;
-    const entries = Array.isArray(parsed)
-      ? parsed
-      : Array.isArray(parsed && parsed.signals)
-        ? parsed.signals
-        : [parsed];
-    for (const entry of entries) {
-      if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
-        if (!isUnconsumedSignal(entry)) continue;
-        const ts = parseSignalTimestamp(entry);
-        if (ts !== null && ts >= threshold) return true;
-      } else {
-        const ts = parseSignalTimestamp(entry);
-        if (ts !== null && ts >= threshold) return true;
-      }
+    const parsed = JSON.parse(readFileSync(steerConsumedPath(signalPath), 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function steerConsumptionKey(entry, context = {}) {
+  const scope = resolveSignalScope(entry);
+  const ts = parseSignalTimestamp(entry);
+  const entryConversation = signalText(entry.conversationId || entry.conversation_id);
+  const entryWait = signalText(entry.waitId);
+  const target = signalText(context.waitId) || signalText(context.conversationId);
+  return [scope, ts === null ? '' : String(ts), entryConversation, entryWait, target].join('|');
+}
+
+function findSteerSignal(signalPath, startedAt, context = {}) {
+  if (typeof signalPath !== 'string' || signalPath.trim() === '') return null;
+  const raw = readFileSync(signalPath.trim(), 'utf8');
+  if (raw.trim() === '') return null;
+  const parsed = JSON.parse(raw);
+  const threshold = Number(startedAt);
+  if (!Number.isFinite(threshold)) return null;
+  const entries = Array.isArray(parsed)
+    ? parsed
+    : Array.isArray(parsed && parsed.signals)
+      ? parsed.signals
+      : [parsed];
+  const ledger = readSteerConsumedLedger(signalPath.trim());
+  for (const rawEntry of entries) {
+    const entry =
+      rawEntry && typeof rawEntry === 'object' && !Array.isArray(rawEntry)
+        ? rawEntry
+        : { timestamp: rawEntry, scope: 'global' };
+    if (!isUnconsumedSignal(entry, context)) continue;
+    if (!signalEntryBootMatches(entry, context)) continue;
+    if (!signalEntryMatches(entry, context)) continue;
+    const ts = parseSignalTimestamp(entry);
+    if (ts === null || ts < threshold) continue;
+    if (Object.prototype.hasOwnProperty.call(ledger, steerConsumptionKey(entry, context))) {
+      continue;
     }
+    return entry;
+  }
+  return null;
+}
+
+/** 读取轻量 Steer 中断标志文件；不存在/解析失败/已消费一律视为无中断。 */
+export function readSteerInterruptSignal(signalPath, startedAt, context = {}) {
+  try {
+    return findSteerSignal(signalPath, startedAt, context) !== null;
+  } catch {
     return false;
+  }
+}
+
+/**
+ * Read + record the consumed marker so a restarted / repeated read cannot
+ * replay the same steer signal. Markers are keyed by scope, timestamp, target
+ * conversation and target waitId, and include the bridge bootId.
+ */
+export function consumeSteerInterruptSignal(signalPath, startedAt, context = {}) {
+  try {
+    const path = signalPath.trim();
+    const entry = findSteerSignal(path, startedAt, context);
+    if (!entry) return false;
+    const ledgerPath = steerConsumedPath(path);
+    const ledger = readSteerConsumedLedger(path);
+    const key = steerConsumptionKey(entry, context);
+    const now = Date.now();
+    ledger[key] = {
+      consumed: true,
+      consumedAt: now,
+      bootId: signalText(context.bootId),
+      waitId: signalText(context.waitId),
+      conversationId: signalText(context.conversationId || context.conversation_id),
+      scope: resolveSignalScope(entry),
+      signalTimestamp: parseSignalTimestamp(entry),
+    };
+    const entries = Object.entries(ledger)
+      .filter(([, item]) => {
+        const at = Number(item && item.consumedAt);
+        return !Number.isFinite(at) || now - at < 3_600_000;
+      })
+      .sort((left, right) => Number(left[1]?.consumedAt || 0) - Number(right[1]?.consumedAt || 0));
+    const kept = entries.slice(-500);
+    const nextLedger = {};
+    for (const [ledgerKey, item] of kept) nextLedger[ledgerKey] = item;
+    nextLedger[key] = ledger[key];
+    mkdirSync(dirname(ledgerPath), { recursive: true });
+    const temporary = `${ledgerPath}.${process.pid}.${randomUUID()}.tmp`;
+    writeFileSync(temporary, `${JSON.stringify(nextLedger, null, 2)}\n`, { mode: 0o600 });
+    renameSync(temporary, ledgerPath);
+    return true;
   } catch {
     return false;
   }
@@ -996,83 +1152,134 @@ function codexWaitOutputPayload(base, requests) {
   };
 }
 
-async function dispatchCodexWait(toolName, route, payload, verbose) {
-  const waitMs = resolveCodexWaitMs(payload);
+function positiveDeadlineValue(value) {
+  const numeric = Number(value);
+  return Number.isFinite(numeric) && numeric > 0 ? Math.floor(numeric) : null;
+}
+
+async function dispatchCodexWait(toolName, route, payload, verbose, callerTicket = '') {
+  const requestedWaitMs = resolveCodexWaitMs(payload);
   const jobId = typeof payload.jobId === 'string' ? payload.jobId.trim() : '';
-  const body = { ...payload, timeoutMs: waitMs };
-  if (payload.timeoutMs === undefined && payload.timeoutSec !== undefined) {
-    body.timeoutSec = waitMs / 1000;
-  }
+  // B4/F5: control fields are local only and never reach the bridge body.
+  const {
+    deadlineAtMs: rawDeadlineAtMs,
+    conversationId: rawConversationId,
+    waitId: rawWaitId,
+    bootId: rawBootId,
+    ...cleanPayload
+  } = payload;
+  const incomingDeadlineAtMs = positiveDeadlineValue(rawDeadlineAtMs);
+  const conversationId = typeof rawConversationId === 'string' ? rawConversationId.trim() : '';
+  const controlWaitId =
+    (typeof rawWaitId === 'string' && rawWaitId.trim()) || `codex_wait:${jobId}`;
+  const bootId = typeof rawBootId === 'string' ? rawBootId.trim() : '';
   const steerEnabled = isSteerCheckEnabled(process.env);
   const startedAt = Date.now();
-  const requests = { jobId, requestedWaitMs: waitMs, startedAt };
+  // The AGY caller cap is 240s. An incoming absolute deadline can only tighten it.
+  const cappedWaitMs =
+    incomingDeadlineAtMs !== null || steerEnabled
+      ? Math.min(requestedWaitMs, AGY_WAIT_CALLER_CAP_MS)
+      : requestedWaitMs;
+  const requestedDeadlineAtMs = startedAt + cappedWaitMs;
+  const deadlineAtMs =
+    incomingDeadlineAtMs !== null
+      ? Math.min(requestedDeadlineAtMs, incomingDeadlineAtMs)
+      : requestedDeadlineAtMs;
+  const requests = { jobId, requestedWaitMs, startedAt, deadlineAtMs };
+  const body = { ...cleanPayload, timeoutMs: requestedWaitMs };
+  if (payload.timeoutMs === undefined && payload.timeoutSec !== undefined) {
+    body.timeoutSec = requestedWaitMs / 1000;
+  }
+
+  const timeoutOutput = (base) => {
+    const payloadOut = {
+      ...codexWaitOutputPayload(base, requests),
+      waitStatus: 'timeout',
+      taskStatus: (base && base.taskStatus) || 'running',
+      deadlineAtMs,
+      backgroundRunning: true,
+      running: true,
+    };
+    const sparse = compactResponse(payloadOut, { verbose });
+    return okResult({ ...sparse, _route: route.path, _scope: route.scope });
+  };
+
+  if (requestedWaitMs > 0 && deadlineAtMs <= Date.now()) {
+    return timeoutOutput(null);
+  }
 
   // 关闭 Steer 感知或 0 预算：单次请求，保持原语义。
-  if (!steerEnabled || waitMs === 0) {
+  if (!steerEnabled || requestedWaitMs === 0) {
+    const remainingMs = Math.max(0, deadlineAtMs - Date.now());
+    const effectiveWaitMs = Math.min(requestedWaitMs, remainingMs);
+    if (requestedWaitMs > 0 && effectiveWaitMs <= 0) return timeoutOutput(null);
     const result = await callBridge(route.path, {
       scope: route.scope,
       method: route.method,
-      body,
-      timeoutMs: Math.min(615_000, Math.max(waitMs + 20_000, 20_000)),
+      body: { ...body, timeoutMs: effectiveWaitMs },
+      timeoutMs: Math.min(615_000, Math.max(effectiveWaitMs + 20_000, 20_000)),
+      ...(callerTicket !== '' ? { callerTicket } : {}),
     });
     const sparse = compactResponse(result, { verbose });
-    return okResult({ ...sparse, _route: route.path, _scope: route.scope });
+    return okResult({ ...sparse, deadlineAtMs, _route: route.path, _scope: route.scope });
   }
 
   const signalPath = resolveSteerSignalPath(process.env);
-  const deadline = startedAt + waitMs;
+  const steerContext = { conversationId, waitId: controlWaitId, jobId, bootId };
   let last = null;
   for (;;) {
-    if (readSteerInterruptSignal(signalPath, startedAt)) {
+    const remaining = deadlineAtMs - Date.now();
+    if (remaining <= 0) return timeoutOutput(last);
+    if (consumeSteerInterruptSignal(signalPath, startedAt, steerContext)) {
       const payloadOut = {
         ...codexWaitOutputPayload(last, requests),
         waitStatus: 'steer_interrupted',
         taskStatus: (last && last.taskStatus) || 'running',
         steerInterrupted: true,
+        deadlineAtMs,
       };
       const sparse = compactResponse(payloadOut, { verbose });
       return okResult({ ...sparse, _route: route.path, _scope: route.scope });
     }
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) {
-      const payloadOut = {
-        ...codexWaitOutputPayload(last, requests),
-        waitStatus: 'timeout',
-        taskStatus: (last && last.taskStatus) || 'running',
-      };
-      const sparse = compactResponse(payloadOut, { verbose });
-      return okResult({ ...sparse, _route: route.path, _scope: route.scope });
-    }
-    const sliceMs = Math.min(CODEX_WAIT_STEER_SLICE_MS, remaining);
+    const sliceMs = Math.max(1, Math.min(CODEX_WAIT_STEER_SLICE_MS, remaining));
     const response = await callBridge(route.path, {
       scope: route.scope,
       method: route.method,
-      body: { ...body, timeoutMs: sliceMs },
+      body: {
+        ...body,
+        timeoutMs: sliceMs,
+        ...(body.timeoutSec !== undefined ? { timeoutSec: sliceMs / 1000 } : {}),
+      },
       timeoutMs: Math.max(5_000, sliceMs + 15_000),
+      ...(callerTicket !== '' ? { callerTicket } : {}),
     });
     last = response && typeof response === 'object' ? response : null;
     const waitStatus = last && typeof last.waitStatus === 'string' ? last.waitStatus : '';
     if (waitStatus !== 'timeout') {
       const sparse = compactResponse(last || response, { verbose });
-      return okResult({ ...sparse, _route: route.path, _scope: route.scope });
+      return okResult({ ...sparse, deadlineAtMs, _route: route.path, _scope: route.scope });
     }
-    if (Date.now() >= deadline) {
-      const payloadOut = {
-        ...codexWaitOutputPayload(last, requests),
-        waitStatus: 'timeout',
-        taskStatus: (last && last.taskStatus) || 'running',
-      };
-      const sparse = compactResponse(payloadOut, { verbose });
-      return okResult({ ...sparse, _route: route.path, _scope: route.scope });
-    }
+    if (Date.now() >= deadlineAtMs) return timeoutOutput(last);
   }
 }
 
-async function dispatchTool(toolName, args) {
+export async function dispatchTool(toolName, args) {
   const payload = args && typeof args === 'object' ? { ...args } : {};
   // `verbose` 是纯客户端开关：先摘掉，绝不下发给 HTTP 桥（后端 schema 会拒绝多余字段）。
   const verbose = payload.verbose === true;
   delete payload.verbose;
+  // F0：私有票据只走 HTTP 头，绝不进入后端严格 schema 的 body。
+  const callerTicket = typeof payload[CALLER_TICKET_FIELD] === 'string'
+    ? payload[CALLER_TICKET_FIELD].trim()
+    : '';
+  delete payload[CALLER_TICKET_FIELD];
+  // F5: wait-control fields are consumed by the dedicated wait branches only;
+  // every other strict bridge body must never see them.
+  if (toolName !== 'dsh_wait' && toolName !== 'codex_wait') {
+    delete payload.deadlineAtMs;
+    delete payload.conversationId;
+    delete payload.bootId;
+  }
   // 回包姿态：显式 `verbose: true` 或 `DSH_BRIDGE_VERBOSE_RESPONSE=1`（与稀疏模块同一判定）。
   const fullResponse = isVerboseResponse({ verbose });
 
@@ -1084,18 +1291,64 @@ async function dispatchTool(toolName, args) {
       ? payload.targets.filter((target) => target && typeof target === 'object' && !Array.isArray(target))
       : [];
     const isBatch = targets.length > 0;
-    const body = isBatch
-      ? { ...payload, targets, mode: typeof payload.mode === 'string' && payload.mode.trim() ? payload.mode : 'all' }
-      : { ...payload, messagesMode: payload.messagesMode || 'final_only' };
+    const rawDeadlineAtMs = payload.deadlineAtMs;
+    const rawConversationId = payload.conversationId;
+    delete payload.deadlineAtMs;
+    delete payload.conversationId;
+    delete payload.bootId;
+    const incomingDeadlineAtMs = positiveDeadlineValue(rawDeadlineAtMs);
+    const nowMs = Date.now();
+    const callerDeadlineAtMs = nowMs + AGY_WAIT_CALLER_CAP_MS;
+    const deadlineAtMs =
+      incomingDeadlineAtMs !== null
+        ? Math.min(incomingDeadlineAtMs, callerDeadlineAtMs)
+        : callerDeadlineAtMs;
+    const remainingMs = deadlineAtMs - nowMs;
+    const routePath = isBatch ? '/bridge/wait-batch' : '/bridge/wait';
+    if (remainingMs <= 0) {
+      const timeoutPayload = {
+        ok: true,
+        waitStatus: 'timeout',
+        taskStatus: 'running',
+        running: true,
+        timedOut: true,
+        isNormalTimeout: true,
+        backgroundRunning: true,
+        deadlineAtMs,
+        ...(typeof payload.waitId === 'string' && payload.waitId.trim() !== ''
+          ? { waitId: payload.waitId.trim() }
+          : {}),
+        ...(typeof rawConversationId === 'string' && rawConversationId.trim() !== ''
+          ? { conversationId: rawConversationId.trim() }
+          : {}),
+      };
+      const sparse = compactResponse(timeoutPayload, { verbose });
+      return okResult({ ...sparse, _route: routePath });
+    }
+    const requestedSecRaw = Number(payload.timeoutSec);
+    const requestedSec = Number.isFinite(requestedSecRaw) && requestedSecRaw >= 0 ? requestedSecRaw : 120;
+    const deadlineCapSec =
+      incomingDeadlineAtMs !== null
+        ? Math.max(0, (deadlineAtMs - nowMs) / 1000)
+        : AGY_WAIT_CALLER_CAP_MS / 1000;
+    const boundedSec = Math.max(0, Math.min(requestedSec, deadlineCapSec));
+    const body = {
+      ...payload,
+      timeoutSec: boundedSec,
+      ...(isBatch
+        ? { targets, mode: typeof payload.mode === 'string' && payload.mode.trim() ? payload.mode : 'all' }
+        : { messagesMode: payload.messagesMode || 'final_only' }),
+    };
     const wait = waitOptions(body);
-    const result = await callBridge(isBatch ? '/bridge/wait-batch' : '/bridge/wait', {
+    const result = await callBridge(routePath, {
       scope: 'read',
       method: 'POST',
       body: wait.payload,
       timeoutMs: wait.httpMs,
+      ...(callerTicket !== '' ? { callerTicket } : {}),
     });
     const sparse = compactResponse(result, { verbose });
-    return okResult({ ...sparse, _route: isBatch ? '/bridge/wait-batch' : '/bridge/wait' });
+    return okResult({ ...sparse, deadlineAtMs, _route: routePath });
   }
 
   // `dsh_dialogue_library` 一个工具对应三个端点：`action` 是路由判别符，绝不下发。
@@ -1114,7 +1367,12 @@ async function dispatchTool(toolName, args) {
     if (action === 'status') {
       const query = dialogueLibraryStatusQuery(payload, verbose);
       const routePath = `/bridge/dialogue-library/status${query === '' ? '' : `?${query}`}`;
-      const result = await callBridge(routePath, { scope: 'read', method: 'GET', timeoutMs: 10_000 });
+      const result = await callBridge(routePath, {
+        scope: 'read',
+        method: 'GET',
+        timeoutMs: 10_000,
+        ...(callerTicket !== '' ? { callerTicket } : {}),
+      });
       const sparse = compactResponse(result, { verbose });
       return okResult({ ...sparse, _route: '/bridge/dialogue-library/status', _scope: 'read' });
     }
@@ -1126,6 +1384,7 @@ async function dispatchTool(toolName, args) {
       method: 'POST',
       body: payload,
       timeoutMs: 25_000,
+      ...(callerTicket !== '' ? { callerTicket } : {}),
     });
     const sparse = compactResponse(result, { verbose });
     return okResult({ ...sparse, _route: routePath, _scope: 'read' });
@@ -1154,7 +1413,7 @@ async function dispatchTool(toolName, args) {
 
   // `/bridge/peer/codex/wait` blocks server-side; segmented + Steer-aware dispatch.
   if (toolName === 'codex_wait') {
-    return dispatchCodexWait(toolName, route, payload, verbose);
+    return dispatchCodexWait(toolName, route, payload, verbose, callerTicket);
   }
 
   // codex_steer is deliberately minimal: only jobId + text may cross the wire.
@@ -1235,6 +1494,7 @@ async function dispatchTool(toolName, args) {
     method: route.method,
     body: route.method === 'GET' ? undefined : payload,
     timeoutMs,
+    ...(callerTicket !== '' ? { callerTicket } : {}),
   });
   const sparse = compactResponse(result, { verbose });
   // `dsh_quote_session` 的 dialogue 成功回包只发一份正文（见 renderQuoteResult）；
@@ -1275,6 +1535,16 @@ function readAppHtml() {
  * 启动
  * ------------------------------------------------------------------ */
 
+function isEntryPoint() {
+  try {
+    if (!process.argv[1]) return false;
+    return resolve(process.argv[1]).toLowerCase() === resolve(fileURLToPath(import.meta.url)).toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+if (isEntryPoint()) {
 startMcpStdioServer({
   name: 'dsh-bridge-tri-agy-mcp',
   version: CLIENT_VERSION,
@@ -1340,3 +1610,4 @@ startMcpStdioServer({
     }
   },
 });
+}

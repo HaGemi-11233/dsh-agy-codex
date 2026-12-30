@@ -225,7 +225,7 @@ test('正常提交：queued→starting→running→finalizing→completed，三�
     ['queued', 'starting', 'running', 'finalizing', 'completed'],
   );
 
-  // requestHash 可外部复算
+  // requestHash 可外部复算（含 F2 冻结策略与 budgets）
   assert.equal(
     meta.requestHash,
     computeRequestHash({
@@ -234,6 +234,7 @@ test('正常提交：queued→starting→running→finalizing→completed，三�
       workspaceRoot,
       prompt,
       sessionKey: 'sess-happy',
+      budgets: meta.budgets,
     }),
   );
 
@@ -658,8 +659,18 @@ test('reconcileOrphanedJobs：旧 bootId 的非终态 Job 对账为 orphaned，�
   assert.equal(readMeta(jobsRoot, finished.jobId).status, 'completed');
   assert.equal(readMeta(jobsRoot, orphanCandidate.jobId).status, 'running');
 
-  // 新 boot 只对账“非当前 bootId 且非终态”的 Job
-  const newRuntime = createJobRuntime({ jobsRoot, bootId: 'boot-new' });
+  // 新 boot 对账：先验证旧持有者仍存活时不被判孤儿，再模拟旧持有者真实退出后收口为 orphaned
+  const aliveCheck = createJobRuntime({ jobsRoot, bootId: 'boot-new' });
+  const aliveRes = aliveCheck.reconcileOrphanedJobs({ bootId: 'boot-new' });
+  assert.deepEqual(aliveRes.orphanedIds, []);
+
+  // 模拟 boot-old 真实退出（PID 不存活且心跳过期）
+  const oldMetaPath = path.join(jobsRoot, orphanCandidate.jobId, 'meta.json');
+  const oldMeta = JSON.parse(fs.readFileSync(oldMetaPath, 'utf8'));
+  oldMeta.heartbeatAt = Date.now() - 600_000;
+  fs.writeFileSync(oldMetaPath, JSON.stringify(oldMeta), 'utf8');
+
+  const newRuntime = createJobRuntime({ jobsRoot, bootId: 'boot-new', isPidAlive: () => false });
   const reconciled = newRuntime.reconcileOrphanedJobs({ bootId: 'boot-new' });
   assert.equal(reconciled.ok, true);
   assert.deepEqual(reconciled.orphanedIds, [orphanCandidate.jobId]);
@@ -727,7 +738,11 @@ test('终态事件：eventId/eventSeq/deliveredAt/acknowledgedAt 幂等消费且
   assert.equal(event.status, 'completed');
   assert.equal(event.eventSeq, 1);
   assert.match(event.eventId, /^evt_[0-9a-f-]{36}$/);
-  assert.equal(Number.isFinite(Date.parse(event.deliveredAt)), true);
+  assert.equal(event.deliveredAt, null);
+  assert.equal(event.hostAccepted, false);
+  const delivered = runtime.markEventDelivered(event.deliveryId || event.eventId);
+  assert.equal(delivered.ok, true);
+  assert.equal(Number.isFinite(Date.parse(delivered.event.deliveredAt)), true);
   assert.equal(event.acknowledgedAt, null);
   assert.equal(event.acknowledgedAtMs, null);
   assert.equal(event.resultPath, path.join(jobsRoot, job.jobId, 'result.md'));

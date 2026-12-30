@@ -32,7 +32,7 @@ import {
   isUncPath,
 } from './security-policy.mjs';
 import { ExecEngine } from './exec-engine.mjs';
-import { BridgeStore } from './bridge-store.mjs';
+import { BridgeStore, MAX_WAIT_MS } from './bridge-store.mjs';
 import { createSessionResolver } from './session-resolver.mjs';
 import { createDialogueLibrary } from './dialogue-library.mjs';
 import { createDialogueSyncScheduler } from './dialogue-sync-scheduler.mjs';
@@ -58,6 +58,10 @@ import {
   withTimeoutProbe,
 } from './capability-health.mjs';
 import { detectZstdCapability } from './zstd-decoder.mjs';
+import {
+  CALLER_TICKET_HEADER,
+  verifyCallerTicket,
+} from './caller-ticket.mjs';
 
 export const SERVICE_NAME = '@local/dsh-agy-codex';
 export const DEFAULT_BRIDGE_PORT = 47821;
@@ -700,24 +704,48 @@ export async function startUnifiedBridgeServer(options = {}) {
     ? opts.allowedWorkspaces.map((root) => asText(root).trim()).filter(Boolean)
     : [];
 
+  // ---- P0-E/P0-F: one shared async Job runtime per bridge ----
+  // `options.jobRuntime` lets the host (and `dsh-tools.mjs`) share a single
+  // lifecycle kernel; `options.jobsRoot` keeps tests isolated on a temp dir.
+  const resolvedJobsRoot =
+    asText(opts.jobsRoot).trim() !== '' ? path.resolve(asText(opts.jobsRoot).trim()) : '';
+  const jobRuntime =
+    opts.jobRuntime && typeof opts.jobRuntime === 'object' && typeof opts.jobRuntime.submitJob === 'function'
+      ? opts.jobRuntime
+      : new JobRuntime({
+          ...(resolvedJobsRoot !== '' ? { jobsRoot: resolvedJobsRoot } : {}),
+          bootId,
+        });
+
+  // F1: the exec engine and peer job paths MUST share this exact instance.
+  // Two JobRuntime instances over one jobsRoot keep competing `_events.json`
+  // copies in memory and lose interleaved terminal events.
   const engine =
     opts.engine && typeof opts.engine === 'object'
       ? opts.engine
       : new ExecEngine({
           allowedWorkspaces: configuredWorkspaces,
-          ...(asText(opts.jobsRoot).trim() !== '' ? { jobsRoot: path.resolve(asText(opts.jobsRoot).trim()) } : {}),
+          ...(resolvedJobsRoot !== '' ? { jobsRoot: resolvedJobsRoot } : {}),
+          jobRuntime,
         });
-
-  // ---- P0-E/P0-F: one shared async Job runtime per bridge ----
-  // `options.jobRuntime` lets the host (and `dsh-tools.mjs`) share a single
-  // lifecycle kernel; `options.jobsRoot` keeps tests isolated on a temp dir.
-  const jobRuntime =
-    opts.jobRuntime && typeof opts.jobRuntime === 'object' && typeof opts.jobRuntime.submitJob === 'function'
-      ? opts.jobRuntime
-      : new JobRuntime({
-          ...(asText(opts.jobsRoot).trim() !== '' ? { jobsRoot: path.resolve(asText(opts.jobsRoot).trim()) } : {}),
-          bootId,
-        });
+  if (engine && typeof engine === 'object') {
+    const isExecEngine = engine instanceof ExecEngine;
+    if (
+      isExecEngine ||
+      Object.prototype.hasOwnProperty.call(engine, 'jobRuntime') ||
+      typeof engine._runtime === 'function'
+    ) {
+      engine.jobRuntime = jobRuntime;
+    }
+  }
+  // The DSH host callback-delivery path must drain the same shared runtime.
+  if (hostAdapter && typeof hostAdapter.attachJobRuntime === 'function') {
+    try {
+      hostAdapter.attachJobRuntime(jobRuntime);
+    } catch {
+      /* host adapter may be a test double without a writable runtime slot */
+    }
+  }
 
   // 重启对账：上一个 boot 留下的非终态 Job 收口为 orphaned。对账失败不能拖垮启动。
   let jobReconcile = null;
@@ -767,9 +795,66 @@ export async function startUnifiedBridgeServer(options = {}) {
       : new CapabilityHealthRegistry(typeof opts.now === 'function' ? { now: opts.now } : {});
   const hookSecret =
     asText(opts.hookSecret).trim() !== '' ? asText(opts.hookSecret).trim() : randomHexSecret();
+  /** F0-A one-shot caller-ticket registry: jti -> ticket expiry (ms). */
+  const usedCallerTicketJtis = new Map();
   const registrationSecret = opts.workspaceRegistration ? drawUniqueSecret(usedSecrets) : '';
   const hostConfirmationSecret =
     asText(opts.hostConfirmationSecret).trim() || asText(process.env[HOST_SECRET_ENV]).trim() || '';
+
+  // ---- B-0: is a trusted confirmation host UI actually connected? ----
+  // `CONFIRM_IN_HOST_UI` is only actionable when a trusted channel exists:
+  // either a host secret was provisioned for the confirmation route, or a DSH
+  // host adapter exposes its session/confirmation capability. Never point a
+  // caller at a DSH window that is not attached.
+  function detectTrustedConfirmationChannel() {
+    if (hostConfirmationSecret !== '') return 'host-secret';
+    if (!hostAdapter) return 'none';
+    try {
+      if (typeof hostAdapter.hasHostSessionApi === 'function' && hostAdapter.hasHostSessionApi() === true) {
+        return 'dsh-host-adapter';
+      }
+    } catch {
+      /* a probe failure means "not confirmed", never "assume available" */
+    }
+    try {
+      if (typeof hostAdapter.getService === 'function') {
+        const controller = hostAdapter.getService('sessionController');
+        if (controller && (typeof controller === 'object' || typeof controller === 'function')) {
+          return 'dsh-host-adapter';
+        }
+      }
+    } catch {
+      /* see above */
+    }
+    const capabilities =
+      hostAdapter.capabilities && typeof hostAdapter.capabilities === 'object' ? hostAdapter.capabilities : null;
+    const flags = [
+      hostAdapter.hasHostConfirmation,
+      hostAdapter.confirmationCapable,
+      hostAdapter.hasConfirmationUi,
+      hostAdapter.confirmationChannel,
+      capabilities ? capabilities.hostConfirmation : undefined,
+      capabilities ? capabilities.confirmation : undefined,
+    ];
+    for (const flag of flags) {
+      if (flag === true) return 'dsh-host-adapter';
+      if (typeof flag === 'string' && flag.trim() !== '' && flag.trim().toLowerCase() !== 'none') {
+        return flag.trim();
+      }
+    }
+    for (const name of [
+      'confirmWorkspaceChallenge',
+      'confirmWorkspace',
+      'confirmChallenge',
+      'requestHostConfirmation',
+      'requestConfirmation',
+    ]) {
+      if (typeof hostAdapter[name] === 'function') return 'dsh-host-adapter';
+    }
+    return 'none';
+  }
+  const trustedConfirmationChannel = detectTrustedConfirmationChannel();
+  const hasTrustedConfirmationChannel = trustedConfirmationChannel !== 'none';
 
   const dialogueAllowRoots = parseAllowRoots(process.env[ALLOW_ROOTS_ENV]);
   const workspacePolicy =
@@ -905,7 +990,12 @@ export async function startUnifiedBridgeServer(options = {}) {
   function callerFromRequest(ctx, body = null) {
     const source = body && typeof body === 'object' && !Array.isArray(body) ? body : ctx.body || {};
     const headers = ctx.headers || {};
+    // A caller ticket verified by this bridge boot is the only authoritative
+    // session identity. Without one, the historical self-reported fields are
+    // still carried for backward compatibility, but they are never "verified".
+    const verified = asText(ctx.verifiedCallerSessionId).trim();
     const raw =
+      verified ||
       asText(source.callerSessionId).trim() ||
       asText(source.caller_session_id).trim() ||
       asText(source.conversationId).trim() ||
@@ -916,7 +1006,103 @@ export async function startUnifiedBridgeServer(options = {}) {
       bootId,
       clientId: ctx.clientId,
       callerSessionId: raw,
+      ...(verified !== '' ? { callerSessionIdVerified: true } : {}),
     };
+  }
+
+  function callerTicketToolsForRoute(method, pathname) {
+    const verb = asText(method).toUpperCase();
+    if (verb === 'POST' && pathname === '/bridge/quote') return ['dsh_quote_session'];
+    if (
+      pathname === '/bridge/dialogue-library/list' ||
+      pathname === '/bridge/dialogue-library/search' ||
+      pathname === '/bridge/dialogue-library/status'
+    ) {
+      return ['dsh_dialogue_library'];
+    }
+    return undefined;
+  }
+
+  /**
+   * Single-use jti registry with expiry cleanup. Check-and-set is synchronous,
+   * so two concurrent requests cannot both consume the same ticket.
+   */
+  function consumeCallerTicketJti(jti, expiresAt) {
+    const now = Date.now();
+    for (const [seen, seenExpiry] of usedCallerTicketJtis) {
+      if (!(Number(seenExpiry) > now)) usedCallerTicketJtis.delete(seen);
+    }
+    if (usedCallerTicketJtis.has(jti)) return false;
+    usedCallerTicketJtis.set(jti, Number(expiresAt));
+    return true;
+  }
+
+  /**
+   * Verify the optional short-lived caller ticket. A present but invalid ticket
+   * is a hard failure: silently downgrading to a self-reported identity would
+   * erase the difference between "verified" and "claimed" precisely when an
+   * attacker is probing the trust boundary. Only the two mapped read-only
+   * routes may consume a ticket.
+   */
+  function verifyCallerTicketForRequest(ctx) {
+    const raw = asText(ctx.headers[CALLER_TICKET_HEADER]).trim();
+    if (raw === '') return { ok: true };
+    const allowedTools = callerTicketToolsForRoute(ctx.method, ctx.pathname);
+    if (!Array.isArray(allowedTools) || allowedTools.length === 0) {
+      return {
+        ok: false,
+        outcome: {
+          status: 403,
+          body: {
+            ok: false,
+            code: 'CALLER_TICKET_ROUTE_UNSUPPORTED',
+            error: 'caller tickets are accepted only on mapped read-only routes',
+            recoverable: false,
+            httpStatus: 403,
+          },
+        },
+      };
+    }
+    const verdict = verifyCallerTicket(raw, {
+      hookSecret,
+      bootId,
+      clientId: ctx.clientId,
+      allowedTools,
+    });
+    if (verdict.ok !== true) {
+      return {
+        ok: false,
+        outcome: {
+          status: 403,
+          body: {
+            ok: false,
+            code: 'CALLER_TICKET_INVALID',
+            ticketCode: verdict.code,
+            error: `caller ticket rejected: ${verdict.reason}`,
+            recoverable: false,
+            httpStatus: 403,
+          },
+        },
+      };
+    }
+    if (!consumeCallerTicketJti(verdict.payload.jti, verdict.payload.expMs)) {
+      return {
+        ok: false,
+        outcome: {
+          status: 403,
+          body: {
+            ok: false,
+            code: 'CALLER_TICKET_REPLAYED',
+            error: 'caller ticket has already been consumed',
+            recoverable: false,
+            httpStatus: 403,
+          },
+        },
+      };
+    }
+    ctx.verifiedCallerSessionId = asText(verdict.payload.callerSessionId).trim();
+    ctx.verifiedCallerTicket = verdict.payload;
+    return { ok: true };
   }
 
   function requireCallerSession(ctx, body = null) {
@@ -937,6 +1123,49 @@ export async function startUnifiedBridgeServer(options = {}) {
       };
     }
     return { ok: true, caller };
+  }
+
+  /**
+   * F0-B is intentionally off by default: the historical main-control root
+   * self-authorization must be explicitly enabled by the operator.
+   */
+  function agySelfWorkspaceAuthEnabled() {
+    return asText(process.env.DSH_BRIDGE_AGY_SELF_WORKSPACE_AUTH).trim() === '1';
+  }
+
+  /**
+   * F0-B opt-in AGY self-proof: the AGY main control may read dialogue (never
+   * execute) inside the workspace recorded for its own verified session. This
+   * is a request-local allowlist only; nothing is added to execRoots, policy
+   * roots or persisted store roots.
+   */
+  async function verifiedAgyCallerWorkspaceRoots(ctx) {
+    if (!ctx || ctx.clientId !== 'agy') return [];
+    const sessionId = asText(ctx.verifiedCallerSessionId).trim();
+    if (sessionId === '' || !dialogueResolver || typeof dialogueResolver.resolveSession !== 'function') {
+      return [];
+    }
+    try {
+      const descriptor = await dialogueResolver.resolveSession({ sessionId, provider: 'agy' });
+      if (!descriptor || descriptor.ok !== true || descriptor.metadataComplete !== true) return [];
+      if (asText(descriptor.provider).trim().toLowerCase() !== 'agy') return [];
+      const roots = Array.isArray(descriptor.workspaceRoots)
+        ? descriptor.workspaceRoots
+        : [descriptor.workspaceRoot];
+      const out = [];
+      const seen = new Set();
+      for (const root of roots) {
+        const value = asText(root).trim();
+        if (value === '') continue;
+        const key = value.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(value);
+      }
+      return out;
+    } catch {
+      return [];
+    }
   }
 
   function currentReadLeaseRoots(caller) {
@@ -1851,15 +2080,17 @@ export async function startUnifiedBridgeServer(options = {}) {
         }
       }
 
-      const callerSessionId =
-        asText(payload.callerSessionId).trim() ||
-        asText(ctx.headers['x-bridge-caller-session']).trim() ||
-        asText(ctx.headers['x-dsh-caller-session-id']).trim();
+      const callerSessionId = callerFromRequest(ctx, payload).callerSessionId;
+      // F0-A: AGY D1 may only use the identity restored from a valid ticket.
+      // Self-reported body/header fields remain valid for non-AGY clients only.
+      const d1CallerSessionId = ctx.clientId === 'agy'
+        ? asText(ctx.verifiedCallerSessionId).trim()
+        : callerSessionId;
       const providerRaw = asText(payload.provider).trim().toLowerCase();
       let dialogueGrant = null;
-      if (callerSessionId !== '' && dialogueRequest.sessionId !== '') {
+      if (d1CallerSessionId !== '' && dialogueRequest.sessionId !== '') {
         const grant = workspacePolicy.authorizeUserIntentSession({
-          caller: { bootId, clientId: ctx.clientId, callerSessionId },
+          caller: { bootId, clientId: ctx.clientId, callerSessionId: d1CallerSessionId },
           targetSessionId: dialogueRequest.sessionId,
           view: dialogueRequest.view,
         });
@@ -1878,6 +2109,9 @@ export async function startUnifiedBridgeServer(options = {}) {
       };
       for (const root of currentWorkspaceRoots()) pushAllowed(root);
       for (const root of workspacePolicy.listDialogueRoots()) pushAllowed(root);
+      if (!dialogueGrant && agySelfWorkspaceAuthEnabled()) {
+        for (const root of await verifiedAgyCallerWorkspaceRoots(ctx)) pushAllowed(root);
+      }
 
       // An empty legacy allowedWorkspaces list means unrestricted. The explicit
       // allowed scope also enforces Every-Root and incomplete-metadata denial
@@ -1952,11 +2186,32 @@ export async function startUnifiedBridgeServer(options = {}) {
             provider: providerRaw || 'auto',
           },
         });
+        const base = {
+          ...result,
+          ...(challenge.ok === true ? { challengeId: challenge.challengeId } : {}),
+        };
+        if (!hasTrustedConfirmationChannel) {
+          // No DSH host UI / trusted channel is attached: never hand out a
+          // dead-end CONFIRM_IN_HOST_UI prompt for a window that cannot answer.
+          return {
+            status: 403,
+            body: {
+              ...base,
+              confirmationChannel: 'none',
+              confirmationCode: 'NO_TRUSTED_CONFIRMATION_CHANNEL',
+              actionRequired: 'REGISTER_WORKSPACE',
+              grantModes: [],
+              hint:
+                'No trusted DSH host UI confirmation channel is connected. Register this workspace root in DSH or use a registered workspace root; host-window confirmation is unavailable in this deployment. ' +
+                DIALOGUE_REGISTRATION_HINT,
+            },
+          };
+        }
         return {
           status: 403,
           body: {
-            ...result,
-            ...(challenge.ok === true ? { challengeId: challenge.challengeId } : {}),
+            ...base,
+            confirmationChannel: trustedConfirmationChannel,
             actionRequired: 'CONFIRM_IN_HOST_UI',
             grantModes: ['once', 'workspace'],
             hint: QUOTE_CHALLENGE_HINT + ' ' + DIALOGUE_REGISTRATION_HINT,
@@ -2193,7 +2448,19 @@ export async function startUnifiedBridgeServer(options = {}) {
     const body = ctx.body && typeof ctx.body === 'object' && !Array.isArray(ctx.body) ? ctx.body : {};
     const challengeId = asText(body.challengeId).trim();
     const pending = challengeId === '' ? null : workspacePolicy.challenges.get(challengeId) || null;
-    const decision = asText(body.decision).trim().toLowerCase() || 'allow';
+    const decision = asText(body.decision).trim().toLowerCase();
+    if (decision !== 'allow' && decision !== 'deny') {
+      return {
+        status: 403,
+        body: {
+          ok: false,
+          code: WORKSPACE_POLICY_CODES.CHALLENGE_INVALID_DECISION,
+          error: 'decision must be allow or deny',
+          recoverable: false,
+          httpStatus: 403,
+        },
+      };
+    }
     const confirmed = workspacePolicy.confirmChallenge(challengeId, {
       channel: workspacePolicy.trustedHostChannel,
       verified: true,
@@ -2249,7 +2516,7 @@ export async function startUnifiedBridgeServer(options = {}) {
       };
     }
 
-    const grantMode = asText(body.grantMode).trim().toLowerCase() || 'workspace';
+    const grantMode = asText(body.grantMode).trim().toLowerCase();
     if (grantMode !== 'once' && grantMode !== 'workspace') {
       return {
         status: 403,
@@ -2339,6 +2606,97 @@ export async function startUnifiedBridgeServer(options = {}) {
     };
   }
 
+  /** Coerce a millisecond value to a non-negative integer, or `null`. */
+  function toNonNegativeMs(value) {
+    const numeric = Number(value);
+    if (!Number.isFinite(numeric)) return null;
+    return Math.max(0, Math.floor(numeric));
+  }
+
+  /** Parse an absolute epoch-millisecond deadline; anything else is ignored. */
+  function parseDeadlineAtMs(value) {
+    if (value === undefined || value === null || value === '') return null;
+    const numeric = typeof value === 'number' ? value : Number(value);
+    if (!Number.isFinite(numeric)) return null;
+    return Math.floor(numeric);
+  }
+
+  /**
+   * F4: resolve the ONE wait budget before any blocking store call.
+   *
+   * - `timeoutMs` wins over `timeoutSec`; caller caps / the host-deadline margin
+   *   still apply exactly as `computeEffectiveWaitBudget` defines them.
+   * - `deadlineAtMs` is an absolute epoch-ms bound and can only TIGHTEN the
+   *   budget. A past deadline yields `grantedTimeoutMs === 0` and is never
+   *   raised back to the 1s minimum-wait floor.
+   * - The returned `grantedTimeoutMs` is the exact value handed to
+   *   `BridgeStore` and echoed by the receipt.
+   *
+   * @param {object} body request body
+   * @param {{clientId?: string}} ctx request context
+   * @param {number} [nowMs]
+   * @returns {object}
+   */
+  function resolveWaitRequestBudget(body, ctx, nowMs = Date.now()) {
+    const source = body && typeof body === 'object' ? body : {};
+    const caller = asText(source.caller).trim() || ctx.clientId || 'dsh';
+    const explicitTimeoutMs = toNonNegativeMs(source.timeoutMs);
+    const timeoutSecNumeric = Number(source.timeoutSec);
+    const hasTimeoutSec =
+      source.timeoutSec !== undefined &&
+      source.timeoutSec !== null &&
+      Number.isFinite(timeoutSecNumeric) &&
+      timeoutSecNumeric >= 0;
+    const computed = computeEffectiveWaitBudget({
+      caller,
+      // The server contract allows a zero balance; never re-inflate it to 1s.
+      minWaitMs: 0,
+      ...(explicitTimeoutMs !== null
+        ? { requestedWaitMs: explicitTimeoutMs }
+        : hasTimeoutSec
+          ? { requestedWaitSec: timeoutSecNumeric }
+          : {}),
+    });
+    const requestedTimeoutMs = toNonNegativeMs(computed.requestedWaitMs) ?? 0;
+    let grantedTimeoutMs = toNonNegativeMs(computed.effectiveWaitMs) ?? 0;
+    let clamped = computed.clamped === true;
+    let clampReason = asText(computed.clampReason);
+
+    // Mirror the store's own MAX_WAIT_MS ceiling so the receipt and the actual
+    // blocking budget can never diverge for an unknown caller.
+    if (grantedTimeoutMs > MAX_WAIT_MS) {
+      grantedTimeoutMs = MAX_WAIT_MS;
+      clamped = true;
+      clampReason = 'server_wait_cap';
+    }
+
+    let deadlineAtMs = nowMs + grantedTimeoutMs;
+    const explicitDeadlineAtMs = parseDeadlineAtMs(source.deadlineAtMs);
+    if (explicitDeadlineAtMs !== null && explicitDeadlineAtMs < deadlineAtMs) {
+      deadlineAtMs = explicitDeadlineAtMs;
+      clamped = true;
+      clampReason = deadlineAtMs <= nowMs ? 'deadline_expired' : 'deadline_at_ms';
+    }
+    grantedTimeoutMs = Math.max(0, Math.floor(deadlineAtMs - nowMs));
+
+    return {
+      caller,
+      requestedTimeoutMs,
+      grantedTimeoutMs,
+      effectiveTimeoutMs: grantedTimeoutMs,
+      deadlineAtMs,
+      // Legacy P0-D field names stay identical.
+      requestedWaitMs: requestedTimeoutMs,
+      effectiveWaitMs: grantedTimeoutMs,
+      clamped: clamped || grantedTimeoutMs !== requestedTimeoutMs,
+      clampReason:
+        clampReason || (grantedTimeoutMs !== requestedTimeoutMs ? 'deadline_at_ms' : ''),
+      callerWaitCapMs: computed.callerWaitCapMs,
+      remainingHostDeadlineMs: computed.remainingHostDeadlineMs,
+      transportMarginMs: computed.transportMarginMs,
+    };
+  }
+
   /**
    * P0-D: attach the unified dual-status + wait-budget view to a store wait
    * envelope **without touching any existing field**.
@@ -2350,19 +2708,15 @@ export async function startUnifiedBridgeServer(options = {}) {
    * @param {object} result store envelope (single target)
    * @param {object} ctx request context
    * @param {object} [extra] response fields merged last
+   * @param {object} [budgetOverride] budget pre-computed before the blocking call
    * @returns {object}
    */
-  function withWaitContract(result, ctx, extra = {}) {
+  function withWaitContract(result, ctx, extra = {}, budgetOverride = null) {
     const source = result && typeof result === 'object' ? result : {};
-    const body = ctx.body && typeof ctx.body === 'object' ? ctx.body : {};
-    const caller = asText(body.caller).trim() || ctx.clientId || 'dsh';
-    const budget = computeEffectiveWaitBudget({
-      caller,
-      ...(body.timeoutMs !== undefined ? { requestedWaitMs: body.timeoutMs } : {}),
-      ...(body.timeoutMs === undefined && body.timeoutSec !== undefined
-        ? { requestedWaitSec: body.timeoutSec }
-        : {}),
-    });
+    const budget =
+      budgetOverride && Number.isFinite(budgetOverride.grantedTimeoutMs)
+        ? budgetOverride
+        : resolveWaitRequestBudget(ctx.body, ctx);
     // `waiting_for_user` is not a finished wait: it is still running, blocked on
     // a human. Keep it out of the completed/timeout/stalled buckets and expose
     // the true task state (`waiting_input`) without touching legacy fields.
@@ -2380,6 +2734,12 @@ export async function startUnifiedBridgeServer(options = {}) {
       ...source,
       waitStatus: outcome.waitStatus,
       taskStatus: outcome.taskStatus,
+      requestedTimeoutMs: budget.requestedTimeoutMs,
+      grantedTimeoutMs: budget.grantedTimeoutMs,
+      effectiveTimeoutMs: budget.effectiveTimeoutMs,
+      deadlineAtMs: budget.deadlineAtMs,
+      backgroundRunning:
+        source.running === true || ACTIVE_TASK_STATUSES.includes(outcome.taskStatus),
       requestedWaitMs: budget.requestedWaitMs,
       effectiveWaitMs: budget.effectiveWaitMs,
       clamped: budget.clamped,
@@ -2493,6 +2853,11 @@ export async function startUnifiedBridgeServer(options = {}) {
   async function handleWait(ctx) {
     const body = ctx.body && typeof ctx.body === 'object' ? ctx.body : {};
     const startedAt = Date.now();
+    // F4: resolve the budget BEFORE entering the blocking wait. The same
+    // granted deadline is passed to the store and reported in the receipt, so
+    // the store can never wait 540s while the receipt claims a 270s cap (or
+    // wait 100ms while the receipt claims the old 1000ms floor).
+    const budget = resolveWaitRequestBudget(body, ctx, startedAt);
     // P1-1: forward the two refinement knobs explicitly. The store owns their
     // defaults (`waitMode` -> legacy, `compactUnsettled` -> true), so passing
     // `undefined` keeps every existing caller on the legacy envelope.
@@ -2501,8 +2866,11 @@ export async function startUnifiedBridgeServer(options = {}) {
       clientId: ctx.clientId,
       waitMode: body.waitMode,
       compactUnsettled: body.compactUnsettled,
+      timeoutMs: budget.grantedTimeoutMs,
+      deadlineAtMs: budget.deadlineAtMs,
     });
-    const contractBody = withWaitContract(result, ctx);
+    const elapsedMs = Date.now() - startedAt;
+    const contractBody = withWaitContract(result, ctx, { elapsedMs }, budget);
     const waitId = resolveWaitId(body.waitId);
     const toolCallId = asText(body.toolCallId).trim();
     const receipt = recordWaitReceipt({
@@ -2510,7 +2878,7 @@ export async function startUnifiedBridgeServer(options = {}) {
       toolCallId,
       kind: 'wait',
       response: contractBody,
-      durationMs: Date.now() - startedAt,
+      durationMs: elapsedMs,
       sessionId: asText(body.sessionId).trim(),
     });
     return {
@@ -2522,6 +2890,10 @@ export async function startUnifiedBridgeServer(options = {}) {
   async function handleWaitBatch(ctx) {
     const body = ctx.body && typeof ctx.body === 'object' ? ctx.body : {};
     const startedAt = Date.now();
+    // F4: one server-side budget (and one absolute deadline) for the whole
+    // batch; per-target `timeoutMs` inside `targets[i]` can only tighten it in
+    // the store because the shared deadline is already fixed.
+    const budget = resolveWaitRequestBudget(body, ctx, startedAt);
     // P1-1: same passthrough for the shared-deadline batch route; per-target
     // overrides inside `targets[i]` keep precedence in the store.
     // V2.1: `returnWhen` is a server-side wake policy -- forward it verbatim so
@@ -2533,6 +2905,8 @@ export async function startUnifiedBridgeServer(options = {}) {
       waitMode: body.waitMode,
       compactUnsettled: body.compactUnsettled,
       returnWhen: body.returnWhen,
+      timeoutMs: budget.grantedTimeoutMs,
+      deadlineAtMs: budget.deadlineAtMs,
     });
 
     // Aggregate view: one shared deadline, so the budget is computed once and
@@ -2566,21 +2940,19 @@ export async function startUnifiedBridgeServer(options = {}) {
         };
     if (source.ok === false) aggregate.timedOut = false;
 
-    const decorated = withWaitContract(aggregate, ctx, { ok: source.ok });
-    const decoratedResults = results.map((item) => withWaitContract(item, ctx));
+    const elapsedMs = Date.now() - startedAt;
+    const decorated = withWaitContract(aggregate, ctx, { ok: source.ok, elapsedMs }, budget);
+    const decoratedResults = results.map((item) => withWaitContract(item, ctx, {}, budget));
     const responseBody = {
       ...source,
+      ...decorated,
       ...(Array.isArray(source.results) ? { results: decoratedResults } : {}),
       // Aggregate-level flag: a batch that contains a blocked target is not a
       // timeout just because every other target finished.
       ...(waitingForUserCount > 0 ? { blockedOnUserQuestion: true } : {}),
-      waitStatus: decorated.waitStatus,
-      taskStatus: decorated.taskStatus,
-      requestedWaitMs: decorated.requestedWaitMs,
-      effectiveWaitMs: decorated.effectiveWaitMs,
-      clamped: decorated.clamped,
-      clampReason: decorated.clampReason,
-      isNormalTimeout: decorated.isNormalTimeout,
+      // The receipt echoes the exact budget granted to the store, never the
+      // store's own re-clamped copy.
+      timeoutMs: budget.grantedTimeoutMs,
     };
     const waitId = resolveWaitId(body.waitId);
     const toolCallId = asText(body.toolCallId).trim();
@@ -2589,7 +2961,7 @@ export async function startUnifiedBridgeServer(options = {}) {
       toolCallId,
       kind: 'wait-batch',
       response: responseBody,
-      durationMs: Date.now() - startedAt,
+      durationMs: elapsedMs,
       targets: Array.isArray(body.targets) ? body.targets : undefined,
     });
     return {
@@ -3002,7 +3374,7 @@ export async function startUnifiedBridgeServer(options = {}) {
    * @param {Record<string, unknown>} params
    * @returns {Promise<Record<string, unknown>>}
    */
-  async function dialoguePolicyOptions(params) {
+  async function dialoguePolicyOptions(params, ctx = null) {
     /** @type {Record<string, unknown>} */
     const options = { registeredRoots: registeredWorkspaceRoots(), env: process.env };
     const scope = asOptionalText(params.scope);
@@ -3017,6 +3389,21 @@ export async function startUnifiedBridgeServer(options = {}) {
       }
     }
     if (callerRoots !== undefined) options.callerRoots = callerRoots;
+
+    // F0-B opt-in AGY self-proof: add the verified main-control session's own
+    // system roots to this call's registered view only. Do not persist them.
+    const effectiveScope = (asText(options.scope).trim().toLowerCase() || 'current');
+    if (ctx && agySelfWorkspaceAuthEnabled() &&
+        (effectiveScope === 'current' || effectiveScope === 'allowed')) {
+      const selfRoots = await verifiedAgyCallerWorkspaceRoots(ctx);
+      const roots = Array.isArray(options.registeredRoots) ? options.registeredRoots : [];
+      for (const root of selfRoots) {
+        if (!roots.some((value) => asText(value).trim().toLowerCase() === root.toLowerCase())) {
+          roots.push(root);
+        }
+      }
+      options.registeredRoots = roots;
+    }
     return options;
   }
 
@@ -3032,7 +3419,17 @@ export async function startUnifiedBridgeServer(options = {}) {
     const verbose = isVerboseResponse({ verbose: asOptionalBoolean(params.verbose) === true, env: process.env });
     if (body?.policy?.denied === true && body.policy.code === 'WORKSPACE_SCOPE_DENIED' &&
         asOptionalText(params.currentWorkspace) && params.callerRoots === undefined) {
-      body = { ...body, actionRequired: 'REGISTER_WORKSPACE', hint: DIALOGUE_REGISTRATION_HINT };
+      body = {
+        ...body,
+        actionRequired: 'REGISTER_WORKSPACE',
+        hint: DIALOGUE_REGISTRATION_HINT,
+        ...(hasTrustedConfirmationChannel
+          ? { confirmationChannel: trustedConfirmationChannel }
+          : {
+              confirmationChannel: 'none',
+              confirmationCode: 'NO_TRUSTED_CONFIRMATION_CHANNEL',
+            }),
+      };
     }
     return compactResponse(body, { verbose });
   }
@@ -3041,7 +3438,7 @@ export async function startUnifiedBridgeServer(options = {}) {
   async function handleDialogueList(ctx) {
     if (!dialogueLibrary) return dialogueUnavailable('list');
     const params = dialogueParams(ctx);
-    const request = await dialoguePolicyOptions(params);
+    const request = await dialoguePolicyOptions(params, ctx);
     putFilter(request, 'providers', asOptionalList(params.providers));
     putFilter(request, 'status', asOptionalList(params.status));
     putFilter(request, 'searchableOnly', asOptionalBoolean(params.searchableOnly));
@@ -3067,7 +3464,7 @@ export async function startUnifiedBridgeServer(options = {}) {
   async function handleDialogueSearch(ctx) {
     if (!dialogueLibrary) return dialogueUnavailable('search');
     const params = dialogueParams(ctx);
-    const request = await dialoguePolicyOptions(params);
+    const request = await dialoguePolicyOptions(params, ctx);
     putFilter(request, 'query', asOptionalText(params.query));
     putFilter(request, 'providers', asOptionalList(params.providers));
     putFilter(request, 'sessionIds', asOptionalList(params.sessionIds));
@@ -3100,7 +3497,7 @@ export async function startUnifiedBridgeServer(options = {}) {
 
     let libraryStatus;
     try {
-      libraryStatus = await dialogueLibrary.status(await dialoguePolicyOptions(params));
+      libraryStatus = await dialogueLibrary.status(await dialoguePolicyOptions(params, ctx));
     } catch (error) {
       return dialogueFailure('status', error);
     }
@@ -4207,29 +4604,38 @@ export async function startUnifiedBridgeServer(options = {}) {
       httpStatus: 403,
       error:
         code === 'WORKSPACE_NOT_ALLOWED'
-          ? 'workspace is not registered/authorized; use a registered workspace root or confirm in the host UI'
+          ? hasTrustedConfirmationChannel
+            ? 'workspace is not registered/authorized; use a registered workspace root or confirm in the host UI'
+            : 'workspace is not registered/authorized; register it in DSH or use a registered workspace root (no trusted host confirmation channel is connected)'
           : asText(verdict && (verdict.error || verdict.reason)) || code,
     };
-    if (code === 'WORKSPACE_NOT_ALLOWED' && hostConfirmationSecret !== '') {
-      const candidateRoot = asText(requestedRoot).trim();
-      if (candidateRoot !== '' && path.isAbsolute(candidateRoot)) {
-        const challengeInput = {
-          bootId,
-          clientId: ctxClientIdHolder.value,
-          callerSessionId: ctxCallerHolder.value,
-          permission: 'exec',
-          scope: WORKSPACE_POLICY_SCOPES.SESSION_EXEC,
-          workspaceRoot: path.resolve(candidateRoot),
-          meta: { surface: 'exec', workspaceRoot: path.resolve(candidateRoot) },
-        };
-        const challenge = workspacePolicy.issueChallenge(challengeInput);
-        if (challenge.ok === true) {
-          body.challengeId = challenge.challengeId;
-          body.actionRequired = 'CONFIRM_IN_HOST_UI';
-          body.permission = 'exec';
-          body.workspaceRoot = challenge.workspaceRoot;
-          body.grantModes = [];
-          body.hint = 'Confirm this session exec access in the host UI.';
+    if (code === 'WORKSPACE_NOT_ALLOWED') {
+      body.confirmationChannel = hasTrustedConfirmationChannel ? trustedConfirmationChannel : 'none';
+      if (!hasTrustedConfirmationChannel) {
+        body.confirmationCode = 'NO_TRUSTED_CONFIRMATION_CHANNEL';
+        body.hint =
+          'No trusted DSH host UI confirmation channel is connected. Register this workspace root in DSH or use a registered workspace root instead of waiting for a host-window prompt.';
+      } else {
+        const candidateRoot = asText(requestedRoot).trim();
+        if (candidateRoot !== '' && path.isAbsolute(candidateRoot)) {
+          const challengeInput = {
+            bootId,
+            clientId: ctxClientIdHolder.value,
+            callerSessionId: ctxCallerHolder.value,
+            permission: 'exec',
+            scope: WORKSPACE_POLICY_SCOPES.SESSION_EXEC,
+            workspaceRoot: path.resolve(candidateRoot),
+            meta: { surface: 'exec', workspaceRoot: path.resolve(candidateRoot) },
+          };
+          const challenge = workspacePolicy.issueChallenge(challengeInput);
+          if (challenge.ok === true) {
+            body.challengeId = challenge.challengeId;
+            body.actionRequired = 'CONFIRM_IN_HOST_UI';
+            body.permission = 'exec';
+            body.workspaceRoot = challenge.workspaceRoot;
+            body.grantModes = [];
+            body.hint = 'Confirm this session exec access in the host UI.';
+          }
         }
       }
     }
@@ -4890,6 +5296,12 @@ export async function startUnifiedBridgeServer(options = {}) {
     if (typeof handler !== 'function') {
       return { status: 404, body: { ok: false, code: 'NOT_FOUND', error: `no route for ${ctx.pathname}` } };
     }
+
+    // F0: only a signature that verifies against this boot's hookSecret may
+    // promote a callerSessionId to the authoritative "verified" identity.
+    const ticket = verifyCallerTicketForRequest(ctx);
+    if (ticket.ok !== true) return ticket.outcome;
+
     return handler(ctx);
   }
 
@@ -4954,6 +5366,8 @@ export async function startUnifiedBridgeServer(options = {}) {
         body,
         clientId: '',
         scope: '',
+        verifiedCallerSessionId: '',
+        verifiedCallerTicket: null,
         startedAt,
       };
 

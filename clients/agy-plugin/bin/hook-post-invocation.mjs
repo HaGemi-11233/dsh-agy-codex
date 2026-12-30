@@ -30,7 +30,7 @@ import {
 } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
   buildPostInvocationMarkdown,
@@ -41,6 +41,120 @@ import {
 
 const CURSOR_VERSION = 1;
 const DISABLED_VALUES = new Set(['off', '0', 'false', 'no', 'disabled']);
+
+const SETTINGS_FILENAME = 'dsh-bridge-settings.json';
+const SNAPSHOT_FILENAME = 'dsh-bridge-settings.snapshot.json';
+const LEGACY_SETTINGS_FILENAME = 'dsh-agy-bridge-settings.json';
+const SETTINGS_SCOPE = 'dsh-agy-codex';
+const CANONICAL_TOKEN_MODES = new Set(['both', 'turn', 'step', 'off']);
+
+function envText(env, key) {
+  if (!env || typeof env !== 'object') return '';
+  const value = env[key];
+  return typeof value === 'string' && value.trim() !== '' ? value.trim() : '';
+}
+
+function resolveSharedSettingsPaths(env) {
+  const explicit = envText(env, 'DSH_BRIDGE_SETTINGS_FILE');
+  let settingsPath;
+  if (explicit !== '') {
+    settingsPath = resolve(explicit);
+  } else {
+    const dshHome = envText(env, 'DSH_BRIDGE_DSH_HOME');
+    const home = envText(env, 'HOME') || envText(env, 'USERPROFILE');
+    if (dshHome !== '') settingsPath = join(resolve(dshHome), SETTINGS_FILENAME);
+    else if (home !== '') settingsPath = join(resolve(home), '.dsh', SETTINGS_FILENAME);
+    else return null;
+  }
+  const directory = dirname(settingsPath);
+  return {
+    settingsPath,
+    snapshotPath: join(directory, SNAPSHOT_FILENAME),
+    legacyPath: join(directory, LEGACY_SETTINGS_FILENAME),
+  };
+}
+
+function readJsonObjectFile(filePath) {
+  try {
+    const raw = readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function canonicalSharedMode(value) {
+  if (typeof value !== 'string') return null;
+  const text = value.trim().toLowerCase();
+  return CANONICAL_TOKEN_MODES.has(text) ? text : null;
+}
+
+/**
+ * Shared effective mode. The snapshot is used only when it is structurally
+ * valid and agrees with the truth source's revision/preset/value; otherwise
+ * the truth source wins. Purely read-only and fail-open.
+ *
+ * @param {Record<string, unknown>} env
+ * @returns {'both'|'turn'|'step'|'off'|null}
+ */
+function readSharedTokenUsageMode(env) {
+  try {
+    const paths = resolveSharedSettingsPaths(env);
+    if (!paths) return null;
+    const truth =
+      readJsonObjectFile(paths.settingsPath) || readJsonObjectFile(paths.legacyPath);
+    const snapshot = readJsonObjectFile(paths.snapshotPath);
+    let snapshotMode = null;
+    if (
+      snapshot &&
+      snapshot.schemaVersion === 1 &&
+      snapshot.scope === SETTINGS_SCOPE &&
+      snapshot.values &&
+      typeof snapshot.values === 'object' &&
+      !Array.isArray(snapshot.values)
+    ) {
+      snapshotMode = canonicalSharedMode(snapshot.values.tokenUsageMode);
+    }
+    let truthMode = null;
+    if (truth) {
+      const rawMode =
+        truth.tokenUsageMode !== undefined
+          ? truth.tokenUsageMode
+          : truth.values && typeof truth.values === 'object'
+            ? truth.values.tokenUsageMode
+            : undefined;
+      if (rawMode !== undefined) {
+        truthMode = canonicalSharedMode(rawMode);
+        // An explicit but invalid truth value must not resurrect a stale snapshot.
+        if (truthMode === null) return null;
+      }
+    }
+    if (snapshotMode !== null) {
+      if (!truth) return snapshotMode;
+      if (
+        truthMode === snapshotMode &&
+        Number.isInteger(truth.revision) &&
+        truth.revision === snapshot.revision &&
+        Number.isInteger(truth.presetVersion) &&
+        truth.presetVersion === snapshot.presetVersion
+      ) {
+        return snapshotMode;
+      }
+    }
+    return truthMode;
+  } catch {
+    return null;
+  }
+}
+
+function resolveTokenUsageMode(env) {
+  const envMode = env && typeof env === 'object' ? env.DSH_BRIDGE_TOKEN_USAGE_MODE : undefined;
+  if (envMode !== undefined && envMode !== null && String(envMode).trim() !== '') {
+    return normalizeTokenMode(envMode);
+  }
+  return readSharedTokenUsageMode(env) ?? 'both';
+}
 
 function normalizeFlag(value) {
   return value == null ? '' : String(value).trim().toLowerCase();
@@ -323,7 +437,7 @@ function tryBuildWithCursor(transcriptPath, payload, mode, env) {
 export function processPostInvocation(input = {}, env = process.env) {
   try {
     const envSource = env && typeof env === 'object' ? env : {};
-    const mode = normalizeTokenMode(envSource.DSH_BRIDGE_TOKEN_USAGE_MODE ?? 'both');
+    const mode = resolveTokenUsageMode(envSource);
     if (mode === 'off') return {};
 
     const payload = input && typeof input === 'object' && !Array.isArray(input)

@@ -33,7 +33,9 @@
  * `decision` / `reason` / `permissionOverrides` / `overwrite`，
  * 严禁输出 `handoff` / `additionalContext` 等非标准字段。
  *
- * 本 hook 不访问网络、不需要任何密钥（纯本地判定），因此也不读发现文件。
+ * 本 hook 不访问网络。仅在放行本桥工具且本地发现文件同时提供
+ * `hookSecret` 与 `bootId` 时，读取发现文件并签发短效票据；发现文件缺失或
+ * 损坏时静默跳过，绝不影响放行判定。
  */
 
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
@@ -41,6 +43,12 @@ import { dirname, join } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
+import { resolveDiscoveryFile } from './lib/bridge-client.mjs';
+import {
+  CALLER_TICKET_FIELD,
+  CALLER_TICKET_TTL_MS,
+  issueCallerTicket,
+} from './lib/caller-ticket.mjs';
 import { observeCircuitBreaker } from './lib/circuit-breaker.mjs';
 import {
   CONTEXT_WATERMARKS,
@@ -62,6 +70,9 @@ ALLOWED_DSH_TOOLS.delete('dsh_exec');
 /** 已知但必须由宿主审批的本桥工具：不进入自动放行白名单。 */
 const APPROVAL_REQUIRED_DSH_TOOLS = new Set(['dsh_dispatch_chunks']);
 const KNOWN_DSH_TOOLS = new Set([...ALLOWED_DSH_TOOLS, ...APPROVAL_REQUIRED_DSH_TOOLS]);
+
+/** F0-A: only the two identity-sensitive read tools receive a caller ticket. */
+const CALLER_TICKET_TOOLS = new Set(['dsh_quote_session', 'dsh_dialogue_library']);
 
 /**
  * AGY 的工具前缀是 `<plugin-name>_<server-name>`：
@@ -152,6 +163,117 @@ function isNonEmptyString(value) {
   return typeof value === 'string' && value.trim() !== '';
 }
 
+function firstNonEmptyString(...values) {
+  for (const value of values) {
+    if (isNonEmptyString(value)) return value.trim();
+  }
+  return '';
+}
+
+function isPlainRecord(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * Read the local bridge credentials needed for caller-ticket signing. This is a
+ * best-effort local operation: any missing/corrupt discovery file means "no
+ * ticket", never a blocked tool call.
+ *
+ * @param {Record<string, string | undefined>} [env]
+ * @param {Record<string, any>} [deps]
+ * @returns {{hookSecret: string, bootId: string, clientId: string, file?: string} | null}
+ */
+function readCallerTicketConfig(env = process.env, deps = {}) {
+  const injected = deps && isPlainRecord(deps.callerTicketConfig) ? deps.callerTicketConfig : null;
+  if (injected) {
+    const hookSecret = firstNonEmptyString(injected.hookSecret);
+    const bootId = firstNonEmptyString(injected.bootId);
+    if (hookSecret !== '' && bootId !== '') {
+      return {
+        hookSecret,
+        bootId,
+        clientId: firstNonEmptyString(injected.clientId) || 'agy',
+      };
+    }
+  }
+  let file = '';
+  try {
+    file = resolveDiscoveryFile(env || {});
+  } catch {
+    return null;
+  }
+  let data;
+  try {
+    data = JSON.parse(readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+  if (!isPlainRecord(data)) return null;
+  const hookSecret = firstNonEmptyString(data.hookSecret);
+  const bootId = firstNonEmptyString(data.bootId, data.instanceId);
+  if (hookSecret === '' || bootId === '') return null;
+  return {
+    file,
+    hookSecret,
+    bootId,
+    clientId: firstNonEmptyString(data.clientId) || 'agy',
+  };
+}
+
+/** AGY's real conversation id as supplied by the hook caller. */
+function resolveTicketConversationId(input, env = process.env) {
+  const safeInput = isPlainRecord(input) ? input : {};
+  return firstNonEmptyString(
+    safeInput.conversationId,
+    safeInput.conversation_id,
+    env?.ANTIGRAVITY_CONVERSATION_ID,
+  );
+}
+
+/**
+ * Build a Preserve-Everything overwrite for the private caller ticket. Existing
+ * tool arguments are copied verbatim; only the reserved ticket field is set.
+ * Lazy MCP calls keep their original `Arguments`/`arguments` key.
+ *
+ * @param {{name?: string, args?: Record<string, unknown>}} toolCall
+ * @param {{tool?: string, form?: string} | null} matched
+ * @param {string} ticket
+ * @returns {Record<string, unknown> | null}
+ */
+export function buildCallerTicketOverwrite(toolCall, matched, ticket) {
+  if (!isNonEmptyString(ticket) || !matched || !isPlainRecord(toolCall)) return null;
+  const args = isPlainRecord(toolCall.args) ? toolCall.args : {};
+  if (matched.form === 'lazy') {
+    const hasOwn = (key) => Object.prototype.hasOwnProperty.call(args, key);
+    const argKey = hasOwn('Arguments') ? 'Arguments' : hasOwn('arguments') ? 'arguments' : 'Arguments';
+    const original = isPlainRecord(args[argKey]) ? args[argKey] : {};
+    return { [argKey]: { ...original, [CALLER_TICKET_FIELD]: ticket } };
+  }
+  return { [CALLER_TICKET_FIELD]: ticket };
+}
+
+/**
+ * Merge two shallow `overwrite` payloads without dropping either side. Nested
+ * argument bags are merged, so waitId and the caller ticket can coexist inside
+ * the same Lazy `Arguments` object.
+ *
+ * @param {Record<string, unknown> | null} base
+ * @param {Record<string, unknown> | null} extra
+ * @returns {Record<string, unknown> | null}
+ */
+export function mergePreToolUseOverwrites(base, extra) {
+  if (!isPlainRecord(base)) return isPlainRecord(extra) ? { ...extra } : null;
+  if (!isPlainRecord(extra)) return { ...base };
+  const merged = { ...base };
+  for (const [key, value] of Object.entries(extra)) {
+    const existing = merged[key];
+    merged[key] = isPlainRecord(existing) && isPlainRecord(value)
+      ? { ...existing, ...value }
+      : value;
+  }
+  return merged;
+}
+
 function generateWaitId() {
   return `wrc_${randomUUID()}`;
 }
@@ -194,6 +316,48 @@ export function buildWaitIdOverwrite(toolCall, matched, env = process.env, makeW
 
   if (isNonEmptyString(args.waitId)) return null;
   return { waitId: nextWaitId };
+}
+
+/**
+ * B4/F5: forward the absolute total deadline plus (conversationId, waitId) so
+ * PostToolUse can stop at the same instant even after the shared state entry
+ * is evicted. Existing non-empty values always win — this only fills gaps.
+ *
+ * @param {{name?: string, args?: Record<string, unknown>}} toolCall
+ * @param {{form?: string} | null} matched
+ * @param {{deadlineAtMs?: unknown, conversationId?: string, waitId?: string}} controls
+ * @returns {Record<string, unknown> | null}
+ */
+export function buildWaitControlOverwrite(toolCall, matched, controls = {}) {
+  if (!matched || !toolCall || typeof toolCall !== 'object') return null;
+  const args = toolCall.args && typeof toolCall.args === 'object' && !Array.isArray(toolCall.args)
+    ? toolCall.args
+    : {};
+  const fields = {};
+  const deadlineAtMs = toEpochMs(controls.deadlineAtMs);
+  if (deadlineAtMs !== null) fields.deadlineAtMs = deadlineAtMs;
+  if (isNonEmptyString(controls.conversationId)) fields.conversationId = controls.conversationId.trim();
+  if (isNonEmptyString(controls.waitId)) fields.waitId = controls.waitId.trim();
+  if (Object.keys(fields).length === 0) return null;
+
+  const applyFields = (original) => {
+    const merged = { ...original };
+    for (const [key, value] of Object.entries(fields)) {
+      if (key === 'waitId' && isNonEmptyString(merged.waitId)) continue;
+      if (key === 'conversationId' && isNonEmptyString(merged.conversationId)) continue;
+      if (key === 'deadlineAtMs' && toEpochMs(merged.deadlineAtMs) !== null) continue;
+      merged[key] = value;
+    }
+    return merged;
+  };
+
+  if (matched.form === 'lazy') {
+    const hasOwn = (key) => Object.prototype.hasOwnProperty.call(args, key);
+    const argKey = hasOwn('Arguments') ? 'Arguments' : hasOwn('arguments') ? 'arguments' : 'Arguments';
+    const original = isPlainRecord(args[argKey]) ? args[argKey] : {};
+    return { [argKey]: applyFields(original) };
+  }
+  return applyFields(args);
 }
 
 /* ------------------------------------------------------------------ *
@@ -371,6 +535,8 @@ export function recordWaitDeadlineState(waitId, info = {}, env = process.env, de
     const nowSafe = Number.isFinite(now) && now > 0 ? Math.floor(now) : Date.now();
     const startedAt = toEpochMs(info.startedAt) ?? nowSafe;
     const toolName = isNonEmptyString(info.toolName) ? info.toolName.trim() : 'dsh_wait';
+    const deadlineAtMs = toEpochMs(info.deadlineAtMs) ?? cacheDeadlineAt;
+    const conversationId = isNonEmptyString(info.conversationId) ? info.conversationId.trim() : '';
     const statePath = resolveWaitDeadlineStatePath(env, deps);
     const state = readWaitDeadlineState(statePath);
 
@@ -381,7 +547,14 @@ export function recordWaitDeadlineState(waitId, info = {}, env = process.env, de
       const ts = entry && typeof entry === 'object' ? Number(entry.startedAt) : NaN;
       if (Number.isFinite(ts) && ts < cutoff) delete state[key];
     }
-    state[id] = { cacheDeadlineAt, startedAt, toolName };
+    state[id] = {
+      cacheDeadlineAt,
+      deadlineAtMs,
+      startedAt,
+      toolName,
+      waitId: id,
+      ...(conversationId !== '' ? { conversationId } : {}),
+    };
 
     const entries = Object.entries(state).sort(
       (left, right) => Number(left[1]?.startedAt || 0) - Number(right[1]?.startedAt || 0),
@@ -1024,6 +1197,9 @@ export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
   const makeWaitId = typeof deps.makeWaitId === 'function' ? deps.makeWaitId : generateWaitId;
   const nowMs = typeof deps.now === 'function' ? Number(deps.now()) : Date.now();
   const safeNowMs = Number.isFinite(nowMs) && nowMs > 0 ? Math.floor(nowMs) : Date.now();
+  // B4/F5: the real AGY conversation id is forwarded to waiting tools so
+  // PostToolUse can apply session-scoped Steer without guessing.
+  const conversationId = resolveTicketConversationId(safeInput, env);
 
   if (!matched) {
     // 非本桥允许列表工具：dsh_create_session 仍属敏感工具，安全判定保持 ask；
@@ -1034,12 +1210,20 @@ export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
       const effective = effectiveWaitArgs(safeInput.toolCall, codexWaitMatched).inner;
       const jobId = isNonEmptyString(effective.jobId) ? effective.jobId.trim() : '';
       if (jobId !== '') {
+        const codexDeadlineAtMs = resolveCacheDeadlineAt(
+          safeInput.toolCall,
+          codexWaitMatched,
+          env,
+          safeNowMs,
+        );
         recordWaitDeadlineState(
           `${CODEX_WAIT_STATE_PREFIX}${jobId}`,
           {
-            cacheDeadlineAt: resolveCacheDeadlineAt(safeInput.toolCall, codexWaitMatched, env, safeNowMs),
+            cacheDeadlineAt: codexDeadlineAtMs,
+            deadlineAtMs: codexDeadlineAtMs,
             startedAt: safeNowMs,
             toolName: 'codex_wait',
+            conversationId,
           },
           env,
           deps,
@@ -1060,21 +1244,37 @@ export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
       isWaitContinueHookEnabled(env) &&
       isWaitDeadlineCandidate(safeInput.toolCall, createMatched)
     ) {
-      const createOverwrite = buildWaitIdOverwrite(safeInput.toolCall, createMatched, env, makeWaitId);
+      let createOverwrite = buildWaitIdOverwrite(safeInput.toolCall, createMatched, env, makeWaitId);
       const effective = effectiveWaitArgs(safeInput.toolCall, createMatched).inner;
       const waitId =
         waitIdFromOverwrite(createOverwrite) ||
         (isNonEmptyString(effective.waitId) ? effective.waitId.trim() : '');
+      const createDeadlineAtMs = resolveCacheDeadlineAt(
+        safeInput.toolCall,
+        createMatched,
+        env,
+        safeNowMs,
+      );
       if (waitId !== '') {
         recordWaitDeadlineState(
           waitId,
           {
-            cacheDeadlineAt: resolveCacheDeadlineAt(safeInput.toolCall, createMatched, env, safeNowMs),
+            cacheDeadlineAt: createDeadlineAtMs,
+            deadlineAtMs: createDeadlineAtMs,
             startedAt: safeNowMs,
             toolName: 'dsh_create_session',
+            conversationId,
           },
           env,
           deps,
+        );
+        createOverwrite = mergePreToolUseOverwrites(
+          createOverwrite,
+          buildWaitControlOverwrite(safeInput.toolCall, createMatched, {
+            deadlineAtMs: createDeadlineAtMs,
+            conversationId,
+            waitId,
+          }),
         );
       }
       const payload = { decision: 'ask' };
@@ -1132,44 +1332,107 @@ export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
   }
 
   // W1b：codex_wait 进入免审放行集后仍需记录共享绝对 cacheDeadlineAt，
-  // 供 PostToolUse 无思考续等（不注入 waitId、不改写参数）。
+  // 供 PostToolUse 无思考续等；F5 起同时把总截止和会话/waitId 随请求透传。
+  let overwrite = null;
   if (matched.tool === 'codex_wait' && isWaitContinueHookEnabled(env)) {
     const effective = effectiveWaitArgs(safeInput.toolCall, matched).inner;
     const jobId = isNonEmptyString(effective.jobId) ? effective.jobId.trim() : '';
     if (jobId !== '') {
+      const codexWaitId = `${CODEX_WAIT_STATE_PREFIX}${jobId}`;
+      const codexDeadlineAtMs = resolveCacheDeadlineAt(
+        safeInput.toolCall,
+        matched,
+        env,
+        safeNowMs,
+      );
       recordWaitDeadlineState(
-        `${CODEX_WAIT_STATE_PREFIX}${jobId}`,
+        codexWaitId,
         {
-          cacheDeadlineAt: resolveCacheDeadlineAt(safeInput.toolCall, matched, env, safeNowMs),
+          cacheDeadlineAt: codexDeadlineAtMs,
+          deadlineAtMs: codexDeadlineAtMs,
           startedAt: safeNowMs,
           toolName: 'codex_wait',
+          conversationId,
         },
         env,
         deps,
       );
+      // Legacy callers without a conversation id keep the old no-rewrite shape.
+      if (conversationId !== '') {
+        overwrite = mergePreToolUseOverwrites(
+          overwrite,
+          buildWaitControlOverwrite(safeInput.toolCall, matched, {
+            deadlineAtMs: codexDeadlineAtMs,
+            conversationId,
+            waitId: codexWaitId,
+          }),
+        );
+      }
     }
   }
 
   // W1b：为本桥 dsh_wait（以及 waitTimeoutSec>0 的 dsh_create_session）注入唯一 waitId；
   // 严格 protojson 顶层只新增 overwrite，并写入共享绝对 cacheDeadlineAt 状态供 PostToolUse 读取。
   const waitCapable = isWaitDeadlineCandidate(safeInput.toolCall, matched);
-  const overwrite = waitCapable ? buildWaitIdOverwrite(safeInput.toolCall, matched, env, makeWaitId) : null;
   if (waitCapable) {
+    overwrite = mergePreToolUseOverwrites(
+      overwrite,
+      buildWaitIdOverwrite(safeInput.toolCall, matched, env, makeWaitId),
+    );
     const effective = effectiveWaitArgs(safeInput.toolCall, matched).inner;
     const waitId =
       waitIdFromOverwrite(overwrite) ||
       (isNonEmptyString(effective.waitId) ? effective.waitId.trim() : '');
     if (waitId !== '') {
+      const waitDeadlineAtMs = resolveCacheDeadlineAt(
+        safeInput.toolCall,
+        matched,
+        env,
+        safeNowMs,
+      );
       recordWaitDeadlineState(
         waitId,
         {
-          cacheDeadlineAt: resolveCacheDeadlineAt(safeInput.toolCall, matched, env, safeNowMs),
+          cacheDeadlineAt: waitDeadlineAtMs,
+          deadlineAtMs: waitDeadlineAtMs,
           startedAt: safeNowMs,
           toolName: matched.tool,
+          conversationId,
         },
         env,
         deps,
       );
+      overwrite = mergePreToolUseOverwrites(
+        overwrite,
+        buildWaitControlOverwrite(safeInput.toolCall, matched, {
+          deadlineAtMs: waitDeadlineAtMs,
+          conversationId,
+          waitId,
+        }),
+      );
+    }
+  }
+
+  // F0: sign the real AGY conversation identity for the thin MCP client. The
+  // ticket is additive metadata on the tool arguments, never a decision input;
+  // signing failures degrade to "no ticket" and preserve the allow decision.
+  if (conversationId !== '' && CALLER_TICKET_TOOLS.has(matched.tool)) {
+    const ticketConfig = readCallerTicketConfig(env, deps);
+    if (ticketConfig) {
+      const ttlRaw = Number(deps?.callerTicketTtlMs);
+      const ticket = issueCallerTicket({
+        hookSecret: ticketConfig.hookSecret,
+        bootId: ticketConfig.bootId,
+        clientId: ticketConfig.clientId,
+        callerSessionId: conversationId,
+        toolName: matched.tool,
+        ttlMs: Number.isFinite(ttlRaw) && ttlRaw > 0 ? ttlRaw : CALLER_TICKET_TTL_MS,
+        nowMs: safeNowMs,
+      });
+      const ticketOverwrite = ticket
+        ? buildCallerTicketOverwrite(safeInput.toolCall, matched, ticket)
+        : null;
+      overwrite = mergePreToolUseOverwrites(overwrite, ticketOverwrite);
     }
   }
   if (overwrite) payload.overwrite = overwrite;

@@ -23,6 +23,105 @@ export const WAIT_TIMEOUT_MARGIN_SEC = 15;
  * 更长的活跃等待由客户端内部自动续等分段完成，绝不唤醒模型空轮询。
  */
 export const WAIT_SEGMENT_MAX_MS = 270_000;
+/**
+ * B4: every wait fragment must keep the server-side business budget strictly
+ * below its HTTP transport budget. 15s is reserved for response delivery so a
+ * 270s payload can never collide with a 240s transport cap.
+ */
+export const WAIT_TRANSPORT_MARGIN_MS = 15_000;
+/** Client-side total wait budget used when no caller deadline is supplied (B4). */
+export const WAIT_TOTAL_BUDGET_MS = 240_000;
+
+function positiveFinite(value) {
+  const numeric = Number(value);
+  return Number.isFinite(numeric) && numeric > 0 ? numeric : null;
+}
+
+/**
+ * Lock an absolute wait deadline. An incoming `deadlineAtMs` can only tighten
+ * the client budget, never extend it.
+ *
+ * @param {{ deadlineAtMs?: unknown, nowMs?: number, totalBudgetMs?: number }} [options]
+ * @returns {{ deadlineAtMs: number, hardDeadlineAtMs: number, inherited: boolean }}
+ */
+export function resolveWaitDeadlineAt(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const nowRaw = positiveFinite(opts.nowMs);
+  const nowMs = nowRaw === null ? Date.now() : Math.floor(nowRaw);
+  const totalRaw = positiveFinite(opts.totalBudgetMs);
+  const totalBudgetMs = totalRaw === null ? WAIT_TOTAL_BUDGET_MS : Math.floor(totalRaw);
+  const hardDeadlineAtMs = nowMs + totalBudgetMs;
+  const incoming = positiveFinite(opts.deadlineAtMs);
+  const inherited = incoming !== null;
+  return {
+    deadlineAtMs: inherited ? Math.min(Math.floor(incoming), hardDeadlineAtMs) : hardDeadlineAtMs,
+    hardDeadlineAtMs,
+    inherited,
+  };
+}
+
+/**
+ * Split the remaining wall-clock time into the server-side wait payload budget
+ * and the HTTP transport budget for one fragment.
+ *
+ * The payload is always at least `marginMs` below the transport budget. When
+ * the remaining time cannot fit a minimum 1s payload plus margin, `feasible`
+ * is false and the caller must stop instead of inflating the deadline.
+ *
+ * @param {{ remainingMs?: number, requestedPayloadMs?: number,
+ *           marginMs?: number, maxTransportMs?: number }} [options]
+ */
+export function resolveWaitFragmentBudget(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const remainingRaw = Number(opts.remainingMs);
+  const remainingMs = Number.isFinite(remainingRaw) && remainingRaw > 0
+    ? Math.floor(remainingRaw)
+    : 0;
+  const marginRaw = Number(opts.marginMs);
+  const marginMs = Number.isFinite(marginRaw) && marginRaw >= 0
+    ? Math.floor(marginRaw)
+    : WAIT_TRANSPORT_MARGIN_MS;
+  const maxTransportRaw = positiveFinite(opts.maxTransportMs);
+  const maxTransportMs = maxTransportRaw === null
+    ? WAIT_SEGMENT_MAX_MS
+    : Math.min(WAIT_SEGMENT_MAX_MS, Math.floor(maxTransportRaw));
+  const transportMs = Math.min(maxTransportMs, remainingMs);
+  const payloadCapMs = Math.max(0, transportMs - marginMs);
+  const requestedRaw = positiveFinite(opts.requestedPayloadMs);
+  const requestedMs = requestedRaw === null
+    ? payloadCapMs
+    : Math.floor(requestedRaw);
+  const payloadMs = Math.max(0, Math.min(payloadCapMs, requestedMs));
+  return {
+    payloadMs,
+    transportMs,
+    marginMs,
+    payloadCapMs,
+    feasible: payloadMs >= 1000 && transportMs - payloadMs >= marginMs,
+  };
+}
+
+/**
+ * Apply a fragment budget to a wait payload without mutating the caller's
+ * object. `stallTimeoutMs` never outlives the fragment payload.
+ *
+ * @param {Record<string, unknown>} payload
+ * @param {{ payloadMs: number, transportMs: number }} budget
+ */
+export function applyWaitFragmentBudget(payload, budget) {
+  const source = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
+  const payloadMs = Math.max(0, Math.floor(Number(budget && budget.payloadMs) || 0));
+  const transportMs = Math.max(0, Math.floor(Number(budget && budget.transportMs) || 0));
+  const next = {
+    ...source,
+    timeoutMs: payloadMs,
+    timeoutSec: payloadMs > 0 ? Math.max(1, Math.round(payloadMs / 1000)) : 0,
+  };
+  if (Number.isFinite(Number(next.stallTimeoutMs))) {
+    next.stallTimeoutMs = Math.max(0, Math.min(Math.floor(Number(next.stallTimeoutMs)), payloadMs));
+  }
+  return { payload: next, httpMs: transportMs };
+}
 
 /**
  * `/bridge/wait` 与 `/bridge/wait-batch` 的客户端 HTTP 超时预算。

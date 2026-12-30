@@ -722,7 +722,10 @@ function summarizeExecFailure(result) {
  */
 export class ExecEngine {
   /**
-   * @param {{ allowedWorkspaces?: string[]|string, defaultTimeoutMs?: number }} [options]
+   * @param {{ allowedWorkspaces?: string[]|string, defaultTimeoutMs?: number,
+   *   jobsRoot?: string, jobRuntime?: object }} [options]
+   *   `jobRuntime` 由宿主调用方注入时直接复用同一实例（共享事件表/幂等索引），
+   *   绝不各自 `new JobRuntime()` 造成 `_events.json` 双内存副本互相覆盖。
    */
   constructor(options = {}) {
     const opts = options && typeof options === 'object' ? options : {};
@@ -1256,14 +1259,25 @@ export class ExecEngine {
       cwd: typeof req.cwd === 'string' ? req.cwd : '',
       taskId: typeof req.taskId === 'string' ? req.taskId : '',
     });
+    const taskId = typeof req.taskId === 'string' ? req.taskId.trim() : '';
+    const model = typeof req.model === 'string' ? req.model.trim() : '';
+    const requestId = typeof req.requestId === 'string' ? req.requestId.trim() : '';
+    const sandboxMode = typeof req.sandboxMode === 'string' ? req.sandboxMode.trim() : '';
+    const approvalPolicy = typeof req.approvalPolicy === 'string' ? req.approvalPolicy.trim() : '';
     const submitted = runtime.submitJob({
       provider: 'dsh',
       action: 'exec',
       workspaceRoot: roots[0],
       prompt: promptText,
+      ...(requestId !== '' ? { requestId } : {}),
+      ...(taskId !== '' ? { taskId } : {}),
+      ...(model !== '' ? { model } : {}),
+      ...(sandboxMode !== '' ? { sandboxMode } : {}),
+      ...(approvalPolicy !== '' ? { approvalPolicy } : {}),
       metadata: {
         source: 'bridge_exec_async',
-        ...(typeof req.taskId === 'string' && req.taskId !== '' ? { taskId: req.taskId } : {}),
+        ...(taskId !== '' ? { taskId } : {}),
+        ...(model !== '' ? { model } : {}),
       },
       // 执行超时由 exec 自己的硬超时收口；禁掉 JobRuntime 的失速计时器，
       // 避免长构建在无输出阶段被误判为 timed_out。
@@ -1523,6 +1537,8 @@ export async function runScopedExec(options = {}) {
   const engine = new ExecEngine({
     allowedWorkspaces: roots,
     defaultTimeoutMs: config.timeoutMs,
+    ...(typeof config.jobsRoot === 'string' && config.jobsRoot.trim() !== '' ? { jobsRoot: config.jobsRoot } : {}),
+    ...(config.jobRuntime && typeof config.jobRuntime === 'object' ? { jobRuntime: config.jobRuntime } : {}),
   });
   return engine.exec(config);
 }

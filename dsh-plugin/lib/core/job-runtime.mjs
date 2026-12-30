@@ -68,7 +68,13 @@ const CALLBACK_SETTABLE_STATUSES = new Set(['starting', 'running', 'waiting_inpu
 const META_VERSION = 1;
 const EVENTS_FILE_NAME = '_events.json';
 const EVENTS_FILE_VERSION = 1;
+/** 单个事件分段文件的上限；超过后写入 `_events_<n>.json` 归档分段。 */
 const MAX_PERSISTED_EVENTS = 1000;
+const EVENT_TYPE_JOB_CALLBACK = 'job_callback';
+const EVENT_SEGMENT_RE = /^_events(?:_(\d+))?\.json$/;
+const DEFAULT_HOLDER_LEASE_MS = 60_000;
+const RESULT_AVAILABILITY_VALUES = Object.freeze(['available', 'unreadable', 'missing']);
+const RESULT_AVAILABILITY_SET = new Set(RESULT_AVAILABILITY_VALUES);
 const JOB_FILE_NAMES = Object.freeze({ task: 'task.md', result: 'result.md', meta: 'meta.json' });
 
 const MAX_JOB_ID_LENGTH = 120;
@@ -146,6 +152,53 @@ function isTerminalStatus(status) {
 }
 
 export { isTerminalStatus };
+
+/** 一个 Job 终态回调事件的稳定投递 id（同一 job 永远得到同一个 id）。 */
+function deliveryIdForJob(jobId) {
+  return `job_callback:${jobId}`;
+}
+
+function normalizePid(value) {
+  const numeric = Number(value);
+  return Number.isInteger(numeric) && numeric > 0 ? numeric : 0;
+}
+
+/** 默认 PID 存活判定：只探测，不发信号、不终止任何进程。 */
+function defaultIsPidAlive(pid) {
+  const value = normalizePid(pid);
+  if (!value) return false;
+  try {
+    process.kill(value, 0);
+    return true;
+  } catch (error) {
+    return Boolean(error && error.code === 'EPERM');
+  }
+}
+
+function normalizeResultAvailability(value) {
+  const text = trimString(value);
+  return RESULT_AVAILABILITY_SET.has(text) ? text : null;
+}
+
+/**
+ * 冻结一次提交的执行意图字段：model / taskId 与执行策略。
+ * 这些字段同时进入 requestHash 与落盘刷新后的执行快照，避免同 requestId
+ * 在不同模型、任务或策略下静默复用旧 Job。
+ */
+function normalizeExecutionPolicy(input = {}, metadata = {}) {
+  const opts = input && typeof input === 'object' ? input : {};
+  const meta = metadata && typeof metadata === 'object' && !Array.isArray(metadata) ? metadata : {};
+  const pickText = (primary, fallback) => trimString(primary) || trimString(fallback);
+  return {
+    model: pickText(opts.model, meta.model) || null,
+    taskId: pickText(opts.taskId, meta.taskId) || null,
+    sandboxMode: normalizeToken(pickText(opts.sandboxMode, meta.sandboxMode)) || null,
+    approvalPolicy: normalizeToken(pickText(opts.approvalPolicy, meta.approvalPolicy)) || null,
+    conversationId: pickText(opts.conversationId, meta.conversationId) || null,
+    threadId: normalizeThreadId(pickText(opts.threadId, meta.threadId)) || null,
+    budgets: mergeBudgets(opts.budgets),
+  };
+}
 
 /* ------------------------------------------------------------------ *
  * 目录、原子落盘与 ID 安全
@@ -285,8 +338,13 @@ function canonicalizePrompt(prompt) {
 }
 
 /**
- * 规范 requestHash：provider + action + normalizedWorkspace + prompt + sessionKey 的 SHA-256。
- * @param {{provider?: string, action?: string, workspaceRoot?: string, normalizedWorkspace?: string, prompt?: string, sessionKey?: string}} input
+ * 规范 requestHash：provider + action + normalizedWorkspace + prompt + sessionKey
+ * + model + taskId + 冻结的执行策略（sandboxMode / approvalPolicy / conversationId /
+ * threadId / budgets）的 SHA-256。
+ * @param {{provider?: string, action?: string, workspaceRoot?: string, normalizedWorkspace?: string,
+ *   prompt?: string, sessionKey?: string, model?: string, taskId?: string, sandboxMode?: string,
+ *   approvalPolicy?: string, conversationId?: string, threadId?: string, budgets?: object,
+ *   metadata?: object}} input
  */
 export function computeRequestHash(input = {}) {
   const provider = normalizeToken(input.provider);
@@ -295,12 +353,25 @@ export function computeRequestHash(input = {}) {
     typeof input.normalizedWorkspace === 'string' && input.normalizedWorkspace
       ? input.normalizedWorkspace
       : normalizeWorkspaceRoot(input.workspaceRoot);
+  const policy = normalizeExecutionPolicy(input, input.metadata);
   const payload = JSON.stringify({
     provider,
     action,
     normalizedWorkspace,
     prompt: canonicalizePrompt(input.prompt),
     sessionKey: normalizeSessionKey(input.sessionKey),
+    model: policy.model || '',
+    taskId: policy.taskId || '',
+    sandboxMode: policy.sandboxMode || '',
+    approvalPolicy: policy.approvalPolicy || '',
+    conversationId: policy.conversationId || '',
+    threadId: policy.threadId || '',
+    budgets: {
+      submitTimeoutSec: policy.budgets.submitTimeoutSec,
+      waitTimeoutSec: policy.budgets.waitTimeoutSec,
+      stallTimeoutSec: policy.budgets.stallTimeoutSec,
+      executionTimeoutSec: policy.budgets.executionTimeoutSec,
+    },
   });
   return sha256(payload);
 }
@@ -373,11 +444,32 @@ function serializeMeta(record) {
     threadId: record.threadId ?? null,
     requestId: record.requestId ?? null,
     requestHash: record.requestHash ?? null,
+    model: record.model ?? null,
+    taskId: record.taskId ?? null,
+    sandboxMode: record.sandboxMode ?? null,
+    approvalPolicy: record.approvalPolicy ?? null,
+    conversationId: record.conversationId ?? null,
+    executionPolicy:
+      record.executionPolicy && typeof record.executionPolicy === 'object' ? { ...record.executionPolicy } : null,
+    callerSessionId: record.callerSessionId ?? null,
+    autoWakeAllowed: record.autoWakeAllowed === true,
     prompt: typeof record.prompt === 'string' ? record.prompt : '',
     promptSha256: sha256(record.prompt),
     metadata: record.metadata ?? {},
     budgets: { ...(record.budgets ?? DEFAULT_JOB_BUDGETS) },
     status: record.status,
+    executionStatus: record.executionStatus ?? null,
+    resultAvailability: normalizeResultAvailability(record.resultAvailability) || 'missing',
+    recoveryRequired: record.recoveryRequired === true,
+    autoResumeBlocked: record.autoResumeBlocked === true,
+    eventPersisted: record.eventPersisted === true,
+    hostAccepted: record.hostAccepted === true,
+    userRead: record.userRead === true,
+    deliveredAt: record.deliveredAt ?? null,
+    deliveredAtMs: Number.isFinite(record.deliveredAtMs) ? record.deliveredAtMs : null,
+    deliveryId: record.deliveryId ?? (record.jobId ? deliveryIdForJob(record.jobId) : null),
+    eventId: record.eventId ?? null,
+    eventSeq: Number.isInteger(record.eventSeq) ? record.eventSeq : null,
     statusHistory: Array.isArray(record.statusHistory) ? record.statusHistory.map((entry) => ({ ...entry })) : [],
     createdAt: record.createdAt ?? null,
     createdAtIso: toIso(record.createdAt),
@@ -389,6 +481,8 @@ function serializeMeta(record) {
     finishedAtIso: toIso(record.finishedAt),
     durationMs: record.durationMs ?? null,
     bootId: record.bootId ?? null,
+    pid: normalizePid(record.pid) || null,
+    heartbeatAt: Number.isFinite(record.heartbeatAt) ? record.heartbeatAt : null,
     pids: Array.isArray(record.pids) ? [...record.pids] : [],
     sharedPids: Array.isArray(record.sharedPids) ? [...record.sharedPids] : [],
     sharedHandles: Array.isArray(record.sharedHandles) ? record.sharedHandles.map((handle) => ({ ...handle })) : [],
@@ -615,9 +709,12 @@ export class JobRuntime {
   constructor(options = {}) {
     this.jobsRoot = resolveJobsRoot(options.jobsRoot);
     this.bootId = trimString(options.bootId) || crypto.randomUUID();
+    this.pid = normalizePid(options.pid) || process.pid;
+    this.isPidAlive = typeof options.isPidAlive === 'function' ? options.isPidAlive : defaultIsPidAlive;
     this.killPid = typeof options.killPid === 'function' ? options.killPid : defaultKillPid;
     this.now = typeof options.now === 'function' ? options.now : Date.now;
     this.logger = options.logger && typeof options.logger === 'object' ? options.logger : null;
+    this.heartbeatAt = this.now();
 
     this.jobs = new Map(); // jobId -> record
     this.activeJobs = new Set(); // 非终态 jobId
@@ -642,8 +739,12 @@ export class JobRuntime {
       'cancelJob',
       'bindThreadId',
       'touchActivity',
+      'heartbeatJob',
       'reconcileOrphanedJobs',
+      'reconcileTerminalEvents',
+      'ensureTerminalEvent',
       'ackEvent',
+      'markEventDelivered',
       'getPendingEvents',
       'shutdownAll',
     ]) {
@@ -691,12 +792,22 @@ export class JobRuntime {
     const requestId = normalizeRequestId(options.requestId);
     const budgets = mergeBudgets(options.budgets);
     const metadata = sanitizeMetadata(options.metadata);
+    const executionPolicy = normalizeExecutionPolicy(options, metadata);
+    const callerSessionId = trimString(options.callerSessionId) || trimString(metadata.callerSessionId) || null;
+    const autoWakeAllowed = callerSessionId !== null && options.autoWakeAllowed !== false;
     const requestHash = computeRequestHash({
       provider,
       action,
       normalizedWorkspace,
       prompt,
       sessionKey,
+      model: executionPolicy.model || undefined,
+      taskId: executionPolicy.taskId || undefined,
+      sandboxMode: executionPolicy.sandboxMode || undefined,
+      approvalPolicy: executionPolicy.approvalPolicy || undefined,
+      conversationId: executionPolicy.conversationId || undefined,
+      threadId: executionPolicy.threadId || undefined,
+      budgets,
     });
 
     // 1) 请求幂等层
@@ -710,9 +821,10 @@ export class JobRuntime {
         return {
           ok: false,
           code: 'IDEMPOTENCY_CONFLICT',
+          httpStatus: 409,
           existingJobId: existing.jobId,
           requestId,
-          detail: '同一 requestId 已存在不同请求内容',
+          detail: '同一 requestId 已存在不同执行意图（model/taskId/策略/prompt 等不一致）',
         };
       }
     }
@@ -767,10 +879,30 @@ export class JobRuntime {
       threadId,
       requestId,
       requestHash,
+      model: executionPolicy.model,
+      taskId: executionPolicy.taskId,
+      sandboxMode: executionPolicy.sandboxMode,
+      approvalPolicy: executionPolicy.approvalPolicy,
+      conversationId: executionPolicy.conversationId,
+      executionPolicy,
+      callerSessionId,
+      autoWakeAllowed,
       prompt,
       metadata,
       budgets,
       status: 'queued',
+      executionStatus: null,
+      resultAvailability: 'missing',
+      recoveryRequired: false,
+      autoResumeBlocked: false,
+      eventPersisted: false,
+      hostAccepted: false,
+      userRead: false,
+      deliveredAt: null,
+      deliveredAtMs: null,
+      deliveryId: deliveryIdForJob(jobId),
+      eventId: null,
+      eventSeq: null,
       statusHistory: [{ status: 'queued', at: toIso(now), atMs: now }],
       createdAt: now,
       updatedAt: now,
@@ -778,6 +910,8 @@ export class JobRuntime {
       finishedAt: null,
       durationMs: null,
       bootId: this.bootId,
+      pid: this.pid,
+      heartbeatAt: now,
       pids: [],
       sharedPids: [],
       sharedHandles: [],
@@ -875,6 +1009,7 @@ export class JobRuntime {
       setHandle: (handle) => this.#registerHandle(record, handle),
       bindThreadId: (threadId) => this.#bindThread(record, threadId),
       touchActivity: (progressText) => this.#touchActivity(record, progressText),
+      heartbeat: () => this.#heartbeatJob(record),
       setStatus: (status) => this.#setStatusFromCallback(record, status),
     };
   }
@@ -1227,6 +1362,15 @@ export class JobRuntime {
     return { ok: true, jobId: record.jobId, threadId: tid };
   }
 
+  /** 刷新 Job 的持有者心跳并落盘（供长任务租约观测）。 */
+  heartbeatJob(jobId) {
+    const id = trimString(jobId);
+    if (!id || !isSafeJobId(id)) return { ok: false, code: 'INVALID_JOB_ID', jobId: jobId ?? null };
+    const record = this.jobs.get(id);
+    if (!record) return { ok: false, code: 'JOB_NOT_FOUND', jobId: id };
+    return this.#heartbeatJob(record);
+  }
+
   /** 记录一次活动（也可带进度文本），同时重置失速计时器。 */
   touchActivity(jobId, progressText) {
     const id = trimString(jobId);
@@ -1236,10 +1380,22 @@ export class JobRuntime {
     return this.#touchActivity(record, progressText);
   }
 
+  #heartbeatJob(record) {
+    if (!record || record.settled) return { ok: false, code: 'JOB_TERMINAL', jobId: record?.jobId ?? null };
+    const now = this.now();
+    record.heartbeatAt = now;
+    record.updatedAt = now;
+    this.heartbeatAt = now;
+    this.#persistMetaLight(record);
+    return { ok: true, jobId: record.jobId, heartbeatAt: now };
+  }
+
   #touchActivity(record, progressText) {
     if (record.settled) return { ok: false, code: 'JOB_TERMINAL', jobId: record.jobId };
     const now = this.now();
     record.updatedAt = now;
+    record.heartbeatAt = now;
+    this.heartbeatAt = now;
     if (typeof progressText === 'string') {
       const text = progressText.slice(0, MAX_PROGRESS_CHARS);
       if (text !== record.progress) {
@@ -1359,14 +1515,20 @@ export class JobRuntime {
   /* ---------------- 重启对账 ---------------- */
 
   /**
-   * 扫描 `<jobsRoot>/* /meta.json`，把「非当前 bootId 且仍非终态」的 Job 收口为 `orphaned`。
-   * @param {{bootId?: string}} [options]
+   * 扫描 `<jobsRoot>/* /meta.json`，把「非当前 bootId、仍非终态且持有者已真实退出」的
+   * Job 收口为 `orphaned`。持有者 PID 仍存活时绝不接管，避免双实例交叉启动误判孤儿。
+   * @param {{bootId?: string, holderLeaseMs?: number}} [options]
    */
   reconcileOrphanedJobs(options = {}) {
     const bootId = trimString(options.bootId) || this.bootId;
+    const holderLeaseMs =
+      Number.isFinite(Number(options.holderLeaseMs)) && Number(options.holderLeaseMs) >= 0
+        ? Number(options.holderLeaseMs)
+        : DEFAULT_HOLDER_LEASE_MS;
     const orphanedIds = [];
     const scanned = [];
     const skipped = [];
+    const holdersAlive = [];
 
     for (const meta of this.#scanMeta()) {
       const jobId = meta.jobId;
@@ -1384,6 +1546,28 @@ export class JobRuntime {
         skipped.push({ jobId, reason: 'live_in_memory', status });
         continue;
       }
+
+      // 持有者租约：优先 PID 存活探测；缺 PID 的旧记录退化为心跳租约。
+      const holderBootId = trimString(meta.bootId) || null;
+      const holderPid = normalizePid(meta.pid);
+      let holderAlive = false;
+      if (holderPid > 0) {
+        try {
+          holderAlive = this.isPidAlive(holderPid, meta) === true;
+        } catch {
+          holderAlive = false;
+        }
+      } else {
+        const heartbeat = Number(meta.heartbeatAt ?? meta.updatedAt);
+        holderAlive = Number.isFinite(heartbeat) && heartbeat > 0 && this.now() - heartbeat <= holderLeaseMs;
+      }
+      if (holderAlive) {
+        const holder = { jobId, bootId: holderBootId, pid: holderPid || null, status };
+        holdersAlive.push(holder);
+        skipped.push({ jobId, reason: 'holder_alive', ...holder });
+        continue;
+      }
+
       const record = this.#rehydrateRecord(meta);
       try {
         this.#finalize(record, {
@@ -1391,7 +1575,7 @@ export class JobRuntime {
           reason: `boot ${meta.bootId ?? 'unknown'} 未收口`,
           error: {
             code: 'ORPHANED_AFTER_RESTART',
-            message: `Job 在 boot ${meta.bootId ?? 'unknown'} 下未进入终态，重启后判定为孤儿`,
+            message: `Job 在 boot ${meta.bootId ?? 'unknown'} 下未进入终态，持有者已退出，判定为孤儿`,
             name: 'OrphanedJob',
           },
         });
@@ -1402,6 +1586,18 @@ export class JobRuntime {
       }
     }
 
+    let terminalEvents = null;
+    try {
+      terminalEvents = this.reconcileTerminalEvents();
+    } catch (error) {
+      terminalEvents = {
+        ok: false,
+        code: 'TERMINAL_EVENT_RECONCILE_FAILED',
+        error: error && error.message ? String(error.message) : String(error),
+        backfilledIds: [],
+      };
+    }
+
     return {
       ok: true,
       bootId,
@@ -1410,11 +1606,25 @@ export class JobRuntime {
       scannedCount: scanned.length,
       scanned,
       skipped,
+      holdersAlive,
+      terminalEvents,
+      terminalEventBackfillIds: Array.isArray(terminalEvents && terminalEvents.backfilledIds)
+        ? terminalEvents.backfilledIds
+        : [],
     };
   }
 
   #rehydrateRecord(meta) {
     const directory = path.join(this.jobsRoot, meta.jobId);
+    const status = String(meta.status ?? 'queued');
+    const terminal = isTerminalStatus(status);
+    const resultPath =
+      typeof meta.resultPath === 'string' && meta.resultPath
+        ? meta.resultPath
+        : path.join(directory, JOB_FILE_NAMES.result);
+    const declaredAvailability = normalizeResultAvailability(meta.resultAvailability);
+    const resultAvailability = declaredAvailability || (terminal ? this.#probeResultAvailability(resultPath) : 'missing');
+    const resultBlocked = terminal && resultAvailability !== 'available';
     return {
       jobId: meta.jobId,
       provider: normalizeToken(meta.provider) || String(meta.provider ?? 'unknown'),
@@ -1429,10 +1639,31 @@ export class JobRuntime {
       threadId: meta.threadId ?? null,
       requestId: meta.requestId ?? null,
       requestHash: meta.requestHash ?? null,
+      model: trimString(meta.model) || null,
+      taskId: trimString(meta.taskId) || null,
+      sandboxMode: trimString(meta.sandboxMode) || null,
+      approvalPolicy: trimString(meta.approvalPolicy) || null,
+      conversationId: trimString(meta.conversationId) || null,
+      executionPolicy:
+        meta.executionPolicy && typeof meta.executionPolicy === 'object' ? { ...meta.executionPolicy } : null,
+      callerSessionId: trimString(meta.callerSessionId) || null,
+      autoWakeAllowed: meta.autoWakeAllowed === true,
       prompt: typeof meta.prompt === 'string' ? meta.prompt : '',
       metadata: sanitizeMetadata(meta.metadata),
       budgets: mergeBudgets(meta.budgets),
-      status: String(meta.status ?? 'queued'),
+      status,
+      executionStatus: typeof meta.executionStatus === 'string' ? meta.executionStatus : terminal ? status : null,
+      resultAvailability,
+      recoveryRequired: typeof meta.recoveryRequired === 'boolean' ? meta.recoveryRequired : resultBlocked,
+      autoResumeBlocked: typeof meta.autoResumeBlocked === 'boolean' ? meta.autoResumeBlocked : resultBlocked,
+      eventPersisted: meta.eventPersisted === true,
+      hostAccepted: meta.hostAccepted === true,
+      userRead: meta.userRead === true,
+      deliveredAt: typeof meta.deliveredAt === 'string' ? meta.deliveredAt : null,
+      deliveredAtMs: Number.isFinite(meta.deliveredAtMs) ? meta.deliveredAtMs : null,
+      deliveryId: trimString(meta.deliveryId) || deliveryIdForJob(meta.jobId),
+      eventId: trimString(meta.eventId) || null,
+      eventSeq: Number.isInteger(meta.eventSeq) ? meta.eventSeq : null,
       statusHistory: Array.isArray(meta.statusHistory) ? meta.statusHistory.map((entry) => ({ ...entry })) : [],
       createdAt: Number.isFinite(meta.createdAt) ? meta.createdAt : this.now(),
       updatedAt: Number.isFinite(meta.updatedAt) ? meta.updatedAt : this.now(),
@@ -1440,6 +1671,12 @@ export class JobRuntime {
       finishedAt: Number.isFinite(meta.finishedAt) ? meta.finishedAt : null,
       durationMs: null,
       bootId: meta.bootId ?? null,
+      pid: normalizePid(meta.pid) || null,
+      heartbeatAt: Number.isFinite(meta.heartbeatAt)
+        ? meta.heartbeatAt
+        : Number.isFinite(meta.updatedAt)
+          ? meta.updatedAt
+          : null,
       pids: Array.isArray(meta.pids) ? [...meta.pids] : [],
       sharedPids: Array.isArray(meta.sharedPids) ? [...meta.sharedPids] : [],
       sharedHandles: Array.isArray(meta.sharedHandles)
@@ -1449,7 +1686,7 @@ export class JobRuntime {
       progress: meta.progress ?? null,
       dir: directory,
       taskPath: path.join(directory, JOB_FILE_NAMES.task),
-      resultPath: typeof meta.resultPath === 'string' ? meta.resultPath : null,
+      resultPath,
       metaPath: path.join(directory, JOB_FILE_NAMES.meta),
       resultBytes: null,
       error: meta.error ? { ...meta.error } : null,
@@ -1477,101 +1714,534 @@ export class JobRuntime {
       return { ok: true, alreadyAcknowledged: true, event: { ...event } };
     }
     const now = this.now();
+    const previous = {
+      acknowledgedAt: event.acknowledgedAt ?? null,
+      acknowledgedAtMs: event.acknowledgedAtMs ?? null,
+    };
     event.acknowledgedAt = toIso(now);
     event.acknowledgedAtMs = now;
     try {
-      this.#persistEvents();
+      this.#persistEventSegmentFor(event);
     } catch (error) {
-      event.acknowledgedAt = null;
-      event.acknowledgedAtMs = null;
+      event.acknowledgedAt = previous.acknowledgedAt;
+      event.acknowledgedAtMs = previous.acknowledgedAtMs;
       return { ok: false, code: 'EVENT_PERSIST_FAILED', eventId: id, detail: String(error && error.message) };
     }
     return { ok: true, alreadyAcknowledged: false, event: { ...event } };
   }
 
-  /** 未确认的终态事件（按 eventSeq 升序）。默认只看未确认。 */
+  /**
+   * 投递确认：只允许 host adapter 在 prompt 真正返回 `accepted === true` 后调用。
+   * 以固定 deliveryId（或 eventId 兼容）定位事件，首次写入 `deliveredAt` 与
+   * `hostAccepted`，重复调用幂等。
+   */
+  markEventDelivered(deliveryId) {
+    this.#ensureEventsLoaded();
+    const id = trimString(deliveryId);
+    if (!id) return { ok: false, code: 'INVALID_ARGUMENT', detail: 'deliveryId 必须是非空字符串' };
+    const event = this.events.find(
+      (candidate) => candidate && (candidate.deliveryId === id || candidate.eventId === id),
+    );
+    if (!event) return { ok: false, code: 'EVENT_NOT_FOUND', deliveryId: id };
+    if (event.deliveredAt && event.hostAccepted === true) {
+      return {
+        ok: true,
+        alreadyDelivered: true,
+        deliveryId: event.deliveryId || id,
+        deliveredAt: event.deliveredAt,
+        deliveredAtMs: event.deliveredAtMs ?? null,
+        hostAccepted: true,
+        event: { ...event },
+      };
+    }
+    const now = this.now();
+    const previous = {
+      deliveredAt: event.deliveredAt ?? null,
+      deliveredAtMs: event.deliveredAtMs ?? null,
+      hostAccepted: event.hostAccepted === true,
+    };
+    event.hostAccepted = true;
+    event.deliveredAt = toIso(now);
+    event.deliveredAtMs = now;
+    try {
+      this.#persistEventSegmentFor(event);
+    } catch (error) {
+      event.deliveredAt = previous.deliveredAt;
+      event.deliveredAtMs = previous.deliveredAtMs;
+      event.hostAccepted = previous.hostAccepted;
+      return { ok: false, code: 'EVENT_PERSIST_FAILED', deliveryId: id, detail: String(error && error.message) };
+    }
+    this.#applyDeliveryToJob(event, now);
+    return {
+      ok: true,
+      alreadyDelivered: false,
+      deliveryId: event.deliveryId || id,
+      deliveredAt: event.deliveredAt,
+      deliveredAtMs: now,
+      hostAccepted: true,
+      event: { ...event },
+    };
+  }
+
+  /**
+   * 未确认事件（按 eventSeq 升序）。
+   * 默认只看待投递项：已确认或已成功投递的 `job_callback` 不再返回；
+   * `includeDelivered` 可纳入已投递项，`includeAcknowledged` 可查看全部历史。
+   */
   getPendingEvents(options = {}) {
     this.#ensureEventsLoaded();
     const jobId = trimString(options.jobId);
+    const type = trimString(options.type);
     const includeAcknowledged = options.includeAcknowledged === true;
+    const includeDelivered = options.includeDelivered === true;
     const events = this.events
-      .filter((event) => (includeAcknowledged ? true : !event.acknowledgedAt))
+      .filter((event) => {
+        if (!event) return false;
+        if (type && event.type !== type && !(type === EVENT_TYPE_JOB_CALLBACK && !event.type)) return false;
+        if (includeAcknowledged) return true;
+        if (event.acknowledgedAt) return false;
+        if (!includeDelivered && event.type === EVENT_TYPE_JOB_CALLBACK && event.deliveredAt) return false;
+        return true;
+      })
       .filter((event) => (jobId ? event.jobId === jobId : true))
       .slice()
       .sort((left, right) => (left.eventSeq ?? 0) - (right.eventSeq ?? 0))
       .map((event) => ({ ...event }));
-    return arrayResult(events, { events, pendingCount: events.filter((event) => !event.acknowledgedAt).length });
+    const pendingCount = events.filter(
+      (event) =>
+        !event.acknowledgedAt &&
+        !(event.type === EVENT_TYPE_JOB_CALLBACK && event.deliveredAt),
+    ).length;
+    return arrayResult(events, { events, pendingCount });
   }
 
-  #eventsFilePath() {
-    return path.join(this.jobsRoot, EVENTS_FILE_NAME);
+  /**
+   * 按任务终态核对并补建缺失的 `job_callback` 事件。只根据落盘/内存的终态记录
+   * 重建通知，绝不重新执行 `run`（任务不重做）。
+   */
+  reconcileTerminalEvents(options = {}) {
+    this.#ensureEventsLoaded();
+    const onlyJobId = trimString(options.jobId);
+    const candidates = new Map();
+    for (const meta of this.#scanMeta()) {
+      if (meta && typeof meta.jobId === 'string') candidates.set(meta.jobId, { meta, record: null });
+    }
+    for (const record of this.jobs.values()) {
+      if (record && typeof record.jobId === 'string') candidates.set(record.jobId, { meta: null, record });
+    }
+
+    const scanned = [];
+    const backfilledIds = [];
+    const skipped = [];
+    for (const [jobId, entry] of candidates) {
+      if (onlyJobId && jobId !== onlyJobId) continue;
+      scanned.push(jobId);
+      const record = entry.record || this.#rehydrateRecord(entry.meta);
+      if (!isTerminalStatus(record.status)) {
+        skipped.push({ jobId, reason: 'active', status: record.status });
+        continue;
+      }
+      const deliveryId = trimString(record.deliveryId) || deliveryIdForJob(jobId);
+      record.deliveryId = deliveryId;
+      if (!record.executionStatus) record.executionStatus = record.status;
+      const existing = this.#findCallbackEvent(jobId, deliveryId);
+      if (existing) {
+        let changed = this.#upgradeCallbackEvent(existing, record);
+        if (changed) {
+          try {
+            this.#persistEventSegmentFor(existing);
+          } catch (error) {
+            skipped.push({ jobId, reason: 'event_persist_failed', message: error && error.message });
+            continue;
+          }
+        }
+        record.eventId = existing.eventId;
+        record.eventSeq = existing.eventSeq;
+        record.eventPersisted = true;
+        record.hostAccepted = existing.hostAccepted === true;
+        record.deliveredAt = existing.deliveredAt ?? null;
+        record.deliveredAtMs = existing.deliveredAtMs ?? null;
+        if (entry.record) {
+          entry.record.eventId = record.eventId;
+          entry.record.eventSeq = record.eventSeq;
+          entry.record.eventPersisted = true;
+        } else if (
+          entry.meta &&
+          (entry.meta.eventPersisted !== true ||
+            entry.meta.eventId !== record.eventId ||
+            entry.meta.eventSeq !== record.eventSeq ||
+            entry.meta.deliveryId !== record.deliveryId)
+        ) {
+          try {
+            atomicWriteJsonSync(record.metaPath, {
+              ...entry.meta,
+              eventPersisted: true,
+              eventId: record.eventId,
+              eventSeq: record.eventSeq,
+              deliveryId: record.deliveryId,
+              executionStatus: record.executionStatus,
+              resultAvailability: record.resultAvailability,
+              recoveryRequired: record.recoveryRequired,
+              autoResumeBlocked: record.autoResumeBlocked,
+              hostAccepted: record.hostAccepted === true,
+              userRead: record.userRead === true,
+              deliveredAt: record.deliveredAt ?? null,
+              deliveredAtMs: record.deliveredAtMs ?? null,
+            });
+          } catch (error) {
+            this.#log('warn', 'event_meta_persist_failed', { jobId, message: error && error.message });
+          }
+        }
+        skipped.push({ jobId, reason: 'event_exists', eventId: existing.eventId });
+        continue;
+      }
+      try {
+        const event = this.#publishTerminalEvent(record);
+        record.eventId = event.eventId;
+        record.eventSeq = event.eventSeq;
+        record.eventPersisted = true;
+        try {
+          if (entry.meta) {
+            atomicWriteJsonSync(record.metaPath, {
+              ...entry.meta,
+              eventPersisted: true,
+              eventId: record.eventId,
+              eventSeq: record.eventSeq,
+              deliveryId: record.deliveryId,
+              executionStatus: record.executionStatus,
+              resultAvailability: record.resultAvailability,
+              recoveryRequired: record.recoveryRequired,
+              autoResumeBlocked: record.autoResumeBlocked,
+              hostAccepted: record.hostAccepted === true,
+              userRead: record.userRead === true,
+              deliveredAt: record.deliveredAt ?? null,
+              deliveredAtMs: record.deliveredAtMs ?? null,
+            });
+          } else {
+            atomicWriteJsonSync(record.metaPath, serializeMeta(record));
+          }
+        } catch (error) {
+          this.#log('warn', 'event_meta_persist_failed', { jobId, message: error && error.message });
+        }
+        backfilledIds.push(jobId);
+      } catch (error) {
+        skipped.push({ jobId, reason: 'backfill_failed', message: error && error.message });
+      }
+    }
+
+    return {
+      ok: true,
+      scannedCount: scanned.length,
+      scanned,
+      backfilledIds,
+      backfilledCount: backfilledIds.length,
+      skipped,
+    };
+  }
+
+  /** 单任务版本：确保该终态 Job 有回调事件（不重跑任务）。 */
+  ensureTerminalEvent(jobId) {
+    const id = trimString(jobId);
+    if (!id || !isSafeJobId(id)) return { ok: false, code: 'INVALID_JOB_ID', jobId: jobId ?? null };
+    const result = this.reconcileTerminalEvents({ jobId: id });
+    const event = this.#findCallbackEvent(id);
+    return {
+      ...result,
+      jobId: id,
+      backfilled: result.backfilledIds.includes(id),
+      event: event ? { ...event } : null,
+    };
+  }
+
+  ensureTerminalEvents(options = {}) {
+    return this.reconcileTerminalEvents(options);
+  }
+
+  backfillTerminalEvents(options = {}) {
+    return this.reconcileTerminalEvents(options);
+  }
+
+  repairMissingTerminalEvents(options = {}) {
+    return this.reconcileTerminalEvents(options);
+  }
+
+  #eventsFilePath(segmentIndex = 0) {
+    return path.join(this.jobsRoot, segmentIndex > 0 ? `_events_${segmentIndex}.json` : EVENTS_FILE_NAME);
+  }
+
+  #eventSegmentFiles() {
+    let entries = [];
+    try {
+      entries = fs.readdirSync(this.jobsRoot, { withFileTypes: true });
+    } catch {
+      return [];
+    }
+    const files = [];
+    for (const entry of entries) {
+      if (!entry.isFile()) continue;
+      const match = EVENT_SEGMENT_RE.exec(entry.name);
+      if (!match) continue;
+      files.push({ name: entry.name, index: match[1] ? Number(match[1]) : 0 });
+    }
+    return files.sort((left, right) => left.index - right.index);
+  }
+
+  #eventSegmentOf(event) {
+    const seq = Number(event && event.eventSeq);
+    if (Number.isInteger(seq) && seq > 0) return Math.floor((seq - 1) / MAX_PERSISTED_EVENTS);
+    return 0;
   }
 
   #ensureEventsLoaded() {
     if (this.eventsLoaded) return;
     this.eventsLoaded = true;
-    const parsed = readJsonFile(this.#eventsFilePath());
-    if (!parsed || !Array.isArray(parsed.events)) return;
-    this.events = parsed.events.filter((event) => event && typeof event.eventId === 'string');
-    const maxSeq = this.events.reduce(
-      (max, event) => (Number.isInteger(event.eventSeq) && event.eventSeq > max ? event.eventSeq : max),
-      0,
+    const files = this.#eventSegmentFiles();
+    const byId = new Map();
+    let maxSeq = 0;
+    let needsMigration = false;
+    for (const file of files) {
+      const parsed = readJsonFile(this.#eventsFilePath(file.index));
+      if (!parsed || !Array.isArray(parsed.events)) continue;
+      if (Number.isInteger(parsed.lastEventSeq)) maxSeq = Math.max(maxSeq, parsed.lastEventSeq);
+      if (parsed.events.length > MAX_PERSISTED_EVENTS) needsMigration = true;
+      for (const rawEvent of parsed.events) {
+        if (!rawEvent || typeof rawEvent !== 'object' || typeof rawEvent.eventId !== 'string') continue;
+        const event = { ...rawEvent };
+        let changed = false;
+        if (!event.type && event.jobId) {
+          event.type = EVENT_TYPE_JOB_CALLBACK;
+          changed = true;
+        }
+        if (event.type === EVENT_TYPE_JOB_CALLBACK) {
+          if (!event.deliveryId && event.jobId) {
+            event.deliveryId = deliveryIdForJob(event.jobId);
+            changed = true;
+          }
+          // 旧版在创建事件时预填过 deliveredAt：无 hostAccepted 凭据一律视为未投递，
+          // 让 host adapter 重新领取（绝不因此重跑任务）。
+          if (event.hostAccepted !== true) {
+            if (event.deliveredAt !== null && event.deliveredAt !== undefined) {
+              event.deliveredAt = null;
+              event.deliveredAtMs = null;
+              changed = true;
+            }
+            if (event.hostAccepted !== false) {
+              event.hostAccepted = false;
+              changed = true;
+            }
+          }
+          if (event.userRead === undefined) {
+            event.userRead = false;
+            changed = true;
+          }
+          if (event.eventPersisted !== true) {
+            event.eventPersisted = true;
+            changed = true;
+          }
+        }
+        if (Number.isInteger(event.eventSeq)) maxSeq = Math.max(maxSeq, event.eventSeq);
+        if (this.#eventSegmentOf(event) !== file.index) needsMigration = true;
+        const existing = byId.get(event.eventId);
+        if (existing && (existing.eventSeq ?? 0) >= (event.eventSeq ?? 0)) continue;
+        byId.set(event.eventId, event);
+        if (changed) needsMigration = true;
+      }
+    }
+    this.events = [...byId.values()].sort((left, right) => (left.eventSeq ?? 0) - (right.eventSeq ?? 0));
+    this.lastEventSeq = Math.max(
+      maxSeq,
+      this.events.reduce(
+        (max, event) => (Number.isInteger(event.eventSeq) && event.eventSeq > max ? event.eventSeq : max),
+        0,
+      ),
     );
-    this.lastEventSeq = Number.isInteger(parsed.lastEventSeq) ? Math.max(parsed.lastEventSeq, maxSeq) : maxSeq;
+    if (needsMigration && this.events.length > 0) {
+      try {
+        this.#rewriteAllEventSegments();
+      } catch (error) {
+        this.#log('warn', 'event_segment_migration_failed', { message: error && error.message });
+      }
+    }
   }
 
-  #trimEvents() {
-    if (this.events.length <= MAX_PERSISTED_EVENTS) return;
-    const keep = new Set();
+  #rewriteAllEventSegments() {
+    const groups = new Map();
     for (const event of this.events) {
-      if (!event.acknowledgedAt) keep.add(event); // 未确认事件永不丢弃
+      const index = this.#eventSegmentOf(event);
+      if (!groups.has(index)) groups.set(index, []);
+      groups.get(index).push(event);
     }
-    const acknowledged = this.events
-      .filter((event) => event.acknowledgedAt)
-      .sort((left, right) => (right.eventSeq ?? 0) - (left.eventSeq ?? 0));
-    for (const event of acknowledged) {
-      if (keep.size >= MAX_PERSISTED_EVENTS) break;
-      keep.add(event);
+    const existingIndexes = this.#eventSegmentFiles().map((file) => file.index);
+    const indexes = new Set([...groups.keys(), ...existingIndexes]);
+    for (const index of [...indexes].sort((left, right) => left - right)) {
+      const events = (groups.get(index) || []).slice().sort((a, b) => (a.eventSeq ?? 0) - (b.eventSeq ?? 0));
+      if (index > 0 && events.length === 0) {
+        try {
+          fs.unlinkSync(this.#eventsFilePath(index));
+        } catch {
+          /* 归档分段已不存在 */
+        }
+        continue;
+      }
+      atomicWriteJsonSync(this.#eventsFilePath(index), {
+        version: EVENTS_FILE_VERSION,
+        segment: index,
+        lastEventSeq: this.lastEventSeq,
+        events,
+      });
     }
-    this.events = this.events.filter((event) => keep.has(event)).sort((a, b) => (a.eventSeq ?? 0) - (b.eventSeq ?? 0));
   }
 
-  #persistEvents() {
-    this.#trimEvents();
-    atomicWriteJsonSync(this.#eventsFilePath(), {
+  #persistEventSegmentFor(event) {
+    const index = this.#eventSegmentOf(event);
+    const events = this.events
+      .filter((candidate) => this.#eventSegmentOf(candidate) === index)
+      .slice()
+      .sort((left, right) => (left.eventSeq ?? 0) - (right.eventSeq ?? 0));
+    atomicWriteJsonSync(this.#eventsFilePath(index), {
       version: EVENTS_FILE_VERSION,
+      segment: index,
       lastEventSeq: this.lastEventSeq,
-      events: this.events,
+      events,
     });
+  }
+
+  #findCallbackEvent(jobId, deliveryId = deliveryIdForJob(jobId)) {
+    return (
+      this.events.find(
+        (event) =>
+          event &&
+          (event.deliveryId === deliveryId ||
+            (event.jobId === jobId && (event.type === EVENT_TYPE_JOB_CALLBACK || !event.type))),
+      ) || null
+    );
+  }
+
+  #upgradeCallbackEvent(event, record) {
+    let changed = false;
+    const setIf = (key, value) => {
+      if (event[key] !== value) {
+        event[key] = value;
+        changed = true;
+      }
+    };
+    if (event.type !== EVENT_TYPE_JOB_CALLBACK) setIf('type', EVENT_TYPE_JOB_CALLBACK);
+    const deliveryId = trimString(record.deliveryId) || deliveryIdForJob(record.jobId);
+    if (!trimString(event.deliveryId)) setIf('deliveryId', deliveryId);
+    if (event.jobId === undefined) setIf('jobId', record.jobId);
+    if (event.executionStatus === undefined) setIf('executionStatus', record.executionStatus ?? record.status);
+    if (event.resultAvailability === undefined) {
+      setIf('resultAvailability', normalizeResultAvailability(record.resultAvailability) || 'missing');
+    }
+    if (event.recoveryRequired === undefined) setIf('recoveryRequired', record.recoveryRequired === true);
+    if (event.autoResumeBlocked === undefined) setIf('autoResumeBlocked', record.autoResumeBlocked === true);
+    if (event.callerSessionId === undefined) setIf('callerSessionId', record.callerSessionId ?? null);
+    if (event.autoWakeAllowed === undefined) setIf('autoWakeAllowed', record.autoWakeAllowed === true);
+    if (event.eventPersisted !== true) setIf('eventPersisted', true);
+    if (event.hostAccepted === undefined) setIf('hostAccepted', false);
+    if (event.userRead === undefined) setIf('userRead', false);
+    if (event.hostAccepted !== true && event.deliveredAt) {
+      event.deliveredAt = null;
+      event.deliveredAtMs = null;
+      changed = true;
+    }
+    if (event.acknowledgedAt === undefined) event.acknowledgedAt = null;
+    if (event.acknowledgedAtMs === undefined) event.acknowledgedAtMs = null;
+    return changed;
   }
 
   #publishTerminalEvent(record) {
     this.#ensureEventsLoaded();
-    const now = this.now();
+    const deliveryId = trimString(record.deliveryId) || deliveryIdForJob(record.jobId);
+    record.deliveryId = deliveryId;
+    const existing = this.#findCallbackEvent(record.jobId, deliveryId);
+    if (existing) {
+      if (this.#upgradeCallbackEvent(existing, record)) {
+        try {
+          this.#persistEventSegmentFor(existing);
+        } catch (error) {
+          this.#log('warn', 'event_upgrade_persist_failed', { jobId: record.jobId, message: error && error.message });
+        }
+      }
+      record.eventId = existing.eventId;
+      record.eventSeq = existing.eventSeq;
+      record.eventPersisted = true;
+      record.hostAccepted = existing.hostAccepted === true;
+      record.deliveredAt = existing.deliveredAt ?? null;
+      record.deliveredAtMs = existing.deliveredAtMs ?? null;
+      return existing;
+    }
     const snapshot = snapshotFromRecord(record);
     const event = {
+      type: EVENT_TYPE_JOB_CALLBACK,
       eventId: `evt_${crypto.randomUUID()}`,
       eventSeq: (this.lastEventSeq += 1),
+      deliveryId,
       jobId: record.jobId,
       provider: record.provider,
       action: record.action,
       status: record.status,
+      executionStatus: record.executionStatus ?? record.status,
+      resultAvailability: normalizeResultAvailability(record.resultAvailability) || 'missing',
+      recoveryRequired: record.recoveryRequired === true,
+      autoResumeBlocked: record.autoResumeBlocked === true,
       workspaceRoot: record.workspaceRoot,
       sessionKey: record.effectiveSessionKey ?? null,
       threadId: record.threadId ?? null,
+      callerSessionId: record.callerSessionId ?? null,
+      autoWakeAllowed: record.autoWakeAllowed === true,
       title: formatJobNotification(snapshot),
       resultPath: record.resultPath ?? null,
       durationMs: record.durationMs ?? null,
       error: record.error ? { ...record.error } : null,
       bootId: this.bootId,
-      deliveredAt: toIso(now),
-      deliveredAtMs: now,
+      eventPersisted: true,
+      hostAccepted: false,
+      userRead: false,
+      deliveredAt: null,
+      deliveredAtMs: null,
       acknowledgedAt: null,
       acknowledgedAtMs: null,
     };
     this.events.push(event);
-    this.#persistEvents();
+    try {
+      this.#persistEventSegmentFor(event);
+    } catch (error) {
+      const index = this.events.indexOf(event);
+      if (index !== -1) this.events.splice(index, 1);
+      throw error;
+    }
+    record.eventId = event.eventId;
+    record.eventSeq = event.eventSeq;
+    record.eventPersisted = true;
     return event;
+  }
+
+  #applyDeliveryToJob(event, now) {
+    const iso = toIso(now);
+    const record = this.jobs.get(event.jobId);
+    if (record) {
+      record.hostAccepted = true;
+      record.deliveredAt = iso;
+      record.deliveredAtMs = now;
+      record.updatedAt = now;
+      this.#persistMetaLight(record);
+      return;
+    }
+    const meta = this.#readMeta(event.jobId);
+    if (!meta) return;
+    meta.hostAccepted = true;
+    meta.deliveredAt = iso;
+    meta.deliveredAtMs = now;
+    meta.userRead = meta.userRead === true;
+    try {
+      atomicWriteJsonSync(path.join(this.jobsRoot, event.jobId, JOB_FILE_NAMES.meta), meta);
+    } catch (error) {
+      this.#log('warn', 'delivery_meta_persist_failed', {
+        jobId: event.jobId,
+        message: error && error.message,
+      });
+    }
   }
 
   /* ---------------- 关闭 ---------------- */
@@ -1615,19 +2285,39 @@ export class JobRuntime {
     record.updatedAt = now;
     record.statusHistory.push({ status: 'finalizing', at: toIso(now), atMs: now });
 
-    // 2) result.md（原子写）
+    // 2) result.md（原子写）并核验可读性；写失败/不可读绝不伪装成正常完成
     const resultText = buildResultText(outcome);
     const resultPath = path.join(record.dir, JOB_FILE_NAMES.result);
     record.resultPath = resultPath;
     record.resultBytes = Buffer.byteLength(resultText, 'utf8');
+    let resultAvailability = 'available';
     try {
       atomicWriteFileSync(resultPath, resultText);
+      resultAvailability = this.#probeResultAvailability(resultPath);
     } catch (error) {
+      resultAvailability = 'unreadable';
       warnings.push({ step: 'result_write', code: (error && error.code) ?? 'RESULT_WRITE_FAILED', message: String(error && error.message) });
+    }
+    record.resultAvailability = resultAvailability;
+    record.recoveryRequired = resultAvailability !== 'available';
+    record.autoResumeBlocked = resultAvailability !== 'available';
+    if (resultAvailability !== 'available') {
+      warnings.push({
+        step: 'result_verify',
+        code: resultAvailability === 'missing' ? 'RESULT_MISSING' : 'RESULT_UNREADABLE',
+        message: `result.md is ${resultAvailability}`,
+      });
     }
 
     // 3) meta.json 终态字段（原子写）
     record.status = outcome.status;
+    record.executionStatus = outcome.status;
+    record.hostAccepted = false;
+    record.userRead = false;
+    record.deliveredAt = null;
+    record.deliveredAtMs = null;
+    record.eventPersisted = false;
+    record.heartbeatAt = now;
     record.finishedAt = now;
     record.durationMs = Math.max(0, now - (Number.isFinite(startedAt) ? startedAt : now));
     record.error = outcome.error ? { ...outcome.error } : null;
@@ -1648,7 +2338,7 @@ export class JobRuntime {
       warnings.push({ step: 'release_locks', code: (error && error.code) ?? 'RELEASE_LOCK_FAILED', message: String(error && error.message) });
     }
 
-    // 5) 终态事件（eventId / eventSeq / deliveredAt）
+    // 5) 独立回调事件（eventId / eventSeq / deliveryId；deliveredAt 必须保持 null）
     let event = null;
     try {
       event = this.#publishTerminalEvent(record);
@@ -1659,6 +2349,13 @@ export class JobRuntime {
     }
 
     if (warnings.length > 0) record.barrierWarnings = warnings;
+    if (event) {
+      try {
+        atomicWriteJsonSync(record.metaPath, serializeMeta(record));
+      } catch (error) {
+        this.#log('warn', 'meta_event_persist_failed', { jobId: record.jobId, message: error && error.message });
+      }
+    }
     this.activeJobs.delete(record.jobId);
 
     // 6) 唤醒等待者：此时 result.md 与 meta.json 都已落盘
@@ -1733,10 +2430,21 @@ export class JobRuntime {
 
   #persistMetaLight(record) {
     if (!record.metaPath) return;
+    record.heartbeatAt = this.now();
     try {
       atomicWriteJsonSync(record.metaPath, serializeMeta(record));
     } catch (error) {
       this.#log('warn', 'meta_persist_failed', { jobId: record.jobId, message: error && error.message });
+    }
+  }
+
+  #probeResultAvailability(filePath) {
+    if (!filePath) return 'missing';
+    try {
+      fs.readFileSync(filePath, 'utf8');
+      return 'available';
+    } catch (error) {
+      return error && error.code === 'ENOENT' ? 'missing' : 'unreadable';
     }
   }
 
@@ -1893,6 +2601,8 @@ export function getSharedRuntime(options = {}) {
     runtime = new JobRuntime({
       jobsRoot,
       bootId: options.bootId,
+      pid: options.pid,
+      isPidAlive: options.isPidAlive,
       killPid: options.killPid,
       now: options.now,
       logger: options.logger,
@@ -1950,12 +2660,28 @@ export function touchActivity(jobId, progressText, options = {}) {
   return getSharedRuntime({ jobsRoot: options.jobsRoot }).touchActivity(jobId, progressText);
 }
 
+export function heartbeatJob(jobId, options = {}) {
+  return getSharedRuntime({ jobsRoot: options.jobsRoot }).heartbeatJob(jobId);
+}
+
 export function reconcileOrphanedJobs(options = {}) {
   return getSharedRuntime({ jobsRoot: options.jobsRoot }).reconcileOrphanedJobs(options);
 }
 
+export function reconcileTerminalEvents(options = {}) {
+  return getSharedRuntime({ jobsRoot: options.jobsRoot }).reconcileTerminalEvents(options);
+}
+
+export function ensureTerminalEvent(jobId, options = {}) {
+  return getSharedRuntime({ jobsRoot: options.jobsRoot }).ensureTerminalEvent(jobId);
+}
+
 export function ackEvent(eventId, options = {}) {
   return getSharedRuntime({ jobsRoot: options.jobsRoot }).ackEvent(eventId);
+}
+
+export function markEventDelivered(deliveryId, options = {}) {
+  return getSharedRuntime({ jobsRoot: options.jobsRoot }).markEventDelivered(deliveryId);
 }
 
 export function getPendingEvents(options = {}) {
