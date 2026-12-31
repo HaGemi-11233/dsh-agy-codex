@@ -430,7 +430,7 @@ test('C1 endpoint states: five strict states, endpoint adapters, dualModeCopy ma
  * 7. writer protocol compatibility
  * ------------------------------------------------------------------ */
 
-test('C1 writer: validates C1 fields and sparse overrides replacement supports restore inheritance', (t) => {
+test('C1 writer: server-side merge, unsetKeys/null/fieldActions inherit, and ordinary edits never auto-pin', (t) => {
   const { env } = isolate(t);
   const first = patchSharedSettings(
     {
@@ -443,42 +443,81 @@ test('C1 writer: validates C1 fields and sparse overrides replacement supports r
   );
   assert.equal(first.ok, true, JSON.stringify(first));
 
+  // Ordinary edit: the server merges one sparse key and never adds a pin.
   const second = patchSharedSettings(
-    { overrides: { 'collabWait.maxWaitMs': 90000 }, pinnedKeys: [] },
+    { overrides: { 'collabWait.maxWaitMs': 95000 } },
     { expectedRevision: 1, env },
   );
   assert.equal(second.ok, true, JSON.stringify(second));
-  const doc = readSharedSettings({ env });
-  assert.deepEqual(doc.overrides, { 'collabWait.maxWaitMs': 90000 });
-  assert.deepEqual(doc.pinnedKeys, []);
+  let doc = readSharedSettings({ env });
+  assert.deepEqual(doc.overrides, {
+    'modeBudget.maxRounds': 4,
+    'collabWait.maxWaitMs': 95000,
+  });
+  assert.deepEqual(doc.pinnedKeys, ['modeBudget.maxRounds']);
   assert.deepEqual(doc.progressRules, { nested: { a: 1 } });
   assert.equal(doc.basePreset, 'balanced');
 
-  const badPreset = patchSharedSettings({ basePreset: 'warp' }, { expectedRevision: 2, env });
+  // null deletes one sparse override; unsetKeys removes both override and pin.
+  const third = patchSharedSettings(
+    { overrides: { 'collabWait.maxWaitMs': null }, unsetKeys: ['modeBudget.maxRounds'] },
+    { expectedRevision: 2, env },
+  );
+  assert.equal(third.ok, true, JSON.stringify(third));
+  doc = readSharedSettings({ env });
+  assert.deepEqual(doc.overrides, {});
+  assert.deepEqual(doc.pinnedKeys, []);
+  assert.equal(doc.basePreset, 'balanced');
+
+  // Explicit fieldActions pin resolves the current saved value (balanced maxRounds = 6).
+  const pinned = patchSharedSettings(
+    { fieldActions: [{ type: 'pin', key: 'modeBudget.maxRounds' }] },
+    { expectedRevision: 3, env },
+  );
+  assert.equal(pinned.ok, true, JSON.stringify(pinned));
+  doc = readSharedSettings({ env });
+  assert.equal(doc.overrides['modeBudget.maxRounds'], 6);
+  assert.deepEqual(doc.pinnedKeys, ['modeBudget.maxRounds']);
+
+  // fieldActions: inherit restores preset inheritance and drops the pin.
+  const inherited = patchSharedSettings(
+    { fieldActions: [{ type: 'inherit', key: 'modeBudget.maxRounds' }] },
+    { expectedRevision: 4, env },
+  );
+  assert.equal(inherited.ok, true, JSON.stringify(inherited));
+  doc = readSharedSettings({ env });
+  assert.deepEqual(doc.overrides, {});
+  assert.deepEqual(doc.pinnedKeys, []);
+  assert.deepEqual(doc.progressRules, { nested: { a: 1 } });
+
+  // Invalid patches never write and never bump the revision.
+  const badPreset = patchSharedSettings({ basePreset: 'warp' }, { expectedRevision: 5, env });
   assert.equal(badPreset.ok, false);
   assert.equal(badPreset.code, 'INVALID_VALUE');
   assert.equal(badPreset.field, 'basePreset');
 
-  const badOverrides = patchSharedSettings({ overrides: [] }, { expectedRevision: 2, env });
+  const badOverrides = patchSharedSettings({ overrides: [] }, { expectedRevision: 5, env });
   assert.equal(badOverrides.ok, false);
   assert.equal(badOverrides.code, 'INVALID_VALUE');
   assert.equal(badOverrides.field, 'overrides');
 
-  const badPins = patchSharedSettings({ pinnedKeys: ['ok', 3] }, { expectedRevision: 2, env });
+  const badPins = patchSharedSettings({ pinnedKeys: ['ok', 3] }, { expectedRevision: 5, env });
   assert.equal(badPins.ok, false);
   assert.equal(badPins.code, 'INVALID_VALUE');
   assert.equal(badPins.field, 'pinnedKeys');
-  assert.equal(readSharedSettings({ env }).revision, 2, 'invalid patches must not bump revision');
 
-  const restored = restoreSettingsInheritance(readSharedSettings({ env }), 'collabWait.maxWaitMs');
-  const third = patchSharedSettings(
-    { overrides: restored.overrides, pinnedKeys: restored.pinnedKeys },
-    { expectedRevision: 2, env },
+  const badActions = patchSharedSettings(
+    { fieldActions: [{ type: 'inherit', key: '' }] },
+    { expectedRevision: 5, env },
   );
-  assert.equal(third.ok, true, JSON.stringify(third));
-  const finalDoc = readSharedSettings({ env });
-  assert.deepEqual(finalDoc.overrides, {});
-  assert.deepEqual(finalDoc.pinnedKeys, []);
+  assert.equal(badActions.ok, false);
+  assert.equal(badActions.code, 'INVALID_VALUE');
+  assert.equal(badActions.field, 'fieldActions');
+  assert.equal(readSharedSettings({ env }).revision, 5, 'invalid patches must not bump revision');
+
+  const restored = restoreSettingsInheritance(readSharedSettings({ env }), 'modeBudget.maxRounds');
+  assert.deepEqual(restored.overrides, {});
+  assert.deepEqual(restored.pinnedKeys, []);
 });
 
 /* ------------------------------------------------------------------ *

@@ -7,7 +7,7 @@
  * 2. Two-tier context watermark gate (65k soft warn, 120k hard stop, 150k cap).
  * 3. $K^*$ switch break-even economics ($K^* = 24 * U_reread / J_dropped$).
  * 4. Shared economy constants (slim handoff, LRU cursor map, preview limits)
- *    and pure helpers (env watermark config, LRU touch/evict).
+ *    and pure helpers (env/settings watermark config, LRU touch/evict).
  */
 
 export const PROVIDER_CACHE_TTL_SEC = Object.freeze({
@@ -25,6 +25,17 @@ export const CONTEXT_WATERMARKS = Object.freeze({
   hardStopMax: 150_000,
 });
 
+/**
+ * Preset watermark values mirroring `plugin-settings.mjs`
+ * (`economy` / `balanced` / `turbo`). An effective settings snapshot's
+ * `basePreset` resolves through this table before the built-in defaults.
+ */
+export const CONTEXT_WATERMARK_PRESETS = Object.freeze({
+  economy: Object.freeze({ softWarnTokens: 40_000, hardStopTokens: 80_000 }),
+  balanced: Object.freeze({ softWarnTokens: 65_000, hardStopTokens: 120_000 }),
+  turbo: Object.freeze({ softWarnTokens: 80_000, hardStopTokens: 150_000 }),
+});
+
 export const SLIM_HANDOFF_TOKEN_BUDGET = 4000;
 
 export const SLIM_HANDOFF_MAX_BYTES = 4096;
@@ -34,6 +45,14 @@ export const CURSOR_MAP_MAX_ENTRIES = 512;
 export const PREVIEW_HISTORY_MAX_ITEMS = 3;
 
 export const LIVE_PREVIEW_MAX_CHARS = 240;
+
+function isPlainRecord(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function hasOwn(object, key) {
+  return Object.prototype.hasOwnProperty.call(object, key);
+}
 
 function normalizeProviderId(provider) {
   return String(provider ?? '').trim().toLowerCase().replace(/-/g, '_');
@@ -69,24 +88,198 @@ function readNonNegativeInt(value) {
   return Math.floor(numeric);
 }
 
-function readPositiveInt(value, fallback) {
+function readPositiveIntOrNull(value) {
   const parsed = readNonNegativeInt(value);
-  return parsed !== null && parsed > 0 ? parsed : fallback;
+  return parsed !== null && parsed > 0 ? parsed : null;
+}
+
+const SOFT_WATERMARK_KEYS = Object.freeze([
+  'softWarnTokens',
+  'softWarnMin',
+  'softWarn',
+  'soft',
+  'softThresholdTokens',
+  'softWarnThresholdTokens',
+  'warnTokens',
+]);
+
+const HARD_WATERMARK_KEYS = Object.freeze([
+  'hardStopTokens',
+  'maxContextTokens',
+  'hardStopMin',
+  'hardStop',
+  'hard',
+  'hardThresholdTokens',
+  'hardStopThresholdTokens',
+  'maxTokens',
+  'handoffTokens',
+]);
+
+const WATERMARK_OPTION_KEYS = Object.freeze([
+  'env',
+  'settings',
+  'effectiveSettings',
+  'settingsSnapshot',
+  'watermarks',
+  'userWatermarks',
+  'overrideWatermarks',
+  'watermarkOverrides',
+  'project',
+  'projectConstraints',
+  'projectWatermarks',
+  'projectPolicy',
+  'constraints',
+  'enforced',
+  'enforcedWatermarks',
+  'forced',
+  'forcedWatermarks',
+  'lockedWatermarks',
+  'preset',
+  'basePreset',
+]);
+
+const PROJECT_WATERMARK_KEYS = Object.freeze([
+  'project',
+  'projectConstraints',
+  'projectWatermarks',
+  'projectPolicy',
+  'constraints',
+  'enforced',
+  'enforcedWatermarks',
+  'forced',
+  'forcedWatermarks',
+  'lockedWatermarks',
+  'orgConstraints',
+]);
+
+function readBagValue(bag, key) {
+  if (!isPlainRecord(bag)) return null;
+  if (hasOwn(bag, key)) {
+    const value = readPositiveIntOrNull(bag[key]);
+    if (value !== null) return value;
+  }
+  const dotted = `modeBudget.${key}`;
+  if (hasOwn(bag, dotted)) {
+    const value = readPositiveIntOrNull(bag[dotted]);
+    if (value !== null) return value;
+  }
+  if (isPlainRecord(bag.modeBudget) && hasOwn(bag.modeBudget, key)) {
+    const value = readPositiveIntOrNull(bag.modeBudget[key]);
+    if (value !== null) return value;
+  }
+  return null;
+}
+
+/** Read a watermark pair from one config-shaped object (flat, dotted or nested). */
+function readPairFromContainer(container) {
+  const pair = { softWarnTokens: null, hardStopTokens: null };
+  if (!isPlainRecord(container)) return pair;
+  const bags = [container];
+  for (const nestedKey of ['modeBudget', 'watermarks', 'contextWatermarks', 'budget', 'context']) {
+    if (isPlainRecord(container[nestedKey])) bags.push(container[nestedKey]);
+  }
+  for (const bag of bags) {
+    if (pair.softWarnTokens === null) {
+      for (const key of SOFT_WATERMARK_KEYS) {
+        const value = readBagValue(bag, key);
+        if (value !== null) {
+          pair.softWarnTokens = value;
+          break;
+        }
+      }
+    }
+    if (pair.hardStopTokens === null) {
+      for (const key of HARD_WATERMARK_KEYS) {
+        const value = readBagValue(bag, key);
+        if (value !== null) {
+          pair.hardStopTokens = value;
+          break;
+        }
+      }
+    }
+    if (pair.softWarnTokens !== null && pair.hardStopTokens !== null) break;
+  }
+  return pair;
 }
 
 /**
- * Read the two-tier context watermark thresholds with env overrides.
- * Defaults come from `CONTEXT_WATERMARKS` / `SLIM_HANDOFF_MAX_BYTES`.
- * `hardStopTokens` is always clamped above `softWarnTokens`.
- *
- * Supported env aliases:
- * - soft: DSH_BRIDGE_CONTEXT_SOFT_TOKENS / _SOFT_WARN_TOKENS / _SOFT_THRESHOLD
- * - hard: DSH_BRIDGE_CONTEXT_HARD_TOKENS / _HARD_STOP_TOKENS / _HARD_THRESHOLD
- *
- * @param {Record<string, string | undefined>} [env]
+ * Flatten a settings document / effective snapshot into ordered containers:
+ * user overrides first, then effective values, then a nested snapshot, then
+ * the document itself (preset/base defaults live on the document).
  */
-export function readContextWatermarkConfig(env = process.env) {
-  const e = env && typeof env === 'object' ? env : {};
+function collectWatermarkContainers(settings) {
+  const containers = [];
+  const seen = new Set();
+  const visit = (value, depth) => {
+    if (!isPlainRecord(value) || depth > 4 || seen.has(value)) return;
+    seen.add(value);
+    for (const key of ['overrides', 'presetOverrides', 'userOverrides']) {
+      if (isPlainRecord(value[key])) containers.push(value[key]);
+    }
+    for (const key of ['watermarks', 'contextWatermarks', 'userWatermarks']) {
+      if (isPlainRecord(value[key])) containers.push(value[key]);
+    }
+    for (const key of ['values', 'effectiveValues', 'effective', 'snapshot']) {
+      if (isPlainRecord(value[key])) {
+        containers.push(value[key]);
+        visit(value[key], depth + 1);
+      }
+    }
+    if (isPlainRecord(value.settings)) visit(value.settings, depth + 1);
+    containers.push(value);
+  };
+  visit(settings, 0);
+  return containers;
+}
+
+function readPairFromContainers(containers) {
+  const out = { softWarnTokens: null, hardStopTokens: null };
+  for (const container of containers) {
+    const pair = readPairFromContainer(container);
+    if (out.softWarnTokens === null && pair.softWarnTokens !== null) {
+      out.softWarnTokens = pair.softWarnTokens;
+    }
+    if (out.hardStopTokens === null && pair.hardStopTokens !== null) {
+      out.hardStopTokens = pair.hardStopTokens;
+    }
+    if (out.softWarnTokens !== null && out.hardStopTokens !== null) break;
+  }
+  return out;
+}
+
+function normalizePresetId(value) {
+  if (typeof value !== 'string') return '';
+  const id = value.trim().toLowerCase();
+  return hasOwn(CONTEXT_WATERMARK_PRESETS, id) ? id : '';
+}
+
+function readPresetFromSettings(settings) {
+  if (!isPlainRecord(settings)) return '';
+  for (const container of collectWatermarkContainers(settings)) {
+    for (const key of ['basePreset', 'preset', 'base_preset']) {
+      if (!hasOwn(container, key)) continue;
+      const id = normalizePresetId(container[key]);
+      if (id) return id;
+    }
+  }
+  return '';
+}
+
+function collectProjectWatermarkContainers(options, settings) {
+  const containers = [];
+  const collect = (source) => {
+    if (!isPlainRecord(source)) return;
+    for (const key of PROJECT_WATERMARK_KEYS) {
+      if (isPlainRecord(source[key])) containers.push(source[key]);
+    }
+  };
+  collect(options);
+  collect(settings);
+  return containers;
+}
+
+function readEnvWatermarkPair(env) {
+  const e = isPlainRecord(env) ? env : {};
   const softRaw =
     e.DSH_BRIDGE_CONTEXT_SOFT_TOKENS ??
     e.DSH_BRIDGE_CONTEXT_SOFT_WARN_TOKENS ??
@@ -95,16 +288,142 @@ export function readContextWatermarkConfig(env = process.env) {
     e.DSH_BRIDGE_CONTEXT_HARD_TOKENS ??
     e.DSH_BRIDGE_CONTEXT_HARD_STOP_TOKENS ??
     e.DSH_BRIDGE_CONTEXT_HARD_THRESHOLD;
-  const softWarnTokens = readPositiveInt(softRaw, CONTEXT_WATERMARKS.softWarnMin);
-  let hardStopTokens = readPositiveInt(hardRaw, CONTEXT_WATERMARKS.hardStopMin);
-  if (hardStopTokens <= softWarnTokens) hardStopTokens = softWarnTokens + 1;
   return {
+    softWarnTokens: readPositiveIntOrNull(softRaw),
+    hardStopTokens: readPositiveIntOrNull(hardRaw),
+  };
+}
+
+function isWatermarkOptionsObject(value) {
+  if (!isPlainRecord(value)) return false;
+  return WATERMARK_OPTION_KEYS.some((key) => hasOwn(value, key));
+}
+
+/**
+ * Resolve the effective watermark config through the unified priority chain:
+ * project hard constraint > environment > user override / effective settings >
+ * preset > built-in defaults (65k / 120k).
+ */
+function resolveContextWatermarkConfig(env, options = {}) {
+  const opts = isPlainRecord(options) ? options : {};
+  const settings = isPlainRecord(opts.settings)
+    ? opts.settings
+    : isPlainRecord(opts.effectiveSettings)
+      ? opts.effectiveSettings
+      : isPlainRecord(opts.settingsSnapshot)
+        ? opts.settingsSnapshot
+        : null;
+
+  let softWarnTokens = CONTEXT_WATERMARKS.softWarnMin;
+  let hardStopTokens = CONTEXT_WATERMARKS.hardStopMin;
+  let softSource = 'default';
+  let hardSource = 'default';
+
+  const applyPair = (pair, source) => {
+    if (!isPlainRecord(pair)) return;
+    if (pair.softWarnTokens !== null && pair.softWarnTokens !== undefined) {
+      softWarnTokens = pair.softWarnTokens;
+      softSource = source;
+    }
+    if (pair.hardStopTokens !== null && pair.hardStopTokens !== undefined) {
+      hardStopTokens = pair.hardStopTokens;
+      hardSource = source;
+    }
+  };
+
+  // 1. Preset (lowest layer above built-in defaults).
+  const presetId = normalizePresetId(
+    opts.preset ?? opts.basePreset ?? readPresetFromSettings(settings),
+  );
+  if (presetId) applyPair(CONTEXT_WATERMARK_PRESETS[presetId], 'preset');
+
+  // 2. User override / effective settings snapshot.
+  if (settings) {
+    applyPair(readPairFromContainers(collectWatermarkContainers(settings)), 'settings');
+  }
+  const directUserSources = [
+    opts.watermarks,
+    opts.userWatermarks,
+    opts.overrideWatermarks,
+    opts.watermarkOverrides,
+    opts.modeBudget,
+    opts.contextWatermarks,
+  ].filter(isPlainRecord);
+  const directUserPair = { softWarnTokens: null, hardStopTokens: null };
+  for (const source of directUserSources) {
+    const pair = readPairFromContainer(source);
+    if (directUserPair.softWarnTokens === null && pair.softWarnTokens !== null) {
+      directUserPair.softWarnTokens = pair.softWarnTokens;
+    }
+    if (directUserPair.hardStopTokens === null && pair.hardStopTokens !== null) {
+      directUserPair.hardStopTokens = pair.hardStopTokens;
+    }
+  }
+  applyPair(directUserPair, 'watermarks');
+
+  // 3. Environment variables.
+  applyPair(readEnvWatermarkPair(env), 'env');
+
+  // 4. Project hard constraint (highest priority).
+  applyPair(
+    readPairFromContainers(collectProjectWatermarkContainers(opts, settings)),
+    'project',
+  );
+
+  if (hardStopTokens <= softWarnTokens) hardStopTokens = softWarnTokens + 1;
+
+  const config = {
     softWarnTokens,
     softWarnMaxTokens: CONTEXT_WATERMARKS.softWarnMax,
     hardStopTokens,
     hardStopMaxTokens: CONTEXT_WATERMARKS.hardStopMax,
     slimHandoffMaxBytes: SLIM_HANDOFF_MAX_BYTES,
   };
+  Object.defineProperty(config, 'sources', {
+    value: Object.freeze({
+      softWarn: softSource,
+      hardStop: hardSource,
+      preset: presetId || 'default',
+    }),
+    enumerable: false,
+  });
+  return config;
+}
+
+/**
+ * Read the two-tier context watermark thresholds through the unified chain.
+ *
+ * Backward compatible forms:
+ * - `readContextWatermarkConfig(env)` reads only the env map (legacy callers).
+ * - `readContextWatermarkConfig(env, options)` layers settings/watermarks/project.
+ * - `readContextWatermarkConfig({ env, settings, watermarks, project, preset })`
+ *   is accepted as a single options object too.
+ *
+ * Supported env aliases:
+ * - soft: DSH_BRIDGE_CONTEXT_SOFT_TOKENS / _SOFT_WARN_TOKENS / _SOFT_THRESHOLD
+ * - hard: DSH_BRIDGE_CONTEXT_HARD_TOKENS / _HARD_STOP_TOKENS / _HARD_THRESHOLD
+ *
+ * `hardStopTokens` is always clamped above `softWarnTokens`.
+ *
+ * @param {Record<string, string | undefined> | Record<string, any>} [env]
+ * @param {Record<string, any>} [options]
+ */
+export function readContextWatermarkConfig(env = process.env, options) {
+  let envSource = env;
+  let opts = isPlainRecord(options) ? options : {};
+  if (isWatermarkOptionsObject(env)) {
+    opts = { ...env, ...opts };
+    if (hasOwn(env, 'env')) {
+      envSource = env.env;
+    } else if (
+      Object.keys(env).some((key) => /^DSH_BRIDGE_CONTEXT_/.test(key))
+    ) {
+      envSource = env;
+    } else {
+      envSource = opts.env !== undefined ? opts.env : process.env;
+    }
+  }
+  return resolveContextWatermarkConfig(envSource, opts);
 }
 
 /**
@@ -139,34 +458,53 @@ export function touchLruEntry(map, key, value, maxEntries = CURSOR_MAP_MAX_ENTRI
 /**
  * Evaluate the two-tier context watermark gate.
  *
- * - < 65k: ok
- * - >= 65k and < 120k: soft_warn (compact/close out, never interrupt in-flight work)
- * - >= 120k or ttlExpired: hard_stop (checkpoint + handoff, 150k hard cap)
+ * New call form: `evaluateContextWatermark(tokens, options)`.
+ * Legacy object form `evaluateContextWatermark({ contextTokens, ... })` is
+ * still supported and 100% behavior-compatible.
  *
- * @param {{ contextTokens?: number, inFlightStep?: boolean, ttlExpired?: boolean }} [input]
+ * Effective thresholds follow the unified chain: project hard constraint >
+ * env > user settings/watermarks > preset > defaults (65k / 120k).
+ *
+ * - below soft: ok
+ * - >= soft and < hard: soft_warn (compact/close out, never interrupt in-flight work)
+ * - >= hard or ttlExpired: hard_stop (checkpoint + handoff, 150k hard cap)
+ *
+ * @param {number | string | { contextTokens?: number, inFlightStep?: boolean, ttlExpired?: boolean, env?: Record<string, any>, settings?: Record<string, any>, watermarks?: Record<string, any>, project?: Record<string, any>, preset?: string }} [tokensOrOptions]
+ * @param {Record<string, any>} [maybeOptions]
  */
-export function evaluateContextWatermark({
-  contextTokens = 0,
-  inFlightStep = false,
-  ttlExpired = false,
-} = {}) {
-  const tokens = toContextTokens(contextTokens);
-  const inFlight = Boolean(inFlightStep);
-  const expired = Boolean(ttlExpired);
+export function evaluateContextWatermark(tokensOrOptions = {}, maybeOptions) {
+  const second = isPlainRecord(maybeOptions) ? maybeOptions : {};
+  let input;
+  if (isPlainRecord(tokensOrOptions)) {
+    input = { ...second, ...tokensOrOptions };
+  } else {
+    input = { ...second, contextTokens: tokensOrOptions };
+  }
+
+  const tokens = toContextTokens(input.contextTokens ?? input.tokens ?? 0);
+  const inFlight = Boolean(input.inFlightStep ?? input.inFlight);
+  const expired = Boolean(input.ttlExpired ?? input.expired);
+  const envSource = input.env === undefined ? process.env : input.env;
+  const config = resolveContextWatermarkConfig(envSource, input);
+
+  const softWarnMin = config.softWarnTokens;
+  const softWarnMax = config.softWarnMaxTokens;
+  const hardStopMin = config.hardStopTokens;
+  const hardStopMax = config.hardStopMaxTokens;
 
   let level;
   let reason;
   if (expired) {
     level = 'hard_stop';
     reason = 'ttl_expired';
-  } else if (tokens >= CONTEXT_WATERMARKS.hardStopMin) {
+  } else if (tokens >= hardStopMin) {
     level = 'hard_stop';
-    reason = tokens >= CONTEXT_WATERMARKS.hardStopMax
+    reason = tokens >= hardStopMax
       ? 'hard_stop_limit_reached'
       : 'hard_stop_threshold_reached';
-  } else if (tokens >= CONTEXT_WATERMARKS.softWarnMin) {
+  } else if (tokens >= softWarnMin) {
     level = 'soft_warn';
-    reason = tokens >= CONTEXT_WATERMARKS.softWarnMax
+    reason = tokens >= softWarnMax
       ? 'soft_warn_high'
       : 'soft_warn_threshold_reached';
   } else {
@@ -176,16 +514,16 @@ export function evaluateContextWatermark({
 
   const isHardStop = level === 'hard_stop';
 
-  return {
+  const result = {
     level,
     reason,
     contextTokens: tokens,
     inFlightStep: inFlight,
     ttlExpired: expired,
-    softWarnMin: CONTEXT_WATERMARKS.softWarnMin,
-    softWarnMax: CONTEXT_WATERMARKS.softWarnMax,
-    hardStopMin: CONTEXT_WATERMARKS.hardStopMin,
-    hardStopMax: CONTEXT_WATERMARKS.hardStopMax,
+    softWarnMin,
+    softWarnMax,
+    hardStopMin,
+    hardStopMax,
     shouldHandoff: isHardStop,
     shouldCompact: level === 'soft_warn' || isHardStop,
     allowNewBranch: level === 'ok',
@@ -194,8 +532,34 @@ export function evaluateContextWatermark({
     interruptAllowed: isHardStop && !inFlight,
     requiresSafeCheckpoint: isHardStop && inFlight,
     deferUntilSafeCheckpoint: isHardStop && inFlight,
-    atHardLimit: isHardStop && (expired || tokens >= CONTEXT_WATERMARKS.hardStopMax),
+    atHardLimit: isHardStop && (expired || tokens >= hardStopMax),
   };
+  // Non-enumerable aliases/metadata keep the legacy result shape intact.
+  Object.defineProperty(result, 'softWarnTokens', {
+    value: softWarnMin,
+    enumerable: false,
+  });
+  Object.defineProperty(result, 'softWarnMaxTokens', {
+    value: softWarnMax,
+    enumerable: false,
+  });
+  Object.defineProperty(result, 'hardStopTokens', {
+    value: hardStopMin,
+    enumerable: false,
+  });
+  Object.defineProperty(result, 'hardStopMaxTokens', {
+    value: hardStopMax,
+    enumerable: false,
+  });
+  Object.defineProperty(result, 'config', {
+    value: config,
+    enumerable: false,
+  });
+  Object.defineProperty(result, 'sources', {
+    value: config.sources,
+    enumerable: false,
+  });
+  return result;
 }
 
 /**
@@ -226,6 +590,9 @@ export function computeSwitchBreakEvenSteps({
  * - a slim handoff packet (<= 4k tokens) exists AND expectedRemainingSteps > K*.
  *
  * A 65k-80k soft warning alone never switches or interrupts in-flight work.
+ * Watermark inputs (`env`, `settings`, `watermarks`, `project`, `preset`) are
+ * forwarded to `evaluateContextWatermark` so this helper consumes the same
+ * unified priority chain.
  *
  * @param {{
  *   rereadUncachedTokens?: number,
@@ -234,6 +601,16 @@ export function computeSwitchBreakEvenSteps({
  *   slimHandoffTokens?: number,
  *   contextTokens?: number,
  *   ttlExpired?: boolean,
+ *   env?: Record<string, any>,
+ *   settings?: Record<string, any>,
+ *   effectiveSettings?: Record<string, any>,
+ *   settingsSnapshot?: Record<string, any>,
+ *   watermarks?: Record<string, any>,
+ *   project?: Record<string, any>,
+ *   projectConstraints?: Record<string, any>,
+ *   projectWatermarks?: Record<string, any>,
+ *   preset?: string,
+ *   basePreset?: string,
  * }} [input]
  */
 export function evaluateHandoffRoute({
@@ -243,6 +620,16 @@ export function evaluateHandoffRoute({
   slimHandoffTokens,
   contextTokens = 0,
   ttlExpired = false,
+  env,
+  settings,
+  effectiveSettings,
+  settingsSnapshot,
+  watermarks,
+  project,
+  projectConstraints,
+  projectWatermarks,
+  preset,
+  basePreset,
 } = {}) {
   const kStar = computeSwitchBreakEvenSteps({
     rereadUncachedTokens,
@@ -261,6 +648,16 @@ export function evaluateHandoffRoute({
     contextTokens,
     inFlightStep: false,
     ttlExpired: expired,
+    env,
+    settings,
+    effectiveSettings,
+    settingsSnapshot,
+    watermarks,
+    project,
+    projectConstraints,
+    projectWatermarks,
+    preset,
+    basePreset,
   });
 
   let shouldSwitch = false;

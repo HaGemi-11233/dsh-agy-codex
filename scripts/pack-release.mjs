@@ -114,6 +114,7 @@ const REQUIRED_FILES = Object.freeze([
   'clients/agy-plugin/hooks.json',
   'clients/agy-plugin/mcp_config.json',
   'clients/agy-plugin/ui/cli-sessions.html',
+  'clients/agy-plugin/ui/settings.html',
   'clients/codex-plugin/.codex-plugin/plugin.json',
   'clients/codex-plugin/.mcp.json',
   'clients/codex-economy-plugin/.codex-plugin/plugin.json',

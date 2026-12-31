@@ -224,11 +224,9 @@ test('bridge-sync-manifest 完整性：新增 exact / 契约 / UI 标记并全�
   const ui = manifest.projection.find((entry) => entry.id === 'ui-cli-sessions');
   const requiredIds = new Set(ui.options.required.map((spec) => spec.id));
   for (const id of [
-    'batch-c-settings',
     'batch-c-session-manager',
     'batch-c-handoff-draft',
     'batch-d-pilots',
-    'batch-c-settings-dom',
     'batch-c-manager-dom',
     'batch-c-attention-dom',
     'batch-c-archive-toggle',
@@ -236,6 +234,12 @@ test('bridge-sync-manifest 完整性：新增 exact / 契约 / UI 标记并全�
     'batch-c-handoff-dom',
   ]) {
     assert.ok(requiredIds.has(id), `ui-cli-sessions is missing marker: ${id}`);
+  }
+  const settingsUi = manifest.projection.find((entry) => entry.id === 'ui-settings');
+  assert.ok(settingsUi, 'manifest projection is missing ui-settings');
+  const settingsRequiredIds = new Set(settingsUi.options.required.map((spec) => spec.id));
+  for (const id of ['batch-c-settings', 'batch-c-settings-dom', 'batch-d-pilots']) {
+    assert.ok(settingsRequiredIds.has(id), `ui-settings is missing marker: ${id}`);
   }
   assert.ok(
     ui.options.forbidden.some((spec) => spec.id === 'codex-tool-string'),

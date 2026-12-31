@@ -32,13 +32,93 @@ export function sanitizeAgySpawnEnv(env = process.env) {
 
 /** 权威模型选项（与 agy-driver.mjs 的 MODEL_CATALOG.cli 保持一致；MCP App 直接用）。 */
 export const CLI_MODEL_OPTIONS = [
-  { value: '', label: '默认: auto (按复杂度自动选单模型并锁定)' },
+  { value: '', label: '默认: inherit (不传 --model，沿用 AGY 当前配置)' },
   { value: 'cheap', label: 'cheap (Hydrogen-Low · 极简快答)' },
   { value: 'light', label: 'light (Hydrogen-Medium · 常规执行)' },
   { value: 'daily', label: 'daily (Neon-Medium · 复杂任务)' },
   { value: 'audit', label: 'audit (Carbon-Medium · 规划与审计)' },
   { value: 'flagship', label: 'flagship (Neon-High · 重型旗舰)' },
 ];
+
+/**
+ * Local fallback model aliases (kept in sync with agy-driver MODEL_CATALOG.cli).
+ * `auto` keeps the legacy deterministic auto routing; `inherit` / empty values
+ * never resolve to a concrete model so the target CLI resolves its own config.
+ */
+export const LOCAL_CLI_MODEL_TIER_MAP = Object.freeze({
+  auto: 'gemini-4-hydrogen-medium',
+  orchestrator: 'gemini-4-hydrogen-medium',
+  cheap: 'gemini-4-hydrogen-low',
+  light: 'gemini-4-hydrogen-medium',
+  daily: 'gemini-4-neon-medium',
+  audit: 'gemini-4-carbon-medium',
+  planner: 'gemini-4-carbon-medium',
+  flagship: 'gemini-4-neon-high',
+});
+
+/**
+ * Resolve the model semantics for one CLI dispatch.
+ * - inherit / '' / null / undefined -> `mode: 'inherit'`: no --model parameter
+ * - auto -> `mode: 'auto'`: legacy automatic routing
+ * - any concrete value -> `mode: 'explicit'`: passed through verbatim
+ *
+ * @param {unknown} model
+ * @returns {{ mode: 'inherit' | 'auto' | 'explicit', requested: string, bridgeModel: string | undefined, localModel: string, passModelArg: boolean }}
+ */
+export function resolveCliModelSelection(model) {
+  const requested = model === undefined || model === null ? '' : String(model).trim();
+  const normalized = requested.toLowerCase();
+  if (requested === '' || normalized === 'inherit') {
+    return {
+      mode: 'inherit',
+      requested,
+      bridgeModel: undefined,
+      localModel: '',
+      passModelArg: false,
+    };
+  }
+  if (normalized === 'auto') {
+    return {
+      mode: 'auto',
+      requested,
+      bridgeModel: requested,
+      localModel: LOCAL_CLI_MODEL_TIER_MAP.auto,
+      passModelArg: true,
+    };
+  }
+  const localModel = Object.prototype.hasOwnProperty.call(
+    LOCAL_CLI_MODEL_TIER_MAP,
+    normalized,
+  )
+    ? LOCAL_CLI_MODEL_TIER_MAP[normalized]
+    : requested;
+  return {
+    mode: 'explicit',
+    requested,
+    bridgeModel: requested,
+    localModel,
+    passModelArg: true,
+  };
+}
+
+/** Build the local agy.exe argv for a one-shot stream-json turn. */
+export function buildLocalAgyCliArgs({
+  conversationId = '',
+  prompt = '',
+  model = '',
+  effort = '',
+  settingsJson = '',
+} = {}) {
+  const selection = resolveCliModelSelection(model);
+  const args = [];
+  if (settingsJson) args.push('--settings', settingsJson);
+  args.push('--output-format', 'stream-json');
+  if (conversationId) args.push('--conversation', conversationId);
+  if (selection.passModelArg) args.push('--model', selection.localModel);
+  if (effort && !model) args.push('--effort', String(effort).trim());
+  args.push('-p', prompt);
+  return args;
+}
 
 /**
  * 独立安装时也只预授权本桥查询。
@@ -824,6 +904,8 @@ export async function continueCliSession({
     return { ok: false, code: 'INVALID_CONVERSATION_ID', error: 'Invalid conversationId' };
   }
 
+  const modelSelection = resolveCliModelSelection(model);
+
   let resolvedCwd = typeof cwd === 'string' && cwd.trim() ? cwd.trim() : '';
   if (!resolvedCwd && cid) {
     const summariesMap = await readSummariesMap(resolveCliHome(cliHome));
@@ -844,7 +926,7 @@ export async function continueCliSession({
       body: {
         conversationId: cid || undefined,
         task: cleanPrompt,
-        model: model || undefined,
+        model: modelSelection.bridgeModel,
         effort: effort || undefined,
         cwd: resolvedCwd,
       },
@@ -862,24 +944,13 @@ export async function continueCliSession({
   // 2. Local fallback via agy.exe one-shot stream-json
   const bin = resolveAgyBinaryLocal();
   const settingsJson = buildCollabSettingsJson({ cwd: resolvedCwd });
-  const localModelMap = {
-    '': 'gemini-4-hydrogen-medium',
-    auto: 'gemini-4-hydrogen-medium',
-    orchestrator: 'gemini-4-hydrogen-medium',
-    cheap: 'gemini-4-hydrogen-low',
-    light: 'gemini-4-hydrogen-medium',
-    daily: 'gemini-4-neon-medium',
-    audit: 'gemini-4-carbon-medium',
-    planner: 'gemini-4-carbon-medium',
-    flagship: 'gemini-4-neon-high',
-  };
-  const requestedModel = String(model || '').trim().toLowerCase();
-  const resolvedLocalModel = localModelMap[requestedModel] || String(model || '').trim();
-  const args = ['--settings', settingsJson, '--output-format', 'stream-json'];
-  if (cid) args.push('--conversation', cid);
-  if (resolvedLocalModel) args.push('--model', resolvedLocalModel);
-  if (effort && !model) args.push('--effort', String(effort).trim());
-  args.push('-p', cleanPrompt);
+  const args = buildLocalAgyCliArgs({
+    conversationId: cid,
+    prompt: cleanPrompt,
+    model,
+    effort,
+    settingsJson,
+  });
 
   const started = Date.now();
   return await new Promise((resolvePromise) => {
@@ -925,7 +996,7 @@ export async function continueCliSession({
     child.on('close', (code) => {
       clearTimeout(timer);
       let finalCid = cid;
-      let finalModel = model;
+      let finalModel = modelSelection.mode === 'inherit' ? '' : modelSelection.requested;
       let text = '';
       let resultStatus = '';
       let usage = null;

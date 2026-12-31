@@ -197,11 +197,9 @@
           { "id": "mcp-postmessage", "pattern": "postMessage" },
           { "id": "mcp-tools-call", "pattern": "tools/call" },
           { "id": "closing-html", "pattern": "</html>" },
-          { "id": "batch-c-settings", "pattern": "dsh_settings" },
           { "id": "batch-c-session-manager", "pattern": "dsh_session_manage" },
           { "id": "batch-c-handoff-draft", "pattern": "dsh_handoff_draft" },
           { "id": "batch-d-pilots", "pattern": "dsh_pilots" },
-          { "id": "batch-c-settings-dom", "pattern": "data-preset-select" },
           { "id": "batch-c-manager-dom", "pattern": "data-manager-action" },
           { "id": "batch-c-attention-dom", "pattern": "data-attention-session" },
           { "id": "batch-c-archive-toggle", "pattern": "data-toggle-archived" },
@@ -211,6 +209,41 @@
         "forbidden": [
           { "id": "external-cdn-asset", "pattern": "(?:src|href)\\s*=\\s*[\"']https?://", "flags": "i" },
           { "id": "codex-tool-string", "pattern": "codex_[A-Za-z0-9_]+" }
+        ]
+      }
+    },
+    {
+      "id": "ui-settings",
+      "source": "clients/agy-plugin/ui/settings.html",
+      "peer": "agy-plugin/ui/settings.html",
+      "projection": "ui-product-markers",
+      "options": {
+        "required": [
+          { "id": "doctype", "pattern": "<!doctype html", "flags": "i" },
+          { "id": "lang-zh-cn", "pattern": "<html[^>]*\\blang=[\"']zh-CN[\"']", "flags": "i" },
+          { "id": "title-settings", "pattern": "<title>[^<]*Bridge 设置", "flags": "i" },
+          { "id": "mcp-postmessage", "pattern": "postMessage" },
+          { "id": "mcp-tools-call", "pattern": "tools/call" },
+          { "id": "closing-html", "pattern": "</html>" },
+          { "id": "settings-root", "pattern": "id=\"settings-app\"" },
+          { "id": "settings-meta", "pattern": "<meta name=\"dsh-app\" content=\"settings\"" },
+          { "id": "batch-c-settings", "pattern": "dsh_settings" },
+          { "id": "batch-c-settings-panel", "pattern": "dsh_settings_panel" },
+          { "id": "batch-d-pilots", "pattern": "dsh_pilots" },
+          { "id": "batch-c-settings-dom", "pattern": "data-preset-select" },
+          { "id": "panel-preferences", "pattern": "data-settings-section=\"panel-preferences\"" }
+        ],
+        "forbidden": [
+          { "id": "external-cdn-asset", "pattern": "(?:src|href)\\s*=\\s*[\"']https?://", "flags": "i" },
+          { "id": "codex-tool-string", "pattern": "codex_[A-Za-z0-9_]+" },
+          { "id": "session-manager-dom", "pattern": "data-manager-action" },
+          { "id": "attention-session-dom", "pattern": "data-attention-session" },
+          { "id": "archive-toggle-dom", "pattern": "data-toggle-archived" },
+          { "id": "dispatch-history-dom", "pattern": "data-dispatch-history" },
+          { "id": "handoff-action-dom", "pattern": "data-handoff-action" },
+          { "id": "quote-card-dom", "pattern": "data-quote-card" },
+          { "id": "billing-notice-dom", "pattern": "data-billing-notice" },
+          { "id": "session-app-meta", "pattern": "content=\"cli-sessions\"" }
         ]
       }
     },
@@ -226,7 +259,11 @@
           "bridge-settings.mjs",
           "host-adapter.mjs",
           "main.mjs",
-          "styles.css"
+          "styles.css",
+          "settings-main.mjs",
+          "settings-client.mjs",
+          "panel-preferences.mjs",
+          "settings.css"
         ],
         "forbidden": [
           { "id": "codex-tool-string", "pattern": "codex_[A-Za-z0-9_]+" }

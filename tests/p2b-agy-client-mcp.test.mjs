@@ -787,7 +787,7 @@ test('resources/list and resources/read expose the single-file CLI sessions pane
   assert.doesNotMatch(html, /(?:src|href)=["']https?:\/\//i, 'the panel must not load remote assets');
 });
 
-test('dsh_settings_panel exposes the Bridge settings app and injects the settings initial view', async () => {
+test('dsh_settings_panel serves the standalone settings app without injecting an initial view marker', async () => {
   const list = await fixture.client.request('tools/list', {});
   const tools = list.result?.tools || [];
   const tool = tools.find((entry) => entry.name === 'dsh_settings_panel');
@@ -810,12 +810,12 @@ test('dsh_settings_panel exposes the Bridge settings app and injects the setting
   assert.ok(Array.isArray(contents) && contents.length === 1, 'resources/read must return one content block');
   assert.equal(contents[0].uri, SETTINGS_APP_URI);
   assert.equal(contents[0].mimeType, 'text/html;profile=mcp-app');
-  const marker = '<script>window.__DSH_INITIAL_VIEW__="settings";</script>';
   const html = contents[0].text;
-  assert.ok(html.includes(marker), 'settings resource must inject the initial view marker');
+  assert.match(html, /<div id="settings-app"><\/div>/, 'settings resource must serve the standalone settings.html');
+  assert.equal(html.includes('__DSH_INITIAL_VIEW__'), false, 'standalone settings must not inject a session-style initial view marker');
+  assert.match(html, /<meta name="dsh-app" content="settings" \/>/, 'standalone settings must declare its own app identity');
   const headClose = /<\/head>/i.exec(html);
   assert.ok(headClose, 'settings HTML must keep a closing head tag');
-  assert.ok(html.indexOf(marker) < headClose.index, 'initial view marker must sit before </head>');
 
   const called = await fixture.client.callTool('dsh_settings_panel', {});
   assert.notEqual(called.isError, true, `dsh_settings_panel failed: ${JSON.stringify(called)}`);

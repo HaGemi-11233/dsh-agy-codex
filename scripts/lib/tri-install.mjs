@@ -849,6 +849,8 @@ export const AGY_CLIENT_KEY_FILES = Object.freeze([
   'bin/lib/sparse-response.mjs',
   'bin/lib/economy-core.mjs',
   'mcp_config.json',
+  'ui/cli-sessions.html',
+  'ui/settings.html',
 ]);
 
 /** Key Codex client files whose bytes must match `clients/codex-plugin`. */

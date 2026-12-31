@@ -11,17 +11,11 @@ import {
 } from '@modelcontextprotocol/ext-apps';
 import { createHostAdapter } from './host-adapter.mjs';
 
-const SETTINGS_VIEW = 'settings';
-const CONSOLE_VIEW = 'console';
-function normalizeInitialView(value) {
-  const raw = typeof value === 'string' ? value.trim().toLowerCase() : '';
-  if (raw === SETTINGS_VIEW) return SETTINGS_VIEW;
-  if (raw === CONSOLE_VIEW) return CONSOLE_VIEW;
-  return '';
-}
-let initialView = normalizeInitialView(window.__DSH_INITIAL_VIEW__) || CONSOLE_VIEW;
+// P0 Wave 0: 本面板只承载 Bridge 会话首屏。设置入口由侧栏按钮打开独立设置对话框，
+// 启动时不再把会话页包装成设置页。
+const APP_TITLE = 'Bridge 会话';
 const app = createHostAdapter({
-  name: initialView === SETTINGS_VIEW ? 'Bridge 设置' : 'Bridge 会话',
+  name: APP_TITLE,
   version: '0.3.0',
   AppClass: App,
 });
@@ -46,6 +40,8 @@ const state = {
   bridgeOnline: false,
   warmSessionIds: [],
   loadingList: false,
+  // 首次 cli_app_list 是否已返回：空态必须等它变 true，绝不用 sessions.length 猜空列表。
+  listLoaded: false,
   loadingDetail: false,
   sending: false,
   creatingNew: false,
@@ -74,6 +70,8 @@ const state = {
   workspaceGroups: [],
   attentionAlerts: [],
   dispatchHistory: [],
+  // 外派历史按页展示：首屏只渲染最近一页，点「加载更多」再增加可见条数。
+  dispatchHistoryVisible: 20,
   managerSupported: null, // null=未探测 | true=可用 | false=已降级为现有列表
   managerLoaded: false,
   managerPending: false,
@@ -97,32 +95,6 @@ let lastRadarHtml = '';
 let lastQuoteTrayHtml = '';
 let lastDetailHeaderHtml = '';
 let lastDetailScrollHtml = '';
-let initialSettingsRequested = false;
-
-function currentBrandTitle() {
-  return initialView === SETTINGS_VIEW ? 'Bridge 设置' : 'Bridge 会话';
-}
-
-/** 采纳宿主注入或工具回包里的 initialView；返回品牌是否需要重绘。 */
-function adoptInitialView(value) {
-  const next = normalizeInitialView(value);
-  if (!next || next === initialView) return false;
-  initialView = next;
-  lastTopbarTitleHtml = '';
-  return true;
-}
-
-/**
- * 设置入口：自动激活「统一设置」视图，并主动拉取
- * dsh_settings(action="get") 与 dsh_pilots(action="status")。
- * openSettingsDialog() 内部先取 settings，再补 pilots；首屏不等会话列表。
- */
-async function activateInitialSettingsView() {
-  if (initialView !== SETTINGS_VIEW || initialSettingsRequested) return;
-  if (!state.caps?.serverTools) return;
-  initialSettingsRequested = true;
-  await openSettingsDialog();
-}
 
 // Show a transient message by touching ONLY #toast-slot.
 // Never call render() here: a whole-page repaint would wipe the draft / scroll.
@@ -203,13 +175,18 @@ let metricsGeneration = 0;
 let pendingQuota = null;
 let pendingStats = null;
 let statsFetchedAt = 0;
+let quotaAttemptedAt = 0;
 const STATS_TTL_MS = 60_000;
+const QUOTA_TTL_MS = 30_000;
+let deferredBootStarted = false;
+const DEFERRED_BOOT_DELAY_MS = 120;
 
 function clearMetrics() {
   metricsGeneration++;
   pendingQuota = pendingStats = null;
   state.quota = state.stats = null;
   statsFetchedAt = 0;
+  quotaAttemptedAt = 0;
 }
 
 async function readMetric(name, args, field, generation) {
@@ -226,8 +203,15 @@ async function readMetric(name, args, field, generation) {
   }
 }
 
-function refreshQuota() {
+function refreshQuota(opts = {}) {
   if (!settings.metrics || !state.caps?.serverTools) return;
+  const force = opts?.force === true;
+  if (!force) {
+    if (pendingQuota) return pendingQuota;
+    // 配额探测同样要「延迟/按需」：轮询与 focus 只按 TTL 触发，避免首屏和 2s 轮询空转。
+    if (quotaAttemptedAt && Date.now() - quotaAttemptedAt < QUOTA_TTL_MS) return;
+  }
+  quotaAttemptedAt = Date.now();
   const generation = metricsGeneration;
   if (!pendingStats && Date.now() - statsFetchedAt >= STATS_TTL_MS) {
     pendingStats = readMetric('cli_app_stats', { window: '24h' }, 'stats', generation)
@@ -236,6 +220,35 @@ function refreshQuota() {
   pendingQuota ??= readMetric('cli_app_usage', {}, 'quota', generation)
     .finally(() => { if (generation === metricsGeneration) pendingQuota = null; });
   return pendingQuota;
+}
+
+/**
+ * 阶段 3：首屏会话列表落盘后再按需加载配额、桥会话管理器和外派历史。
+ * 只在首次调度时执行；页面不可见时复位，等切回后的静默刷新再触发。
+ */
+function scheduleDeferredBoot() {
+  if (deferredBootStarted) return;
+  deferredBootStarted = true;
+  const run = () => {
+    if (document.hidden) {
+      deferredBootStarted = false;
+      return;
+    }
+    void refreshQuota();
+    maybeRefreshSessionManager();
+  };
+  const schedule = () => {
+    if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
+      window.requestIdleCallback(run, { timeout: 1500 });
+    } else {
+      setTimeout(run, DEFERRED_BOOT_DELAY_MS);
+    }
+  };
+  if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+    window.requestAnimationFrame(schedule);
+  } else {
+    setTimeout(schedule, 0);
+  }
 }
 
 function hasRunningSession() {
@@ -596,35 +609,57 @@ async function sendQuotedMessage(newConversation = false) {
 
 let listRequest = 0;
 let detailRequest = 0;
-async function refreshList(opts = {}) {
-  if (!state.caps?.serverTools) return;
+let listInFlight = null;
+function refreshList(opts = {}) {
+  if (!state.caps?.serverTools) {
+    // 宿主未提供工具能力时无法发起列表请求：直接结束 loading，按已知会话渲染。
+    if (!state.listLoaded) {
+      state.listLoaded = true;
+      render();
+    }
+    return Promise.resolve();
+  }
+  // in-flight guard：轮询、focus、手动刷新并发时复用同一个请求，不再重复打桥。
+  if (listInFlight) return listInFlight;
   const silent = Boolean(opts?.silent);
   const request = ++listRequest;
   if (!silent) {
     state.loadingList = true;
     render();
   }
-  try {
-    const res = await app.callServerTool({
-      name: 'cli_app_list',
-      arguments: { query: state.query, limit: 40 },
+  const run = async () => {
+    try {
+      const res = await app.callServerTool({
+        name: 'cli_app_list',
+        arguments: { query: state.query, limit: 40 },
+      });
+      const sc = res?.structuredContent;
+      if (request === listRequest && sc) {
+        state.sessions = sc.sessions || [];
+        state.bridgeOnline = Boolean(sc.bridgeOnline);
+        state.warmSessionIds = sc.warmSessionIds || [];
+        adoptModelOptions(sc.modelOptions);
+      }
+    } catch (e) {
+      if (request === listRequest) showToast(`刷新列表失败: ${e?.message || e}`);
+    } finally {
+      if (request === listRequest) {
+        state.loadingList = false;
+        // 请求结束才允许空态：首屏 loading 与“真的没有会话”严格分开。
+        state.listLoaded = true;
+        render();
+        updatePolling();
+        scheduleDeferredBoot();
+      }
+    }
+  };
+  const promise = Promise.resolve()
+    .then(run)
+    .finally(() => {
+      if (listInFlight === promise) listInFlight = null;
     });
-    const sc = res?.structuredContent;
-    if (request === listRequest && sc) {
-      state.sessions = sc.sessions || [];
-      state.bridgeOnline = Boolean(sc.bridgeOnline);
-      state.warmSessionIds = sc.warmSessionIds || [];
-      adoptModelOptions(sc.modelOptions);
-    }
-  } catch (e) {
-    if (request === listRequest) showToast(`刷新列表失败: ${e?.message || e}`);
-  } finally {
-    if (request === listRequest) {
-      state.loadingList = false;
-      render();
-      updatePolling();
-    }
-  }
+  listInFlight = promise;
+  return promise;
 }
 
 async function openSession(conversationId, opts = {}) {
@@ -1079,9 +1114,23 @@ function formatDispatchResultRef(job) {
   return '—';
 }
 
+const DISPATCH_HISTORY_PAGE_SIZE = 20;
+
+function dispatchHistoryPageSize() {
+  return DISPATCH_HISTORY_PAGE_SIZE;
+}
+
 function dispatchHistoryHtml() {
   const jobs = safeArray(state.dispatchHistory);
-  const rows = jobs.slice(0, 20).map((job) => {
+  const pageSize = dispatchHistoryPageSize();
+  const visible = Math.max(
+    pageSize,
+    Number.isFinite(Number(state.dispatchHistoryVisible))
+      ? Math.trunc(Number(state.dispatchHistoryVisible))
+      : pageSize,
+  );
+  const shown = jobs.slice(0, visible);
+  const rows = shown.map((job) => {
     const taskId = String(job?.taskId || job?.jobId || job?.id || '—');
     const status = String(job?.status || 'unknown');
     const progress = formatManagerValue(job?.progress);
@@ -1101,8 +1150,12 @@ function dispatchHistoryHtml() {
       </div>
     </li>`;
   }).join('');
+  const remaining = jobs.length - shown.length;
+  const more = remaining > 0
+    ? `<button type="button" class="btn btn-sm dispatch-load-more" data-dispatch-more>加载更多（剩余 ${remaining} 条）</button>`
+    : '';
   const body = jobs.length > 0
-    ? `<ul class="dispatch-list">${rows}</ul>${jobs.length > 20 ? `<p class="dispatch-more">另有 ${jobs.length - 20} 条历史未显示</p>` : ''}`
+    ? `<ul class="dispatch-list">${rows}</ul>${more}`
     : '<p class="dispatch-empty">暂无外派任务历史</p>';
   return `<details class="dispatch-history" data-dispatch-history>
     <summary>外派任务历史 <span data-dispatch-count="${jobs.length}">${jobs.length}</span></summary>
@@ -2242,6 +2295,19 @@ function renderSidebarControls() {
   });
 }
 
+/** 阶段 1/2：首屏会话列表骨架，明确区分“正在加载”与“真的为空”。 */
+function sessionListLoadingHtml() {
+  const cards = Array.from({ length: 5 }, () => `
+    <div class="session-card skeleton-card" aria-hidden="true">
+      <span class="skeleton-line w-70"></span>
+      <span class="skeleton-line w-45"></span>
+    </div>`).join('');
+  return `<div class="list-loading" data-list-loading role="status" aria-live="polite" aria-label="正在加载会话列表">
+    ${cards}
+    <p class="list-loading-label">正在加载会话列表…</p>
+  </div>`;
+}
+
 function renderSidebar() {
   const slot = document.getElementById('sidebar-slot');
   if (!slot) return;
@@ -2271,17 +2337,18 @@ function renderSidebar() {
   const search = document.getElementById('search-input');
   if (search && search.value !== state.query) search.value = state.query;
   const refresh = document.getElementById('btn-refresh');
-  if (refresh) refresh.disabled = state.loadingList;
+  if (refresh) refresh.disabled = state.loadingList || !state.listLoaded;
 
   renderSidebarControls();
-  maybeRefreshSessionManager();
+  // 管理器/外派历史不再随每次侧栏渲染即时拉取，交给首屏列表结束后的延迟调度。
   renderSessionManagerSlot();
 
   const list = slot.querySelector('.session-list');
   if (!list) return;
   const groups = buildSessionGroups();
-  const listHtml =
-    groups.length > 0
+  const listHtml = !state.listLoaded
+    ? sessionListLoadingHtml()
+    : groups.length > 0
       ? groups.map(sessionGroupHtml).join('')
       : state.sessions.length > 0
         ? '<div class="empty-state">当前筛选下没有会话<br/><small>点「全部」可显示所有来源</small></div>'
@@ -2330,6 +2397,15 @@ function bindSidebarEvents() {
           state.narrowView = 'detail';
           void openSession(sessionId);
         }
+        return;
+      }
+      const dispatchMore = e.target.closest('[data-dispatch-more]');
+      if (dispatchMore) {
+        const step = dispatchHistoryPageSize();
+        const total = safeArray(state.dispatchHistory).length;
+        const current = Number(state.dispatchHistoryVisible) || step;
+        state.dispatchHistoryVisible = Math.min(total, current + step);
+        renderSessionManagerSlot();
         return;
       }
       const managerRefresh = e.target.closest('[data-manager-refresh]');
@@ -2790,6 +2866,9 @@ function mountSkeleton() {
 
   root.innerHTML = `
     <div class="app-shell">
+      <div class="top-progress" id="top-progress" role="progressbar" aria-label="正在加载" aria-hidden="true">
+        <div class="top-progress-bar"></div>
+      </div>
       <header class="topbar">
         <div class="topbar-title" id="topbar-title"></div>
         <div class="topbar-meta" id="topbar-meta"></div>
@@ -2886,7 +2965,7 @@ function renderTopbar() {
     <span class="status-dot ${state.bridgeOnline ? 'online' : ''}" title="${
       state.bridgeOnline ? 'DSH 桥在线（ACP 后台 + 按需 CLI）' : '独立本地模式（DSH 未运行）'
     }"></span>
-    <span class="topbar-brand">${currentBrandTitle()}</span>
+    <span class="topbar-brand">${APP_TITLE}</span>
     <span class="badge badge-sessions">${state.sessions.length} 个会话</span>
   `;
   if (titleHtml !== lastTopbarTitleHtml) {
@@ -2984,11 +3063,24 @@ function renderToast() {
   slot.innerHTML = state.toastText ? `<div class="toast">${escHtml(state.toastText)}</div>` : '';
 }
 
+/**
+ * 阶段 1/2 的顶部不定进度条：首帧（listLoaded=false）即显示，
+ * 首次列表请求、手动刷新和会话详情加载期间保持，静默轮询不触发、不闪烁。
+ */
+function renderTopProgress() {
+  const bar = document.getElementById('top-progress');
+  if (!bar) return;
+  const active = Boolean(!state.listLoaded || state.loadingList || state.loadingDetail);
+  bar.classList.toggle('active', active);
+  bar.setAttribute('aria-hidden', active ? 'false' : 'true');
+}
+
 // Whole-page entry point kept for compatibility: mount the static skeleton once,
 // then repaint the slots individually. No node inside the Composer / scroll area
 // is destroyed unless its own slot decides so.
 function render() {
   if (!mountSkeleton()) return;
+  renderTopProgress();
   renderTopbar();
   renderRadarBanner();
   renderQuoteTraySlot();
@@ -3012,10 +3104,6 @@ app.ontoolinput = ({ arguments: args }) => {
 
 app.ontoolresult = (result) => {
   const sc = result?.structuredContent;
-  const incomingView = normalizeInitialView(
-    result?.initialView ?? result?._meta?.initialView ?? sc?.initialView,
-  );
-  const viewChanged = adoptInitialView(incomingView);
   if (sc) {
     if (Array.isArray(sc.sessions)) state.sessions = sc.sessions;
     state.bridgeOnline = Boolean(sc.bridgeOnline);
@@ -3027,9 +3115,8 @@ app.ontoolresult = (result) => {
     } else if (!state.selectedId && state.sessions[0]) {
       state.selectedId = state.sessions[0].conversationId;
     }
+    render();
   }
-  if (sc || viewChanged) render();
-  if (initialView === SETTINGS_VIEW) void activateInitialSettingsView();
 };
 
 app.onhostcontextchanged = (ctx) => {
@@ -3060,12 +3147,7 @@ const hostCtx = app.getHostContext();
 if (hostCtx?.theme) applyDocumentTheme(hostCtx.theme);
 if (hostCtx?.styles?.variables) applyHostStyleVariables(hostCtx.styles.variables);
 render();
-void refreshQuota();
 updatePolling();
-if (initialView === SETTINGS_VIEW) {
-  // Bridge 设置入口：统一设置视图直接可用，不被首屏会话列表阻塞。
-  void activateInitialSettingsView();
-} else if (state.sessions.length === 0) {
-  // 首屏列表可能还空着（render() 只画骨架）：不靠轮询等 10s，立即拉一次。
-  void refreshList({ silent: true });
-}
+// 阶段 1/2：首帧只画骨架 + 顶部进度条；随后显式拉取会话列表并展示 loading 态。
+// 配额、桥管理器与外派历史由 refreshList 完成后的 scheduleDeferredBoot() 延迟加载。
+void refreshList();

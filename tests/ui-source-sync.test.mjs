@@ -26,7 +26,16 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const UI_SRC_DIR = path.join(ROOT, 'clients', 'agy-plugin', 'ui', 'src');
 const UI_SRC_HTML = path.join(ROOT, 'clients', 'agy-plugin', 'ui', 'cli-sessions.html');
 const PEER_UI_SRC_DIR = path.resolve(ROOT, '..', 'dsh-agy-bridge', 'agy-plugin', 'ui', 'src');
-const UI_SOURCE_FILES = ['bridge-settings.mjs', 'host-adapter.mjs', 'main.mjs', 'styles.css'];
+const UI_SOURCE_FILES = [
+  'bridge-settings.mjs',
+  'host-adapter.mjs',
+  'main.mjs',
+  'styles.css',
+  'settings-main.mjs',
+  'settings-client.mjs',
+  'panel-preferences.mjs',
+  'settings.css',
+];
 
 function readUtf8(file) {
   return fs.readFileSync(file, 'utf8');
@@ -203,11 +212,9 @@ test('manifest projects known cross-repo source differences deterministically', 
     'mcp-postmessage',
     'mcp-tools-call',
     'closing-html',
-    'batch-c-settings',
     'batch-c-session-manager',
     'batch-c-handoff-draft',
     'batch-d-pilots',
-    'batch-c-settings-dom',
     'batch-c-manager-dom',
     'batch-c-attention-dom',
     'batch-c-archive-toggle',
@@ -216,9 +223,34 @@ test('manifest projects known cross-repo source differences deterministically', 
   ]) {
     assert.ok(requiredIds.has(id), `ui-cli-sessions missing marker: ${id}`);
   }
+  assert.equal(
+    requiredIds.has('batch-c-settings'),
+    false,
+    'batch-c-settings moved to the standalone ui-settings product',
+  );
   assert.ok(
     uiCliSessions.options.forbidden.some((spec) => spec.id === 'codex-tool-string'),
     'ui-cli-sessions must ban any codex_ tool residue in both UI artifacts',
+  );
+
+  const uiSettings = projections.get('ui-settings');
+  assert.ok(uiSettings, 'manifest must declare the standalone ui-settings product');
+  assert.equal(uiSettings.projection, 'ui-product-markers');
+  const settingsIds = new Set(uiSettings.options.required.map((spec) => spec.id));
+  for (const id of [
+    'settings-root',
+    'settings-meta',
+    'batch-c-settings',
+    'batch-c-settings-panel',
+    'batch-d-pilots',
+    'batch-c-settings-dom',
+    'panel-preferences',
+  ]) {
+    assert.ok(settingsIds.has(id), `ui-settings missing marker: ${id}`);
+  }
+  assert.ok(
+    uiSettings.options.forbidden.some((spec) => spec.id === 'session-manager-dom'),
+    'ui-settings must forbid session-manager DOM markers',
   );
 
   for (const id of ['pilot-policy', 'archive-policy', 'conversation-service']) {

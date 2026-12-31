@@ -5510,9 +5510,21 @@ export async function startUnifiedBridgeServer(options = {}) {
     }
 
     if (action === 'patch') {
-      const patch = body.patch;
-      if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
-        return { status: 400, body: { ok: false, code: 'INVALID_PATCH', error: 'patch must be a JSON object' } };
+      const patch = {};
+      if (body.patch !== undefined) {
+        if (!body.patch || typeof body.patch !== 'object' || Array.isArray(body.patch)) {
+          return { status: 400, body: { ok: false, code: 'INVALID_PATCH', error: 'patch must be a JSON object' } };
+        }
+        Object.assign(patch, body.patch);
+      }
+      for (const field of ['basePreset', 'preset', 'overrides', 'unsetKeys', 'pinnedKeys', 'fieldActions']) {
+        if (Object.prototype.hasOwnProperty.call(body, field)) patch[field] = body[field];
+      }
+      if (Object.keys(patch).length === 0) {
+        return {
+          status: 400,
+          body: { ok: false, code: 'INVALID_PATCH', error: 'patch, preset, or batch fields are required' },
+        };
       }
       const options = { ...settingsRequestOptions() };
       if (hasExpected) options.expectedRevision = body.expectedRevision;
@@ -5536,16 +5548,29 @@ export async function startUnifiedBridgeServer(options = {}) {
     }
 
     let derived;
+    let batchPatch;
     if (action === 'pin') {
       const key = asText(body.key).trim();
       if (key === '') return { status: 400, body: { ok: false, code: 'KEY_REQUIRED', error: 'key is required' } };
       derived = pinSettingValue(current, key, body.value);
+      batchPatch = {
+        fieldActions: [{
+          type: 'pin',
+          key,
+          ...(body.value !== undefined ? { value: body.value } : {}),
+        }],
+      };
     } else if (action === 'restore') {
       const key = asText(body.key).trim();
       if (key === '') return { status: 400, body: { ok: false, code: 'KEY_REQUIRED', error: 'key is required' } };
       derived = restoreSettingsInheritance(current, key);
+      batchPatch = { fieldActions: [{ type: 'inherit', key }] };
     } else {
-      const preset = (asText(body.preset).trim() || asText(body.nextPreset).trim()).toLowerCase();
+      const preset = (
+        asText(body.basePreset).trim()
+        || asText(body.preset).trim()
+        || asText(body.nextPreset).trim()
+      ).toLowerCase();
       if (!SETTINGS_PRESET_SET.has(preset)) {
         return {
           status: 400,
@@ -5558,17 +5583,17 @@ export async function startUnifiedBridgeServer(options = {}) {
         };
       }
       derived = applyPresetSwitch(current, preset);
+      batchPatch = { basePreset: preset };
     }
 
-    const patch = derivedSettingsPatch(current, derived);
-    if (Object.keys(patch).length === 0) {
+    const changed = derivedSettingsPatch(current, derived);
+    if (Object.keys(changed).length === 0) {
       publishDiscoveryFiles();
       return { status: 200, body: { ok: true, ...settingsSnapshotPayload(), changed: false } };
     }
-    const result = patchSharedSettings(patch, {
+    const result = patchSharedSettings(batchPatch, {
       ...settingsRequestOptions(),
       expectedRevision: currentRevision,
-      replaceFields: Object.keys(patch),
     });
     if (result.ok !== true) return settingsUpdateFailure(result);
     publishDiscoveryFiles();
@@ -5922,12 +5947,50 @@ export async function startUnifiedBridgeServer(options = {}) {
     return ctx && ctx.body && typeof ctx.body === 'object' && !Array.isArray(ctx.body) ? ctx.body : {};
   }
 
+  const PILOT_GET_QUERY_KEYS = new Set(['action', 'pilotId', 'key', 'pilot']);
+
   /**
-   * `GET`/`POST /bridge/pilots` — query the resolved pilots view and record or
-   * invalidate verified capability evidence. Recording is a write, hence the
-   * POST route is exec-scoped; reads stay read-scoped.
+   * `GET /bridge/pilots` — strictly read-only. Any write action or unknown
+   * write parameter is rejected before the status view is produced.
    */
-  async function handlePilots(ctx) {
+  async function handlePilotsGet(ctx) {
+    const query = ctx && ctx.query && typeof ctx.query === 'object' ? ctx.query : {};
+    for (const key of Object.keys(query)) {
+      if (PILOT_GET_QUERY_KEYS.has(key)) continue;
+      return {
+        status: 403,
+        body: {
+          ok: false,
+          code: 'FORBIDDEN_GET_PARAM',
+          field: key,
+          error: `GET /bridge/pilots does not accept write or unknown parameter "${key}"`,
+        },
+      };
+    }
+    const action = asText(query.action).trim().toLowerCase() || 'status';
+    if (action !== 'status') {
+      return {
+        status: 405,
+        body: {
+          ok: false,
+          code: 'READ_ONLY_ROUTE',
+          field: 'action',
+          error: `GET /bridge/pilots only supports action=status (got "${action}"); use POST for writes`,
+        },
+      };
+    }
+    return handlePilotsPost({
+      ...ctx,
+      method: 'POST',
+      body: { ...query, action: 'status' },
+    });
+  }
+
+  /**
+   * `POST /bridge/pilots` — query the resolved pilots view or record/invalidate
+   * verified capability evidence. Writes require the exec-scoped route.
+   */
+  async function handlePilotsPost(ctx) {
     const params = pilotRouteParams(ctx);
     const action = asText(params.action).trim().toLowerCase() || 'status';
     if (action === 'status') {
@@ -6044,8 +6107,8 @@ export async function startUnifiedBridgeServer(options = {}) {
   define('GET', '/bridge/settings', 'read', handleSettingsGet);
   define('POST', '/bridge/settings', 'exec', handleSettingsPost);
   define('POST', '/bridge/settings/preview', 'read', handleSettingsPreview);
-  define('POST', '/bridge/pilots', 'exec', handlePilots);
-  define('GET', '/bridge/pilots', 'read', handlePilots);
+  define('POST', '/bridge/pilots', 'exec', handlePilotsPost);
+  define('GET', '/bridge/pilots', 'read', handlePilotsGet);
   define('GET', '/bridge/sessions/manage', 'read', handleSessionsManageGet);
   define('POST', '/bridge/sessions/manage', 'exec', handleSessionsManagePost);
   define('POST', '/bridge/handoff/draft', 'exec', handleHandoffDraft);

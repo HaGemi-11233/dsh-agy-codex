@@ -61,6 +61,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const APP_URI = 'ui://dsh-bridge/cli-sessions.html';
 const SETTINGS_APP_URI = 'ui://dsh-bridge/settings.html';
 const APP_HTML_PATH = resolve(__dirname, '..', 'ui', 'cli-sessions.html');
+const SETTINGS_APP_HTML_PATH = resolve(__dirname, '..', 'ui', 'settings.html');
 
 /** Read the thin client version from its shipped plugin.json manifest. */
 function readClientVersion() {
@@ -761,12 +762,47 @@ const TOOLS = [
       properties: {
         action: { type: 'string', enum: ['get', 'preview', 'patch'], description: 'get / preview / patch.' },
         expectedRevision: { type: 'number', description: 'Optimistic concurrency revision for writes.' },
-        patch: { type: 'object', description: 'Leaf patch for action=patch (e.g. { overrides, pinnedKeys, basePreset }).' },
+        basePreset: {
+          type: 'string',
+          enum: ['economy', 'balanced', 'turbo'],
+          description: 'For action=patch: switch the base preset atomically (preset is accepted as an alias).',
+        },
         preset: {
           type: 'string',
           enum: ['economy', 'balanced', 'turbo'],
           description: 'For action=patch: switch the base preset atomically.',
         },
+        overrides: {
+          type: 'object',
+          description: 'For action=patch: sparse override map merged server-side.',
+        },
+        unsetKeys: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'For action=patch: field keys to restore to preset inheritance.',
+        },
+        pinnedKeys: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'For action=patch: complete pinned-key list.',
+        },
+        fieldActions: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              type: {
+                type: 'string',
+                enum: ['override', 'pin', 'unpin', 'inherit', 'restore'],
+              },
+              key: { type: 'string' },
+              value: {},
+            },
+            required: ['type', 'key'],
+          },
+          description: 'For action=patch: per-field override/pin/unpin/inherit actions.',
+        },
+        patch: { type: 'object', description: 'Leaf patch for action=patch (e.g. { overrides, pinnedKeys, basePreset }).' },
         key: {
           type: 'string',
           description: 'For action=patch: pin key with value, or restore inheritance when value is omitted.',
@@ -1073,10 +1109,36 @@ function renderQuoteResult(result, options = {}) {
  * 失败回包：4xx/5xx 的结构化 body 必须一并带出（code/status/body），
  * 否则模型只能看到「Tool error: ...」而无法判断是越权、缺票还是路由缺失。
  */
-function failResult({ tool, code, status, error, body, reconnected, retryable, previousBootId, currentBootId }) {
-  const label = code || (status ? `HTTP_${status}` : 'BRIDGE_ERROR');
+function failResult({ tool, code, status, error, body, revision, field, message, reconnected, retryable, previousBootId, currentBootId }) {
   // A quote grant 403 must reach the model with its grant fields intact.
   const failureBody = body && typeof body === 'object' && !Array.isArray(body) ? body : null;
+  const bodyCode =
+    failureBody && typeof failureBody.code === 'string' && failureBody.code ? failureBody.code : '';
+  const label = code || bodyCode || (status ? `HTTP_${status}` : 'BRIDGE_ERROR');
+  const resolvedRevision =
+    revision !== undefined
+      ? revision
+      : failureBody && failureBody.revision !== undefined
+        ? failureBody.revision
+        : failureBody && failureBody.actualRevision !== undefined
+          ? failureBody.actualRevision
+          : failureBody && failureBody.currentRevision !== undefined
+            ? failureBody.currentRevision
+            : undefined;
+  const resolvedField =
+    field !== undefined
+      ? field
+      : failureBody && typeof failureBody.field === 'string' && failureBody.field
+        ? failureBody.field
+        : undefined;
+  const resolvedMessage =
+    message !== undefined
+      ? message
+      : failureBody && typeof failureBody.message === 'string' && failureBody.message
+        ? failureBody.message
+        : failureBody && typeof failureBody.error === 'string' && failureBody.error
+          ? failureBody.error
+          : undefined;
   const grantFields = {};
   if (failureBody) {
     for (const key of ['grantToken', 'sessionWorkspaceRoot', 'actionRequired', 'hint', 'grantExpiresInSec', 'grantModes']) {
@@ -1084,6 +1146,10 @@ function failResult({ tool, code, status, error, body, reconnected, retryable, p
     }
   }
   const grantText = Object.keys(grantFields).length > 0 ? `\n${JSON.stringify(grantFields)}` : '';
+  const detailParts = [];
+  if (typeof resolvedField === 'string' && resolvedField) detailParts.push(`field=${resolvedField}`);
+  if (resolvedRevision !== undefined && resolvedRevision !== null) detailParts.push(`revision=${resolvedRevision}`);
+  const detailText = detailParts.length > 0 ? ` [${detailParts.join(', ')}]` : '';
   const reconnectFields = {
     ...(reconnected === true ? { reconnected: true } : {}),
     ...(retryable === true ? { retryable: true } : {}),
@@ -1094,7 +1160,7 @@ function failResult({ tool, code, status, error, body, reconnected, retryable, p
     content: [
       {
         type: 'text',
-        text: `❌ ${tool} → ${label}${status ? ` (HTTP ${status})` : ''}: ${error || 'request failed'}${grantText}`,
+        text: `❌ ${tool} → ${label}${status ? ` (HTTP ${status})` : ''}: ${error || 'request failed'}${grantText}${detailText}`,
       },
     ],
     structuredContent: {
@@ -1103,6 +1169,9 @@ function failResult({ tool, code, status, error, body, reconnected, retryable, p
       status: status ?? null,
       code: label,
       error: error || 'request failed',
+      ...(typeof resolvedMessage === 'string' && resolvedMessage ? { message: resolvedMessage } : {}),
+      ...(resolvedRevision !== undefined && resolvedRevision !== null ? { revision: resolvedRevision } : {}),
+      ...(typeof resolvedField === 'string' && resolvedField ? { field: resolvedField } : {}),
       ...reconnectFields,
       ...(body !== undefined ? { body } : {}),
     },
@@ -2250,20 +2319,39 @@ export async function dispatchTool(toolName, args, context = {}) {
     if (action === 'patch') {
       const expected = payload.expectedRevision;
       const revision = expected === undefined ? {} : { expectedRevision: expected };
+      const batchFields = ['basePreset', 'preset', 'overrides', 'unsetKeys', 'pinnedKeys', 'fieldActions'];
+      const batch = {};
+      for (const field of batchFields) {
+        if (payload[field] !== undefined) batch[field] = payload[field];
+      }
+      const hasKey = payload.key !== undefined;
+      const key = hasKey && typeof payload.key === 'string' ? payload.key.trim() : '';
+      if (hasKey && key === '') {
+        return failResult({
+          tool: toolName,
+          code: 'KEY_REQUIRED',
+          error: 'key must be a non-empty string',
+        });
+      }
+      const hasPatch = payload.patch !== undefined;
+      if (hasPatch && (!payload.patch || typeof payload.patch !== 'object' || Array.isArray(payload.patch))) {
+        return failResult({
+          tool: toolName,
+          code: 'PATCH_REQUIRED',
+          error: 'patch must be a JSON object',
+        });
+      }
+      if (Object.keys(batch).length === 0 && !hasKey && !hasPatch) {
+        return failResult({
+          tool: toolName,
+          code: 'PATCH_REQUIRED',
+          error: 'action="patch" requires patch, preset, key, or batch fields',
+        });
+      }
       let backendAction = 'patch';
       let body;
-      if (payload.preset !== undefined) {
-        backendAction = 'switchPreset';
-        body = { ...revision, preset: payload.preset };
-      } else if (payload.key !== undefined) {
-        const key = typeof payload.key === 'string' ? payload.key.trim() : '';
-        if (key === '') {
-          return failResult({
-            tool: toolName,
-            code: 'KEY_REQUIRED',
-            error: 'key must be a non-empty string',
-          });
-        }
+      if (hasKey && Object.keys(batch).length === 0 && !hasPatch) {
+        // Backward-compatible single-key route: action=pin / restore.
         if (payload.value !== undefined) {
           backendAction = 'pin';
           body = { ...revision, key, value: payload.value };
@@ -2272,14 +2360,20 @@ export async function dispatchTool(toolName, args, context = {}) {
           body = { ...revision, key };
         }
       } else {
-        if (!payload.patch || typeof payload.patch !== 'object' || Array.isArray(payload.patch)) {
-          return failResult({
-            tool: toolName,
-            code: 'PATCH_REQUIRED',
-            error: 'action="patch" requires patch, preset, or key',
-          });
+        if (hasKey) {
+          const actions = Array.isArray(batch.fieldActions) ? [...batch.fieldActions] : [];
+          actions.push(
+            payload.value !== undefined
+              ? { type: 'pin', key, value: payload.value }
+              : { type: 'inherit', key },
+          );
+          batch.fieldActions = actions;
         }
-        body = { ...revision, patch: payload.patch };
+        body = {
+          ...revision,
+          ...(hasPatch ? { patch: payload.patch } : {}),
+          ...batch,
+        };
       }
       body.action = backendAction;
       const result = await callToolBridge('/bridge/settings', {
@@ -2308,9 +2402,35 @@ export async function dispatchTool(toolName, args, context = {}) {
       ...(hostSignal ? { signal: hostSignal } : {}),
       ...(callerTicket !== '' ? { callerTicket } : {}),
     });
-    const sparse = compactResponse(result, { verbose });
+    const source = result && typeof result === 'object' && !Array.isArray(result) ? result : {};
+    const view = source.view && typeof source.view === 'object' && !Array.isArray(source.view) ? source.view : null;
+    const pilots =
+      source.pilots && typeof source.pilots === 'object'
+        ? source.pilots
+        : view && view.pilots && typeof view.pilots === 'object'
+          ? view.pilots
+          : {};
+    const pilotCapability =
+      source.pilotCapability && typeof source.pilotCapability === 'object'
+        ? source.pilotCapability
+        : source.capabilityView && typeof source.capabilityView === 'object'
+          ? source.capabilityView
+          : view && view.pilotCapability && typeof view.pilotCapability === 'object'
+            ? view.pilotCapability
+            : {};
+    const revision = Number.isInteger(source.revision)
+      ? source.revision
+      : view && Number.isInteger(view.revision)
+        ? view.revision
+        : 0;
+    // 首包必须完整：字段 source/env 元信息与 view.meta 都要留给可编辑表单，
+    // 因此这里刻意不做 compactResponse 稀疏化，也不查询会话/配额/外派历史。
     return okResult({
-      ...sparse,
+      ...source,
+      view,
+      revision,
+      pilots,
+      pilotCapability,
       initialView: 'settings',
       _route: '/bridge/settings',
       _scope: 'read',
@@ -2993,12 +3113,20 @@ export async function dispatchTool(toolName, args, context = {}) {
 
 /** 把抛出的桥错误转成结构化失败回包。 */
 function toFailure(toolName, error) {
+  const body = error?.body && typeof error.body === 'object' && !Array.isArray(error.body) ? error.body : null;
+  const revision =
+    error?.revision ?? body?.revision ?? body?.actualRevision ?? body?.currentRevision;
+  const field = error?.field ?? body?.field;
+  const message = body?.message ?? body?.error ?? error?.message;
   return failResult({
     tool: toolName,
-    code: error?.code,
+    code: error?.code ?? body?.code,
     status: error?.status,
     error: error?.message || String(error),
     body: error?.body,
+    revision,
+    field,
+    message,
     reconnected: error?.reconnected === true,
     retryable: error?.retryable === true,
     previousBootId: error?.previousBootId,
@@ -3015,14 +3143,10 @@ function readAppHtml() {
   return readFileSync(target, 'utf8');
 }
 
-/** Bridge 设置入口：同一份 HTML 在 `</head>` 前注入初始视图标记。 */
+/** Bridge 设置入口：读取 Chunk B 产出的独立 settings.html，不再复用 cli-sessions.html。 */
 function readSettingsAppHtml() {
-  const html = readAppHtml();
-  const marker = '<script>window.__DSH_INITIAL_VIEW__="settings";</script>';
-  if (html.includes(marker)) return html;
-  const headClose = /<\/head>/i.exec(html);
-  if (!headClose) return `${marker}${html}`;
-  return `${html.slice(0, headClose.index)}${marker}${html.slice(headClose.index)}`;
+  const target = process.env.DSH_SETTINGS_APP_HTML || SETTINGS_APP_HTML_PATH;
+  return readFileSync(target, 'utf8');
 }
 
 /* ------------------------------------------------------------------ *

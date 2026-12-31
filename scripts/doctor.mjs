@@ -800,17 +800,38 @@ async function checkAgyClientManifest() {
     'hooks.json must register PreInvocation',
   );
 
-  const htmlFile = path.join(AGY_CLIENT_DIR, 'ui', 'cli-sessions.html');
+  const uiDir = path.join(AGY_CLIENT_DIR, 'ui');
+  const htmlFile = path.join(uiDir, 'cli-sessions.html');
   const html = fs.readFileSync(htmlFile, 'utf8');
   assert.ok(html.length > 1000, 'ui/cli-sessions.html must not be a stub');
   assert.match(html, /<html/i, 'ui/cli-sessions.html must be an HTML document');
+
+  const settingsFile = path.join(uiDir, 'settings.html');
+  const settingsHtml = fs.readFileSync(settingsFile, 'utf8');
+  assert.ok(settingsHtml.length > 1000, 'ui/settings.html must not be a stub');
+  assert.match(settingsHtml, /<html/i, 'ui/settings.html must be an HTML document');
+  assert.match(
+    settingsHtml,
+    /<div id="settings-app"><\/div>/,
+    'ui/settings.html must expose the settings-app mount point',
+  );
+  assert.match(
+    settingsHtml,
+    /<meta name="dsh-app" content="settings"/,
+    'ui/settings.html must declare the settings app',
+  );
+  assert.doesNotMatch(
+    settingsHtml,
+    /data-manager-action|data-attention-session|data-dispatch-history|data-handoff-action/,
+    'ui/settings.html must not carry session-view code',
+  );
 
   const binFile = path.join(AGY_CLIENT_DIR, 'bin', 'tri-agy-mcp.mjs');
   assert.equal(fs.statSync(binFile).isFile(), true, 'bin/tri-agy-mcp.mjs must exist');
 
   return {
-    detail: `plugin.json (dsh-bridge ${BRIDGE_VERSION}), mcp_config, hooks (PreToolUse + PreInvocation) and the CLI sessions UI all validate`,
-    evidence: `${path.join(AGY_CLIENT_DIR, 'plugin.json')}; ${path.join(AGY_CLIENT_DIR, 'hooks.json')}; ${path.join(AGY_CLIENT_DIR, 'ui', 'cli-sessions.html')}`,
+    detail: `plugin.json (dsh-bridge ${BRIDGE_VERSION}), mcp_config, hooks (PreToolUse + PreInvocation) and both UI artifacts (cli-sessions + settings) validate`,
+    evidence: `${path.join(AGY_CLIENT_DIR, 'plugin.json')}; ${path.join(AGY_CLIENT_DIR, 'hooks.json')}; ${path.join(AGY_CLIENT_DIR, 'ui', 'cli-sessions.html')}; ${path.join(AGY_CLIENT_DIR, 'ui', 'settings.html')}`,
   };
 }
 
