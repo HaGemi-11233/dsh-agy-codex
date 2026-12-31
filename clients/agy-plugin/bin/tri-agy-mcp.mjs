@@ -9,7 +9,7 @@
  *
  * 三域自动路由（契约 §3）：
  *   read    → dsh_context / dsh_wait / dsh_notify / dsh_ask / dsh_approve /
- *             dsh_quote_session / dsh_cli_sessions / dsh_dialogue_library / tri_status
+ *             dsh_quote_session / dsh_cli_sessions / dsh_settings_panel / dsh_dialogue_library / tri_status
  *   consult → codex_consult / codex_review / bridge_plan_chunks   （零 DSH LLM 跳数直连）
  *   exec    → dsh_exec / dsh_create_session / dsh_dispatch_chunks / dsh_send_message /
  *             dsh_cancel_turn / dsh_dialogue_sync / dsh_settings / dsh_session_manage /
@@ -47,11 +47,19 @@ import {
   reconcileUncertainConversation,
   unarchiveConversation,
 } from './lib/conversation-service.mjs';
+import {
+  CLI_MODEL_OPTIONS,
+  continueCliSession,
+  discoverDefaultRoots,
+  getCliSessionDetail,
+  listCliSessions,
+} from './lib/cli-sessions.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
 /** MCP App 资源 URI：面板 HTML 由本插件自带，不依赖宿主静态服务。 */
 const APP_URI = 'ui://dsh-bridge/cli-sessions.html';
+const SETTINGS_APP_URI = 'ui://dsh-bridge/settings.html';
 const APP_HTML_PATH = resolve(__dirname, '..', 'ui', 'cli-sessions.html');
 
 /** Read the thin client version from its shipped plugin.json manifest. */
@@ -283,7 +291,7 @@ const TOOLS = [
   },
   {
     name: 'dsh_cli_sessions',
-    title: 'CLI 会话 (DSH)',
+    title: 'Bridge 会话',
     description:
       'Open the CLI Sessions & @[Quote] panel: DSH session feed, AGY/Codex 5h+7d quota bars, live driver status.',
     inputSchema: {
@@ -299,11 +307,99 @@ const TOOLS = [
       ui: { resourceUri: APP_URI },
       'com.google.antigravity/ui': {
         entrypoints: [
-          { type: 'aux_pane', title: 'CLI 会话 (DSH)' },
-          { type: 'global', title: 'CLI 会话 (DSH)' },
+          { type: 'aux_pane', title: 'Bridge 会话' },
+          { type: 'global', title: 'Bridge 会话' },
         ],
       },
     },
+  },
+  {
+    name: 'dsh_settings_panel',
+    title: 'Bridge 设置',
+    description:
+      'Open the Bridge Settings panel: unified shared settings, preset switching, and gray-release pilot switches.',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+    _meta: {
+      ui: { resourceUri: SETTINGS_APP_URI },
+      'com.google.antigravity/ui': {
+        entrypoints: [
+          { type: 'aux_pane', title: 'Bridge 设置' },
+          { type: 'global', title: 'Bridge 设置' },
+        ],
+      },
+    },
+  },
+  {
+    name: 'cli_app_usage',
+    description:
+      'App-only tool to read the AGY 5h/7d quota snapshot cached by the DSH bridge (no cost estimate, no token conversion).',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'cli_app_stats',
+    description:
+      'App-only tool to read bridge economics for the panel capsule (resume rate / cache hit rate / failure rate). Aggregated numbers only, never transcript text.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        window: { type: 'string', description: '1h | 24h | 7d | all' },
+      },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'cli_app_list',
+    description: 'App-only tool to list and filter local Antigravity CLI conversations.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string' },
+        limit: { type: 'number' },
+      },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'cli_app_get',
+    description: 'App-only tool to fetch full parsed transcript and turns for one CLI conversation.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        conversationId: { type: 'string' },
+      },
+      required: ['conversationId'],
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'cli_app_continue',
+    description:
+      'App-only tool to continue an existing CLI conversation or start a new background CLI task.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        conversationId: { type: 'string' },
+        prompt: { type: 'string' },
+        model: { type: 'string' },
+        effort: { type: 'string' },
+        cwd: { type: 'string' },
+      },
+      required: ['prompt'],
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['app'] } },
   },
   {
     name: 'dsh_dialogue_library',
@@ -826,6 +922,7 @@ const ROUTES = Object.freeze({
   // Batch C: action-dependent routes are dispatched below; these entries keep
   // the default (read) route discoverable without changing existing tools.
   dsh_settings: { scope: 'read', method: 'GET', path: '/bridge/settings' },
+  dsh_settings_panel: { scope: 'read', method: 'GET', path: '/bridge/settings' },
   dsh_session_manage: { scope: 'read', method: 'GET', path: '/bridge/sessions/manage' },
   dsh_handoff_draft: { scope: 'exec', method: 'POST', path: '/bridge/handoff/draft' },
   dsh_pilots: { scope: 'read', method: 'GET', path: '/bridge/settings' },
@@ -1746,6 +1843,143 @@ async function dispatchCodexWait(toolName, route, payload, verbose, callerTicket
   }
 }
 
+/* ------------------------------------------------------------------ *
+ * MCP App 面板专用工具（cli_app_*）
+ *
+ * 面板工具直接驱动本地 CLI transcript 或只读桥路由；其 structuredContent
+ * 属于 UI 契约，刻意不做稀疏裁剪。
+ * ------------------------------------------------------------------ */
+
+const CLI_APP_QUOTA_WARN_FIVE_PCT = 35;
+const CLI_APP_QUOTA_WARN_WEEK_PCT = 20;
+
+/** 从配额桶提取剩余百分比：优先 remainingPct，兼容仅上报 usedPct 的旧快照。 */
+function cliQuotaBucketPct(bucket) {
+  if (!bucket || typeof bucket !== 'object') return null;
+  const remaining = Number(bucket.remainingPct);
+  if (
+    bucket.remainingPct !== undefined &&
+    bucket.remainingPct !== null &&
+    Number.isFinite(remaining)
+  ) {
+    return Math.max(0, Math.min(100, remaining));
+  }
+  const used = Number(bucket.usedPct);
+  if (bucket.usedPct !== undefined && bucket.usedPct !== null && Number.isFinite(used)) {
+    return Math.max(0, Math.min(100, 100 - used));
+  }
+  return null;
+}
+
+/** 重置时间统一转成 UI 可直接解析的文本（ISO 或上游短文本）。 */
+function cliQuotaBucketReset(bucket) {
+  if (!bucket || typeof bucket !== 'object') return '';
+  for (const key of ['resetText', 'resetAt', 'resetsAt', 'reset_at', 'resetTime', 'windowResetAt']) {
+    const value = bucket[key];
+    if (typeof value === 'string' && value.trim() !== '') return value.trim();
+    if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+      const ms = value < 1e12 ? value * 1000 : value;
+      try {
+        return new Date(ms).toISOString();
+      } catch {
+        return '';
+      }
+    }
+  }
+  return '';
+}
+
+/** `/bridge/cli-sessions` 的 quotas 快照 → `ui/src/main.mjs` 期望的配额视图。 */
+function buildCliAppUsagePayload(envelope, error) {
+  const quotas =
+    envelope && typeof envelope === 'object' && envelope.quotas && typeof envelope.quotas === 'object'
+      ? envelope.quotas
+      : null;
+  const agy = quotas && quotas.agy && typeof quotas.agy === 'object' ? quotas.agy : null;
+  const fiveBucket = agy ? agy.window5h : null;
+  const weekBucket = agy ? agy.window7d : null;
+  const fiveHourPct = cliQuotaBucketPct(fiveBucket);
+  const sevenDayPct = cliQuotaBucketPct(weekBucket);
+  const available = Boolean(quotas && quotas.available && agy);
+  const finite = [fiveHourPct, sevenDayPct].filter((value) => value !== null);
+  const lowByFive = fiveHourPct !== null && fiveHourPct < CLI_APP_QUOTA_WARN_FIVE_PCT;
+  const lowByWeek = sevenDayPct !== null && sevenDayPct < CLI_APP_QUOTA_WARN_WEEK_PCT;
+  const downgradeActive = available && (lowByFive || lowByWeek);
+  const failure = error && typeof error === 'object' ? error : null;
+  return {
+    ok: true,
+    available,
+    bridgeOnline: !failure,
+    fiveHourPct,
+    fiveHourResetAt: cliQuotaBucketReset(fiveBucket),
+    sevenDayPct,
+    sevenDayResetAt: cliQuotaBucketReset(weekBucket),
+    lowestRemainingPct: finite.length > 0 ? Math.min(...finite) : null,
+    downgradeActive,
+    downgradeReason: downgradeActive ? (lowByFive ? 'five-hour' : 'weekly') : '',
+    stale: !available,
+    sampledAt: Date.now(),
+    ...(failure
+      ? {
+          degraded: true,
+          code: failure.code || 'BRIDGE_ERROR',
+          error: failure.message || String(failure),
+        }
+      : {}),
+  };
+}
+
+/** `/bridge/status` 的只读统计 → `ui/src/main.mjs` 期望的 stats 顶栏摘要。 */
+function buildCliAppStatsPayload(status, windowLabel, error) {
+  const failure = error && typeof error === 'object' ? error : null;
+  const delta =
+    status && typeof status === 'object' && status.deltaLedger && typeof status.deltaLedger === 'object'
+      ? status.deltaLedger
+      : null;
+  const numeric = (value, fallback = 0) => {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : fallback;
+  };
+  const cacheHitRate = delta && delta.cacheHitRate !== undefined ? numeric(delta.cacheHitRate) : 0;
+  const available = Boolean(delta && delta.available !== false);
+  return {
+    ok: true,
+    window: windowLabel,
+    available,
+    bridgeOnline: !failure,
+    summary: failure
+      ? 'bridge stats unavailable'
+      : `bridge stats: cache hit ${Math.round(cacheHitRate * 100)}%`,
+    // 桥离线/失败时保持 stats=null，UI 不展示兜底 0% 误导数据。
+    stats: failure
+      ? null
+      : {
+          agyRun: {
+            resumeRate: 0,
+            failureRate: 0,
+            totalTurns: delta ? numeric(delta.totalTurns) : 0,
+            totalRequests: delta ? numeric(delta.totalRequests) : 0,
+          },
+          tokens: {
+            cacheHitRate,
+          },
+        },
+    freshness: status && typeof status === 'object' ? status.freshness ?? null : null,
+    counts:
+      status && typeof status === 'object' && status.counts && typeof status.counts === 'object'
+        ? status.counts
+        : {},
+    sampledAt: Date.now(),
+    ...(failure
+      ? {
+          degraded: true,
+          code: failure.code || 'BRIDGE_ERROR',
+          error: failure.message || String(failure),
+        }
+      : {}),
+  };
+}
+
 export async function dispatchTool(toolName, args, context = {}) {
   const contextOptions = context && typeof context === 'object' ? context : {};
   const hostSignal = contextOptions.signal;
@@ -1789,8 +2023,15 @@ export async function dispatchTool(toolName, args, context = {}) {
     delete payload.deadlineAtMs;
     delete payload.cacheDeadlineAt;
     delete payload.callDeadlineAtMs;
-    // dsh_session_manage 的轨道 A 需要 conversationId；其余工具仍剥离该控制字段。
-    if (toolName !== 'dsh_session_manage') delete payload.conversationId;
+    // dsh_session_manage 轨道 A 与 cli_app_get / cli_app_continue 需要 conversationId；
+    // 其余工具仍剥离该控制字段，避免进入严格的后端 schema。
+    if (
+      toolName !== 'dsh_session_manage' &&
+      toolName !== 'cli_app_get' &&
+      toolName !== 'cli_app_continue'
+    ) {
+      delete payload.conversationId;
+    }
     delete payload.bootId;
   }
   // 回包姿态：显式 `verbose: true` 或 `DSH_BRIDGE_VERBOSE_RESPONSE=1`（与稀疏模块同一判定）。
@@ -2055,6 +2296,24 @@ export async function dispatchTool(toolName, args, context = {}) {
       tool: toolName,
       code: 'INVALID_ACTION',
       error: `unsupported dsh_settings action: ${action}`,
+    });
+  }
+
+  // --- Bridge Settings MCP App entry: current settings summary + initial view ---
+  if (toolName === 'dsh_settings_panel') {
+    const result = await callToolBridge('/bridge/settings', {
+      scope: 'read',
+      method: 'GET',
+      timeoutMs: 15_000,
+      ...(hostSignal ? { signal: hostSignal } : {}),
+      ...(callerTicket !== '' ? { callerTicket } : {}),
+    });
+    const sparse = compactResponse(result, { verbose });
+    return okResult({
+      ...sparse,
+      initialView: 'settings',
+      _route: '/bridge/settings',
+      _scope: 'read',
     });
   }
 
@@ -2478,6 +2737,143 @@ export async function dispatchTool(toolName, args, context = {}) {
     return okResult({ ...sparse, _route: '/bridge/settings', _scope: 'read' });
   }
 
+  // --- MCP App 面板专用工具（app-only；完整 structuredContent，不稀疏裁剪） ---
+  if (toolName === 'cli_app_list') {
+    const listRes = await listCliSessions({
+      query: typeof payload.query === 'string' ? payload.query : '',
+      limit: payload.limit ?? 40,
+      roots: discoverDefaultRoots(),
+    });
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `Listed ${Array.isArray(listRes.sessions) ? listRes.sessions.length : 0} CLI sessions.`,
+        },
+      ],
+      structuredContent: {
+        ...listRes,
+        modelOptions: CLI_MODEL_OPTIONS,
+      },
+    };
+  }
+
+  if (toolName === 'cli_app_get') {
+    const detail = await getCliSessionDetail({
+      conversationId: payload.conversationId,
+      roots: discoverDefaultRoots(),
+    });
+    const ok = Boolean(detail && detail.ok === true);
+    return {
+      content: [
+        {
+          type: 'text',
+          text: ok
+            ? `Loaded ${detail.conversationId}`
+            : (detail && detail.error) || 'Failed to load session',
+        },
+      ],
+      structuredContent: {
+        ok,
+        selectedSession: ok ? detail : null,
+        bridgeOnline: Boolean(detail && detail.bridgeOnline),
+        ...(ok
+          ? {}
+          : {
+              code: (detail && detail.code) || 'GET_FAILED',
+              error: (detail && detail.error) || 'Failed to load session',
+            }),
+      },
+      ...(ok ? {} : { isError: true }),
+    };
+  }
+
+  if (toolName === 'cli_app_continue') {
+    const res = await continueCliSession({
+      conversationId: payload.conversationId,
+      prompt: payload.prompt,
+      model: payload.model,
+      effort: payload.effort,
+      cwd: payload.cwd,
+    });
+    const ok = Boolean(res && res.ok === true);
+    return {
+      content: [
+        {
+          type: 'text',
+          text: ok
+            ? res.text || `Done (${res.conversationId || 'cli session'})`
+            : (res && res.error) || 'Failed to continue CLI session',
+        },
+      ],
+      structuredContent: {
+        ...(res && typeof res === 'object' ? res : { ok: false, error: 'invalid continue result' }),
+        modelOptions: CLI_MODEL_OPTIONS,
+      },
+      ...(ok ? {} : { isError: true }),
+    };
+  }
+
+  if (toolName === 'cli_app_usage') {
+    let envelope = null;
+    let failure = null;
+    try {
+      envelope = await callToolBridge('/bridge/cli-sessions', {
+        scope: 'read',
+        method: 'GET',
+        timeoutMs: 10_000,
+        ...(callerTicket !== '' ? { callerTicket } : {}),
+      });
+    } catch (error) {
+      failure = error;
+    }
+    const payloadOut = buildCliAppUsagePayload(envelope, failure);
+    return {
+      content: [
+        {
+          type: 'text',
+          text: payloadOut.available
+            ? `Quota 5h=${payloadOut.fiveHourPct ?? '—'}% 7d=${payloadOut.sevenDayPct ?? '—'}%`
+            : `Quota unavailable${payloadOut.error ? `: ${payloadOut.error}` : ''}`,
+        },
+      ],
+      structuredContent: { ...payloadOut, _route: '/bridge/cli-sessions', _scope: 'read' },
+    };
+  }
+
+  if (toolName === 'cli_app_stats') {
+    const windowLabel =
+      typeof payload.window === 'string' && payload.window.trim() !== ''
+        ? payload.window.trim()
+        : '24h';
+    let statusRes = null;
+    let failure = null;
+    try {
+      statusRes = await callToolBridge('/bridge/status', {
+        scope: 'read',
+        method: 'GET',
+        timeoutMs: 10_000,
+        ...(callerTicket !== '' ? { callerTicket } : {}),
+      });
+    } catch (error) {
+      failure = error;
+    }
+    const payloadOut = buildCliAppStatsPayload(statusRes, windowLabel, failure);
+    return {
+      content: [
+        {
+          type: 'text',
+          text: payloadOut.stats
+            ? `Bridge stats: cache ${Math.round(
+                Number(payloadOut.stats.tokens?.cacheHitRate || 0) * 100,
+              )}%`
+            : `Bridge stats unavailable${payloadOut.error ? `: ${payloadOut.error}` : ''}`,
+        },
+      ],
+      structuredContent: { ...payloadOut, _route: '/bridge/status', _scope: 'read' },
+    };
+  }
+
   let route = ROUTES[toolName];
   if (!route) {
     return failResult({ tool: toolName, code: 'UNKNOWN_ROUTE', error: `no route is mapped for tool ${toolName}` });
@@ -2619,6 +3015,16 @@ function readAppHtml() {
   return readFileSync(target, 'utf8');
 }
 
+/** Bridge 设置入口：同一份 HTML 在 `</head>` 前注入初始视图标记。 */
+function readSettingsAppHtml() {
+  const html = readAppHtml();
+  const marker = '<script>window.__DSH_INITIAL_VIEW__="settings";</script>';
+  if (html.includes(marker)) return html;
+  const headClose = /<\/head>/i.exec(html);
+  if (!headClose) return `${marker}${html}`;
+  return `${html.slice(0, headClose.index)}${marker}${html.slice(headClose.index)}`;
+}
+
 /* ------------------------------------------------------------------ *
  * 启动
  * ------------------------------------------------------------------ */
@@ -2642,28 +3048,37 @@ startMcpStdioServer({
     const resources = [
       {
         uri: APP_URI,
-        name: 'CLI 会话 (DSH)',
+        name: 'Bridge 会话',
         description: 'DSH 会话流 + AGY/Codex 双 5h-7d 配额水位 + @[Quote] 引用面板',
+        mimeType: 'text/html;profile=mcp-app',
+        _meta: { ui: { prefersBorder: false, csp: { connectDomains: [] } } },
+      },
+      {
+        uri: SETTINGS_APP_URI,
+        name: 'Bridge 设置',
+        description: 'Bridge 统一设置面板：共享设置、预设切换与灰度开关',
         mimeType: 'text/html;profile=mcp-app',
         _meta: { ui: { prefersBorder: false, csp: { connectDomains: [] } } },
       },
     ];
     // 桥离线时资源列表仍然可用：面板自带离线骨架，不因 401 而不显示。
-    resources[0]._meta = {
-      ...resources[0]._meta,
-      'dsh-bridge/offline': !discovery.ok,
-      ...(discovery.ok ? {} : { 'dsh-bridge/offlineCode': discovery.code }),
-    };
+    for (const resource of resources) {
+      resource._meta = {
+        ...resource._meta,
+        'dsh-bridge/offline': !discovery.ok,
+        ...(discovery.ok ? {} : { 'dsh-bridge/offlineCode': discovery.code }),
+      };
+    }
     return resources;
   },
   async onReadResource(uri) {
-    if (uri !== APP_URI) return null;
+    if (uri !== APP_URI && uri !== SETTINGS_APP_URI) return null;
     return {
       contents: [
         {
-          uri: APP_URI,
+          uri,
           mimeType: 'text/html;profile=mcp-app',
-          text: readAppHtml(),
+          text: uri === SETTINGS_APP_URI ? readSettingsAppHtml() : readAppHtml(),
           _meta: { ui: { prefersBorder: false } },
         },
       ],

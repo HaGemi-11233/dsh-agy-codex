@@ -5,9 +5,9 @@
  *   1. 0 运行时外部依赖：客户端所有 import 只能是 `node:` 内置或客户端目录内的相对路径。
  *   2. 无缝接管命名：plugin.json name=dsh-bridge / version=0.99.2，mcp_config 指向 tri-agy-mcp.mjs。
  *   3. 三域密钥自动路由：read / consult / exec 各自命中正确路由，越域 403。
- *   4. stdio JSON-RPC：initialize + tools/list（27 个工具）+ NDJSON / Content-Length 双帧兼容。
+ *   4. stdio JSON-RPC：initialize + tools/list（33 个工具）+ NDJSON / Content-Length 双帧兼容。
  *   5. zero-hop：codex_consult 正常往返；hopDepth:1 被服务端 403 RECURSIVE_CONSULT_DENIED。
- *   6. MCP App：resources/list 与 resources/read 能读出 ui/cli-sessions.html。
+ *   6. MCP App：resources/list 与 resources/read 能读出 ui/cli-sessions.html 与 ui://dsh-bridge/settings.html。
  *
  * 测试全程在 `os.tmpdir()` 下建临时发现目录与工作区，绝不触碰真实 `~/.dsh`。
  */
@@ -29,8 +29,9 @@ const REPO_ROOT = path.resolve(HERE, '..');
 const CLIENT_ROOT = path.join(REPO_ROOT, 'clients', 'agy-plugin');
 const CLIENT_BIN = path.join(CLIENT_ROOT, 'bin', 'tri-agy-mcp.mjs');
 const APP_URI = 'ui://dsh-bridge/cli-sessions.html';
+const SETTINGS_APP_URI = 'ui://dsh-bridge/settings.html';
 
-/** 契约枚举：27 个工具（Batch C 新增 settings / session_manage / handoff_draft，另新增 dsh_pilots）。 */
+/** 契约枚举：33 个工具（Batch C 新增 settings / session_manage / handoff_draft，另新增 dsh_pilots、dsh_settings_panel 与 5 个面板专用 cli_app_*）。 */
 const EXPECTED_TOOLS = [
   // read
   'tri_status',
@@ -41,6 +42,7 @@ const EXPECTED_TOOLS = [
   'dsh_approve',
   'dsh_quote_session',
   'dsh_cli_sessions',
+  'dsh_settings_panel',
   'dsh_exec_status',
   // read（对话库：列表 / 检索 / 状态）
   'dsh_dialogue_library',
@@ -66,6 +68,12 @@ const EXPECTED_TOOLS = [
   'dsh_handoff_draft',
   // Batch D（主机预算校准/状态）
   'dsh_pilots',
+  // MCP App 面板专用（_meta.ui.visibility = ['app']）
+  'cli_app_usage',
+  'cli_app_stats',
+  'cli_app_list',
+  'cli_app_get',
+  'cli_app_continue',
 ];
 
 /* ------------------------------------------------------------------ *
@@ -219,6 +227,31 @@ before(async () => {
   const workspace = path.join(tmpDir, 'workspace');
   fs.mkdirSync(workspace, { recursive: true });
 
+  // 隔离的本地 CLI 会话根，供 cli_app_list / cli_app_get 读取（绝不触碰真实 ~/.gemini）。
+  const agyCliHome = path.join(tmpDir, 'agy-cli-home');
+  const cliSessionId = 'conv-p2b-cli-01';
+  const cliLogsDir = path.join(agyCliHome, 'brain', cliSessionId, '.system_generated', 'logs');
+  fs.mkdirSync(cliLogsDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(cliLogsDir, 'transcript.jsonl'),
+    [
+      JSON.stringify({
+        step_index: 0,
+        type: 'USER_INPUT',
+        created_at: '2026-12-01T00:00:00Z',
+        content: '<USER_REQUEST>Inspect bridge status</USER_REQUEST>',
+      }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-01T00:00:02Z',
+        model: 'gemini-4-hydrogen-low',
+        content: 'All good.',
+      }),
+    ].join('\n') + '\n',
+    'utf8',
+  );
+
   const codexCalls = [];
   const codexDriver = {
     async probe() {
@@ -267,6 +300,7 @@ before(async () => {
       // 最高优先级：显式发现文件（测试隔离，绝不读真实 ~/.dsh）。
       DSH_AGY_CLIENT_FILE: discoveryFile,
       DSH_BRIDGE_DSH_HOME: '',
+      AGY_CLI_HOME: agyCliHome,
       // Force the client to exercise its process-stable callerSessionId fallback.
       ANTIGRAVITY_CONVERSATION_ID: '',
       DSH_CALLER_SESSION_ID: '',
@@ -282,6 +316,8 @@ before(async () => {
   fixture.server = server;
   fixture.client = client;
   fixture.codexCalls = codexCalls;
+  fixture.agyCliHome = agyCliHome;
+  fixture.cliSessionId = cliSessionId;
 
   const init = await client.request('initialize', {
     protocolVersion: '2025-06-18',
@@ -328,7 +364,7 @@ test('initialize handshake identifies the thin client and echoes the protocol ve
  * 2. 工具表
  * ------------------------------------------------------------------ */
 
-test('tools/list exposes exactly the 27 contract tools with object schemas', async () => {
+test('tools/list exposes exactly the 33 contract tools with object schemas', async () => {
   const response = await fixture.client.request('tools/list', {});
   const tools = response.result?.tools;
   assert.ok(Array.isArray(tools), 'tools/list must return an array');
@@ -345,6 +381,83 @@ test('tools/list exposes exactly the 27 contract tools with object schemas', asy
   // 会话面板必须挂上 MCP App 资源，否则 AGY 不会渲染 aux_pane。
   const panel = tools.find((tool) => tool.name === 'dsh_cli_sessions');
   assert.equal(panel._meta?.ui?.resourceUri, APP_URI);
+  assert.equal(panel.title, 'Bridge 会话');
+  const panelEntrypoints = panel._meta?.['com.google.antigravity/ui']?.entrypoints || [];
+  assert.deepEqual(panelEntrypoints.map((entry) => entry.type), ['aux_pane', 'global']);
+  assert.deepEqual(panelEntrypoints.map((entry) => entry.title), ['Bridge 会话', 'Bridge 会话']);
+});
+
+test('cli_app_* tools are app-only and return complete structuredContent', async () => {
+  const response = await fixture.client.request('tools/list', {});
+  const tools = response.result?.tools || [];
+  for (const name of [
+    'cli_app_usage',
+    'cli_app_stats',
+    'cli_app_list',
+    'cli_app_get',
+    'cli_app_continue',
+  ]) {
+    const tool = tools.find((entry) => entry.name === name);
+    assert.ok(tool, `${name} must be advertised`);
+    assert.deepEqual(tool._meta?.ui?.visibility, ['app'], `${name} must be app-only`);
+  }
+
+  const listed = await fixture.client.callTool('cli_app_list', { query: '', limit: 10 });
+  assert.notEqual(listed.isError, true, `cli_app_list failed: ${JSON.stringify(listed)}`);
+  const listSc = listed.structuredContent;
+  assert.equal(listSc.ok, true);
+  assert.ok(Array.isArray(listSc.sessions), 'sessions must be a complete array');
+  assert.ok(
+    listSc.sessions.some((session) => session.conversationId === fixture.cliSessionId),
+    'cli_app_list must expose the isolated CLI session',
+  );
+  assert.ok(Array.isArray(listSc.modelOptions) && listSc.modelOptions.length > 0);
+  assert.equal(typeof listSc.bridgeOnline, 'boolean');
+  assert.ok(Array.isArray(listSc.warmSessionIds));
+
+  const detail = await fixture.client.callTool('cli_app_get', {
+    conversationId: fixture.cliSessionId,
+  });
+  assert.notEqual(detail.isError, true, `cli_app_get failed: ${JSON.stringify(detail)}`);
+  assert.equal(detail.structuredContent.ok, true);
+  assert.equal(detail.structuredContent.selectedSession?.conversationId, fixture.cliSessionId);
+  assert.ok(Array.isArray(detail.structuredContent.selectedSession?.turns));
+  assert.equal(typeof detail.structuredContent.bridgeOnline, 'boolean');
+
+  const usage = await fixture.client.callTool('cli_app_usage', {});
+  assert.notEqual(usage.isError, true, `cli_app_usage failed: ${JSON.stringify(usage)}`);
+  assert.equal(usage.structuredContent.ok, true);
+  assert.equal(usage.structuredContent._route, '/bridge/cli-sessions');
+  assert.equal(typeof usage.structuredContent.available, 'boolean');
+  for (const key of [
+    'fiveHourPct',
+    'sevenDayPct',
+    'fiveHourResetAt',
+    'sevenDayResetAt',
+    'stale',
+    'downgradeActive',
+  ]) {
+    assert.ok(key in usage.structuredContent, `cli_app_usage.${key} must be mapped`);
+  }
+
+  const stats = await fixture.client.callTool('cli_app_stats', { window: '24h' });
+  assert.notEqual(stats.isError, true, `cli_app_stats failed: ${JSON.stringify(stats)}`);
+  assert.equal(stats.structuredContent.ok, true);
+  assert.equal(stats.structuredContent._route, '/bridge/status');
+  assert.equal(stats.structuredContent.window, '24h');
+  assert.equal(typeof stats.structuredContent.stats?.agyRun?.resumeRate, 'number');
+  assert.equal(typeof stats.structuredContent.stats?.agyRun?.failureRate, 'number');
+  assert.equal(typeof stats.structuredContent.stats?.tokens?.cacheHitRate, 'number');
+
+  // 空 prompt 在本地即被拒绝，不会真的拉起 agy CLI 进程。
+  const continued = await fixture.client.callTool('cli_app_continue', {
+    conversationId: fixture.cliSessionId,
+    prompt: '',
+  });
+  assert.equal(continued.isError, true);
+  assert.equal(continued.structuredContent.ok, false);
+  assert.equal(continued.structuredContent.code, 'EMPTY_PROMPT');
+  assert.ok(Array.isArray(continued.structuredContent.modelOptions));
 });
 
 /* ------------------------------------------------------------------ *
@@ -653,6 +766,7 @@ test('resources/list and resources/read expose the single-file CLI sessions pane
 
   const panel = resources.find((resource) => resource.uri === APP_URI);
   assert.ok(panel, `resources/list must contain ${APP_URI}`);
+  assert.equal(panel.name, 'Bridge 会话');
   assert.equal(panel.mimeType, 'text/html;profile=mcp-app');
 
   const read = await fixture.client.request('resources/read', { uri: APP_URI });
@@ -671,6 +785,42 @@ test('resources/list and resources/read expose the single-file CLI sessions pane
   assert.match(html, /dsh_handoff_draft/);
   assert.match(html, /postMessage/);
   assert.doesNotMatch(html, /(?:src|href)=["']https?:\/\//i, 'the panel must not load remote assets');
+});
+
+test('dsh_settings_panel exposes the Bridge settings app and injects the settings initial view', async () => {
+  const list = await fixture.client.request('tools/list', {});
+  const tools = list.result?.tools || [];
+  const tool = tools.find((entry) => entry.name === 'dsh_settings_panel');
+  assert.ok(tool, 'dsh_settings_panel must be advertised');
+  assert.equal(tool.title, 'Bridge 设置');
+  assert.equal(tool._meta?.ui?.resourceUri, SETTINGS_APP_URI);
+  const entrypoints = tool._meta?.['com.google.antigravity/ui']?.entrypoints || [];
+  assert.deepEqual(entrypoints.map((entry) => entry.type), ['aux_pane', 'global']);
+  assert.deepEqual(entrypoints.map((entry) => entry.title), ['Bridge 设置', 'Bridge 设置']);
+
+  const resourceList = await fixture.client.request('resources/list', {});
+  const resources = resourceList.result?.resources || [];
+  const settingsResource = resources.find((resource) => resource.uri === SETTINGS_APP_URI);
+  assert.ok(settingsResource, `resources/list must contain ${SETTINGS_APP_URI}`);
+  assert.equal(settingsResource.name, 'Bridge 设置');
+  assert.equal(settingsResource.mimeType, 'text/html;profile=mcp-app');
+
+  const read = await fixture.client.request('resources/read', { uri: SETTINGS_APP_URI });
+  const contents = read.result?.contents;
+  assert.ok(Array.isArray(contents) && contents.length === 1, 'resources/read must return one content block');
+  assert.equal(contents[0].uri, SETTINGS_APP_URI);
+  assert.equal(contents[0].mimeType, 'text/html;profile=mcp-app');
+  const marker = '<script>window.__DSH_INITIAL_VIEW__="settings";</script>';
+  const html = contents[0].text;
+  assert.ok(html.includes(marker), 'settings resource must inject the initial view marker');
+  const headClose = /<\/head>/i.exec(html);
+  assert.ok(headClose, 'settings HTML must keep a closing head tag');
+  assert.ok(html.indexOf(marker) < headClose.index, 'initial view marker must sit before </head>');
+
+  const called = await fixture.client.callTool('dsh_settings_panel', {});
+  assert.notEqual(called.isError, true, `dsh_settings_panel failed: ${JSON.stringify(called)}`);
+  assert.equal(called.structuredContent?.ok, true);
+  assert.equal(called.structuredContent?.initialView, 'settings');
 });
 
 /* ------------------------------------------------------------------ *

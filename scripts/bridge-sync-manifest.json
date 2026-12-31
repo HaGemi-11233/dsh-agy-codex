@@ -254,7 +254,8 @@
           { "id": "dsh_settings", "pattern": "'dsh_settings'" },
           { "id": "dsh_session_manage", "pattern": "'dsh_session_manage'" },
           { "id": "dsh_handoff_draft", "pattern": "'dsh_handoff_draft'" },
-          { "id": "dsh_pilots", "pattern": "'dsh_pilots'" }
+          { "id": "dsh_pilots", "pattern": "'dsh_pilots'" },
+          { "id": "dsh_settings_panel", "pattern": "'dsh_settings_panel'" }
         ],
         "peer": [
           { "id": "getToolSpec", "pattern": "export function getToolSpec" },
@@ -268,7 +269,8 @@
           { "id": "dsh_settings", "pattern": "'dsh_settings'" },
           { "id": "dsh_session_manage", "pattern": "'dsh_session_manage'" },
           { "id": "dsh_handoff_draft", "pattern": "'dsh_handoff_draft'" },
-          { "id": "dsh_pilots", "pattern": "'dsh_pilots'" }
+          { "id": "dsh_pilots", "pattern": "'dsh_pilots'" },
+          { "id": "dsh_settings_panel", "pattern": "'dsh_settings_panel'" }
         ]
       }
     },

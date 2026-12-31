@@ -66,6 +66,7 @@ const EXPECTED_AGY_AUTO_ALLOW = Object.freeze([
   'dsh_approve',
   'dsh_quote_session',
   'dsh_cli_sessions',
+  'dsh_settings_panel',
   'dsh_dialogue_library',
   'codex_consult',
   'codex_review',

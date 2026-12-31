@@ -11,7 +11,20 @@ import {
 } from '@modelcontextprotocol/ext-apps';
 import { createHostAdapter } from './host-adapter.mjs';
 
-const app = createHostAdapter({ name: 'CLI 会话 (DSH)', version: '0.3.0', AppClass: App });
+const SETTINGS_VIEW = 'settings';
+const CONSOLE_VIEW = 'console';
+function normalizeInitialView(value) {
+  const raw = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  if (raw === SETTINGS_VIEW) return SETTINGS_VIEW;
+  if (raw === CONSOLE_VIEW) return CONSOLE_VIEW;
+  return '';
+}
+let initialView = normalizeInitialView(window.__DSH_INITIAL_VIEW__) || CONSOLE_VIEW;
+const app = createHostAdapter({
+  name: initialView === SETTINGS_VIEW ? 'Bridge 设置' : 'Bridge 会话',
+  version: '0.3.0',
+  AppClass: App,
+});
 
 // Keep in sync with agy-plugin/bin/lib/cli-sessions.mjs CLI_MODEL_OPTIONS.
 // Inlined on purpose: the MCP App bundle must not import server-side files.
@@ -84,6 +97,32 @@ let lastRadarHtml = '';
 let lastQuoteTrayHtml = '';
 let lastDetailHeaderHtml = '';
 let lastDetailScrollHtml = '';
+let initialSettingsRequested = false;
+
+function currentBrandTitle() {
+  return initialView === SETTINGS_VIEW ? 'Bridge 设置' : 'Bridge 会话';
+}
+
+/** 采纳宿主注入或工具回包里的 initialView；返回品牌是否需要重绘。 */
+function adoptInitialView(value) {
+  const next = normalizeInitialView(value);
+  if (!next || next === initialView) return false;
+  initialView = next;
+  lastTopbarTitleHtml = '';
+  return true;
+}
+
+/**
+ * 设置入口：自动激活「统一设置」视图，并主动拉取
+ * dsh_settings(action="get") 与 dsh_pilots(action="status")。
+ * openSettingsDialog() 内部先取 settings，再补 pilots；首屏不等会话列表。
+ */
+async function activateInitialSettingsView() {
+  if (initialView !== SETTINGS_VIEW || initialSettingsRequested) return;
+  if (!state.caps?.serverTools) return;
+  initialSettingsRequested = true;
+  await openSettingsDialog();
+}
 
 // Show a transient message by touching ONLY #toast-slot.
 // Never call render() here: a whole-page repaint would wipe the draft / scroll.
@@ -2847,7 +2886,7 @@ function renderTopbar() {
     <span class="status-dot ${state.bridgeOnline ? 'online' : ''}" title="${
       state.bridgeOnline ? 'DSH 桥在线（ACP 后台 + 按需 CLI）' : '独立本地模式（DSH 未运行）'
     }"></span>
-    <span class="topbar-brand">CLI 会话 (DSH)</span>
+    <span class="topbar-brand">${currentBrandTitle()}</span>
     <span class="badge badge-sessions">${state.sessions.length} 个会话</span>
   `;
   if (titleHtml !== lastTopbarTitleHtml) {
@@ -2973,18 +3012,24 @@ app.ontoolinput = ({ arguments: args }) => {
 
 app.ontoolresult = (result) => {
   const sc = result?.structuredContent;
-  if (!sc) return;
-  if (Array.isArray(sc.sessions)) state.sessions = sc.sessions;
-  state.bridgeOnline = Boolean(sc.bridgeOnline);
-  if (Array.isArray(sc.warmSessionIds)) state.warmSessionIds = sc.warmSessionIds;
-  adoptModelOptions(sc.modelOptions);
-  if (sc.selectedSession) {
-    state.selectedSession = sc.selectedSession;
-    state.selectedId = sc.selectedSession.conversationId || state.selectedId;
-  } else if (!state.selectedId && state.sessions[0]) {
-    state.selectedId = state.sessions[0].conversationId;
+  const incomingView = normalizeInitialView(
+    result?.initialView ?? result?._meta?.initialView ?? sc?.initialView,
+  );
+  const viewChanged = adoptInitialView(incomingView);
+  if (sc) {
+    if (Array.isArray(sc.sessions)) state.sessions = sc.sessions;
+    state.bridgeOnline = Boolean(sc.bridgeOnline);
+    if (Array.isArray(sc.warmSessionIds)) state.warmSessionIds = sc.warmSessionIds;
+    adoptModelOptions(sc.modelOptions);
+    if (sc.selectedSession) {
+      state.selectedSession = sc.selectedSession;
+      state.selectedId = sc.selectedSession.conversationId || state.selectedId;
+    } else if (!state.selectedId && state.sessions[0]) {
+      state.selectedId = state.sessions[0].conversationId;
+    }
   }
-  render();
+  if (sc || viewChanged) render();
+  if (initialView === SETTINGS_VIEW) void activateInitialSettingsView();
 };
 
 app.onhostcontextchanged = (ctx) => {
@@ -3017,5 +3062,10 @@ if (hostCtx?.styles?.variables) applyHostStyleVariables(hostCtx.styles.variables
 render();
 void refreshQuota();
 updatePolling();
-// 首屏列表可能还空着（render() 只画骨架）：不靠轮询等 10s，立即拉一次。
-if (state.sessions.length === 0) void refreshList({ silent: true });
+if (initialView === SETTINGS_VIEW) {
+  // Bridge 设置入口：统一设置视图直接可用，不被首屏会话列表阻塞。
+  void activateInitialSettingsView();
+} else if (state.sessions.length === 0) {
+  // 首屏列表可能还空着（render() 只画骨架）：不靠轮询等 10s，立即拉一次。
+  void refreshList({ silent: true });
+}

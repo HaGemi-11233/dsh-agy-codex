@@ -41,6 +41,9 @@
         "dsh_cli_sessions": {
           "approval_mode": "prompt"
         },
+        "dsh_settings_panel": {
+          "approval_mode": "prompt"
+        },
         "dsh_dialogue_library": {
           "approval_mode": "approve"
         },

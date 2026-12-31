@@ -71,6 +71,7 @@ const RAW_TOOLS = [
   ['dsh_approve', 'interaction', 'read', 'interactive', [false, false, false, false], true, true],
   ['dsh_quote_session', 'read', 'read', 'none', [true, false, true, false], true, true],
   ['dsh_cli_sessions', 'read', 'read', 'none', [true, false, true, false], true, false],
+  ['dsh_settings_panel', 'read', 'read', 'none', [true, false, true, false], true, false],
   ['dsh_dialogue_library', 'read', 'read', 'none', [true, false, true, false], true, true],
   ['dsh_dialogue_sync', 'sync', 'exec', 'stateful', [false, false, false, false], false, false],
   ['codex_consult', 'consult', 'consult', 'low', [false, false, false, true], true, false],

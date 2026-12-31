@@ -8,7 +8,7 @@
  *   1. both packages' `scripts.test` list every Batch A/B/C/D test and d-g;
  *   2. the compiled cli-sessions.html carries Batch C/D product markers and
  *      remains LF-identical across repos with zero `codex_` residue;
- *   3. clients/codex-plugin/.mcp.json mirrors the full 39-tool catalogue
+ *   3. clients/codex-plugin/.mcp.json mirrors the full 40-tool catalogue
  *      (including dsh_pilots) with catalog-driven approval modes;
  *   4. bridge-sync-manifest.json stays complete, declares the new exact /
  *      contract / UI markers, and passes a read-only bridge-sync check;
@@ -168,7 +168,7 @@ test('.mcp.json 与 tool-catalog 全量对齐，新工具默认 prompt', () => {
   const mcp = JSON.parse(fs.readFileSync(MCP_JSON, 'utf8'));
   const tools = mcp.mcpServers.tri_bridge.tools;
   const names = coreCatalog.listAllToolNames();
-  assert.equal(names.length, 39, 'source tool catalog must keep 39 tools after Batch C/D');
+  assert.equal(names.length, 40, 'source tool catalog must keep 40 tools after the Bridge settings panel');
   assert.deepEqual(clientCatalog.listAllToolNames(), names, 'thin client catalog must mirror the core catalog');
   assert.deepEqual(Object.keys(tools).sort(), [...names].sort(), '.mcp.json tools must mirror the catalog exactly');
 
