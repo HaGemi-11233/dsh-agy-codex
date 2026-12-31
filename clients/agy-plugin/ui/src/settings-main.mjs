@@ -8,7 +8,7 @@
  * `dsh_settings(get)` / `dsh_pilots(status)`.
  */
 
-import { createHostAdapter } from './host-adapter.mjs';
+import { createHostAdapter, connectPanel } from './host-adapter.mjs';
 import {
   DEFAULT_DISPATCH_MODEL_TARGET,
   FIRST_PACKET_GRACE_MS,
@@ -1538,6 +1538,8 @@ export function createSettingsPage(options = {}) {
     });
     state.client.subscribe((snapshot, event) => handleClientSnapshot(snapshot, event));
     host.ontoolresult = (result) => {
+      // A late launch packet must not overwrite a draft after fallback reads.
+      if (state.toolResultSeen || (state.busy !== 'boot' && state.snapshot.hasView)) return;
       state.toolResultSeen = true;
       state.client.consumeInitial(result);
     };
@@ -1546,7 +1548,7 @@ export function createSettingsPage(options = {}) {
     if (state.snapshot.hasView) render();
     let connectError = null;
     try {
-      await host.connect();
+      await connectPanel(host, doc);
     } catch (error) {
       connectError = error;
     }

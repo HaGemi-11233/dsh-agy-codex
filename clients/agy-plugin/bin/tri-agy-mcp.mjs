@@ -54,6 +54,8 @@ import {
   discoverDefaultRoots,
   getCliSessionDetail,
   listCliSessions,
+  openPanel,
+  panelEntry,
 } from './lib/cli-sessions.mjs';
 import { createComposerWaitRegistry } from './lib/bridge-capsule.mjs';
 import {
@@ -378,6 +380,7 @@ const TOOLS = [
       properties: {
         query: { type: 'string' },
         limit: { type: 'number' },
+        quick: { type: 'boolean' },
       },
       additionalProperties: false,
     },
@@ -2507,6 +2510,15 @@ async function readCodexDispatchModels(options = {}) {
 }
 
 export async function dispatchTool(toolName, args, context = {}) {
+  const view = panelEntry(toolName, args);
+  if (!view) return dispatchToolImpl(toolName, args, context);
+  return openPanel(view, signal => dispatchToolImpl(toolName, args, {
+    ...context,
+    signal: context?.signal ? AbortSignal.any([context.signal, signal]) : signal,
+  }));
+}
+
+async function dispatchToolImpl(toolName, args, context) {
   const contextOptions = context && typeof context === 'object' ? context : {};
   const hostSignal = contextOptions.signal;
   const payload = args && typeof args === 'object' ? { ...args } : {};
@@ -2910,7 +2922,7 @@ export async function dispatchTool(toolName, args, context = {}) {
       initialView: 'settings',
       _route: '/bridge/settings',
       _scope: 'read',
-    });
+    }, `Bridge 设置 · 版本 ${revision}`);
   }
 
   // --- Wave 3: optional merged first wait after chunk dispatch ------------
@@ -3341,6 +3353,7 @@ export async function dispatchTool(toolName, args, context = {}) {
     const listRes = await listCliSessions({
       query: typeof payload.query === 'string' ? payload.query : '',
       limit: payload.limit ?? 40,
+      quick: payload.quick === true,
       roots: discoverDefaultRoots(),
     });
     return {

@@ -9,7 +9,7 @@ import {
   applyDocumentTheme,
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
-import { createHostAdapter } from './host-adapter.mjs';
+import { createHostAdapter, connectPanel } from './host-adapter.mjs';
 
 // P0 Wave 0: 本面板只承载 Bridge 会话首屏。设置入口由侧栏按钮打开独立设置对话框，
 // 启动时不再把会话页包装成设置页。
@@ -37,7 +37,7 @@ const state = {
   selectedSession: null,
   selectedId: '',
   query: '',
-  bridgeOnline: false,
+  bridgeOnline: null,
   warmSessionIds: [],
   loadingList: false,
   // 首次 cli_app_list 是否已返回：空态必须等它变 true，绝不用 sessions.length 猜空列表。
@@ -618,7 +618,7 @@ function refreshList(opts = {}) {
     }
     return Promise.resolve();
   }
-  const args = { query: String(state.query || '').trim(), limit: 40 };
+  const args = { query: String(state.query || '').trim(), limit: 40, ...(!state.listLoaded ? { quick: true } : {}) };
   const key = JSON.stringify(args);
   const existing = listInFlight.get(key);
   if (existing) {
@@ -641,8 +641,15 @@ function refreshList(opts = {}) {
       const sc = res?.structuredContent;
       if (pending.request === listRequest && sc) {
         state.sessions = sc.sessions || [];
-        state.bridgeOnline = Boolean(sc.bridgeOnline);
-        state.warmSessionIds = sc.warmSessionIds || [];
+        if (sc.warmPending) {
+          // The visible list is ready. Rejoin the in-flight warm lookup silently.
+          queueMicrotask(() => {
+            if (pending.request === listRequest && !document.hidden) void refreshList({ silent: true });
+          });
+        } else {
+          state.bridgeOnline = Boolean(sc.bridgeOnline);
+          state.warmSessionIds = sc.warmSessionIds || [];
+        }
         adoptModelOptions(sc.modelOptions);
       }
     } catch (e) {
@@ -2985,7 +2992,7 @@ function renderTopbar() {
     : '';
   const titleHtml = `
     <span class="status-dot ${state.bridgeOnline ? 'online' : ''}" title="${
-      state.bridgeOnline ? 'DSH 桥在线（ACP 后台 + 按需 CLI）' : '独立本地模式（DSH 未运行）'
+      state.bridgeOnline === null ? '正在连接 DSH' : state.bridgeOnline ? 'DSH 桥在线（ACP 后台 + 按需 CLI）' : '独立本地模式（DSH 未运行）'
     }"></span>
     <span class="topbar-brand">${APP_TITLE}</span>
     <span class="badge badge-sessions">${state.sessions.length} 个会话</span>
@@ -3124,21 +3131,30 @@ app.ontoolinput = ({ arguments: args }) => {
   render();
 };
 
+function loadFirstDetail() {
+  if (state.selectedId && !state.selectedSession && !state.creatingNew && !detailRequest && state.caps?.serverTools) {
+    void openSession(state.selectedId);
+  }
+}
+
 app.ontoolresult = (result) => {
   const sc = result?.structuredContent;
-  if (sc) {
-    if (Array.isArray(sc.sessions)) state.sessions = sc.sessions;
-    state.bridgeOnline = Boolean(sc.bridgeOnline);
-    if (Array.isArray(sc.warmSessionIds)) state.warmSessionIds = sc.warmSessionIds;
-    adoptModelOptions(sc.modelOptions);
-    if (sc.selectedSession) {
-      state.selectedSession = sc.selectedSession;
-      state.selectedId = sc.selectedSession.conversationId || state.selectedId;
-    } else if (!state.selectedId && state.sessions[0]) {
-      state.selectedId = state.sessions[0].conversationId;
-    }
-    render();
+  // A DSH feed from /bridge/cli-sessions is not a list of AGY conversations.
+  if (!sc || sc.pending || !Array.isArray(sc.sessions) || !Array.isArray(sc.modelOptions)) return;
+  if (state.listLoaded || listRequest || detailRequest || state.creatingNew) return;
+  state.sessions = sc.sessions;
+  state.listLoaded = true;
+  state.bridgeOnline = Boolean(sc.bridgeOnline);
+  if (Array.isArray(sc.warmSessionIds)) state.warmSessionIds = sc.warmSessionIds;
+  adoptModelOptions(sc.modelOptions);
+  if (sc.selectedSession && (!state.selectedId || state.selectedId === sc.selectedSession.conversationId)) {
+    state.selectedSession = sc.selectedSession;
+    state.selectedId = sc.selectedSession.conversationId;
+  } else if (!state.selectedId) {
+    state.selectedId = sc.selectedConversationId || sc.sessions[0]?.conversationId || '';
   }
+  render();
+  loadFirstDetail();
 };
 
 app.onhostcontextchanged = (ctx) => {
@@ -3163,13 +3179,13 @@ document.addEventListener('visibilitychange', () => {
 // 窗口获得焦点也补一次：切回窗口时标签页可能一直可见，visibilitychange 不会触发。
 window.addEventListener('focus', () => refreshOnResume());
 
-await app.connect();
+await connectPanel(app);
 state.caps = app.getHostCapabilities() || {};
 const hostCtx = app.getHostContext();
 if (hostCtx?.theme) applyDocumentTheme(hostCtx.theme);
 if (hostCtx?.styles?.variables) applyHostStyleVariables(hostCtx.styles.variables);
 render();
 updatePolling();
-// 阶段 1/2：首帧只画骨架 + 顶部进度条；随后显式拉取会话列表并展示 loading 态。
-// 配额、桥管理器与外派历史由 refreshList 完成后的 scheduleDeferredBoot() 延迟加载。
-void refreshList();
+loadFirstDetail();
+if (state.listLoaded) scheduleDeferredBoot();
+else void refreshList();

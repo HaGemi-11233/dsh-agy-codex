@@ -587,3 +587,26 @@ export function createHostAdapter({ name = 'CLI 会话 (DSH)', version = '0.2.3'
     ? new VsCodeHostAdapter({ name, version })
     : new McpAppHostAdapter({ name, version, AppClass });
 }
+
+// Keep the real host handshake alive. A slow host can still finish while the
+// user sees a recovery action, without retrying a mutation or opening a socket.
+export async function connectPanel(host, doc = globalThis.document) {
+  const notice = doc?.getElementById?.('bridge-connect-notice');
+  function show(message) {
+    if (!notice) return;
+    notice.hidden = false;
+    notice.querySelector('span').textContent = message;
+    notice.querySelector('button').onclick = () => doc.defaultView?.location?.reload();
+  }
+  const timer = setTimeout(() => show('宿主连接较慢，仍在等待响应。'), 3500);
+  try {
+    const connected = await host.connect();
+    if (notice) notice.hidden = true;
+    return connected;
+  } catch (error) {
+    show('未能连接宿主，请重新加载面板。');
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}

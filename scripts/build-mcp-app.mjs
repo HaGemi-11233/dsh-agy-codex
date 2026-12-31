@@ -127,10 +127,22 @@ function renderHtml({ app, title, rootId, css, js }) {
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="dsh-app" content="${app}" />
   <title>${title}</title>
-  <style>${safeCss}</style>
+  <style>${safeCss}
+    .bridge-opening {display:none}
+    #${rootId}:empty + .bridge-opening {display:flex;align-items:center;gap:10px;padding:22px;font:14px/1.5 system-ui;color:inherit}
+    .bridge-opening::before {content:"";height:14px;width:14px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%}
+    @media (prefers-reduced-motion:no-preference) {
+      .bridge-opening::before {animation:bridge-spin .9s linear infinite}
+      @keyframes bridge-spin {to {transform:rotate(360deg)}}
+    }
+    #bridge-connect-notice:not([hidden]) {display:flex;align-items:center;justify-content:center;gap:10px;position:fixed;z-index:9999;inset:auto 14px 14px;background:Canvas;color:CanvasText;padding:12px;border:1px solid #8888;border-radius:10px;font:13px/1.5 system-ui}
+    #bridge-connect-notice button {color:inherit;background:none;border:1px solid #8888;border-radius:6px;padding:5px 10px;cursor:pointer}
+  </style>
 </head>
 <body>
   <div id="${rootId}"></div>
+  <div class="bridge-opening" role="status">${app === 'settings' ? '正在打开 Bridge 设置…' : '正在打开 Bridge 会话…'}</div>
+  <div id="bridge-connect-notice" role="status" hidden><span></span><button type="button">重新加载</button></div>
   <script type="module">${safeJs}</script>
 </body>
 </html>

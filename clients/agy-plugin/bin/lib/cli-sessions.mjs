@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { readdir, readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { callBridge } from './bridge-client.mjs';
@@ -328,9 +329,9 @@ async function readSummariesMap(cliHome) {
   return map;
 }
 
-async function fetchWarmStatusSafe() {
+export async function fetchWarmStatusSafe(signal) {
   try {
-    const res = await callBridge('/bridge/cli/warm', { method: 'GET', timeoutMs: 900 });
+    const res = await callBridge('/bridge/cli/warm', { method: 'GET', timeoutMs: 900, signal });
     const sessions = Array.isArray(res?.warmPool?.sessions) ? res.warmPool.sessions : [];
     const warmIds = sessions.map((s) => s.conversationId).filter(Boolean);
     // P-07：桥端在同一个探测响应里带回「会话 -> 通道来源」映射（conversationId -> meta）。
@@ -477,124 +478,178 @@ export function discoverDefaultRoots(customHome) {
   ];
 }
 
-/** 扫描单个数据根：`<root>/brain/<conversationId>/.system_generated/logs/transcript.jsonl`。 */
-function collectRootSessions({ path: rootPath, sourceApp, summariesMap, warmState }) {
-  const brainDir = join(rootPath, 'brain');
-  const presenceDir = join(rootPath, 'presence');
+// Keep small previews only. No transcript text or live bridge state enters this cache.
+const previews = new Map();
+const MAX_PREVIEWS = 512;
 
-  let dirs = [];
+async function scanRoot(spec) {
+  const brain = join(spec.path, 'brain');
+  let dirs;
   try {
-    dirs = readdirSync(brainDir, { withFileTypes: true }).filter(
-      (d) => d.isDirectory() && isValidConversationId(d.name),
-    );
+    dirs = await readdir(brain, { withFileTypes: true });
   } catch {
-    dirs = [];
+    return [];
   }
-
-  const sessions = [];
-  for (const d of dirs) {
-    const cid = d.name;
-    const txPath = join(brainDir, cid, '.system_generated', 'logs', 'transcript.jsonl');
-    if (!existsSync(txPath)) continue;
-
-    let raw = '';
-    let mtimeMs = 0;
+  const rows = await Promise.all(dirs.filter(d => d.isDirectory() && isValidConversationId(d.name)).map(async d => {
+    const txPath = join(brain, d.name, '.system_generated', 'logs', 'transcript.jsonl');
     try {
-      mtimeMs = Math.round(statSync(txPath).mtimeMs);
-      raw = readFileSync(txPath, 'utf8');
+      const info = await stat(txPath);
+      if (!info.isFile()) return null;
+      return { spec, cid: d.name, txPath, info };
     } catch {
-      continue;
+      return null;
     }
-
-    const parsed = summarizeTranscriptLines(raw);
-    const row = summariesMap.get(cid);
-    const { workspace, workspaceName } = cleanWorkspaceUri(row?.workspace_uris);
-
-    const rawTitle = (row?.title && String(row.title).trim()) || '';
-    const preview = parsed.firstUser || stripPromptEnvelope(String(row?.preview || ''));
-    const oneLinePreview = preview.replace(/\s+/g, ' ').trim();
-    const title = rawTitle || (oneLinePreview ? oneLinePreview.slice(0, 46) : `CLI ${cid.slice(0, 8)}`);
-
-    const updatedAtMs = mtimeMs || (parsed.lastCreatedAt ? Date.parse(parsed.lastCreatedAt) : 0) || 0;
-    const updatedAt = updatedAtMs ? new Date(updatedAtMs).toISOString() : parsed.lastCreatedAt || '';
-
-    sessions.push({
-      conversationId: cid,
-      shortId: cid.slice(0, 8),
-      title,
-      preview: oneLinePreview.slice(0, 180),
-      lastReplyPreview: parsed.lastAssistant.replace(/\s+/g, ' ').trim().slice(0, 180),
-      turnCount: parsed.turnCount,
-      stepCount: parsed.stepCount || row?.step_count || 0,
-      errorCount: parsed.errorCount,
-      model: parsed.model || '',
-      usage: parsed.usage,
-      workspace,
-      workspaceName,
-      updatedAt,
-      updatedAtMs,
-      warm: warmState.warmIds.has(cid),
-      channel: channelLabelOf(warmState.channels?.[cid]),
-      quotaDowngraded: Boolean(warmState.channels?.[cid]?.quotaDowngraded),
-      hasLock: existsSync(join(presenceDir, `${cid}.lock`)),
-      sourceApp,
-      resourceUri: `cli-session://${cid}`,
-    });
-  }
-  return sessions;
+  }));
+  return rows.filter(Boolean);
 }
 
-export async function listCliSessions({ query = '', limit = 40, cliHome, roots, warmProvider } = {}) {
-  const rootSpecs = normalizeRootSpecs(roots, resolveCliHome(cliHome));
-  // 测试接缝：允许注入桥端探测结果（默认仍走真实 /bridge/cli/warm）。
-  const fetchWarm = typeof warmProvider === 'function' ? warmProvider : fetchWarmStatusSafe;
+async function previewOf({ txPath, info }) {
+  const stamp = [info.ino, info.size, info.mtimeMs, info.ctimeMs].join('/');
+  const hit = previews.get(txPath);
+  if (hit?.stamp === stamp) return hit.preview;
+  const parsed = summarizeTranscriptLines(await readFile(txPath, 'utf8'));
+  parsed.firstUser = parsed.firstUser.replace(/\s+/g, ' ').trim().slice(0, 180);
+  parsed.lastAssistant = parsed.lastAssistant.replace(/\s+/g, ' ').trim().slice(0, 180);
+  previews.delete(txPath);
+  previews.set(txPath, { stamp, preview: parsed });
+  if (previews.size > MAX_PREVIEWS) previews.delete(previews.keys().next().value);
+  return parsed;
+}
 
-  const [summariesMaps, warmState] = await Promise.all([
-    Promise.all(rootSpecs.map((spec) => readSummariesMap(spec.path))),
-    fetchWarm(),
-  ]);
+async function sessionCard(candidate, summariesMap) {
+  const { spec, cid, info } = candidate;
+  const presenceDir = join(spec.path, 'presence');
+  const parsed = await previewOf(candidate);
+  const mtimeMs = Math.round(info.mtimeMs);
+  const row = summariesMap.get(cid);
+  const { workspace, workspaceName } = cleanWorkspaceUri(row?.workspace_uris);
 
-  // 多根合并：同一 conversationId 只留 `updatedAtMs` 最新的那条（持平时先出现的根优先）。
-  const merged = new Map();
-  for (let i = 0; i < rootSpecs.length; i += 1) {
-    const spec = rootSpecs[i];
-    for (const entry of collectRootSessions({
-      path: spec.path,
-      sourceApp: spec.sourceApp,
-      summariesMap: summariesMaps[i] || new Map(),
-      warmState,
-    })) {
-      const prev = merged.get(entry.conversationId);
-      if (!prev || entry.updatedAtMs > prev.updatedAtMs) merged.set(entry.conversationId, entry);
-    }
+  const rawTitle = (row?.title && String(row.title).trim()) || '';
+  const preview = parsed.firstUser || stripPromptEnvelope(String(row?.preview || ''));
+  const oneLinePreview = preview.replace(/\s+/g, ' ').trim();
+  const title = rawTitle || (oneLinePreview ? oneLinePreview.slice(0, 46) : `CLI ${cid.slice(0, 8)}`);
+
+  const updatedAtMs = mtimeMs || (parsed.lastCreatedAt ? Date.parse(parsed.lastCreatedAt) : 0) || 0;
+  const updatedAt = updatedAtMs ? new Date(updatedAtMs).toISOString() : parsed.lastCreatedAt || '';
+
+  return {
+    conversationId: cid,
+    shortId: cid.slice(0, 8),
+    title,
+    preview: oneLinePreview.slice(0, 180),
+    lastReplyPreview: parsed.lastAssistant.replace(/\s+/g, ' ').trim().slice(0, 180),
+    turnCount: parsed.turnCount,
+    stepCount: parsed.stepCount || row?.step_count || 0,
+    errorCount: parsed.errorCount,
+    model: parsed.model || '',
+    usage: { ...parsed.usage },
+    workspace,
+    workspaceName,
+    updatedAt,
+    updatedAtMs,
+    hasLock: existsSync(join(presenceDir, `${cid}.lock`)),
+    sourceApp: spec.sourceApp,
+    resourceUri: `cli-session://${cid}`,
+  };
+}
+
+export function panelEntry(name, args) {
+  if (name === 'dsh_settings_panel') return 'settings';
+  if (name !== 'dsh_cli_sessions') return '';
+  if (args?.conversationId || args?.sessionId || args?.query || args?.limit != null || args?.verbose === true) return '';
+  return 'sessions';
+}
+
+// The host can wait for tools/call before mounting the HTML. Only panel entry
+// points may yield a loading packet. Reads with explicit targets always finish.
+export async function openPanel(initialView, load, budgetMs = 120) {
+  const controller = new AbortController();
+  let timer;
+  try {
+    return await Promise.race([
+      load(controller.signal),
+      new Promise(resolve => {
+        timer = setTimeout(() => {
+          resolve({
+            content: [{ type: 'text', text: initialView === 'sessions' ? '正在加载 Bridge 会话…' : '正在读取 Bridge 设置…' }],
+            structuredContent: { ok: true, initialView, pending: true },
+          });
+          controller.abort();
+        }, budgetMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
   }
+}
 
-  const sessions = [...merged.values()];
-  sessions.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+async function warmForList(fetchWarm, quick) {
+  if (!quick) return fetchWarm();
+  let timer;
+  try {
+    return await Promise.race([
+      fetchWarm(),
+      new Promise(resolve => {
+        timer = setTimeout(() => resolve({ pending: true, warmIds: new Set() }), 70);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
+export async function listCliSessions({ query = '', limit = 40, cliHome, roots, warmProvider, quick = false } = {}) {
+  const rootSpecs = normalizeRootSpecs(roots, resolveCliHome(cliHome));
   const q = String(query || '').trim().toLowerCase();
-  const filtered = q
-    ? sessions.filter((s) =>
-        [
-          s.conversationId,
-          s.title,
-          s.preview,
-          s.lastReplyPreview,
-          s.workspace,
-          s.model,
-        ].some((field) => String(field || '').toLowerCase().includes(q)),
-      )
-    : sessions;
-
-  const cap = Math.max(1, Math.min(100, Number(limit) || 40));
+  const cap = Math.max(1, Math.min(100, Math.floor(Number(limit) || 40)));
+  const fetchWarm = typeof warmProvider === 'function' ? warmProvider : fetchWarmStatusSafe;
+  const [listed, warm] = await Promise.all([listLocalCards(rootSpecs, q, cap), warmForList(fetchWarm, quick)]);
   return {
     ok: true,
     cliHome: rootSpecs[0]?.path || resolveCliHome(cliHome),
-    bridgeOnline: warmState.bridgeOnline,
-    warmSessionIds: [...warmState.warmIds],
-    totalCount: filtered.length,
-    sessions: filtered.slice(0, cap),
+    ...(warm.pending ? { warmPending: true } : { bridgeOnline: warm.bridgeOnline, warmSessionIds: [...warm.warmIds] }),
+    totalCount: listed.count,
+    sessions: listed.cards.map(card => ({
+      ...card,
+      warm: warm.warmIds.has(card.conversationId),
+      channel: channelLabelOf(warm.channels?.[card.conversationId]),
+      quotaDowngraded: Boolean(warm.channels?.[card.conversationId]?.quotaDowngraded),
+    })),
   };
+}
+
+async function listLocalCards(roots, query, limit) {
+  const [candidates, maps] = await Promise.all([
+    Promise.all(roots.map(scanRoot)),
+    Promise.all(roots.map(spec => readSummariesMap(spec.path))),
+  ]);
+  const summaries = new Map(roots.map((root, i) => [root, maps[i]]));
+  const merged = new Map();
+  for (const row of candidates.flat()) {
+    const prior = merged.get(row.cid);
+    if (!prior || row.info.mtimeMs > prior.info.mtimeMs) merged.set(row.cid, row);
+  }
+  const sorted = [...merged.values()].sort((a, b) => b.info.mtimeMs - a.info.mtimeMs);
+  // Without a filter only the visible page needs parsing. Search still checks
+  // every candidate, in small batches so a long history cannot flood the heap.
+  const cards = [];
+  let count = 0;
+  let unreadable = 0;
+  for (let i = 0; i < sorted.length;) {
+    const size = query ? 12 : Math.min(12, limit - cards.length);
+    if (!size) break;
+    const chunk = sorted.slice(i, i + size);
+    i += size;
+    const batch = await Promise.all(chunk.map(row => sessionCard(row, summaries.get(row.spec)).catch(() => null)));
+    for (const card of batch) {
+      if (!card) { unreadable++; continue; }
+      if (query && ![card.conversationId, card.title, card.preview, card.lastReplyPreview, card.workspace, card.model]
+        .some(value => String(value || '').toLowerCase().includes(query))) continue;
+      count++;
+      if (cards.length < limit) cards.push(card);
+    }
+  }
+  return { cards, count: query ? count : sorted.length - unreadable };
 }
 
 export async function getCliSessionDetail({

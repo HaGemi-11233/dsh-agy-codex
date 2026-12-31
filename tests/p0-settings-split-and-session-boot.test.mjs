@@ -337,6 +337,10 @@ test('P0 gates 1 & 2: standalone settings page and complete first packet stay in
   assert.equal(fullPage.calls.length, 0);
   assert.equal(fullPage.page.getState().snapshot.hasView, true);
   assert.equal(fullPage.page.getState().snapshot.hasPilots, true);
+  const loaded = fullPage.page.getState();
+  loaded.draft.values.set('collabWait.maxWaitMs', 92000);
+  loaded.host.ontoolresult({ structuredContent: packet });
+  assert.equal(loaded.draft.values.get('collabWait.maxWaitMs'), 92000, 'late launch packets preserve edits');
   fullPage.page.dispose();
 
   const fullClientCalls = [];

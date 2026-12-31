@@ -18,7 +18,7 @@ export const SETTINGS_TOOLS = SETTINGS_TOOL_NAMES;
 export const REVISION_CONFLICT = 'REVISION_CONFLICT';
 export const REVISION_CONFLICT_CODE = REVISION_CONFLICT;
 export const DEFAULT_TOOL_TIMEOUT_MS = 20_000;
-export const FIRST_PACKET_GRACE_MS = 1_200;
+export const FIRST_PACKET_GRACE_MS = 180;
 
 /** `dsh_settings` probe actions used by the CDP / dispatch-model cards. */
 export const SETTINGS_PROBE_ACTIONS = Object.freeze({
