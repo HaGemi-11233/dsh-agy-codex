@@ -52,11 +52,11 @@ export const REQUIRED_IDS = Object.freeze({
     'vendor-agy-fast',
     'progress-rules',
     'l2-worker-supervisor',
-    'pilot-policy',
     'archive-policy',
     'conversation-service',
   ]),
   projection: Object.freeze([
+    'pilot-policy',
     'wait-contract',
     'inline-source-scan',
     'dialogue-source-reader',
@@ -83,6 +83,7 @@ const KNOWN_PROJECTIONS = new Set([
   'read-guard-dual-discovery',
   'ui-product-markers',
   'ui-source-product',
+  'dual-settings-policy',
 ]);
 const KNOWN_CONTRACTS = new Set([
   'doctor-production-live-fast-probe',
@@ -740,6 +741,72 @@ function projectSourceCodeText(text, options = {}) {
     .join('\n');
 }
 
+// Project only known product differences. Never strip text from the peer:
+// every remaining line, including shared logic and UI strings, must match.
+export function projectDualSettings(file, text) {
+  switch (file) {
+    case 'pilot-policy.mjs':
+      return text
+        .replace("const DEFAULT_PRODUCT_SCOPE = 'dsh-agy-codex';", "const DEFAULT_PRODUCT_SCOPE = 'dsh-agy-bridge';")
+        .replace('The four independent', 'The three independent')
+        .replace(/  Object\.freeze\(\{\n    key: 'pilots\.codexLongWait',[\s\S]+?\n  \}\),\n/, '')
+        .replace(/    if \(dual && definition\.pilotId === 'codexLongWait'\) \{[\s\S]+?\n    \} else \{\n([\s\S]+?)\n    \}\n\n    if \(!capabilityResolved\)/, (_, body) =>
+          body.replace(/^  /gm, '') + '\n\n    if (!capabilityResolved)')
+        .replace(/    const fixedProductBoundary = dual && definition\.pilotId === 'codexLongWait';\n    if \(!fixedProductBoundary\) \{\n([\s\S]+?)\n    \}/, (_, body) => body.replace(/^  /gm, ''));
+    case 'panel-preferences.mjs':
+      return text
+        .replace('(5 fields)', '(4 fields)')
+        .replace("  'modelScene.codexModel',\n", '')
+        .replace('/** Flatten', `// Accept only fields that this product can render, including older host packets.
+const PILOT_IDS = new Set(['asyncEventWake', 'bridgeCapsule', 'autoArchiveOldSession']);
+
+export function supportsPanelField(key, endpoint) {
+  if (endpoint && endpoint !== 'dsh' && endpoint !== 'agy') return false;
+  if (typeof key !== 'string') return false;
+  if (key.startsWith('pilots.')) return PILOT_IDS.has(key.slice(7));
+  if (key.startsWith('modelScene.')) return HIDDEN_DAILY_MODEL_SCENE_KEYS.includes(key);
+  if (key.startsWith('endpointQuota.')) return key.startsWith('endpointQuota.agy.');
+  if (/^diagnostics\\..+Status$/.test(key)) return ['diagnostics.dshStatus', 'diagnostics.agyStatus'].includes(key);
+  return true;
+}
+
+/** Flatten`)
+        .replace('      if (seen.has(field.key)) continue;', `      if (!supportsPanelField(field.key, field.endpoint || fieldMetaFor(view, field.key)?.endpoint)) continue;
+      if (seen.has(field.key)) continue;`)
+        .replace('    if (excluded.has(field.key)) return false;', `    if (!supportsPanelField(field.key, field.endpoint || fieldMetaFor(view, field.key)?.endpoint)) return false;
+    if (excluded.has(field.key)) return false;`)
+        .replace("if (id !== '' && !ids.includes(id))", 'if (PILOT_IDS.has(id) && !ids.includes(id))');
+    case 'bridge-settings.mjs':
+      return "import { supportsPanelField } from './panel-preferences.mjs';\n\n" + text
+        .replace("  codex: 'Codex',\n", '')
+        .replaceAll('(agy|codex)', '(agy)')
+        .replace(/  const ids = \['dsh', 'agy', 'codex'\];[\s\S]+?  const allIds = \[\.\.\.ids, \.\.\.extras\];/, '  const allIds = Object.keys(UNIFIED_ENDPOINT_LABELS);')
+        .replace(/  Object\.freeze\(\{\n    id: 'codexLongWait',[\s\S]+?\n  \}\),\n/, '')
+        .replace("  const forcedUnsupported = definition.id === 'codexLongWait';\n", '')
+        .replace("forcedUnsupported\n    ? 'unsupported'\n    : Object.prototype", 'Object.prototype')
+        .replace('!forcedUnsupported\n    && entry.effectiveActive', 'entry.effectiveActive')
+        .replace(/\/\*\*\n \* Render the diagnostics "experimental automation"[\s\S]+? \*\//, '/** Render supported pilot switches and capability badges. */')
+        .replace('4 个独立实验开关', '${PILOT_SWITCH_DEFINITIONS.length} 个独立实验开关')
+        .replace('  if (endpoint && !endpointVisible(states, endpoint))', `  if (!supportsPanelField(fieldKey, endpoint)) return '';
+  if (endpoint && !endpointVisible(states, endpoint))`)
+        .replace(/(Array\.isArray\(preview\.(\w+)\) \? preview\.\2) : \[\];/g, '$1.filter((item) => supportsPanelField(item?.key ?? item)) : [];')
+        .replace('未检测到 DSH，已切换为双端自适应文案（AGY / Codex）。', '未检测到 DSH，当前仅显示 AGY 可用设置。')
+        .replace('已检测到 DSH，显示三端完整文案（DSH / AGY / Codex）。', '已检测到 DSH，显示 DSH 与 AGY 设置。');
+    case 'settings-main.mjs':
+      return text
+        .replace('  collectPilotIds,', '  collectPilotIds,\n  supportsPanelField,')
+        .replace('    const list = Array.isArray(items) ? items : [];', '    const list = Array.isArray(items) ? items.filter((item) => supportsPanelField(item?.key ?? item)) : [];')
+        .replace(/        const pilotCount = isRecord\(view\.pilots\)[\s\S]+?\.length;\n/, '        const pilotCount = collectPilotIds({ ...view, pilots: view.pilots || state.snapshot.pilots }).length;\n')
+        .replace("id !== '' && id !== 'autoArchiveOldSession'", "supportsPanelField('pilots.' + id) && id !== 'autoArchiveOldSession'")
+        .replace(/    const ids = \['dsh', 'agy'\];\n    for \(const id of Object.keys\(states\)\) \{[\s\S]+?\n    \}/, '    const ids = Object.keys(ENDPOINT_LABELS);')
+        .replace(/  function viewIsDualProduct\(view\) \{[\s\S]+?\n  \}\n\n/, '')
+        .replace('    const dual = viewIsDualProduct(view);\n', '')
+        .replace("      if (dual && target !== DEFAULT_DISPATCH_MODEL_TARGET) continue;\n      if (!dual && !isModelEndpointVisible(view, field, target)) continue;", "      if (target !== DEFAULT_DISPATCH_MODEL_TARGET || !isModelEndpointVisible(view, field, target)) continue;");
+    default:
+      return text;
+  }
+}
+
 function checkUiSourceProjection({ repoRoot, peerRepo, entry }) {
   const options = entry.options || {};
   const srcDirAbs = resolveInside(repoRoot, entry.sourceDir, 'sourceDir');
@@ -775,7 +842,8 @@ function checkUiSourceProjection({ repoRoot, peerRepo, entry }) {
   let sourcePresent = false;
   let missingSourceFiles = [];
   let sourceViolations = [];
-  let differingFiles = [];
+  const differingFiles = [];
+  const projectedFiles = requiredFiles.filter((file) => options.productFiles?.includes(file));
   if (srcSt && srcSt.isDirectory()) {
     sourcePresent = true;
     const srcFiles = listFilesRecursive(srcDirAbs, entry.pattern);
@@ -785,7 +853,13 @@ function checkUiSourceProjection({ repoRoot, peerRepo, entry }) {
       if (!srcFiles.includes(file) || !peerFiles.includes(file)) continue;
       const srcRead = readRepoFile(repoRoot, `${entry.sourceDir}/${file}`, 'ui-src');
       const peerRead = readRepoFile(peerRepo, `${entry.peerDir}/${file}`, 'ui-src');
-      if (srcRead.ok && peerRead.ok && normalizeLf(srcRead.text) !== normalizeLf(peerRead.text)) {
+      if (!srcRead.ok || !peerRead.ok) {
+        differingFiles.push(file);
+        continue;
+      }
+      const source = normalizeLf(srcRead.text);
+      const expected = projectedFiles.includes(file) ? projectDualSettings(file, source) : source;
+      if (expected !== normalizeLf(peerRead.text)) {
         differingFiles.push(file);
       }
     }
@@ -813,14 +887,15 @@ function checkUiSourceProjection({ repoRoot, peerRepo, entry }) {
     peer: entry.peerDir,
     detail: ok
       ? sourcePresent
-        ? `both UI source trees satisfy ${requiredFiles.length} required product files with equal LF-normalized bytes`
+        ? `${requiredFiles.length - projectedFiles.length} identical UI files (LF normalized), ${projectedFiles.length} product projections` +
+          (projectedFiles.length ? ` (${projectedFiles.join(', ')})` : '')
         : `source UI src absent (single-file UI); peer UI sources satisfy ${requiredFiles.length} required product files`
       : [
           missingPeerFiles.length ? `peer missing: ${missingPeerFiles.join(', ')}` : '',
           peerViolations.length ? `peer forbidden: ${peerViolations.join(', ')}` : '',
           missingSourceFiles.length ? `source missing: ${missingSourceFiles.join(', ')}` : '',
           sourceViolations.length ? `source forbidden: ${sourceViolations.join(', ')}` : '',
-          differingFiles.length ? `source/peer LF bytes differ: ${differingFiles.join(', ')}` : '',
+          differingFiles.length ? `expected/peer LF bytes differ: ${differingFiles.join(', ')}` : '',
         ]
           .filter(Boolean)
           .join('; '),
@@ -846,6 +921,14 @@ function checkProjectionEntry({ repoRoot, peerRepo, entry }) {
   }
   const options = entry.options || {};
   try {
+    if (entry.projection === 'dual-settings-policy') {
+      const expected = projectDualSettings('pilot-policy.mjs', normalizeLf(src.text));
+      const ok = expected === normalizeLf(peer.text) && !/codex|三端/i.test(peer.text);
+      return {
+        id: entry.id, mode: 'projection', ok, status: ok ? 'OK' : 'DRIFT',
+        detail: ok ? 'dual pilot policy matches' : 'dual pilot policy differs from the product projection',
+      };
+    }
     if (
       entry.projection === 'wait-contract-codex-caller' ||
       entry.projection === 'inline-source-scan-policy-import' ||

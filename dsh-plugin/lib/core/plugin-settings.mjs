@@ -26,7 +26,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import {
   PILOT_DEFINITIONS,
@@ -231,6 +231,7 @@ function readJsonObject(filePath) {
     const missing = error && typeof error === 'object' && error.code === 'ENOENT';
     return {
       exists: !missing,
+      code: missing ? 'MISSING' : 'UNREADABLE',
       valid: false,
       value: null,
       error: missing ? null : errorMessage(error),
@@ -244,6 +245,9 @@ function readJsonObject(filePath) {
     const parsed = JSON.parse(trimmed);
     if (!isPlainObject(parsed)) {
       return { exists: true, valid: false, value: null, error: 'settings root must be a JSON object' };
+    }
+    if (Object.hasOwn(parsed, 'schemaVersion') && parsed.schemaVersion !== SETTINGS_SCHEMA_VERSION) {
+      return { exists: true, valid: false, value: null, code: 'UNSUPPORTED_SCHEMA', error: 'unsupported settings schemaVersion' };
     }
     return { exists: true, valid: true, value: parsed, error: null };
   } catch (error) {
@@ -394,7 +398,7 @@ function buildSnapshot(document, options = {}) {
     typeof source.updatedAt === 'string' && source.updatedAt.trim() !== ''
       ? source.updatedAt
       : new Date().toISOString();
-  const values = { tokenUsageMode: normalizeTokenUsageMode(source.tokenUsageMode) };
+  const values = resolveHookValues(source);
   if (Object.prototype.hasOwnProperty.call(source, 'progressRules')) {
     values.progressRules = cloneValue(source.progressRules);
   }
@@ -610,19 +614,82 @@ function mergeLeafPatch(target, patch) {
  * @param {Record<string, any>} paths
  * @returns {{ ok: boolean, code?: string, error?: string, source?: string, raw?: Record<string, any>, revision?: number }}
  */
+// Serialize the revision check, document commit and derived snapshot across hosts.
+function withSettingsLock(settingsPath, commit) {
+  const lock = settingsPath + '.lock';
+  const owner = { pid: process.pid, bootId: randomUUID() };
+  const deadline = Date.now() + 5000;
+  try {
+    fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
+    while (true) {
+      try {
+        fs.writeFileSync(lock, JSON.stringify(owner), { flag: 'wx', mode: 0o600 });
+        break;
+      } catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+        if (reapDeadWriter(lock)) continue;
+        if (Date.now() >= deadline) {
+          return { ok: false, code: 'LOCK_TIMEOUT', error: 'settings writer is busy' };
+        }
+        sleepSync(10);
+      }
+    }
+  } catch (error) {
+    return { ok: false, code: 'WRITE_FAILED', error: error.message, preserved: true };
+  }
+  try {
+    return commit();
+  } finally {
+    try {
+      if (JSON.parse(fs.readFileSync(lock, 'utf8')).bootId === owner.bootId) fs.unlinkSync(lock);
+    } catch { /* Never remove another writer's lock. */ }
+  }
+}
+
+// Multiple waiters may have observed the same dead PID. Only the elected
+// reaper may unlink, after verifying the exact owner again under the claim.
+function reapDeadWriter(lock) {
+  const claim = lock + '.reap';
+  try {
+    const owner = JSON.parse(fs.readFileSync(lock, 'utf8'));
+    if (!Number.isSafeInteger(owner.pid) || owner.pid <= 0 || !owner.bootId) return false;
+    try {
+      process.kill(owner.pid, 0);
+      return false;
+    } catch (error) {
+      if (error.code !== 'ESRCH') return false;
+    }
+    fs.writeFileSync(claim, '', { flag: 'wx', mode: 0o600 });
+    try {
+      if (JSON.parse(fs.readFileSync(lock, 'utf8')).bootId !== owner.bootId) return false;
+      fs.unlinkSync(lock);
+      return true;
+    } finally {
+      fs.unlinkSync(claim);
+    }
+  } catch {
+    // Another process may still be writing its lock or have just released it.
+    return false;
+  }
+}
+
+// Resolve only persisted inputs. Each hook applies its own process environment.
+function resolveHookValues(document) {
+  const preset = unifiedReadBasePreset(document);
+  const saved = (key) => unifiedResolveSavedValue(document, key, preset).value;
+  return {
+    tokenUsageMode: normalizeTokenUsageMode(saved('tokenUsageMode')),
+    softWarnTokens: saved('modeBudget.softWarnTokens'),
+    hardStopTokens: saved('modeBudget.maxContextTokens'),
+    readGuardDedup: saved('modeBudget.readDedupe') !== false,
+  };
+}
+
 function loadWriteBaseline(paths) {
   const current = readJsonObject(paths.settingsPath);
   if (current.exists) {
     if (!current.valid) {
-      return { ok: false, code: 'INVALID_SETTINGS', error: current.error || 'settings file is invalid' };
-    }
-    const schemaVersion = current.value.schemaVersion;
-    if (Number.isInteger(schemaVersion) && schemaVersion !== SETTINGS_SCHEMA_VERSION) {
-      return {
-        ok: false,
-        code: 'UNSUPPORTED_SCHEMA_VERSION',
-        error: `unsupported settings schemaVersion: ${schemaVersion}`,
-      };
+      return { ok: false, code: current.code || 'INVALID_JSON', error: current.error || 'settings file is invalid' };
     }
     return {
       ok: true,
@@ -633,6 +700,9 @@ function loadWriteBaseline(paths) {
   }
 
   const legacy = readJsonObject(paths.legacyPath);
+  if (legacy.exists && !legacy.valid) {
+    return { ok: false, code: legacy.code || 'INVALID_JSON', error: legacy.error };
+  }
   if (legacy.exists && legacy.valid) {
     return {
       ok: true,
@@ -751,8 +821,12 @@ function validatePatch(patch, options) {
 export function patchSharedSettings(patch, options = {}) {
   const normalized = normalizeOptions(options);
   const paths = pathsFromOptions(normalized);
-  const validation = validatePatch(patch, normalized);
+  const validation = validatePatch(normalizeOverridePatch(patch), normalized);
   if (!validation.ok) return { ...validation, settingsPath: paths.settingsPath };
+  return withSettingsLock(paths.settingsPath, () => commitPatch(validation, normalized, paths));
+}
+
+function commitPatch(validation, normalized, paths) {
 
   const baseline = loadWriteBaseline(paths);
   if (!baseline.ok) {
@@ -1314,7 +1388,8 @@ const UNIFIED_FIELD_DEFINITIONS = Object.freeze([
     key: 'modeBudget.readDedupe',
     group: 'mode_budget',
     label: '读文件去重',
-    description: '命中缓存的读文件请求不重复发给模型；所有预设强制开启。',
+    description: '命中缓存的读文件请求不重复发给模型；所有预设默认开启。',
+    env: Object.freeze(['DSH_BRIDGE_READ_GUARD_DEDUP']),
     type: 'boolean',
     default: true,
     appliesWhen: 'next_turn',
@@ -2636,6 +2711,26 @@ function unifiedRemoveInheritance(document, key) {
   unifiedRemovePinnedKey(document, clean);
 }
 
+// Preserve unknown objects as opaque values. Expand known field groups
+// before validation so the checked keys are exactly the keys we write.
+function normalizeOverridePatch(patch) {
+  if (!unifiedIsPlainObject(patch?.overrides)) return patch;
+  const overrides = Object.create(null);
+  function visit(entries, prefix) {
+    for (const [name, value] of Object.entries(entries)) {
+      const key = prefix + name;
+      if (unifiedIsPlainObject(value) && !unifiedFindFieldDefinition(key)
+        && UNIFIED_FIELD_DEFINITIONS.some((field) => field.key.startsWith(key + '.'))) {
+        visit(value, key + '.');
+      } else {
+        overrides[key] = value;
+      }
+    }
+  }
+  visit(patch.overrides, '');
+  return { ...patch, overrides };
+}
+
 /** @param {Record<string, any>} document @param {Record<string, any>} entries */
 function unifiedApplyOverrideEntries(document, entries) {
   if (!unifiedIsPlainObject(entries)) return;
@@ -2645,12 +2740,7 @@ function unifiedApplyOverrideEntries(document, entries) {
       unifiedRemoveInheritance(document, key);
       continue;
     }
-    const isContainer =
-      unifiedIsPlainObject(value)
-      && !unifiedFindFieldDefinition(key)
-      && UNIFIED_FIELD_DEFINITIONS.some((definition) => definition.key.startsWith(`${key}.`));
-    if (isContainer) unifiedApplyOverrideEntries(document, value);
-    else unifiedSetOverrideValue(document, key, value);
+    unifiedSetOverrideValue(document, key, value);
   }
 }
 

@@ -19,6 +19,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { killProcessTree } from '../../core/exec-engine.mjs';
+import { resolveDispatchModelSelection } from '../../core/model-catalog.mjs';
 
 import { sanitizePeerSpawnEnv, sanitizeSpawnEnv } from '../../core/security-policy.mjs';
 
@@ -557,9 +558,19 @@ export class AcpClient {
     const result = await this.#request('session/new', params, { timeoutMs: this.connectTimeoutMs });
     const sessionId = String((result && result.sessionId) || '').trim();
     if (sessionId === '') throw rpcError('session/new returned no sessionId', 'ACP_RPC_ERROR');
-    const session = { sessionId, cwd: params.cwd, turn: null };
+    const session = {
+      sessionId, cwd: params.cwd, turn: null,
+      currentModelId: String(result?.models?.currentModelId || '').trim(),
+    };
     this.sessions.set(sessionId, session);
     return session;
+  }
+
+  /** A JSON-RPC success acknowledges the switch. Never infer success from the prompt alone. */
+  async setModel({ sessionId, modelId, timeoutMs = this.requestTimeoutMs }) {
+    const response = await this.#request('session/set_model', { sessionId, modelId }, { timeoutMs });
+    if (!response || response.ok === false || response.success === false) return '';
+    return String(response.currentModelId || response.modelId || response.models?.currentModelId || modelId).trim();
   }
 
   /**
@@ -714,19 +725,38 @@ export async function runViaAcp(opts = {}) {
       Number.isFinite(Number(options.timeoutSec)) && Number(options.timeoutSec) > 0
         ? Number(options.timeoutSec) * 1000
         : client.requestTimeoutMs;
+    const { model: requestedModel } = resolveDispatchModelSelection(options.model);
+    let confirmedModel = session.currentModelId || '';
+    let switchFailure = '';
+    if (requestedModel && requestedModel !== confirmedModel) {
+      try {
+        confirmedModel = await client.setModel({ sessionId: session.sessionId, modelId: requestedModel, timeoutMs });
+        if (!confirmedModel) switchFailure = 'unconfirmed';
+      } catch (error) {
+        // A failed switch never replays a prompt or claims the requested model.
+        confirmedModel = '';
+        switchFailure = error?.code === 'ACP_TIMEOUT' ? 'timeout' : 'rejected';
+      }
+    }
     const turned = await client.prompt({
       sessionId: session.sessionId,
       prompt,
       timeoutMs,
       onUpdate: options.onProgress,
     });
+    confirmedModel = String(turned.result?.modelId || turned.result?.model || confirmedModel || '').trim();
     return {
       ok: true,
       provider: 'agy',
       engine: 'acp',
       text: turned.text,
       conversationId: session.sessionId,
-      model: String(options.model || ''),
+      requestedModel,
+      confirmedModel: confirmedModel || null,
+      model: confirmedModel || null,
+      modelConfirmationStatus: confirmedModel ? 'confirmed' : 'unconfirmed',
+      ...(requestedModel && requestedModel !== confirmedModel ? { fallbackFrom: requestedModel } : {}),
+      ...(switchFailure ? { modelSwitchFailureKind: switchFailure } : {}),
       usage: turned.usage,
       elapsedMs: Date.now() - startedAt,
       sandboxMode: 'read-only',

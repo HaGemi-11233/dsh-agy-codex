@@ -2177,6 +2177,9 @@ async function runDoctor(options = {}) {
       const mark = entry.status === 'ok' ? 'PASS' : 'FAIL';
       process.stdout.write(`[${mark}] ${id} — ${title}\n`);
       process.stdout.write(`        ${entry.detail}\n`);
+      if (id === 'stdio-e2e-handshake') {
+        process.stdout.write('? 当前已打开的 AGY 会话 MCP 进程版本需重载插件/重启 Antigravity 生效\n');
+      }
       if (entry.status !== 'ok' && entry.evidence) {
         process.stdout.write(`        ${entry.evidence.replace(/\n/g, '\n        ')}\n`);
       }

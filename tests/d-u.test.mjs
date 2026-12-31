@@ -365,11 +365,16 @@ test('Chunk U static contract: mirror, zero peer tool prefix, Track A hooks and 
     if (!PEER_UI_SRC) continue;
     const peerFile = path.join(PEER_UI_SRC, file);
     if (!fs.existsSync(peerFile)) continue;
-    assert.equal(
-      normalizeLf(local),
-      normalizeLf(readText(peerFile)),
-      `dual-repo UI source must be LF-identical: ${file}`,
-    );
+    const peer = readText(peerFile);
+    if (file === 'bridge-settings.mjs') {
+      assert.match(local, /pilots\.codexLongWait/);
+      assert.doesNotMatch(peer, /codex|三端/i);
+      for (const id of ['asyncEventWake', 'bridgeCapsule', 'autoArchiveOldSession']) {
+        assert.ok(local.includes('pilots.' + id) && peer.includes('pilots.' + id), id);
+      }
+    } else {
+      assert.equal(normalizeLf(local), normalizeLf(peer), `shared UI module differs: ${file}`);
+    }
   }
 
   const buildScript = [

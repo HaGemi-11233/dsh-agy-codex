@@ -242,7 +242,11 @@ function readClientDiscoveryFresh(env = process.env) {
     };
   }
 
-  const host = className(data.host) || '127.0.0.1';
+  const literal = className(data.host).toLowerCase() || '127.0.0.1';
+  if (!['127.0.0.1', 'localhost', '::1', '[::1]'].includes(literal)) {
+    return { ok: false, code: 'NON_LOOPBACK_DISCOVERY', error: 'Bridge must be local' };
+  }
+  const host = literal === '::1' ? '[::1]' : literal;
   const url = `http://${host}:${port}`;
   const bootId = firstText(data.bootId, data.instanceId);
   const signature = stat ? statSignature(stat) : '';
@@ -513,6 +517,9 @@ export function waitOptions(args = {}) {
  * 期间先于调用方 `timeoutMs` 断开并误报 `DSH_BRIDGE_OFFLINE`。
  */
 function httpRequestOnce({ host, port, path, method, headers, bodyText, timeoutMs, signal }) {
+  if (!['127.0.0.1', 'localhost', '::1', '[::1]'].includes(host)) {
+    throw Object.assign(new Error('Bridge must be local'), { code: 'NON_LOOPBACK_DISCOVERY' });
+  }
   return new Promise((resolvePromise, rejectPromise) => {
     const abortSignal = usableAbortSignal(signal) ? signal : null;
     if (abortSignal && abortSignal.aborted) {

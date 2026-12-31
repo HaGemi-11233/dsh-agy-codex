@@ -24,6 +24,8 @@ import { compactResponse, isVerboseResponse } from '../core/sparse-response.mjs'
 import { ACTIVE_TASK_STATUSES, computeEffectiveWaitBudget, normalizeWaitOutcome } from '../core/wait-contract.mjs';
 import { resolvePeerCallMode } from '../core/tool-catalog.mjs';
 import { isPilotEffectiveActive } from '../core/pilot-policy.mjs';
+import { readSharedSettings } from '../core/plugin-settings.mjs';
+import { resolveSavedDispatchModel } from '../core/model-catalog.mjs';
 
 export const TOOL_NAMES = Object.freeze({
   status: 'bridge_status',
@@ -1317,7 +1319,12 @@ export async function registerUnifiedDshTools(ctx, deps = {}) {
           const timeoutSec = asPositiveInt(args.timeoutSec, 240);
           const sandboxMode = asEnum(args.sandboxMode, SANDBOX_MODES, 'read-only');
           const taskId = asText(args.taskId).trim();
-          const model = asText(args.model).trim();
+          const requested = asText(args.model).trim();
+          const { model } = resolveSavedDispatchModel({
+            model: requested,
+            target: entry.provider,
+            settings: requested ? null : readSharedSettings({ settingsPath: options.settingsPath }),
+          });
           const conversationId = entry.provider === 'codex' ? '' : asText(args.conversationId).trim();
           const callerSessionId = trustedCallerSessionId(exec);
           const modeDecision = resolveDshPeerCallMode(args, options);
@@ -1345,7 +1352,7 @@ export async function registerUnifiedDshTools(ctx, deps = {}) {
             approvalPolicy: 'never',
             mode: entry.provider === 'codex' ? 'codex_run' : 'agy_run',
           };
-          payload.model = model;
+          if (model) payload.model = model;
           if (conversationId !== '') payload.conversationId = conversationId;
 
           /**

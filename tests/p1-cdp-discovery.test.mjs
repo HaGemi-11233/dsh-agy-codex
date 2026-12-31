@@ -210,6 +210,9 @@ test('honors a valid DSH_BRIDGE_CDP_PORT and cross-checks same-port port-file WS
   assert.equal(noFile.ok, true);
   assert.equal(noFile.source, 'env');
   assert.equal(noFile.wsPathVerified, false);
+  assert.equal(noFile.discovered, true);
+  assert.equal(noFile.verified, false);
+  assert.equal(noFile.matched, false);
   assert.ok(noFile.warnings.includes('ws-path-unverified'));
 
   const mismatchRoot = path.join(root, 'mismatch');
@@ -493,6 +496,8 @@ test('selects the only page target and returns a sanitized candidate summary', a
   assert.equal(result.status, 'resolved');
   assert.equal(result.targetStatus, 'unique');
   assert.equal(result.target.id, 'page-abcdef123456');
+  assert.equal(result.verified, true);
+  assert.equal(result.matched, true);
   assert.equal(result.target.type, 'page');
   assert.equal(
     result.target.webSocketDebuggerUrl,
@@ -791,7 +796,10 @@ test('toPublicCdpDiagnostics strips websocket URLs, target fields and page conte
   }
   assert.equal(digest.ok, true);
   assert.equal(digest.targetStatus, 'unique');
-  assert.equal(digest.browser.includes('[redacted-ws-url]'), true);
+  assert.equal(digest.browser, 'Antigravity/1.0');
+  const unsafe = toPublicCdpDiagnostics({ browser: 'C:\\Temp\\host', protocolVersion: '1.3 /home/private' });
+  assert.equal(unsafe.browser, null);
+  assert.equal(unsafe.protocolVersion, '1.3');
   assert.equal(digest.error, null);
   assert.deepEqual(digest.warnings, []);
   assert.equal(Object.hasOwn(digest, 'target'), false);

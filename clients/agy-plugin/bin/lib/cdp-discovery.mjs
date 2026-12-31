@@ -165,14 +165,12 @@ function clipText(value, maxLength) {
   return text ? text.slice(0, maxLength) : null;
 }
 
-function sanitizePublicText(value, maxLength) {
+function sanitizePublicText(value, product = false) {
   if (typeof value !== 'string') return null;
-  const cleaned = value
-    .replace(/wss?:\/\/[^\s"'<>]*/gi, '[redacted-ws-url]')
-    .replace(/webSocketDebuggerUrl/gi, '[redacted-field]')
-    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
-    .trim();
-  return cleaned ? cleaned.slice(0, maxLength) : null;
+  const version = product
+    ? /^[A-Za-z][A-Za-z0-9._-]{0,47}\/\d{1,8}(?:\.\d{1,8}){0,5}(?=\s|$)/
+    : /^\d{1,8}(?:\.\d{1,8}){0,4}(?=\s|$)/;
+  return value.trim().match(version)?.[0] ?? null;
 }
 
 function sanitizeIsoTimestamp(value) {
@@ -481,6 +479,12 @@ function writeCache(key, value, ttlMs) {
 }
 
 function finalizeResult(result, cacheKey, cacheTtlMs) {
+  // An open port or a single page alone is insufficient to identify this app.
+  result.discovered = result.candidates.length > 0;
+  result.verified = result.wsPathVerified && result.discovered;
+  result.matched = result.ok && result.verified && result.targetStatus === 'unique'
+    && Boolean(result.target?.id)
+    && new URL(result.target.webSocketDebuggerUrl).pathname === '/devtools/page/' + result.target.id;
   result.cached = false;
   result.cacheAgeMs = 0;
   result.checkedAt = new Date().toISOString();
@@ -791,8 +795,12 @@ export function toPublicCdpDiagnostics(result) {
       port: Number.isInteger(input.port) && input.port >= 1 && input.port <= 65535
         ? input.port
         : null,
-      browser: sanitizePublicText(input.browser, 160),
-      protocolVersion: sanitizePublicText(input.protocolVersion, 40),
+      browser: sanitizePublicText(input.browser, true),
+      protocolVersion: sanitizePublicText(input.protocolVersion),
+      discovered: input.discovered === true,
+      verified: input.verified === true && input.wsPathVerified === true,
+      matched: ok && input.matched === true && input.targetStatus === 'unique'
+        && input.verified === true && input.wsPathVerified === true,
       wsPathVerified: input.wsPathVerified === true,
       envPortInvalid: input.envPortInvalid === true,
       candidates,

@@ -20,6 +20,7 @@
 
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -55,7 +56,10 @@ import {
   listCliSessions,
 } from './lib/cli-sessions.mjs';
 import { createComposerWaitRegistry } from './lib/bridge-capsule.mjs';
-import { probeBridgeCapsuleCapability } from './lib/capsule-injector.mjs';
+import {
+  COMPOSER_WORLD_NAME, createComposerSubmissionMonitor,
+  evaluateCapabilitiesThroughClient, probeBridgeCapsuleCapability,
+} from './lib/capsule-injector.mjs';
 import {
   discoverCdpTarget,
   getCdpLaunchGuide,
@@ -1502,6 +1506,117 @@ let waitContextSequence = 0;
  * least one wait is active, so overlapping waits never overwrite each other.
  */
 const composerWaitRegistry = createComposerWaitRegistry();
+const pageWaitScopes = new Set();
+
+// Only a unique page on a port verified against the app's DevToolsActivePort
+// may receive CDP commands. Route through the same pinned loopback as discovery.
+async function connectComposerPage(discovery) {
+  if (!discovery?.matched || !discovery.verified || typeof WebSocket !== 'function') return null;
+  const url = new URL(discovery.target.webSocketDebuggerUrl);
+  url.hostname = '127.0.0.1';
+  const socket = new WebSocket(url);
+  const client = new EventEmitter();
+  client.targetId = discovery.target.id;
+  const pending = new Map();
+  let seq = 0;
+  const close = () => {
+    for (const request of pending.values()) request.reject(new Error('CDP_DISCONNECTED'));
+    pending.clear();
+    if (socket.readyState < WebSocket.CLOSING) socket.close();
+  };
+  client.close = close;
+  socket.addEventListener('close', close);
+  socket.addEventListener('error', close);
+  socket.addEventListener('message', ({ data }) => {
+    let packet;
+    try { packet = JSON.parse(data); } catch { return; }
+    if (!packet || typeof packet !== 'object') return;
+    if (typeof packet.method === 'string' && packet.method.startsWith('Runtime.')) {
+      client.emit(packet.method, packet.params);
+      return;
+    }
+    const request = pending.get(packet.id);
+    if (!request) return;
+    if (packet.error) request.reject(new Error('CDP_COMMAND_FAILED'));
+    else request.resolve(packet.result);
+  });
+  const invoke = async (id, start) => {
+    const timer = setTimeout(close, 800);
+    try {
+      return await new Promise((resolve, reject) => {
+        pending.set(id, { resolve, reject });
+        start(resolve);
+      });
+    } finally {
+      clearTimeout(timer);
+      pending.delete(id);
+    }
+  };
+  await invoke(0, (resolve) => socket.addEventListener('open', () => resolve(), { once: true }));
+  client.send = (method, params) => {
+    if (socket.readyState !== WebSocket.OPEN) return Promise.reject(new Error('CDP_DISCONNECTED'));
+    const id = ++seq;
+    return invoke(id, () => socket.send(JSON.stringify({ id, method, params })));
+  };
+  return client;
+}
+
+async function probeComposerPage(discovery) {
+  const client = await connectComposerPage(discovery);
+  if (!client) return null;
+  try {
+    const tree = await client.send('Page.getFrameTree', {});
+    const frameId = tree?.frameTree?.frame?.id;
+    client.composerContextId = null;
+    client.on('Runtime.executionContextCreated', ({ context } = {}) => {
+      if (frameId && context?.name === COMPOSER_WORLD_NAME && context.auxData?.frameId === frameId) {
+        client.composerContextId = context.id;
+      }
+    });
+    await client.send('Runtime.enable', {});
+    return await evaluateCapabilitiesThroughClient(client);
+  } finally {
+    client.close();
+  }
+}
+
+// A page submission contains no DSH id. Bind it to one active wait only,
+// and never guess which wait a shared page belongs to during overlap.
+let activePageMonitor = null;
+function refreshPageMonitor() {
+  const ids = composerWaitRegistry.getActiveWaitContextIds();
+  const scope = !composerWaitMonitor && ids.length === 1 && pageWaitScopes.has(ids[0]) ? ids[0] : '';
+  if (scope && activePageMonitor?.scope === scope) return;
+  const prior = activePageMonitor;
+  prior?.monitor?.stop();
+  const owner = { scope };
+  activePageMonitor = owner;
+  owner.ready = (async () => {
+    await prior?.ready;
+    if (prior?.monitor) await prior.monitor.stop();
+    prior?.client?.close();
+    if (activePageMonitor !== owner || !scope) return;
+    const discovery = await discoverCdpTarget();
+    if (activePageMonitor !== owner || !discovery.matched) return;
+    const client = await connectComposerPage(discovery);
+    if (!client) return;
+    if (activePageMonitor !== owner) return client.close();
+    owner.client = client;
+    owner.monitor = createComposerSubmissionMonitor({
+      cdp: client,
+      waitContextId: scope,
+      onComposerSubmitted(event) {
+        if (activePageMonitor === owner) composerWaitRegistry.notifyComposerSubmit(event);
+      },
+    });
+    const result = await owner.monitor.start();
+    if (!result.ok) client.close();
+  })().catch(() => {
+    // CDP discovery is optional. The signal watcher remains authoritative.
+    owner.client?.close();
+  });
+}
+
 
 function attachComposerWaitMonitorBridge() {
   if (!composerWaitMonitor || composerWaitMonitorBridge) return;
@@ -1551,6 +1666,7 @@ function detachComposerWaitMonitorBridge() {
 export function setComposerWaitMonitor(monitor) {
   detachComposerWaitMonitorBridge();
   composerWaitMonitor = monitor && typeof monitor === 'object' ? monitor : null;
+  refreshPageMonitor();
   if (!composerWaitMonitor) return null;
   // Mirror the historical per-wait attach: install only while a wait is active.
   if (composerWaitMonitorUsers > 0) attachComposerWaitMonitorBridge();
@@ -1653,6 +1769,7 @@ function createWaitSteerBridge({ env = process.env, hostSignal, startedAt, conte
   const controller = new AbortController();
   const cleanups = [];
   let composerInterrupted = false;
+  let interruptedSessionId = '';
   let disposed = false;
   const steerEnabled = isSteerCheckEnabled(env);
   const watcher = steerEnabled
@@ -1679,9 +1796,10 @@ function createWaitSteerBridge({ env = process.env, hostSignal, startedAt, conte
   // always released in dispose() (reachable from every finally block).
   let unsubscribeComposerWait = null;
   let registrySubscribed = false;
+  let waitContextId;
   if (steerEnabled) {
     waitContextSequence += 1;
-    const waitContextId = `dsh-wait-${process.pid}-${waitContextSequence}-${randomUUID()}`;
+    waitContextId = context.waitId || `dsh-wait-${process.pid}-${waitContextSequence}-${randomUUID()}`;
     const subscription = composerWaitRegistry.subscribe(waitContextId, {
       abortController: {
         abort(reason) {
@@ -1690,7 +1808,9 @@ function createWaitSteerBridge({ env = process.env, hostSignal, startedAt, conte
           abortController(reason);
         },
       },
-      sessionId: context && typeof context.sessionId === 'string' ? context.sessionId.trim() : '',
+      dshSessionId: context.sessionId,
+      dshSessionIds: context.targets?.map((target) => target?.sessionId),
+      onSubmit: (event) => { interruptedSessionId = event.dshSessionId; },
     });
     if (subscription && subscription.ok === true && typeof subscription.unsubscribe === 'function') {
       registrySubscribed = true;
@@ -1736,15 +1856,25 @@ function createWaitSteerBridge({ env = process.env, hostSignal, startedAt, conte
     // restored on dispose). The process-level monitor set through
     // setComposerWaitMonitor() is bridged into the registry for the duration
     // of the active waits instead.
+    if (registrySubscribed) {
+      if (!explicitComposerMonitor && context.sessionId) pageWaitScopes.add(waitContextId);
+      refreshPageMonitor();
+    }
     if (!explicitComposerMonitor && registrySubscribed && composerWaitMonitor) {
       usesGlobalComposerMonitor = true;
       composerWaitMonitorUsers += 1;
       attachComposerWaitMonitorBridge();
     }
-    const monitor = explicitComposerMonitor || (registrySubscribed ? null : composerWaitMonitor);
+    const monitor = explicitComposerMonitor;
     restoreComposer = attachComposerAbort(
       monitor,
-      () => {
+      (event) => {
+        const scope = signalText(event?.waitContextId);
+        const dshId = signalText(event?.dshSessionId ?? (event?.cdpSessionId ? '' : event?.sessionId));
+        if (scope && scope !== waitContextId) return;
+        if (!scope && dshId && dshId !== context.sessionId
+          && !context.targets?.some((target) => target.sessionId === dshId)) return;
+        interruptedSessionId = dshId;
         composerInterrupted = true;
         probe.mark('T2');
         abortController(new SteerInterruptError());
@@ -1759,6 +1889,7 @@ function createWaitSteerBridge({ env = process.env, hostSignal, startedAt, conte
 
   return {
     signal: controller.signal,
+    get interruptedSessionId() { return interruptedSessionId; },
     controller,
     probe,
     watcher,
@@ -1802,6 +1933,8 @@ function createWaitSteerBridge({ env = process.env, hostSignal, startedAt, conte
           /* best effort */
         }
         unsubscribeComposerWait = null;
+        pageWaitScopes.delete(waitContextId);
+        refreshPageMonitor();
       }
       if (usesGlobalComposerMonitor) {
         usesGlobalComposerMonitor = false;
@@ -2221,14 +2354,17 @@ function deriveCdpOverall(cdp) {
 
 async function readCodexCdpStatus(force = false) {
   let discoveryCached = false;
+  let discovery;
   let probe = null;
   try {
     probe = await probeBridgeCapsuleCapability({
       force,
       discoveryOptions: { force },
+      probeTarget: () => probeComposerPage(discovery),
       cdpDiscoveryModule: {
         discoverCdpTarget: async (options = {}) => {
           const result = await discoverCdpTarget(options);
+          discovery = result;
           discoveryCached = Boolean(result && result.cached === true);
           return result;
         },
@@ -2249,14 +2385,17 @@ async function readCodexCdpStatus(force = false) {
   }
   const safeProbe = probe && typeof probe === 'object' ? probe : {};
   const cdp = {
-    cdpService: cdpStateItem(safeProbe.cdpService, safeProbe.reasonCode),
-    targetInstance: cdpStateItem(safeProbe.targetInstance),
+    cdpService: cdpStateItem(safeProbe.cdpService, safeProbe.cdpService === 'ready' ? '' : safeProbe.reasonCode),
+    targetInstance: cdpStateItem(safeProbe.targetInstance, safeProbe.targetInstance === 'matched' ? '' : safeProbe.reasonCode),
     bridgeCapsule: cdpStateItem(safeProbe.bridgeCapsule),
     composerDetector: cdpStateItem(safeProbe.composerDetector),
   };
   const payload = {
     ok: true,
     action: 'cdp_status',
+    discovered: discovery?.discovered === true,
+    verified: discovery?.verified === true,
+    matched: safeProbe.targetInstance === 'matched',
     cached: discoveryCached === true,
     checkedAt: safeProbe.checkedAt || new Date().toISOString(),
     overall: deriveCdpOverall(cdp),
@@ -2272,6 +2411,21 @@ async function readCodexCdpStatus(force = false) {
   return sanitizeCdpValue(payload);
 }
 
+// Accept pre-upgrade hosts that encode an interrupted user prompt as a timeout.
+function normalizePromptWait(result) {
+  if (!result || typeof result !== 'object') return result;
+  const waiting = (row) => row?.blockedOnUserQuestion === true
+    || row?.status === 'waiting_for_user' || row?.taskStatus === 'waiting_input';
+  const fix = (row) => ({ ...row, waitStatus: 'waiting_for_user', timedOut: false, isNormalTimeout: false });
+  let out = result;
+  for (const key of ['results', 'items']) {
+    if (Array.isArray(result[key]) && result[key].some(waiting)) {
+      out = { ...out, [key]: result[key].map((row) => waiting(row) ? fix(row) : row) };
+    }
+  }
+  return waiting(result) || (out !== result && result.waitStatus === 'timeout') ? fix(out) : out;
+}
+
 const DISPATCH_MODEL_HEAD = Object.freeze(['inherit', 'auto']);
 
 function normalizeDispatchModelsResult(source, requestedTarget = 'agy') {
@@ -2280,13 +2434,13 @@ function normalizeDispatchModelsResult(source, requestedTarget = 'agy') {
     typeof input.target === 'string' && input.target.trim() !== ''
       ? input.target.trim().toLowerCase()
       : requestedTarget;
-  const target = targetRaw || 'agy';
+  const target = targetRaw === 'codex' ? 'codex' : 'agy';
   const degraded = input.ok === false || input.degraded === true;
   const models = [];
   const seen = new Set();
   const push = (value) => {
     const id = typeof value === 'string' ? value.trim() : '';
-    if (id === '' || seen.has(id)) return;
+    if (!/^[a-z0-9][a-z0-9._:+-]*(?:\/[a-z0-9][a-z0-9._+-]*)?$/i.test(id) || seen.has(id)) return;
     seen.add(id);
     models.push(id);
   };
@@ -2300,27 +2454,17 @@ function normalizeDispatchModelsResult(source, requestedTarget = 'agy') {
       }
     }
   }
-  const reasonCode =
-    typeof input.reasonCode === 'string' && input.reasonCode.trim() !== ''
-      ? input.reasonCode.trim()
-      : typeof input.fallbackReason === 'string' && input.fallbackReason.trim() !== ''
-        ? input.fallbackReason.trim()
-        : typeof input.code === 'string' && input.code.trim() !== ''
-          ? input.code.trim()
-          : '';
-  const message =
-    typeof input.message === 'string'
-      ? input.message
-      : typeof input.error === 'string'
-        ? input.error
-        : degraded
-          ? `dispatch model probe degraded${reasonCode ? ` (${reasonCode})` : ''}; inherit/auto remain available`
-          : '';
+  // Never forward transport exceptions, raw HTTP bodies or nested diagnostics to the UI.
+  const reasonCode = [input.reasonCode, input.fallbackReason, input.code].find(
+    (value) => typeof value === 'string' && /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(value),
+  ) || (degraded ? 'MODELS_CATALOG_UNAVAILABLE' : '');
+  const message = degraded ? `模型目录暂不可用（${reasonCode}），仍可使用 inherit 或 auto。` : '';
   return {
     ok: true,
     action: 'models',
     target,
     cached: input.cached === true || input.cacheHit === true,
+    ...(Number.isFinite(input.expiresAt) ? { expiresAt: input.expiresAt } : {}),
     degraded,
     reasonCode,
     message,
@@ -2351,7 +2495,6 @@ async function readCodexDispatchModels(options = {}) {
     source = {
       ok: false,
       code: error && typeof error.code === 'string' && error.code ? error.code : 'MODELS_CATALOG_UNAVAILABLE',
-      message: error && error.message ? error.message : String(error),
     };
   }
   return normalizeDispatchModelsResult(source, target);
@@ -2454,6 +2597,7 @@ export async function dispatchTool(toolName, args, context = {}) {
       startedAt: nowMs,
       context: {
         sessionId: primarySessionId,
+        targets: isBatch ? targets : [],
         conversationId: typeof rawConversationId === 'string' ? rawConversationId.trim() : '',
         waitId,
         bootId: typeof rawBootId === 'string' ? rawBootId.trim() : '',
@@ -2464,12 +2608,13 @@ export async function dispatchTool(toolName, args, context = {}) {
     const finishSteer = (last) => {
       bridge.finalize();
       const sessionId =
+        bridge.interruptedSessionId ||
         (last && last.sessionId) ||
         primarySessionId ||
         null;
       const lastSeq =
         last && last.nextSeq !== undefined && last.nextSeq !== null ? Number(last.nextSeq) : Number.NaN;
-      const targetSeq = Number(isBatch ? targets[0]?.sinceSeq : payload.sinceSeq);
+      const targetSeq = Number(isBatch ? targets.find((t) => t.sessionId === sessionId)?.sinceSeq : payload.sinceSeq);
       const nextSeq = Number.isFinite(lastSeq)
         ? lastSeq
         : Number.isFinite(targetSeq)
@@ -2538,7 +2683,7 @@ export async function dispatchTool(toolName, args, context = {}) {
         { ...result, cacheDeadlineAt, callDeadlineAtMs, deadlineAtMs: callDeadlineAtMs },
         { verbose },
       );
-      return okResult({ ...sparse, _route: routePath });
+      return okResult({ ...normalizePromptWait(sparse), _route: routePath });
     } finally {
       bridge.dispose();
     }
@@ -2859,6 +3004,7 @@ export async function dispatchTool(toolName, args, context = {}) {
       startedAt,
       context: {
         sessionId: waitTargets[0]?.sessionId || '',
+        targets: waitTargets,
         conversationId:
           typeof payload.conversationId === 'string' ? payload.conversationId.trim() : '',
         bootId: '',
@@ -2867,14 +3013,15 @@ export async function dispatchTool(toolName, args, context = {}) {
     });
     const steerMerged = (last) => {
       bridge.finalize();
+      const target = waitTargets.find((item) => item.sessionId === bridge.interruptedSessionId) || waitTargets[0];
       const lastSeq =
         last && last.nextSeq !== undefined && last.nextSeq !== null ? Number(last.nextSeq) : Number.NaN;
       const payloadOut = steerInterruptedPayload({
         sessionId:
           (last && last.sessionId) ||
-          waitTargets[0]?.sessionId ||
+          target?.sessionId ||
           null,
-        nextSeq: Number.isFinite(lastSeq) ? lastSeq : (waitTargets[0]?.sinceSeq ?? 0),
+        nextSeq: Number.isFinite(lastSeq) ? lastSeq : (target?.sinceSeq ?? 0),
         extra: {
           ...baseWithWait(),
           firstWait: { ...firstWaitMeta, status: 'steer_interrupted' },
@@ -2915,6 +3062,7 @@ export async function dispatchTool(toolName, args, context = {}) {
       bridge.markHttpSettled();
       if (bridge.isSteerInterrupted()) return steerMerged(waitResult);
       bridge.finalize();
+      waitResult = normalizePromptWait(waitResult);
       const merged = {
         ...baseWithWait(),
         ...(waitResult && typeof waitResult === 'object' && !Array.isArray(waitResult) ? waitResult : {}),

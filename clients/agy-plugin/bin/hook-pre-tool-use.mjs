@@ -50,12 +50,13 @@ import {
   issueCallerTicket,
 } from './lib/caller-ticket.mjs';
 import { observeCircuitBreaker } from './lib/circuit-breaker.mjs';
+import { readHookSettings } from './read-guard.mjs';
 import {
   CONTEXT_WATERMARKS,
   PROVIDER_CACHE_TTL_SEC,
   SLIM_HANDOFF_MAX_BYTES,
   SLIM_HANDOFF_TOKEN_BUDGET,
-  readContextWatermarkConfig,
+  readContextWatermarkConfig as resolveWatermarks,
   resolveProviderCacheTtlSec,
 } from './lib/economy-core.mjs';
 import { listAgyAutoAllowTools } from './lib/tool-catalog.mjs';
@@ -66,7 +67,9 @@ import {
   shouldContinueWait,
 } from './lib/wait-policy.mjs';
 
-export { readContextWatermarkConfig };
+export function readContextWatermarkConfig(env = process.env, options) {
+  return resolveWatermarks(env, { settings: readHookSettings(env), ...options });
+}
 
 /** 本桥自动免审放行集：由单一真源 tool-catalog.mjs 动态生成，禁止手工维护副本。 */
 export const ALLOWED_DSH_TOOLS = new Set(listAgyAutoAllowTools());

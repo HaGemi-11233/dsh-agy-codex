@@ -209,11 +209,14 @@ export function buildComposerDetectorScript(options = {}) {
   }
   function emit() {
     var binding = g[BINDING];
-    if (typeof binding !== 'function') return;
     var generation = Number(g.__dshBridgeComposerGeneration);
     if (!isFinite(generation) || generation < 0) generation = 0;
     generation = Math.floor(generation);
-    try { binding({ type: 'composer_submitted', generation: generation }); } catch (err) {}
+    try {
+      binding(JSON.stringify({ type: 'composer_submitted', generation: generation }));
+    } catch {
+      g.__dshBridgeComposerSendFailures = (g.__dshBridgeComposerSendFailures || 0) + 1;
+    }
   }
   function onKeyDown(event) { try { if (validSignal('keydown', event)) emit(); } catch (err) {} }
   function onClick(event) { try { if (validSignal('click', event)) emit(); } catch (err) {} }
@@ -223,6 +226,14 @@ export function buildComposerDetectorScript(options = {}) {
   doc.addEventListener('click', onClick, true);
   doc.addEventListener('compositionstart', onCompositionStart, true);
   doc.addEventListener('compositionend', onCompositionEnd, true);
+  g.__dshBridgeRemoveComposerDetector = function () {
+    doc.removeEventListener('keydown', onKeyDown, true);
+    doc.removeEventListener('click', onClick, true);
+    doc.removeEventListener('compositionstart', onCompositionStart, true);
+    doc.removeEventListener('compositionend', onCompositionEnd, true);
+    delete g[FLAG];
+    delete g.__dshBridgeRemoveComposerDetector;
+  };
 })();`;
 }
 
@@ -240,7 +251,9 @@ function evaluateFailed(result) {
  * @param {{
  *   cdp?: { send?: Function, on?: Function, targetId?: string, sessionId?: string, frameId?: string },
  *   targetId?: string,
- *   sessionId?: string,
+ *   cdpSessionId?: string,
+ *   dshSessionId?: string,
+ *   waitContextId?: string,
  *   frameId?: string,
  *   bindingName?: string,
  *   worldName?: string,
@@ -278,8 +291,8 @@ export function createComposerSubmissionMonitor(options = {}) {
     normalizeId(raw.target) ||
     normalizeId(raw.target && raw.target.id) ||
     normalizeId(cdp && cdp.targetId);
-  let effectiveSessionId =
-    normalizeId(raw.sessionId) || normalizeId(cdp && cdp.sessionId);
+  const effectiveSessionId =
+    normalizeId(raw.cdpSessionId) || normalizeId(raw.sessionId) || normalizeId(cdp && cdp.sessionId);
   let effectiveFrameId =
     normalizeId(raw.frameId) || normalizeId(cdp && cdp.frameId);
 
@@ -305,6 +318,9 @@ export function createComposerSubmissionMonitor(options = {}) {
   let bindingInstalled = false;
   let scriptIdentifier = null;
   let startPromise = null;
+  let stopPromise = null;
+  let lifecycle = 0;
+  let startController = null;
   let lastError = '';
   let submitCallback =
     typeof raw.onComposerSubmitted === 'function' ? raw.onComposerSubmitted : null;
@@ -340,7 +356,7 @@ export function createComposerSubmissionMonitor(options = {}) {
       started,
       targetId: effectiveTargetId || null,
       frameId: effectiveFrameId || null,
-      sessionId: effectiveSessionId || null,
+      cdpSessionId: effectiveSessionId || null,
       bindingName,
       worldName,
       generation: currentGeneration(),
@@ -359,7 +375,7 @@ export function createComposerSubmissionMonitor(options = {}) {
       code,
       targetId: effectiveTargetId || null,
       frameId: effectiveFrameId || null,
-      sessionId: effectiveSessionId || null,
+      cdpSessionId: effectiveSessionId || null,
       bindingName,
       worldName,
     };
@@ -448,7 +464,7 @@ export function createComposerSubmissionMonitor(options = {}) {
     const targetCheck = checkTarget(details);
     if (!targetCheck.ok) return rejectBinding(targetCheck.code);
 
-    const metaSession = normalizeId(details.sessionId);
+    const metaSession = normalizeId(details.cdpSessionId) || normalizeId(details.sessionId);
     if (
       effectiveSessionId &&
       metaSession &&
@@ -553,7 +569,9 @@ export function createComposerSubmissionMonitor(options = {}) {
       targetId: effectiveTargetId || null,
       frameId: context.frameId || effectiveFrameId || null,
       executionContextId: contextId,
-      sessionId: metaSession || effectiveSessionId || null,
+      cdpSessionId: metaSession || effectiveSessionId || null,
+      dshSessionId: normalizeId(raw.dshSessionId) || null,
+      waitContextId: normalizeId(raw.waitContextId) || null,
       bindingName,
       worldName,
       receivedAt: timestamp,
@@ -676,7 +694,7 @@ export function createComposerSubmissionMonitor(options = {}) {
     return handleCdpEvent(message.method, message.params, meta);
   }
 
-  function subscribeCdpEvents() {
+  function subscribeCdpEvents(epoch) {
     if (!cdp || typeof cdp.on !== 'function') return;
     const methods = [
       'Runtime.bindingCalled',
@@ -687,6 +705,7 @@ export function createComposerSubmissionMonitor(options = {}) {
     for (const method of methods) {
       try {
         const listener = (first, second) => {
+          if (epoch !== lifecycle) return;
           let params = first;
           if (
             first &&
@@ -705,6 +724,8 @@ export function createComposerSubmissionMonitor(options = {}) {
         };
         const off = cdp.on(method, listener);
         if (typeof off === 'function') unsubscribers.push(off);
+        else if (typeof cdp.off === 'function') unsubscribers.push(() => cdp.off(method, listener));
+        else if (typeof cdp.removeListener === 'function') unsubscribers.push(() => cdp.removeListener(method, listener));
       } catch {
         /* a CDP adapter without event subscription still works through handleCdpEvent */
       }
@@ -724,6 +745,13 @@ export function createComposerSubmissionMonitor(options = {}) {
   async function cleanupInstall() {
     unsubscribeCdpEvents();
     if (cdp && typeof cdp.send === 'function') {
+      for (const id of contexts.keys()) {
+        try {
+          await evaluateInContext(id, 'globalThis.__dshBridgeRemoveComposerDetector?.()', false);
+        } catch {
+          // Detached contexts are already gone.
+        }
+      }
       if (scriptIdentifier) {
         try {
           await cdp.send('Page.removeScriptToEvaluateOnNewDocument', {
@@ -744,38 +772,51 @@ export function createComposerSubmissionMonitor(options = {}) {
     scriptIdentifier = null;
     bindingInstalled = false;
     contexts.clear();
+    lastAccepted.clear();
+    rateTimestamps = [];
     activeContextId = null;
     started = false;
     available = false;
   }
 
   async function start() {
+    if (stopPromise) await stopPromise;
     if (available) {
       return {
         ok: true,
         code: 'OK',
         targetId: effectiveTargetId || null,
         frameId: effectiveFrameId || null,
-        sessionId: effectiveSessionId || null,
+        cdpSessionId: effectiveSessionId || null,
         executionContextId: activeContextId,
         bindingName,
         worldName,
       };
     }
     if (startPromise) return startPromise;
-    startPromise = (async () => {
+    const epoch = ++lifecycle;
+    startController = new AbortController();
+    const { signal } = startController;
+    const checkCancelled = () => {
+      if (signal.aborted || lifecycle !== epoch) throw new Error('MONITOR_START_CANCELLED');
+    };
+    startPromise = Promise.resolve().then(async () => {
+      if (signal.aborted) return failure('MONITOR_START_CANCELLED');
       if (!cdp || typeof cdp.send !== 'function') return failure('CDP_UNAVAILABLE');
 
       const targetFromClient = normalizeId(cdp.targetId);
       if (!effectiveTargetId && targetFromClient) effectiveTargetId = targetFromClient;
       if (!effectiveTargetId) return failure('TARGET_UNAVAILABLE');
 
-      subscribeCdpEvents();
+      subscribeCdpEvents(epoch);
       try {
         await cdp.send('Runtime.enable', {});
+        checkCancelled();
         await cdp.send('Page.enable', {});
+        checkCancelled();
         await cdp.send('Runtime.addBinding', { name: bindingName });
         bindingInstalled = true;
+        checkCancelled();
 
         const addResult = await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
           source: detectorScript,
@@ -784,6 +825,7 @@ export function createComposerSubmissionMonitor(options = {}) {
         if (addResult && typeof addResult.identifier === 'string') {
           scriptIdentifier = addResult.identifier;
         }
+        checkCancelled();
 
         if (!effectiveFrameId) {
           try {
@@ -800,6 +842,7 @@ export function createComposerSubmissionMonitor(options = {}) {
             /* checked immediately below */
           }
         }
+        checkCancelled();
         if (!effectiveFrameId) {
           await cleanupInstall();
           return failure('FRAME_UNAVAILABLE');
@@ -810,6 +853,7 @@ export function createComposerSubmissionMonitor(options = {}) {
           worldName,
           grantUniveralAccess: false,
         });
+        checkCancelled();
         const contextIdValue =
           world && Number.isInteger(world.executionContextId)
             ? world.executionContextId
@@ -828,12 +872,14 @@ export function createComposerSubmissionMonitor(options = {}) {
         activeContextId = contextIdValue;
 
         const evaluated = await evaluateInContext(contextIdValue, detectorScript, false);
+        checkCancelled();
         if (evaluateFailed(evaluated)) {
           await cleanupInstall();
           return failure('SCRIPT_INSTALL_FAILED');
         }
 
         const synced = await syncGeneration(contextIdValue);
+        checkCancelled();
         if (!synced.ok) {
           await cleanupInstall();
           return failure(synced.code);
@@ -847,35 +893,39 @@ export function createComposerSubmissionMonitor(options = {}) {
           code: 'OK',
           targetId: effectiveTargetId || null,
           frameId: effectiveFrameId || null,
-          sessionId: effectiveSessionId || null,
+          cdpSessionId: effectiveSessionId || null,
           executionContextId: contextIdValue,
           bindingName,
           worldName,
         };
       } catch {
         await cleanupInstall();
-        return failure('CDP_INSTALL_FAILED');
+        return failure(signal.aborted ? 'MONITOR_START_CANCELLED' : 'CDP_INSTALL_FAILED');
       }
-    })();
+    });
     try {
       return await startPromise;
     } finally {
       startPromise = null;
+      startController = null;
     }
   }
 
   async function stop() {
-    if (
-      !started &&
-      !available &&
-      scriptIdentifier === null &&
-      !bindingInstalled &&
-      unsubscribers.length === 0
-    ) {
+    if (stopPromise) return stopPromise;
+    ++lifecycle;
+    available = started = false;
+    startController?.abort();
+    unsubscribeCdpEvents();
+    stopPromise = Promise.resolve(startPromise).then(async () => {
+      await cleanupInstall();
       return { ok: true, code: 'OK' };
+    });
+    try {
+      return await stopPromise;
+    } finally {
+      stopPromise = null;
     }
-    await cleanupInstall();
-    return { ok: true, code: 'OK' };
   }
 
   async function setGeneration(next) {
@@ -922,7 +972,7 @@ export function createComposerSubmissionMonitor(options = {}) {
     get frameId() {
       return effectiveFrameId || null;
     },
-    get sessionId() {
+    get cdpSessionId() {
       return effectiveSessionId || null;
     },
     get bindingName() {
@@ -1408,7 +1458,6 @@ function resolveTargetInstance(view, targets) {
   const explicit = normalizeTargetInstanceToken(
     firstCapabilityText(view.targetInstance, view.targetInstanceState, view.matchState, view.targetMatch),
   );
-  if (explicit !== '') return explicit;
   if (view.ambiguous === true || view.multiple === true) return 'ambiguous';
   const genericState = normalizeCapabilityToken(view.state || view.status || view.kind || view.outcome);
   if (CAPABILITY_AMBIGUOUS_TOKENS.includes(genericState)) return 'ambiguous';
@@ -1419,23 +1468,25 @@ function resolveTargetInstance(view, targets) {
     view.code,
   );
   if (/(AMBIGUOUS|MULTIPLE|CONFLICT|SEVERAL)/i.test(instanceReason)) return 'ambiguous';
+  if (targets.length > 1 || view.targetStatus === 'ambiguous' || explicit === 'ambiguous') return 'ambiguous';
+  if (view.ok === false || view.targetStatus === 'invalid' || view.matched === false
+    || view.verified === false || view.wsPathVerified === false) return 'missing';
+  if (explicit !== '') return explicit;
+  if (view.matched === true) return 'matched';
   for (const key of ['matchedTargets', 'matches']) {
     if (!Array.isArray(view[key])) continue;
     if (view[key].length === 0) return 'missing';
     if (view[key].length === 1) return 'matched';
     return 'ambiguous';
   }
-  for (const key of ['matchedCount', 'matchCount', 'targetInstanceCount', 'instanceCount', 'candidateCount']) {
+  for (const key of ['matchedCount', 'matchCount']) {
     const rawValue = view[key];
     if (rawValue === undefined || rawValue === null) continue;
     const numeric = Number(rawValue);
     if (!Number.isInteger(numeric) || numeric < 0) continue;
     return numeric === 0 ? 'missing' : numeric === 1 ? 'matched' : 'ambiguous';
   }
-  const selected = findSelectedTarget(view, targets);
-  if (targets.length === 0) return selected ? 'matched' : 'missing';
-  if (targets.length === 1) return 'matched';
-  return selected ? 'matched' : 'ambiguous';
+  return view.verified === true && resolveSingleTarget(view, targets) ? 'matched' : 'missing';
 }
 
 function normalizeCapsuleToken(value) {
@@ -1657,10 +1708,11 @@ function pickCapabilityClient(raw, view, target) {
   return null;
 }
 
-async function evaluateCapabilitiesThroughClient(client) {
+export async function evaluateCapabilitiesThroughClient(client) {
   if (!client || typeof client.send !== 'function') return null;
   try {
     const evaluated = await client.send('Runtime.evaluate', {
+      ...(client.composerContextId ? { contextId: client.composerContextId } : {}),
       expression: `(function () { try { var d = document; var mounted = !!(d && typeof d.querySelector === 'function' && d.querySelector('[data-dsh-bridge-capsule]')); var flag = ${JSON.stringify(COMPOSER_SCRIPT_FLAG)}; var detector = !!(globalThis && globalThis[flag]); return JSON.stringify({ bridgeCapsule: mounted, composerDetector: detector }); } catch (err) { return ''; } })()`,
       returnByValue: true,
       awaitPromise: false,
@@ -1668,7 +1720,9 @@ async function evaluateCapabilitiesThroughClient(client) {
     const value = evaluated && evaluated.result && evaluated.result.value;
     if (typeof value !== 'string' || value === '') return null;
     const parsed = JSON.parse(value);
-    return isCapabilityObject(parsed) ? parsed : null;
+    if (!isCapabilityObject(parsed)) return null;
+    if ('composerContextId' in client && !client.composerContextId) parsed.composerDetector = false;
+    return parsed;
   } catch {
     return null;
   }
@@ -1776,7 +1830,7 @@ export async function probeBridgeCapsuleCapability(options = {}) {
     isCapabilityObject(publicDiagnostics) ? publicDiagnostics : null,
   );
   const cdpService = resolveCdpService(view, targets);
-  const targetInstance = resolveTargetInstance(view, targets);
+  const targetInstance = cdpService === 'ready' ? resolveTargetInstance(view, targets) : 'missing';
   const singleTarget = resolveSingleTarget(view, targets);
 
   let pageProbe = null;

@@ -337,8 +337,8 @@ test('Batch C Wave 1: settings, sessions, handoff draft and bridge_sessions_mana
     assert.ok(groupB);
     assert.deepEqual(groupB.sessionIds, ['sess-b-api']);
     const groupC = overview.json.groups.find((group) => group.sessionIds.includes('sess-c'));
-    assert.ok(groupC);
-    assert.equal(groupC.registered, false);
+    assert.equal(groupC, undefined);
+    assert.equal(overview.json.sessions.some((session) => session.sessionId === 'sess-c'), false);
 
     const dispatch = overview.json.dispatchHistory.find((item) => item.jobId === dispatchJobId);
     assert.ok(dispatch, 'DSH -> AGY dispatch must be in history');

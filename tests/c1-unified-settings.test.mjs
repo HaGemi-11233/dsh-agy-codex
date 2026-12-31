@@ -140,7 +140,7 @@ test('C1 view: 4 daily groups + collapsible diagnostics, exact field shape, unkn
 
   // A1 snapshot shape stays backward compatible (no flattened C1 fields).
   const snapshot = JSON.parse(fs.readFileSync(created.snapshotPath, 'utf8'));
-  assert.deepEqual(snapshot.values, { tokenUsageMode: 'step', progressRules });
+  assert.deepEqual(snapshot.values, { tokenUsageMode: 'step', progressRules, softWarnTokens: 65000, hardStopTokens: 120000, readGuardDedup: true });
 
   const view = resolveSettingsView(doc, env, { dsh: true, agy: true, codex: true });
   assert.deepEqual(view.groups.map((group) => group.id), GROUP_IDS);

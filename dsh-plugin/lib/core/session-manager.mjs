@@ -305,6 +305,14 @@ export function isWithinWorkspaceRoot(targetPath, rootPath) {
   return target.startsWith(prefix);
 }
 
+/** Never let a declared root mask an out-of-scope cwd (or vice versa). */
+export function isSessionAuthorized(record, roots) {
+  if (!Array.isArray(roots) || !record) return false;
+  const paths = [record.cwd, record.declaredWorkspaceRoot, record.workspaceRoot]
+    .map((value) => asText(value).trim()).filter(Boolean);
+  return paths.length > 0 && paths.every((value) => roots.some((root) => isWithinWorkspaceRoot(value, root)));
+}
+
 /**
  * 规范化展示意愿；`pinned` 或 `manualTakeover` 为真时强制 `autoFold` 为
  * false，保证人工接管过的会话不会被自动隐藏。
@@ -989,6 +997,7 @@ export class BridgeSessionManager {
     const provider = normalizeProvider(opts.provider);
     const out = [];
     for (const session of this.#sessions.values()) {
+      if (hasOwn(opts, 'authorizedRoots') && !isSessionAuthorized(session, opts.authorizedRoots)) continue;
       if (workspaceText !== '') {
         const keys = new Set([workspaceFilterKey]);
         if (workspaceGroup !== null) keys.add(workspaceGroup.workspaceKey);
@@ -1008,10 +1017,11 @@ export class BridgeSessionManager {
    *   sessionIds: string[], sessions: Record<string, any>[],
    * }>}
    */
-  listWorkspaceGroups() {
+  listWorkspaceGroups(filter = {}) {
     /** @type {Map<string, any>} */
     const groups = new Map();
     for (const session of this.#sessions.values()) {
+      if (hasOwn(filter, 'authorizedRoots') && !isSessionAuthorized(session, filter.authorizedRoots)) continue;
       const key = session.workspaceKey || `unknown:${session.sessionId}`;
       let group = groups.get(key);
       if (!group) {
@@ -1917,7 +1927,19 @@ export class BridgeSessionManager {
     const status = asText(opts.status).trim().toLowerCase();
     const jobId = asText(opts.jobId).trim();
     const out = [];
-    for (const record of this.#dispatches.values()) {
+    // A GET overlays current runtime jobs without changing persistent state or
+    // leaving any uncommitted records for a subsequent preference write.
+    const records = opts.source ? new Map(this.#dispatches) : this.#dispatches;
+    if (opts.source) {
+      for (const job of this.#extractJobs(opts.source)) {
+        const next = this.#buildDispatchRecord(job);
+        if (!next) continue;
+        const previous = records.get(next.jobId);
+        records.set(next.jobId, previous ? this.#mergeDispatchRecord(previous, next) : next);
+      }
+    }
+    for (const record of records.values()) {
+      if (hasOwn(opts, 'authorizedRoots') && !isSessionAuthorized(record, opts.authorizedRoots)) continue;
       if (workspaceKey !== '') {
         const keys = new Set([workspaceKey]);
         if (workspaceGroup !== null) keys.add(workspaceGroup.workspaceKey);

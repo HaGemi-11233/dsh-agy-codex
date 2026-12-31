@@ -1189,8 +1189,8 @@ test('发送检测：有效 Enter/点击产生最小元数据；IME、空稿、�
   assert.equal(calls.length, 0, 'no eager signal');
   fire('keydown', pageKeyEvent(input));
   assert.equal(calls.length, 1);
-  assert.deepEqual({ ...calls[0] }, { type: COMPOSER_SUBMITTED_TYPE, generation: 5 });
-  assert.deepEqual(Object.keys(calls[0]).sort(), ['generation', 'type']);
+  assert.equal(typeof calls[0], 'string');
+  assert.deepEqual(JSON.parse(calls[0]), { type: COMPOSER_SUBMITTED_TYPE, generation: 5 });
   assert.equal(JSON.stringify(calls).includes('hello'), false, 'draft text is never emitted');
 
   fire('keydown', pageKeyEvent(input, { isComposing: true }));

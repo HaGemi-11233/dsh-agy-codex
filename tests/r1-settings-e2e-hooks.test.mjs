@@ -1,0 +1,156 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { patchSharedSettings, resolveSettingsView } from '../dsh-plugin/lib/core/plugin-settings.mjs';
+import { buildSettingsPatch, createSettingsClient, normalizeSettingsSnapshot } from '../clients/agy-plugin/ui/src/settings-client.mjs';
+import { processPostInvocation } from '../clients/agy-plugin/bin/hook-post-invocation.mjs';
+import { handlePreToolUse } from '../clients/agy-plugin/bin/hook-pre-tool-use.mjs';
+import { handleReadGuardCli } from '../clients/agy-plugin/bin/read-guard.mjs';
+
+function isolate(t) {
+  const root = mkdtempSync(join(tmpdir(), 'settings-hooks-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const file = join(root, 'dsh-bridge-settings.json');
+  const env = {
+    DSH_BRIDGE_DSH_HOME: root, DSH_BRIDGE_AGY_HOME: root, CODEX_HOME: root,
+    DSH_BRIDGE_SETTINGS_FILE: file, DSH_BRIDGE_HOOK_STATE: join(root, 'state.json'),
+    DSH_BRIDGE_HANDOFF_DIR: join(root, 'handoff'), DSH_BRIDGE_CIRCUIT_BREAKER_MODE: 'off',
+    DSH_BRIDGE_READ_GUARD_METRICS: 'off', DSH_BRIDGE_READ_GUARD_STATE_DIR: join(root, 'guard'),
+    DSH_BRIDGE_TOKEN_CURSOR_DIR: join(root, 'cursor'),
+  };
+  const read = (path) => JSON.parse(readFileSync(path, 'utf8'));
+  const snapshot = () => read(join(root, 'dsh-bridge-settings.snapshot.json'));
+  const ui = (settings = {}) => normalizeSettingsSnapshot({
+    ok: true, view: resolveSettingsView(settings, {}, {}), settings, revision: settings.revision ?? 0,
+  });
+  return { env, file, root, read, snapshot, ui };
+}
+
+test('UI patch reaches all three live hooks and remains below environment overrides', (t) => {
+  const { env, file, root, read, snapshot, ui } = isolate(t);
+  const values = {
+    tokenUsageMode: 'off', 'modeBudget.softWarnTokens': 71000,
+    'modeBudget.maxContextTokens': 98000, 'modeBudget.readDedupe': false,
+  };
+  const { action, ...patch } = buildSettingsPatch(ui(), { values });
+  assert.equal(action, 'patch');
+  assert.deepEqual(patch.overrides, values);
+  const saved = patchSharedSettings(patch, { env: { ...env, DSH_BRIDGE_TOKEN_USAGE_MODE: 'step' } });
+  assert.equal(saved.ok, true, JSON.stringify(saved));
+  assert.deepEqual(snapshot().values, {
+    tokenUsageMode: 'off', softWarnTokens: 71000, hardStopTokens: 98000, readGuardDedup: false,
+  });
+  const transcriptPath = join(root, 'transcript.jsonl');
+  writeFileSync(transcriptPath, [
+    { type: 'USER_INPUT', content: 'hello' },
+    { type: 'PLANNER_RESPONSE', step_index: 1, input_tokens: 100, output_tokens: 20, tool_calls: [] },
+  ].map((event) => JSON.stringify(event)).join('\n'));
+  const post = (extra) => processPostInvocation({ transcriptPath, initialNumSteps: 1 }, { ...env, ...extra });
+  assert.deepEqual(post(), {});
+  assert.ok(post({ DSH_BRIDGE_TOKEN_USAGE_MODE: 'both' }).injectSteps.length);
+  const pre = (contextTokens, extra) => handlePreToolUse({
+    conversationId: 'settings-watermark', contextTokens,
+    toolCall: { name: 'dsh-bridge_dsh__tri_status', args: {} },
+  }, { ...env, ...extra }).reason;
+  assert.doesNotMatch(pre(70999), /软预警|context_hard/);
+  assert.match(pre(71000), /软预警.*soft>=71000.*hard>=98000/);
+  assert.match(pre(98000), /context_hard/);
+  assert.doesNotMatch(pre(71000, { DSH_BRIDGE_CONTEXT_SOFT_TOKENS: '75000' }), /软预警/);
+  const guard = (extra) => handleReadGuardCli({
+    conversationId: 'settings-guard', toolCall: { name: 'read_file', args: { Path: transcriptPath } },
+  }, { ...env, ...extra }).decision;
+  assert.equal(guard(), 'allow');
+  assert.equal(guard(), 'allow');
+  assert.equal(guard({ DSH_BRIDGE_READ_GUARD_DEDUP: 'on' }), 'allow');
+  assert.equal(guard({ DSH_BRIDGE_READ_GUARD_DEDUP: 'on' }), 'deny');
+
+  const { action: switchAction, ...change } = buildSettingsPatch(ui(read(file)), {
+    basePreset: 'economy', values: { tokenUsageMode: 'turn' },
+  });
+  assert.equal(switchAction, 'patch');
+  assert.deepEqual(change.overrides, { tokenUsageMode: 'turn' });
+  assert.equal(patchSharedSettings(change, { env }).ok, true);
+  assert.deepEqual(snapshot().values, {
+    tokenUsageMode: 'turn', softWarnTokens: 40000, hardStopTokens: 80000, readGuardDedup: true,
+  });
+});
+
+test('nested overrides use fully qualified keys for validation, persistence and deletion', (t) => {
+  const { env, read, file, snapshot } = isolate(t);
+  const save = (softWarnTokens) => patchSharedSettings({ overrides: { modeBudget: { softWarnTokens } } }, { env });
+  assert.equal(save(-1).field, 'modeBudget.softWarnTokens');
+  assert.equal(save(71000).ok, true);
+  assert.deepEqual(read(file).overrides, { 'modeBudget.softWarnTokens': 71000 });
+  assert.equal(snapshot().values.softWarnTokens, 71000);
+  assert.equal(save(null).ok, true);
+  assert.equal(snapshot().values.softWarnTokens, 65000);
+});
+
+test('a damaged, unreadable or incompatible settings file is never replaced', (t) => {
+  const { file, env } = isolate(t);
+  const write = () => patchSharedSettings({ tokenUsageMode: 'off' }, { env });
+  for (const [text, code] of [['{broken', 'INVALID_JSON'], ['[]', 'INVALID_JSON'],
+    ['{"schemaVersion":2}', 'UNSUPPORTED_SCHEMA']]) {
+    writeFileSync(file, text);
+    assert.equal(write().code, code);
+    assert.equal(readFileSync(file, 'utf8'), text);
+  }
+  rmSync(file);
+  mkdirSync(file);
+  assert.equal(write().code, 'UNREADABLE');
+});
+
+function childPatch(env, patch) {
+  const module = new URL('../dsh-plugin/lib/core/plugin-settings.mjs', import.meta.url).href;
+  const source = `import { patchSharedSettings } from ${JSON.stringify(module)};
+    const result = patchSharedSettings(${JSON.stringify(patch)});
+    console.log(JSON.stringify({ ok: result.ok, code: result.code }));`;
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', source], {
+      env: { ...process.env, ...env }, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let output = '';
+    let errors = '';
+    child.stdout.on('data', (chunk) => { output += chunk; });
+    child.stderr.on('data', (chunk) => { errors += chunk; });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code !== 0) return reject(new Error(errors));
+      try { resolve(JSON.parse(output)); } catch (error) { reject(error); }
+    });
+  });
+}
+
+test('independent writer processes preserve updates and arbitrate the same revision', async (t) => {
+  const { env, read, file, snapshot } = isolate(t);
+  const writes = await Promise.all([1, 2, 3, 4].map((i) => childPatch(env, { ['writer' + i]: i })));
+  assert.ok(writes.every((item) => item.ok), JSON.stringify(writes));
+  const doc = read(file);
+  assert.equal(doc.revision, 4);
+  for (let i = 1; i <= 4; i++) assert.equal(doc['writer' + i], i);
+  const race = await Promise.all(['turn', 'step'].map((tokenUsageMode) =>
+    childPatch(env, { expectedRevision: 4, tokenUsageMode })));
+  assert.equal(race.filter((item) => item.ok).length, 1);
+  assert.equal(race.filter((item) => item.code === 'REVISION_CONFLICT').length, 1);
+  assert.equal(snapshot().revision, 5);
+  assert.equal(snapshot().values.tokenUsageMode, read(file).tokenUsageMode);
+});
+
+test('failed reload rejects despite a cached view and old MCP actions show recovery guidance', async (t) => {
+  const { ui } = isolate(t);
+  const client = createSettingsClient({
+    initial: ui(),
+    callTool: async ({ arguments: args }) => ({
+      structuredContent: { ok: false, code: 'INVALID_ACTION', action: args.action },
+    }),
+  });
+  assert.ok(client.getSnapshot().hasView);
+  await assert.rejects(client.reload(), { code: 'INVALID_ACTION' });
+  for (const result of [await client.fetchCdpStatus(), await client.fetchDispatchModels()]) {
+    assert.equal(result.ok, false);
+    assert.match(result.message, /旧版 MCP 进程，请重载插件或重启 Antigravity 后重试/);
+  }
+});

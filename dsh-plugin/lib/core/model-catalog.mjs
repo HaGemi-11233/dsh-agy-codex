@@ -10,12 +10,11 @@
  * - 选项列表首两项固定为 inherit / auto，其后才是按需探测到的具体型号；
  * - 调用 `probeDispatchModelCatalog()` 本身就是“按需”信号（用户展开下拉或显式
  *   refresh:true）；模块 import 期间零探测；
- * - 零付费推理红线：只调用注入的只读适配器（adapters[target]），不调用任何 LLM、
- *   不启动子进程、不访问网络；
+ * - 只读适配器按需读取目标端元数据（驱动、CLI models 或本机缓存），不发起推理；
  * - 按 `target:endpointVersion` 缓存（默认 TTL 5 分钟）；适配器不可用、超时或报错时
  *   返回 degraded:true + fallbackReason，models 始终保留 inherit+auto 与静态目录。
  *
- * 约束：本模块不 import `node:child_process`、不 import 驱动层，避免循环引用。
+ * 生产 CLI 探测延迟加载，模块初始化不加载任何驱动。
  */
 
 export const DISPATCH_MODEL_INHERIT = 'inherit';
@@ -23,7 +22,9 @@ export const DISPATCH_MODEL_AUTO = 'auto';
 export const DISPATCH_MODEL_DEFAULT = DISPATCH_MODEL_INHERIT;
 export const DISPATCH_MODEL_FIXED_HEAD = Object.freeze([DISPATCH_MODEL_INHERIT, DISPATCH_MODEL_AUTO]);
 export const DEFAULT_DISPATCH_MODEL_CATALOG_TTL_MS = 5 * 60 * 1000;
-export const DEFAULT_DISPATCH_MODEL_PROBE_TIMEOUT_MS = 3_000;
+// A cold CLI model listing can take several seconds. Leave time for the
+// bridge response before the settings client's 15 s transport deadline.
+export const DEFAULT_DISPATCH_MODEL_PROBE_TIMEOUT_MS = 12_000;
 export const DISPATCH_MODEL_CATALOG_CACHE_LIMIT = 256;
 
 export const DISPATCH_MODEL_POLICY = Object.freeze({
@@ -52,6 +53,76 @@ export const DISPATCH_MODEL_PROFILES = Object.freeze({
 
 const DISPATCH_PROBE_TIMEOUT_CODE = 'DISPATCH_MODEL_PROBE_TIMEOUT';
 const dispatchModelCatalogCache = new Map();
+
+// A handle per cache/key serves as its generation token. Old completions cannot
+// publish over a refresh, even after the newer promise has already settled.
+const dispatchFlights = new WeakMap();
+
+function probeFailureReason(error) {
+  const detail = [error?.code, error?.fallbackReason, error?.reason, error?.error, error?.message].join(' ');
+  if (/not[-_ ]?logged[-_ ]?in|login required|sign in|unauthenticated|unauthorized|401|authentication required/i.test(detail)) return 'not-logged-in';
+  if (/timeout|timed?\s*out|ETIMEDOUT|ABORT_ERR/i.test(detail)) return 'timeout';
+  if (/unsupported|not supported|not found|ENOENT|unknown command|unrecognized subcommand|ENOSYS/i.test(detail)) return 'unsupported';
+  return 'adapter-error';
+}
+
+function productionAdapter(staticModels, list) {
+  return {
+    staticModels,
+    async listModels(context) {
+      try {
+        const raw = await list(context);
+        if (raw?.ok === false || raw?.degraded || raw?.error) {
+          return { ok: false, reason: probeFailureReason(raw) };
+        }
+        const models = (normalizeDispatchModelList(raw) || [])
+          .filter((id) => /^[a-z0-9][a-z0-9._-]{0,127}$/i.test(id))
+          .slice(0, DISPATCH_MODEL_CATALOG_CACHE_LIMIT);
+        if (!models.length) return { ok: false, reason: 'unsupported' };
+        return { models, endpointVersion: raw?.endpointVersion || raw?.version || '' };
+      } catch (error) {
+        return { ok: false, reason: probeFailureReason(error) };
+      }
+    },
+  };
+}
+
+async function readLocalModels(home) {
+  const [{ readFile }, { join }, { homedir }] = await Promise.all([
+    import('node:fs/promises'), import('node:path'), import('node:os'),
+  ]);
+  const dir = home || process.env.CODEX_HOME || join(homedir(), '.codex');
+  const catalog = JSON.parse(await readFile(join(dir, 'models_cache.json'), 'utf8'));
+  return (catalog.models || [])
+    .filter((item) => item.visibility !== 'hide' && item.supported_in_api !== false)
+    .map((item) => item.slug || item.id);
+}
+
+// Only invoked on demand. No inference, session creation or configuration writes.
+export function createProductionModelAdapters({ agyDriver, agyBin, codexDriver, codexHome } = {}) {
+  return {
+    agy: productionAdapter(['gemini-4-hydrogen-low', 'gemini-4-hydrogen-medium', 'gemini-4-neon-medium'], async (ctx) => {
+      if (typeof agyDriver?.listModels === 'function') return agyDriver.listModels(ctx);
+      const { listAgyModels } = await import('../drivers/agy/agy-driver.mjs');
+      return listAgyModels({ ...ctx, agyBin });
+    }),
+    codex: productionAdapter(['gpt-5-codex'], (ctx) =>
+      typeof codexDriver?.listModels === 'function' ? codexDriver.listModels(ctx) : readLocalModels(codexHome)),
+  };
+}
+
+// A stored endpoint override takes precedence over a generic default. Neither
+// a missing value nor a preset's default can mask an explicit saved selection.
+export function resolveSavedDispatchModel({ model, target = 'agy', settings, defaultModel = 'inherit' } = {}) {
+  if (typeof model === 'string' && model.trim()) return resolveDispatchModelSelection(model);
+  for (const name of [target + 'Model', 'defaultModel']) {
+    for (const doc of [settings?.overrides, settings?.presetOverrides, settings]) {
+      const value = doc?.['modelScene.' + name] ?? doc?.modelScene?.[name];
+      if (typeof value === 'string' && value.trim()) return resolveDispatchModelSelection(value);
+    }
+  }
+  return resolveDispatchModelSelection(defaultModel);
+}
 
 /**
  * 将 CLI 展示名（如 `Gemini 4 Neon (Medium)`、`GPT-5 Codex (High)`）转成模型 ID。
@@ -285,6 +356,7 @@ function buildDispatchProbeResult({
     degraded: degraded === true,
     fallbackReason: degraded === true ? String(fallbackReason || 'probe-failed') : '',
     cacheHit: cacheHit === true,
+    status: cacheHit ? 'cache-hit' : degraded ? fallbackReason : 'live',
     probedAt,
     ttlMs,
     expiresAt: probedAt + ttlMs,
@@ -310,7 +382,7 @@ function buildDispatchProbeResult({
  * @param {number} [options.ttlMs=300000] 缓存 TTL（毫秒）
  * @param {boolean} [options.refresh=false] 显式刷新（等价于 forceRefresh）
  * @param {boolean} [options.forceRefresh=false] 绕过缓存强制重新探测
- * @param {number} [options.timeoutMs=3000] 适配器超时（毫秒）
+ * @param {number} [options.timeoutMs=12000] 适配器超时（毫秒）
  * @param {number} [options.now=Date.now()] 可注入时钟（测试用）
  * @param {Map} [options.cache] 可注入缓存（默认使用模块级缓存）
  * @returns {Promise<{
@@ -339,7 +411,7 @@ export async function probeDispatchModelCatalog(options = {}) {
   const timeoutMs =
     Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : DEFAULT_DISPATCH_MODEL_PROBE_TIMEOUT_MS;
   const forceRefresh = opts.forceRefresh === true || opts.refresh === true || opts.force === true;
-  const staticModels = normalizeDispatchModelList(opts.staticModels) || [];
+  const staticModels = normalizeDispatchModelList(opts.staticModels ?? opts.adapters?.[target]?.staticModels) || [];
   const base = {
     target,
     source,
@@ -363,6 +435,15 @@ export async function probeDispatchModelCatalog(options = {}) {
   }
 
   const store = isDispatchCatalogCache(opts.cache) ? opts.cache : dispatchModelCatalogCache;
+  let flights = dispatchFlights.get(store);
+  if (!flights) dispatchFlights.set(store, (flights = new Map()));
+  const pending = flights.get(cacheKey);
+  if (!forceRefresh && pending) {
+    const shared = await pending;
+    return buildDispatchProbeResult({
+      ...shared, target, source, route, staticModels, ttlMs, profile,
+    });
+  }
   if (!forceRefresh && ttlMs > 0) {
     const cached = store.get(cacheKey);
     if (
@@ -399,56 +480,67 @@ export async function probeDispatchModelCatalog(options = {}) {
     return degrade('adapter-unavailable');
   }
 
-  const controller = typeof AbortController === 'function' ? new AbortController() : null;
-  const context = {
-    target,
-    source,
-    route,
-    profile,
-    endpointVersion,
-    cacheKey,
-    reason: forceRefresh ? 'refresh' : 'on-demand',
-    signal: controller ? controller.signal : undefined,
-  };
-
-  let rawResult;
+  const generation = runProbe();
+  flights.set(cacheKey, generation);
   try {
-    rawResult = await awaitWithDispatchTimeout(
-      Promise.resolve().then(() => invoker(context)),
-      timeoutMs,
-      controller,
-    );
-  } catch (error) {
-    return degrade(error && error.code === DISPATCH_PROBE_TIMEOUT_CODE ? 'timeout' : 'adapter-error');
+    return await generation;
+  } finally {
+    if (flights.get(cacheKey) === generation) flights.delete(cacheKey);
   }
 
-  const parsed = parseDispatchProbeResult(rawResult);
-  if (!parsed.ok) {
-    return degrade(parsed.reason);
-  }
-  if (parsed.degraded) {
-    return degrade(parsed.fallbackReason, {
+  async function runProbe() {
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const context = {
+      timeoutMs,
+      target,
+      source,
+      route,
+      profile,
+      endpointVersion,
+      cacheKey,
+      reason: forceRefresh ? 'refresh' : 'on-demand',
+      signal: controller ? controller.signal : undefined,
+    };
+
+    let rawResult;
+    try {
+      rawResult = await awaitWithDispatchTimeout(
+        Promise.resolve().then(() => invoker(context)),
+        timeoutMs,
+        controller,
+      );
+    } catch (error) {
+      return degrade(error && error.code === DISPATCH_PROBE_TIMEOUT_CODE ? 'timeout' : 'adapter-error');
+    }
+
+    const parsed = parseDispatchProbeResult(rawResult);
+    if (!parsed.ok) {
+      return degrade(parsed.reason);
+    }
+    if (parsed.degraded) {
+      return degrade(parsed.fallbackReason, {
+        dynamicModels: parsed.models,
+        detectedEndpointVersion: parsed.endpointVersion,
+      });
+    }
+
+    const entry = {
+      models: parsed.models.slice(),
+      probedAt: now,
+      endpointVersion,
+      detectedEndpointVersion: parsed.endpointVersion || '',
+      ttlMs,
+    };
+    if (flights.get(cacheKey) === generation) setDispatchCatalogEntry(store, cacheKey, entry);
+
+    return buildDispatchProbeResult({
+      ...base,
       dynamicModels: parsed.models,
-      detectedEndpointVersion: parsed.endpointVersion,
+      degraded: false,
+      cacheHit: false,
+      detectedEndpointVersion: entry.detectedEndpointVersion,
     });
   }
-
-  const entry = {
-    models: parsed.models.slice(),
-    probedAt: now,
-    endpointVersion,
-    detectedEndpointVersion: parsed.endpointVersion || '',
-    ttlMs,
-  };
-  setDispatchCatalogEntry(store, cacheKey, entry);
-
-  return buildDispatchProbeResult({
-    ...base,
-    dynamicModels: parsed.models,
-    degraded: false,
-    cacheHit: false,
-    detectedEndpointVersion: entry.detectedEndpointVersion,
-  });
 }
 
 /**
@@ -477,6 +569,7 @@ export function createDispatchModelCatalogCache() {
 
 export function clearDispatchModelCatalogCache(cache) {
   const store = isDispatchCatalogCache(cache) ? cache : dispatchModelCatalogCache;
+  dispatchFlights.get(store)?.clear();
   if (typeof store.clear === 'function') store.clear();
 }
 
@@ -490,6 +583,7 @@ export function invalidateDispatchModelCatalogCache(target, options = {}) {
       ? ''
       : String(opts.endpointVersion).trim();
   const key = `${String(target ?? '').trim().toLowerCase()}:${version || 'default'}`;
+  dispatchFlights.get(store)?.delete(key);
   return typeof store.delete === 'function' ? store.delete(key) : false;
 }
 

@@ -119,12 +119,8 @@ function readSharedTokenUsageMode(env) {
     }
     let truthMode = null;
     if (truth) {
-      const rawMode =
-        truth.tokenUsageMode !== undefined
-          ? truth.tokenUsageMode
-          : truth.values && typeof truth.values === 'object'
-            ? truth.values.tokenUsageMode
-            : undefined;
+      const rawMode = truth.overrides?.tokenUsageMode ?? truth.presetOverrides?.tokenUsageMode
+        ?? truth.tokenUsageMode ?? truth.values?.tokenUsageMode;
       if (rawMode !== undefined) {
         truthMode = canonicalSharedMode(rawMode);
         // An explicit but invalid truth value must not resurrect a stale snapshot.

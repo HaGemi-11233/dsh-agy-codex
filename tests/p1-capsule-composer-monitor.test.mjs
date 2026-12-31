@@ -230,19 +230,18 @@ test('wait registry: one failing listener cannot block concurrent abort and call
     sessionId: 'session-x',
     timestamp: 777,
   });
-  assert.equal(result.notified, 3, 'two session waiters plus one unscoped global waiter');
+  assert.equal(result.notified, 2, 'only the two DSH session waiters');
   assert.equal(controllerBad.signal.aborted, true);
   assert.equal(controllerGood.signal.aborted, true);
   assert.equal(controllerGood.signal.reason.text, 'both');
   assert.equal(goodSubmitted.length, 1);
-  assert.equal(globalSubmitted.length, 1);
-  assert.equal(globalSubmitted[0].waitContextId, 'wait-global');
+  assert.equal(globalSubmitted.length, 0);
 
   // An event without any session id never interrupts a session-scoped wait.
   const unscopedEvent = registry.notifyComposerSubmit({ text: 'no session', timestamp: 888 });
-  assert.deepEqual(unscopedEvent.waitContextIds, ['wait-global']);
+  assert.deepEqual(unscopedEvent.waitContextIds, []);
   assert.equal(goodSubmitted.length, 1);
-  assert.equal(globalSubmitted.length, 2);
+  assert.equal(globalSubmitted.length, 0);
 });
 
 /* ------------------------------------------------------------------ *
@@ -256,6 +255,8 @@ test('capability probe: ready CDP, matched target, mounted capsule and active de
       receivedOptions = options;
       return {
         ok: true,
+        verified: true,
+        matched: true,
         targets: [
           {
             id: 'target-1',
@@ -295,6 +296,8 @@ test('capability probe: injected read-only page probe reports live DOM capabilit
     discoverFn: async () => ({
       ok: true,
       status: 'ready',
+      verified: true,
+      matched: true,
       targets: [
         {
           id: 'target-live',

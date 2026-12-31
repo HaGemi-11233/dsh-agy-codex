@@ -16,13 +16,34 @@
  * Zero external dependencies; Node.js >= 22 built-in ESM only.
  */
 import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { resolveDispatchModelSelection } from '../../core/model-catalog.mjs';
 import { createHash } from 'node:crypto';
 
 import { isSensitiveCredentialPath } from '../../core/security-policy.mjs';
 import { normaliseUsage } from '../../core/unified-ledger.mjs';
 
 import { buildAgySpawnEnv, closeAllAcpSessions, runViaAcp, spawnAgyChild, stopAgyChild } from './acp-driver.mjs';
-import { probeAgyCli } from './usage-probe.mjs';
+import { probeAgyCli, resolveAgyBinary } from './usage-probe.mjs';
+
+/** Read-only CLI metadata, using the same restricted environment as peer turns. */
+export async function listAgyModels({ agyBin, env = process.env, timeoutMs = 3000, signal } = {}) {
+  const binary = resolveAgyBinary({ binPath: agyBin, env });
+  if (!binary.ok) return { ok: false, reason: 'unsupported' };
+  return new Promise((resolve, reject) => {
+    execFile(binary.binaryPath, ['models'], {
+      encoding: 'utf8', timeout: timeoutMs, signal, windowsHide: true, env: buildAgySpawnEnv(env),
+    }, (error, stdout, stderr) => {
+      const models = stdout.split(/\r?\n/).map((line) => line.trim().split(/\s+/)[0])
+        .filter((id) => /^(gemini|claude|gpt|o\d)[a-z0-9._-]*$/i.test(id));
+      if (error || !models.length) {
+        reject({ code: error?.killed ? 'timeout' : error?.code || 'unsupported', message: stderr || stdout });
+        return;
+      }
+      resolve(models);
+    });
+  });
+}
 
 const DEFAULT_TIMEOUT_SEC = 240;
 const PROBE_CACHE_MS = 30_000;
@@ -237,6 +258,39 @@ function buildModelReceipt(requestedRaw, turned) {
   return { requestedModel, confirmedModel, modelConfirmationStatus, substitutionReason };
 }
 
+// Only trust the CLI init event for the actual model. Older binaries may
+// still emit plain text, which has no model confirmation.
+function readCliTurn(stdout) {
+  const raw = String(stdout || '').trim();
+  let text = '';
+  let response = '';
+  let confirmedModel = '';
+  let usage = null;
+  let conversationId = '';
+  let structured = false;
+  for (const line of raw.split(/\r?\n/)) {
+    let event;
+    try { event = JSON.parse(line); } catch { continue; }
+    if (event?.event === 'init') {
+      structured = true;
+      confirmedModel = modelText(event.init?.model);
+      conversationId = modelText(event.conversation_id);
+    } else if (event?.event === 'step_update' && event.step_update) {
+      structured = true;
+      text += event.step_update.text_delta || '';
+      usage = event.step_update.usage || usage;
+    } else if (event?.event === 'result' && event.result) {
+      if (event.result.status && event.result.status !== 'SUCCESS') {
+        throw Object.assign(new Error('AGY CLI reported a failed turn'), { code: 'AGY_EXEC_FAILED' });
+      }
+      structured = true;
+      response = event.result.response || '';
+      usage = event.result.usage || usage;
+    }
+  }
+  return { text: structured ? response || text : raw, usage, conversationId, confirmedModel, engine: 'agy_cli' };
+}
+
 /**
  * AGY peer driver.
  *
@@ -297,6 +351,10 @@ export class AgyDriver {
     this._sessions = new Map();
     this._children = new Set();
     this.disposed = false;
+  }
+
+  listModels({ timeoutMs, signal } = {}) {
+    return listAgyModels({ agyBin: this.binPath, env: this._baseEnv(), timeoutMs, signal });
   }
 
   /**
@@ -361,7 +419,8 @@ export class AgyDriver {
       return { ok: false, code: 'DRIVER_DISPOSED', provider: 'agy', error: 'AGY driver has been disposed' };
     }
 
-    const options = opts && typeof opts === 'object' ? opts : {};
+    const selection = resolveDispatchModelSelection(opts?.model);
+    const options = { ...opts, model: selection.model };
 
     // 1) Binary availability first: a missing AGY subscription must degrade,
     //    never throw and never fall through to a zero-turn success.
@@ -438,6 +497,7 @@ export class AgyDriver {
       requestedModel: modelReceipt.requestedModel,
       confirmedModel: modelReceipt.confirmedModel,
       modelConfirmationStatus: modelReceipt.modelConfirmationStatus,
+      ...(turned?.fallbackFrom ? { fallbackFrom: turned.fallbackFrom } : {}),
       substitutionReason: modelReceipt.substitutionReason,
       usage,
       tokenCountEventCount: null,
@@ -550,6 +610,7 @@ export class AgyDriver {
         usage: acp.usage && typeof acp.usage === 'object' ? acp.usage : null,
         conversationId: String(acp.conversationId || conversationId || ''),
         engine: 'acp',
+        ...(acp.fallbackFrom ? { fallbackFrom: acp.fallbackFrom } : {}),
         ...(acpConfirmedModel !== '' ? { confirmedModel: acpConfirmedModel } : {}),
       };
     }
@@ -578,7 +639,7 @@ export class AgyDriver {
       error.code = 'AGY_EXEC_FAILED';
       throw classifyAgyError(error);
     }
-    return { text: String(spawned.stdout || '').trim(), usage: null, engine: 'agy_cli' };
+    return readCliTurn(spawned.stdout);
   }
 
   /**
@@ -628,9 +689,10 @@ export class AgyDriver {
     const request = context + 'Read-only consultation. Answer the following JSON-encoded request without edits or commands: '
       + JSON.stringify(String(prompt));
     const args = ['--mode', 'plan', '--settings', JSON.stringify(settings),
-      '-p', request, '--output-format', 'text'];
+      '-p', request, '--output-format', 'stream-json'];
     if (workspace) args.push('--add-dir', workspace);
-    if (options.model) args.push('--model', String(options.model));
+    const selection = resolveDispatchModelSelection(options.model);
+    if (selection.passModel) args.push('--model', selection.model);
     return args;
   }
 

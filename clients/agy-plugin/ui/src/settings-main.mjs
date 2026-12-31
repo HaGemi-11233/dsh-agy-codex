@@ -389,7 +389,7 @@ export function createSettingsPage(options = {}) {
     models: {
       results: {},
       loading: {},
-      requested: {},
+      expiresAt: {},
     },
   };
 
@@ -1047,7 +1047,11 @@ export function createSettingsPage(options = {}) {
         : 'unknown';
       let fallback = CDP_STATUS_FALLBACK[status] || CDP_STATUS_FALLBACK[status.toLowerCase()] || '';
       if (!result) fallback = loading ? '正在检测…' : '尚未检测，点击「重新检测」读取。';
-      return { def, status, tone: cdpTone(status), reason: cdpReasonText(raw, fallback) };
+      const reason = cdpReasonText(raw, fallback);
+      const guidance = status.toLowerCase() === 'ambiguous'
+        ? '检测到多个 Antigravity 实例。请仅保留目标窗口，或为目标实例指定独立调试端口，然后重新检测。'
+        : '';
+      return { def, status, tone: cdpTone(status), reason: [reason, guidance].filter(Boolean).join(' ') };
     });
     const rows = items.map(({ def, status, tone, reason }) => `<li class="settings-cdp-item" data-cdp-item="${esc(def.key)}" data-cdp-status="${esc(status)}" data-cdp-tone="${tone}">
       <span class="settings-cdp-light" data-cdp-light="${tone}" aria-hidden="true"></span>
@@ -1388,8 +1392,7 @@ export function createSettingsPage(options = {}) {
     const key = normalizeDispatchTarget(target, DEFAULT_DISPATCH_MODEL_TARGET);
     if (!state.client || state.models.loading[key] === true) return;
     const refresh = opts.refresh === true;
-    if (!refresh && state.models.requested[key] === true) return;
-    state.models.requested[key] = true;
+    if (!refresh && state.models.expiresAt[key] > Date.now()) return;
     state.models.loading[key] = true;
     syncModelRowsForTarget(key);
     let result;
@@ -1400,7 +1403,14 @@ export function createSettingsPage(options = {}) {
     }
     if (state.disposed) return;
     state.models.loading[key] = false;
-    if (result) state.models.results[key] = result;
+    if (result) {
+      state.models.results[key] = result;
+      const expires = result.expiresAt ?? result.raw?.expiresAt;
+      const deadline = typeof expires === 'number' ? expires : Date.parse(expires);
+      state.models.expiresAt[key] = Number.isFinite(deadline)
+        ? deadline
+        : Date.now() + (result.degraded || result.ok === false ? 5000 : 60000);
+    }
     syncModelRowsForTarget(key);
   }
 

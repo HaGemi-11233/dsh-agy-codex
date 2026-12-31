@@ -779,10 +779,12 @@ export function normalizeDispatchModelsResult(input, options = {}) {
 }
 
 /** Build a gentle degraded CDP result (host error / timeout / invalid payload). */
+const RELOAD_MCP_GUIDE = '检测到当前 AGY 会话仍在运行旧版 MCP 进程，请重载插件或重启 Antigravity 后重试';
+
 export function degradeCdpStatusResult(input) {
   const info = parseToolError(input);
   const reasonCode = info.code || 'CDP_STATUS_UNAVAILABLE';
-  const message = info.message || 'CDP 状态暂不可用';
+  const message = reasonCode === 'INVALID_ACTION' ? RELOAD_MCP_GUIDE : info.message || 'CDP 状态暂不可用';
   const cdp = {};
   for (const key of CDP_STATUS_ITEM_KEYS) {
     cdp[key] = { status: 'unavailable', reasonCode, message };
@@ -816,13 +818,14 @@ export function degradeDispatchModelsResult(input, options = {}) {
     cached: false,
     degraded: true,
     reasonCode,
-    message: info.message || '模型列表暂不可用',
+    message: reasonCode === 'INVALID_ACTION' ? RELOAD_MCP_GUIDE : info.message || '模型列表暂不可用',
     models: fallbackDispatchModels(),
     raw: null,
   };
 }
 
 function recoverCdpPayload(error) {
+  if (error?.code === 'INVALID_ACTION') return null;
   const details = isRecord(error) && isRecord(error.details) ? error.details : null;
   if (!details) return null;
   if (
@@ -837,6 +840,7 @@ function recoverCdpPayload(error) {
 }
 
 function recoverModelsPayload(error, options = {}) {
+  if (error?.code === 'INVALID_ACTION') return null;
   const details = isRecord(error) && isRecord(error.details) ? error.details : null;
   if (!details) return null;
   if (!Array.isArray(details.models) && details.action !== SETTINGS_PROBE_ACTIONS.models) return null;
@@ -861,7 +865,7 @@ async function invokeStandaloneSettingsAction(options, args) {
   if (!call) throw createClientError('HOST_UNAVAILABLE', 'host tool channel is unavailable');
   const result = await call(SETTINGS_TOOL_NAMES.settings, args);
   if (result && typeof result === 'object' && result.isError === true) {
-    throw createClientError('TOOL_ERROR', 'dsh_settings returned an error');
+    throw createToolFailure(result);
   }
   const structured = toolStructuredContent(result);
   if (!structured) throw createClientError('INVALID_TOOL_RESULT', 'dsh_settings returned no structured content');
@@ -1124,7 +1128,11 @@ export function buildSettingsPatch(snapshotOrView, changes = {}, options = {}) {
   if (presetChanged) payload.basePreset = requestedPreset;
   if (touch.size > 0) {
     if (baseOverridesKnown || Object.keys(overrides).length > 0) {
-      payload.overrides = overrides;
+      // A preset switch clears old, unpinned preset values on the server.
+      // Sending the old override map here would immediately restore them.
+      payload.overrides = presetChanged
+        ? Object.fromEntries(Object.entries(overrides).filter(([key]) => touch.has(key)))
+        : overrides;
     }
     payload.pinnedKeys = [...pinned];
     if (unsetKeys.length > 0) payload.unsetKeys = unsetKeys;
@@ -1376,10 +1384,12 @@ export function createSettingsClient(options = {}) {
     try {
       const sc = await invokeTool(SETTINGS_TOOL_NAMES.settings, { action: 'get' });
       const incoming = normalizeSettingsSnapshot(sc, { source: 'reload' });
+      if (!incoming.hasView) throw createClientError('SETTINGS_VIEW_MISSING', 'settings reload did not include a view');
       snapshot = mergeSettingsSnapshots(snapshot, incoming);
       notify('reload');
     } catch (error) {
-      errors.push(error);
+      lastErrors = [error];
+      throw error;
     }
     if (!snapshot.hasPilots) {
       try {
@@ -1389,7 +1399,6 @@ export function createSettingsClient(options = {}) {
       }
     }
     lastErrors = errors;
-    if (!snapshot.hasView && errors.length > 0) throw errors[0];
     return snapshot;
   }
 

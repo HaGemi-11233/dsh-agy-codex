@@ -44,6 +44,7 @@ const state = {
   listLoaded: false,
   loadingDetail: false,
   sending: false,
+  lastRoute: null,
   creatingNew: false,
   narrowView: 'list', // 'list' | 'detail'
   quotes: [], // [{ id, label, markdown, resourceUri, resourceName, description }]
@@ -206,18 +207,16 @@ async function readMetric(name, args, field, generation) {
 function refreshQuota(opts = {}) {
   if (!settings.metrics || !state.caps?.serverTools) return;
   const force = opts?.force === true;
-  if (!force) {
-    if (pendingQuota) return pendingQuota;
-    // 配额探测同样要「延迟/按需」：轮询与 focus 只按 TTL 触发，避免首屏和 2s 轮询空转。
-    if (quotaAttemptedAt && Date.now() - quotaAttemptedAt < QUOTA_TTL_MS) return;
-  }
-  quotaAttemptedAt = Date.now();
+  // A slow usage probe must not suppress statistics retries (or vice versa).
   const generation = metricsGeneration;
   if (!pendingStats && Date.now() - statsFetchedAt >= STATS_TTL_MS) {
     pendingStats = readMetric('cli_app_stats', { window: '24h' }, 'stats', generation)
       .finally(() => { if (generation === metricsGeneration) pendingStats = null; });
   }
-  pendingQuota ??= readMetric('cli_app_usage', {}, 'quota', generation)
+  if (pendingQuota) return pendingQuota;
+  if (!force && quotaAttemptedAt && Date.now() - quotaAttemptedAt < QUOTA_TTL_MS) return;
+  quotaAttemptedAt = Date.now();
+  pendingQuota = readMetric('cli_app_usage', {}, 'quota', generation)
     .finally(() => { if (generation === metricsGeneration) pendingQuota = null; });
   return pendingQuota;
 }
@@ -609,7 +608,7 @@ async function sendQuotedMessage(newConversation = false) {
 
 let listRequest = 0;
 let detailRequest = 0;
-let listInFlight = null;
+const listInFlight = new Map();
 function refreshList(opts = {}) {
   if (!state.caps?.serverTools) {
     // 宿主未提供工具能力时无法发起列表请求：直接结束 loading，按已知会话渲染。
@@ -619,10 +618,16 @@ function refreshList(opts = {}) {
     }
     return Promise.resolve();
   }
-  // in-flight guard：轮询、focus、手动刷新并发时复用同一个请求，不再重复打桥。
-  if (listInFlight) return listInFlight;
+  const args = { query: String(state.query || '').trim(), limit: 40 };
+  const key = JSON.stringify(args);
+  const existing = listInFlight.get(key);
+  if (existing) {
+    // A → B → A should display the first A response if it is still pending.
+    existing.request = ++listRequest;
+    return existing.promise;
+  }
   const silent = Boolean(opts?.silent);
-  const request = ++listRequest;
+  const pending = { request: ++listRequest };
   if (!silent) {
     state.loadingList = true;
     render();
@@ -631,19 +636,19 @@ function refreshList(opts = {}) {
     try {
       const res = await app.callServerTool({
         name: 'cli_app_list',
-        arguments: { query: state.query, limit: 40 },
+        arguments: args,
       });
       const sc = res?.structuredContent;
-      if (request === listRequest && sc) {
+      if (pending.request === listRequest && sc) {
         state.sessions = sc.sessions || [];
         state.bridgeOnline = Boolean(sc.bridgeOnline);
         state.warmSessionIds = sc.warmSessionIds || [];
         adoptModelOptions(sc.modelOptions);
       }
     } catch (e) {
-      if (request === listRequest) showToast(`刷新列表失败: ${e?.message || e}`);
+      if (pending.request === listRequest) showToast(`刷新列表失败: ${e?.message || e}`);
     } finally {
-      if (request === listRequest) {
+      if (pending.request === listRequest) {
         state.loadingList = false;
         // 请求结束才允许空态：首屏 loading 与“真的没有会话”严格分开。
         state.listLoaded = true;
@@ -653,13 +658,9 @@ function refreshList(opts = {}) {
       }
     }
   };
-  const promise = Promise.resolve()
-    .then(run)
-    .finally(() => {
-      if (listInFlight === promise) listInFlight = null;
-    });
-  listInFlight = promise;
-  return promise;
+  pending.promise = Promise.resolve().then(run).finally(() => listInFlight.delete(key));
+  listInFlight.set(key, pending);
+  return pending.promise;
 }
 
 async function openSession(conversationId, opts = {}) {
@@ -706,6 +707,19 @@ async function openSession(conversationId, opts = {}) {
   }
 }
 
+function formatRouteReceipt(result, selected) {
+  const receipt = result.routingReceipt || result.routeReceipt || result.modelReceipt || result;
+  const requested = receipt.requestedModel || receipt.requested || selected || 'inherit';
+  const actual = receipt.confirmedModel || receipt.actualModel || receipt.effectiveModel || receipt.model || result.model;
+  const unconfirmed = receipt.modelConfirmationStatus === 'unconfirmed'
+    || receipt.confirmation === 'unconfirmed' || receipt.status === 'unconfirmed'
+    || receipt.modelConfirmed === false || !actual || ['inherit', 'auto'].includes(actual);
+  const parts = [`请求模型 ${requested}`, unconfirmed ? '实际模型未确认' : `实际模型 ${actual}`];
+  if (receipt.fallbackFrom) parts.push(`回退自 ${receipt.fallbackFrom}`);
+  if (result.via) parts.push(`通道 ${result.via}`);
+  return parts.join(' · ');
+}
+
 async function submitContinue(prompt, model) {
   const clean = String(prompt || '').trim();
   if (!clean) return;
@@ -723,7 +737,8 @@ async function submitContinue(prompt, model) {
     });
     const sc = res?.structuredContent || {};
     if (sc.ok) {
-      showToast('CLI 执行完成');
+      state.lastRoute = { conversationId: sc.conversationId || targetId, text: formatRouteReceipt(sc, model) };
+      showToast(`CLI 执行完成 · ${state.lastRoute.text}`);
       state.creatingNew = false;
       // Only a successful submit clears the draft; failures must keep the user's text.
       state.draftPrompt = '';
@@ -2787,6 +2802,12 @@ function renderModelOptionTags() {
 }
 
 function updateComposerState(isNew) {
+  const route = document.getElementById('last-route-receipt');
+  if (route) {
+    const visible = !isNew && state.selectedId && state.lastRoute?.conversationId === state.selectedId;
+    route.hidden = !visible;
+    route.textContent = visible ? state.lastRoute.text : '';
+  }
   const input = document.getElementById('continue-input');
   if (input) input.disabled = state.sending;
   const sel = document.getElementById('model-select');
@@ -2811,6 +2832,7 @@ function renderComposer(isNew) {
   }
 
   slot.innerHTML = `
+    <div id="last-route-receipt" class="session-card-meta" role="status" hidden></div>
     <div class="composer">
       <textarea id="continue-input" placeholder="${
         isNew ? '输入新 CLI 任务（Ctrl+Enter 发送）...' : '在此 CLI 会话内继续发消息（Ctrl+Enter 发送）...'

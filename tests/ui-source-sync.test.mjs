@@ -18,6 +18,7 @@ import {
   checkBridgeSync,
   loadManifest,
   normalizeLf,
+  projectDualSettings,
   validateCanonicalCoverage,
   validateManifest,
 } from '../scripts/sync-bridge-core.mjs';
@@ -91,7 +92,7 @@ function assertBalancedCssBraces(css) {
   assert.equal(depth, 0, 'CSS has unclosed blocks');
 }
 
-test('ui source mirror contains the four LF-normalized files with valid syntax', async () => {
+test('UI sources match the product projection after LF normalization and have valid syntax', async () => {
   assert.ok(fs.existsSync(UI_SRC_DIR), 'clients/agy-plugin/ui/src must exist');
   for (const file of UI_SOURCE_FILES) {
     const abs = path.join(UI_SRC_DIR, file);
@@ -122,11 +123,15 @@ test('ui source mirror contains the four LF-normalized files with valid syntax',
   await import(pathToFileURL(path.join(UI_SRC_DIR, 'host-adapter.mjs')).href);
 
   if (fs.existsSync(PEER_UI_SRC_DIR)) {
+    const { productFiles } = loadManifest().projection.find((entry) => entry.id === 'ui-src').options;
+    assert.deepEqual([...productFiles].sort(), ['bridge-settings.mjs', 'panel-preferences.mjs', 'settings-main.mjs']);
     for (const file of UI_SOURCE_FILES) {
       const peerFile = path.join(PEER_UI_SRC_DIR, file);
       if (!fs.existsSync(peerFile)) continue;
       assert.equal(
-        normalizeLf(readUtf8(path.join(UI_SRC_DIR, file))),
+        productFiles.includes(file)
+          ? projectDualSettings(file, normalizeLf(readUtf8(path.join(UI_SRC_DIR, file))))
+          : normalizeLf(readUtf8(path.join(UI_SRC_DIR, file))),
         normalizeLf(readUtf8(peerFile)),
         `mirrored UI source differs from peer after LF normalization: ${file}`,
       );
@@ -253,7 +258,8 @@ test('manifest projects known cross-repo source differences deterministically', 
     'ui-settings must forbid session-manager DOM markers',
   );
 
-  for (const id of ['pilot-policy', 'archive-policy', 'conversation-service']) {
+  assert.equal(projections.get('pilot-policy').projection, 'dual-settings-policy');
+  for (const id of ['archive-policy', 'conversation-service']) {
     const entry = manifest.exact.find((item) => item.id === id);
     assert.ok(entry, `manifest exact must declare ${id}`);
   }
@@ -284,12 +290,12 @@ test('full bridge-sync check passes against the sibling dual repo when present',
   if (!fs.existsSync(peerRepo)) return;
   const result = checkBridgeSync({ repoRoot: ROOT, peerRepo });
   assert.equal(result.ok, true, JSON.stringify(result.failures, null, 2));
-  for (const id of ['wait-contract', 'inline-source-scan', 'dialogue-source-reader', 'ui-cli-sessions', 'ui-src']) {
+  for (const id of ['pilot-policy', 'wait-contract', 'inline-source-scan', 'dialogue-source-reader', 'ui-cli-sessions', 'ui-src']) {
     const entry = result.modes.projection.find((item) => item.id === id);
     assert.ok(entry, `missing projection result: ${id}`);
     assert.equal(entry.ok, true, `${id}: ${entry.detail}`);
   }
-  for (const id of ['pilot-policy', 'archive-policy', 'conversation-service']) {
+  for (const id of ['archive-policy', 'conversation-service']) {
     const entry = result.modes.exact.find((item) => item.id === id);
     assert.ok(entry, `missing exact result: ${id}`);
     assert.equal(entry.ok, true, `${id}: ${entry.detail}`);

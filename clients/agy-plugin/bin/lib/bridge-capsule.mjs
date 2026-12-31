@@ -453,10 +453,8 @@ function normalizeWaitTimestamp(value) {
  * overlapping waits can never overwrite each other's single-slot callback.
  * `notifyComposerSubmit` aborts only the matching wait scopes:
  *   - an explicit `waitContextId` targets exactly that wait;
- *   - otherwise the event session id must match the subscription session id;
- *   - a subscription without a session id is a global scope and matches any
- *     event session, while a session-scoped wait never matches an event that
- *     has no session id (fail closed, no cross-session interruption).
+ *   - otherwise a non-empty DSH session id must be one of the wait targets.
+ * A CDP transport session id never identifies a DSH conversation.
  *
  * The abort payload is exactly `{ reason, text, timestamp }`; the optional
  * `onSubmit` callback receives the same payload plus `waitContextId` and
@@ -464,9 +462,9 @@ function normalizeWaitTimestamp(value) {
  * others. Nothing is triggered after `unsubscribe`/`clear`.
  *
  * @returns {{
- *   subscribe: (waitContextId: string|number, listener?: { abortController?: any, sessionId?: string, onSubmit?: Function }) => { ok: boolean, code: string, waitContextId?: string, unsubscribe?: Function },
+ *   subscribe: (waitContextId: string|number, listener?: { abortController?: any, sessionId?: string, dshSessionId?: string, dshSessionIds?: string[], onSubmit?: Function }) => { ok: boolean, code: string, waitContextId?: string, unsubscribe?: Function },
  *   unsubscribe: (waitContextId: string|number) => boolean,
- *   notifyComposerSubmit: (event?: { text?: string, sessionId?: string, timestamp?: number, waitContextId?: string }) => { ok: boolean, code: string, notified: number, waitContextIds: string[], timestamp?: number },
+ *   notifyComposerSubmit: (event?: { text?: string, sessionId?: string, dshSessionId?: string, timestamp?: number, waitContextId?: string }) => { ok: boolean, code: string, notified: number, waitContextIds: string[], timestamp?: number },
  *   getActiveCount: () => number,
  *   getActiveWaitContextIds: () => string[],
  *   clear: () => number,
@@ -494,7 +492,10 @@ export function createComposerWaitRegistry() {
     entries.set(id, {
       waitContextId: id,
       abortController,
-      sessionId: normalizeWaitSessionId(raw.sessionId),
+      dshSessionIds: new Set([
+        raw.dshSessionId ?? raw.sessionId,
+        ...(Array.isArray(raw.dshSessionIds) ? raw.dshSessionIds : []),
+      ].map(normalizeWaitSessionId).filter(Boolean)),
       onSubmit: typeof raw.onSubmit === 'function' ? raw.onSubmit : null,
     });
     return {
@@ -512,9 +513,7 @@ export function createComposerWaitRegistry() {
   }
 
   function matchesScope(entry, eventSessionId) {
-    if (entry.sessionId === '') return true;
-    if (eventSessionId === '') return false;
-    return entry.sessionId === eventSessionId;
+    return eventSessionId !== '' && entry.dshSessionIds.has(eventSessionId);
   }
 
   function notifyComposerSubmit(event = {}) {
@@ -523,7 +522,9 @@ export function createComposerWaitRegistry() {
       return { ok: false, code: 'INVALID_EVENT', notified: 0, waitContextIds: [] };
     }
     const text = typeof raw.text === 'string' ? raw.text : '';
-    const eventSessionId = normalizeWaitSessionId(raw.sessionId);
+    // Legacy non-CDP submitters may still use sessionId.
+    const transportEvent = raw.source === 'cdp_runtime_binding' || 'cdpSessionId' in raw;
+    const eventSessionId = normalizeWaitSessionId(raw.dshSessionId ?? (transportEvent ? '' : raw.sessionId));
     const timestamp = normalizeWaitTimestamp(raw.timestamp);
     const scopedId = normalizeWaitContextId(raw.waitContextId);
     const basePayload = { reason: 'steer_interrupted', text, timestamp };
@@ -553,7 +554,8 @@ export function createComposerWaitRegistry() {
           entry.onSubmit({
             ...basePayload,
             waitContextId: entry.waitContextId,
-            sessionId: eventSessionId || entry.sessionId,
+            dshSessionId: eventSessionId || entry.dshSessionIds.values().next().value || '',
+            sessionId: eventSessionId || entry.dshSessionIds.values().next().value || '',
           });
         } catch {
           /* one failing listener must not block the remaining waits */

@@ -73,10 +73,10 @@ import {
   resolveSettingsView,
   restoreSettingsInheritance,
 } from './plugin-settings.mjs';
-import { BridgeSessionManager } from './session-manager.mjs';
+import { BridgeSessionManager, isSessionAuthorized } from './session-manager.mjs';
 import { HandoffDraftManager } from './handoff-draft.mjs';
 import { buildPilotCapabilityView, createPilotCoordinator } from './pilot-coordinator.mjs';
-import { probeDispatchModelCatalog } from './model-catalog.mjs';
+import { createProductionModelAdapters, createDispatchModelCatalogCache, probeDispatchModelCatalog } from './model-catalog.mjs';
 
 export const SERVICE_NAME = '@local/dsh-agy-codex';
 export const DEFAULT_BRIDGE_PORT = 47821;
@@ -127,7 +127,7 @@ const MAX_BODY_BYTES = 1024 * 1024;
 const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 const LOOPBACK_HOSTNAMES = Object.freeze(
-  new Set(['127.0.0.1', 'localhost', '::1', '0:0:0:0:0:0:0:1', '[::1]']),
+  new Set(['127.0.0.1', 'localhost', '::1', '[::1]']),
 );
 
 /* ------------------------------------------------------------------ *
@@ -244,20 +244,14 @@ function drawUniqueSecret(used) {
 
 /** @param {unknown} raw */
 function normalizeHostname(raw) {
-  let value = asText(raw).trim().toLowerCase();
-  if (value === '') return '';
-  if (value.startsWith('[') && value.includes(']')) value = value.slice(1, value.indexOf(']'));
-  const colon = value.lastIndexOf(':');
-  // Strip a port only when this is not a bare IPv6 literal.
-  if (colon !== -1 && value.indexOf(':') === colon) value = value.slice(0, colon);
-  return value;
+  const value = asText(raw).trim().toLowerCase();
+  if (value === '::1') return value;
+  return /^(localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/.exec(value)?.[1] || '';
 }
 
 /** @param {string} hostname */
 function isLoopbackHostname(hostname) {
-  if (hostname === '') return false;
-  if (LOOPBACK_HOSTNAMES.has(hostname)) return true;
-  return /^127(?:\.\d{1,3}){3}$/.test(hostname);
+  return LOOPBACK_HOSTNAMES.has(hostname);
 }
 
 /**
@@ -552,11 +546,72 @@ function writeJsonAtomic(target, data) {
   }
 }
 
+// Use the settings schema as the public allowlist. Project before deriving the
+// view, so unknown pins, nested values and preset previews cannot bypass it.
+let publicSettingKeys;
+function publicSettingsDocument(raw) {
+  publicSettingKeys ??= new Set(Object.keys(resolveSettingsView({}, {}, {}).definitions));
+  const document = {};
+  for (const name of ['schemaVersion', 'revision', 'presetVersion', 'updatedAt', 'preset']) {
+    if (['string', 'number'].includes(typeof raw[name])) document[name] = raw[name];
+  }
+  const project = (source, prefix = '') => {
+    const result = {};
+    for (const [name, value] of Object.entries(source || {})) {
+      const key = prefix + name;
+      if (publicSettingKeys.has(key)) {
+        if (value === null || ['string', 'number', 'boolean'].includes(typeof value)) result[name] = value;
+        else if (key === 'progressRules') {
+          const visible = ['enabled', 'section', 'order', 'enforce', 'dynamicContext', 'dynamicSystemSection',
+            'dynamicContextMaxTools', 'dynamicContextMaxChars', 'wrapSystemReminder'];
+          result[name] = Object.fromEntries(visible.filter((key) =>
+            ['string', 'boolean', 'number'].includes(typeof value[key])).map((key) => [key, value[key]]));
+        }
+      } else if (value && typeof value === 'object' && !Array.isArray(value) &&
+                 [...publicSettingKeys].some((field) => field.startsWith(key + '.'))) {
+        result[name] = project(value, key + '.');
+      }
+    }
+    return result;
+  };
+  Object.assign(document, project(raw));
+  for (const name of ['overrides', 'presetOverrides']) {
+    if (raw[name] && typeof raw[name] === 'object') document[name] = project(raw[name]);
+  }
+  if (Array.isArray(raw.pinnedKeys)) document.pinnedKeys = raw.pinnedKeys.filter((key) => publicSettingKeys.has(key));
+  return document;
+}
+
+// Apply the boundary at serialization as well as on handled failures. Nested
+// driver errors and filesystem exceptions must never expose launch details.
+function publicResponseJson(status, payload) {
+  const failure = status >= 400 || payload?.ok === false;
+  const diagnostics = Boolean(payload?.settings || payload?.productScope || payload?.preview ||
+    payload?.action === 'models' || payload?.degraded === true);
+  const details = new WeakSet();
+  return JSON.stringify(payload, function (key, value) {
+    const error = failure || details.has(this) || ['error', 'errors', 'errorMessage', 'cause', 'lastError'].includes(key);
+    if (error && value && typeof value === 'object') details.add(value);
+    if (!error && !diagnostics) return value;
+    if (error && ['sessionWorkspaceRoot', 'allowedWorkspaces', 'workspaceRoot', 'cwd', 'dir', 'resultPath'].includes(key)) {
+      return undefined;
+    }
+    if (['runtimeDir', 'evidencePath', 'settingsPath', 'snapshotPath', 'legacyPath', 'stack', 'path'].includes(key)) {
+      return undefined;
+    }
+    if (typeof value !== 'string') return value;
+    if (/(?:wss?|file):\/\/|[a-z]:[\\/]|\\\\[^\\]+\\|(?:^|[\s'"(\x60=])\/(?!bridge\/|v1\/)[^\s/]+\/[^\s]*/i.test(value)) {
+      return error ? 'Local resource unavailable' : '[redacted]';
+    }
+    return value;
+  });
+}
+
 /** @param {number} status @param {unknown} payload */
 function sendJson(res, status, payload) {
   // Never write to a socket that is already gone (client disconnect cleanup).
   if (!res || res.destroyed === true || res.writableEnded === true) return;
-  const body = Buffer.from(`${JSON.stringify(payload)}\n`, 'utf8');
+  const body = Buffer.from(`${publicResponseJson(status, payload)}\n`, 'utf8');
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'content-length': String(body.length),
@@ -652,6 +707,8 @@ export async function startUnifiedBridgeServer(options = {}) {
   const hostAdapter = opts.hostAdapter && typeof opts.hostAdapter === 'object' ? opts.hostAdapter : null;
   const codexDriver = opts.codexDriver && typeof opts.codexDriver === 'object' ? opts.codexDriver : null;
   const agyDriver = opts.agyDriver && typeof opts.agyDriver === 'object' ? opts.agyDriver : null;
+  const modelAdapters = createProductionModelAdapters({ agyDriver, codexDriver, agyBin: opts.agyBin, codexHome: opts.codexHome });
+  const modelCache = createDispatchModelCatalogCache();
   const deltaLedger = opts.deltaLedger && typeof opts.deltaLedger === 'object' ? opts.deltaLedger : null;
 
   // ---- provider-agnostic Session ID resolver (V2 quote) ----
@@ -2895,7 +2952,7 @@ export async function startUnifiedBridgeServer(options = {}) {
     // the true task state (`waiting_input`) without touching legacy fields.
     const waitingInput = source.blockedOnUserQuestion === true || source.status === 'waiting_for_user';
     const outcome = waitingInput
-      ? { waitStatus: 'timeout', taskStatus: 'waiting_input', isNormalTimeout: false }
+      ? { waitStatus: 'waiting_for_user', taskStatus: 'waiting_input', isNormalTimeout: false }
       : normalizeWaitOutcome({
           running: source.running === true,
           hasReply: source.replyReceived === true,
@@ -2989,7 +3046,7 @@ export async function startUnifiedBridgeServer(options = {}) {
     const waitingInput =
       source.blockedOnUserQuestion === true || source.status === 'waiting_for_user';
     if (waitingInput) {
-      return { waitStatus: 'timeout', taskStatus: 'waiting_input', isNormalTimeout: false };
+      return { waitStatus: 'waiting_for_user', taskStatus: 'waiting_input', isNormalTimeout: false };
     }
     return normalizeWaitOutcome({
       running: source.running === true,
@@ -5413,7 +5470,9 @@ export async function startUnifiedBridgeServer(options = {}) {
   function currentEndpointStates(settings) {
     const stored = settings && typeof settings === 'object' ? settings.endpointStates : null;
     if (stored && typeof stored === 'object' && !Array.isArray(stored)) {
-      return normalizeEndpointStates(stored);
+      const states = normalizeEndpointStates(Object.fromEntries(['dsh', 'agy', 'codex']
+        .map((name) => [name, stored[name] ?? stored.endpoints?.[name] ?? stored.states?.[name]])));
+      return normalizeEndpointStates({ dsh: states.dsh.status, agy: states.agy.status, codex: states.codex.status });
     }
     return normalizeEndpointStates({
       dsh: true,
@@ -5423,8 +5482,9 @@ export async function startUnifiedBridgeServer(options = {}) {
   }
 
   function settingsSnapshotPayload() {
-    const settings = readSharedSettings(settingsRequestOptions());
-    const endpointStates = currentEndpointStates(settings);
+    const document = readSharedSettings(settingsRequestOptions());
+    const settings = publicSettingsDocument(document);
+    const endpointStates = currentEndpointStates(document);
     const view = resolveSettingsView(settings, process.env, endpointStates, null, {
       productScope: 'dsh-agy-codex',
       runtimeDir: pilotRuntimeDir,
@@ -5505,7 +5565,7 @@ export async function startUnifiedBridgeServer(options = {}) {
       refreshRaw === true || refreshRaw === 1 || refreshRaw === '1' || refreshRaw === 'true';
     let result;
     try {
-      result = await probeDispatchModelCatalog({ target, refresh });
+      result = await probeDispatchModelCatalog({ target, refresh, adapters: modelAdapters, cache: modelCache });
     } catch {
       result = {
         target,
@@ -5685,7 +5745,7 @@ export async function startUnifiedBridgeServer(options = {}) {
     const current = readSharedSettings(settingsRequestOptions());
     return {
       status: 200,
-      body: { ok: true, preview: previewPresetSwitch(current, nextPreset, process.env) },
+      body: { ok: true, preview: previewPresetSwitch(publicSettingsDocument(current), nextPreset, process.env) },
     };
   }
 
@@ -5697,9 +5757,8 @@ export async function startUnifiedBridgeServer(options = {}) {
     return { ...query, ...body };
   }
 
-  function syncSessionManagerState() {
-    for (const root of currentWorkspaceRoots()) sessionManager.registerWorkspaceRoot(root);
-    for (const root of currentReadonlyWorkspaceRoots()) sessionManager.registerWorkspaceRoot(root);
+  function syncSessionManagerState(authorizedRoots) {
+    for (const root of authorizedRoots) sessionManager.registerWorkspaceRoot(root);
 
     let listed = [];
     try {
@@ -5709,7 +5768,7 @@ export async function startUnifiedBridgeServer(options = {}) {
       listed = [];
     }
     for (const entry of listed) {
-      if (!entry || typeof entry !== 'object') continue;
+      if (!isSessionAuthorized(entry, authorizedRoots)) continue;
       const sessionId = asText(entry.sessionId).trim();
       if (sessionId === '') continue;
       try {
@@ -5743,11 +5802,6 @@ export async function startUnifiedBridgeServer(options = {}) {
       } catch {
         /* one malformed session must not break the overview */
       }
-    }
-    try {
-      sessionManager.syncDispatchHistory(jobRuntime);
-    } catch {
-      /* dispatch history sync is best-effort */
     }
   }
 
@@ -5794,7 +5848,6 @@ export async function startUnifiedBridgeServer(options = {}) {
     const workspaceRoot = asText(source.workspaceRoot).trim() || asText(source.cwd).trim();
     const status = asText(source.status).trim().toLowerCase();
     const provider = asText(source.provider).trim().toLowerCase();
-    syncSessionManagerState();
     const authorizedRoots = sessionAuthorizedRoots(ctx, workspaceRoot);
     if (authorizedRoots === null) {
       return {
@@ -5806,7 +5859,9 @@ export async function startUnifiedBridgeServer(options = {}) {
         },
       };
     }
+    syncSessionManagerState(authorizedRoots);
     let sessions = sessionManager.listSessions({
+      authorizedRoots,
       ...(workspaceRoot !== '' ? { workspaceRoot } : {}),
       ...(provider !== '' ? { provider } : {}),
     });
@@ -5818,22 +5873,20 @@ export async function startUnifiedBridgeServer(options = {}) {
       });
     }
     const dispatchHistory = sessionManager.listDispatchHistory({
+      authorizedRoots,
+      source: jobRuntime,
       ...(workspaceRoot !== '' ? { workspaceRoot } : {}),
       ...(provider !== '' ? { provider } : {}),
       ...(status !== '' && status !== 'all' ? { status } : {}),
     });
-    const allGroups = sessionManager.listWorkspaceGroups();
-    let groups = allGroups;
-    if (workspaceRoot !== '') {
-      const ids = new Set(sessions.map((item) => item.sessionId));
-      groups = allGroups
-        .map((group) => ({
-          ...group,
-          sessionIds: group.sessionIds.filter((id) => ids.has(id)),
-          sessions: group.sessions.filter((item) => ids.has(item.sessionId)),
-        }))
-        .filter((group) => group.sessionIds.length > 0);
-    }
+    const ids = new Set(sessions.map((item) => item.sessionId));
+    const groups = sessionManager.listWorkspaceGroups({ authorizedRoots })
+      .map((group) => ({
+        ...group,
+        sessionIds: group.sessionIds.filter((id) => ids.has(id)),
+        sessions: group.sessions.filter((item) => ids.has(item.sessionId)),
+      }))
+      .filter((group) => group.sessionIds.length > 0);
     return {
       status: 200,
       body: {
@@ -5841,7 +5894,8 @@ export async function startUnifiedBridgeServer(options = {}) {
         groups,
         sessions,
         dispatchHistory,
-        attentionAlerts: sessionManager.buildAttentionAlerts(authorizedRoots),
+        attentionAlerts: sessionManager.buildAttentionAlerts(authorizedRoots)
+          .filter((alert) => ids.has(alert.sessionId)),
       },
     };
   }
@@ -5862,7 +5916,13 @@ export async function startUnifiedBridgeServer(options = {}) {
         body: { ok: false, code: 'INVALID_ACTION', error: `unsupported session action: ${action}` },
       };
     }
-    syncSessionManagerState();
+    const caller = callerFromRequest(ctx);
+    const authorizedRoots = currentWorkspaceRoots().filter((root) =>
+      authorizeWorkspacePolicy('exec', { targetPath: root, workspaceRoot: root, caller }).ok === true);
+    syncSessionManagerState(authorizedRoots);
+    if (!isSessionAuthorized(sessionManager.getSession(sessionId), authorizedRoots)) {
+      return { status: 403, body: { ok: false, code: 'WORKSPACE_NOT_ALLOWED', error: 'unauthorized session' } };
+    }
     const value = body.value === false ? false : true;
     let displayPreference;
     try {
@@ -6225,7 +6285,9 @@ export async function startUnifiedBridgeServer(options = {}) {
     if (originRaw !== '') {
       let originHostname = '';
       try {
-        originHostname = normalizeHostname(new URL(originRaw).hostname);
+        if (/^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?\/?$/i.test(originRaw)) {
+          originHostname = normalizeHostname(new URL(originRaw).hostname);
+        }
       } catch {
         originHostname = '';
       }
@@ -6312,8 +6374,8 @@ export async function startUnifiedBridgeServer(options = {}) {
 
   // ---- HTTP transport ----------------------------------------------------
 
-  const requestedHost = asText(opts.host).trim() || DEFAULT_BRIDGE_HOST;
-  if (!isLoopbackHostname(normalizeHostname(requestedHost)) && opts.allowNonLoopback !== true) {
+  const requestedHost = asText(opts.host).trim().toLowerCase() || DEFAULT_BRIDGE_HOST;
+  if (!isLoopbackHostname(requestedHost)) {
     throw new TypeError(`refusing to bind a non-loopback host: ${requestedHost}`);
   }
   const requestedPort = Number(opts.port);
@@ -6426,12 +6488,12 @@ export async function startUnifiedBridgeServer(options = {}) {
     };
     server.once('error', onError);
     server.once('listening', onListening);
-    server.listen({ host: requestedHost, port });
+    server.listen({ host: requestedHost === '[::1]' ? '::1' : requestedHost, port });
   });
 
   const address = server.address();
   const boundPort = address && typeof address === 'object' ? address.port : port;
-  const boundHost = requestedHost;
+  const boundHost = requestedHost === '::1' ? '[::1]' : requestedHost;
   const url = `http://${boundHost}:${boundPort}`;
   const startedAt = Date.now();
   const pid = process.pid;

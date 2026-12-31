@@ -122,10 +122,48 @@ export function getReadGuardRangedMaxBytes(env = process.env) {
   return parsed <= 0 ? 0 : parsed;
 }
 
+function readSettingsObject(file) {
+  try {
+    const parsed = JSON.parse(readFileSyncFs(file, 'utf8').replace(/^\uFEFF/, ''));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+// Hooks run outside the DSH plugin. Read only the matching derived snapshot;
+// use explicit saved values during the gap between the two atomic renames.
+export function readHookSettings(env = process.env) {
+  const explicit = String(env?.DSH_BRIDGE_SETTINGS_FILE || '').trim();
+  const root = String(env?.DSH_BRIDGE_DSH_HOME || '').trim();
+  const home = env?.HOME || env?.USERPROFILE || homedir();
+  const file = explicit || join(root || join(home, '.dsh'), 'dsh-bridge-settings.json');
+  const dir = dirname(file);
+  const source = readSettingsObject(file) || readSettingsObject(join(dir, 'dsh-agy-bridge-settings.json'));
+  const snapshot = readSettingsObject(join(dir, 'dsh-bridge-settings.snapshot.json'));
+  if (snapshot?.scope === SETTINGS_SCOPE && snapshot.schemaVersion === 1
+    && Number.isInteger(snapshot.revision) && snapshot.revision >= 0
+    && (!source || (source.revision === snapshot.revision
+      && (source.presetVersion ?? 1) === snapshot.presetVersion))
+    && typeof snapshot.values?.readGuardDedup === 'boolean'
+    && Number.isFinite(snapshot.values.softWarnTokens) && Number.isFinite(snapshot.values.hardStopTokens)) {
+    return snapshot.values;
+  }
+  const saved = source?.overrides || source?.presetOverrides;
+  const budget = (key) => saved?.['modeBudget.' + key] ?? saved?.modeBudget?.[key]
+    ?? source?.['modeBudget.' + key] ?? source?.modeBudget?.[key];
+  return {
+    basePreset: source?.basePreset ?? source?.preset,
+    softWarnTokens: budget('softWarnTokens'),
+    hardStopTokens: budget('maxContextTokens'),
+    readGuardDedup: budget('readDedupe') !== false,
+  };
+}
+
 /** 同会话重复读取未修改文件去重：默认开启；off/0/false/no/disabled 关闭。 */
 export function isReadGuardDedupEnabled(env = process.env) {
   const raw = normalizeFlag(env && env.DSH_BRIDGE_READ_GUARD_DEDUP);
-  return !DISABLED_VALUES.has(raw);
+  return raw ? !DISABLED_VALUES.has(raw) : readHookSettings(env).readGuardDedup;
 }
 
 function readArgs(toolCall) {
@@ -782,6 +820,8 @@ function resolveBridgeConfigPaths(env = process.env, deps = {}) {
   paths.push(join(homedir(), '.dsh', 'dsh-agy-bridge.json'));
   return [...new Set(paths)];
 }
+
+const SETTINGS_SCOPE = 'dsh-agy-codex';
 
 /**
  * 检测本地桥发现文件是否在线（存在且有效：JSON 对象含数值 port 与非空 secret）。

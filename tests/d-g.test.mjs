@@ -7,7 +7,7 @@
  * Covers:
  *   1. both packages' `scripts.test` list every Batch A/B/C/D test and d-g;
  *   2. the compiled cli-sessions.html carries Batch C/D product markers and
- *      remains LF-identical across repos with zero `codex_` residue;
+ *      shares session actions across products without exposing unsupported pilots;
  *   3. clients/codex-plugin/.mcp.json mirrors the full 40-tool catalogue
  *      (including dsh_pilots) with catalog-driven approval modes;
  *   4. bridge-sync-manifest.json stays complete, declares the new exact /
@@ -120,12 +120,13 @@ test('package.json 测试清单完整覆盖 Batch A/B/C/D 与 d-g（双仓）', 
   }
 });
 
-test('cli-sessions.html Batch C/D 实装产物双仓一致且零 codex_', () => {
+test('会话页共享操作一致，试点按产品能力展示', () => {
   assert.ok(fs.existsSync(UI_HTML), 'clients/agy-plugin/ui/cli-sessions.html must exist');
   assert.ok(fs.existsSync(PEER_UI_HTML), 'peer agy-plugin/ui/cli-sessions.html must exist');
   const source = normalizeLf(fs.readFileSync(UI_HTML, 'utf8'));
   const peer = normalizeLf(fs.readFileSync(PEER_UI_HTML, 'utf8'));
-  assert.equal(source, peer, 'dual-repo compiled UI artifacts must be LF-identical');
+  assert.match(source, /codexLongWait/);
+  assert.doesNotMatch(peer, /codex|三端/i);
   assert.ok(Buffer.byteLength(source, 'utf8') > 700_000, 'compiled cli-sessions.html looks truncated');
   assert.match(source, /<!doctype html/i);
   assert.match(source, /<\/html>\s*$/i);
@@ -144,6 +145,7 @@ test('cli-sessions.html Batch C/D 实装产物双仓一致且零 codex_', () => 
     'data-handoff-brief',
   ]) {
     assert.ok(source.includes(marker), `compiled cli-sessions.html missing Batch C/D marker: ${marker}`);
+    assert.ok(peer.includes(marker), `dual cli-sessions.html missing shared action: ${marker}`);
   }
   assert.equal(/codex_[A-Za-z0-9_]+/.test(source), false, 'compiled artifact must carry zero codex_ residue');
   assert.equal(
@@ -204,7 +206,8 @@ test('bridge-sync-manifest 完整性：新增 exact / 契约 / UI 标记并全�
     }
   }
 
-  for (const id of ['pilot-policy', 'archive-policy', 'conversation-service']) {
+  assert.ok(manifest.projection.some((entry) => entry.id === 'pilot-policy' && entry.projection === 'dual-settings-policy'));
+  for (const id of ['archive-policy', 'conversation-service']) {
     assert.ok(manifest.exact.some((entry) => entry.id === id), `manifest exact is missing ${id}`);
   }
   const pluginSettings = manifest.contract.find((entry) => entry.id === 'plugin-settings');

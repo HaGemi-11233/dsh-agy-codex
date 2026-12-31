@@ -71,11 +71,6 @@
       "peer": "dsh-plugin/lib/l2-worker-supervisor.mjs"
     },
     {
-      "id": "pilot-policy",
-      "source": "dsh-plugin/lib/core/pilot-policy.mjs",
-      "peer": "dsh-plugin/lib/pilot-policy.mjs"
-    },
-    {
       "id": "archive-policy",
       "source": "dsh-plugin/lib/core/archive-policy.mjs",
       "peer": "dsh-plugin/lib/archive-policy.mjs"
@@ -92,6 +87,12 @@
     }
   ],
   "projection": [
+    {
+      "id": "pilot-policy",
+      "source": "dsh-plugin/lib/core/pilot-policy.mjs",
+      "peer": "dsh-plugin/lib/pilot-policy.mjs",
+      "projection": "dual-settings-policy"
+    },
     {
       "id": "wait-contract",
       "source": "dsh-plugin/lib/core/wait-contract.mjs",
@@ -260,6 +261,7 @@
       "pattern": "*",
       "projection": "ui-source-product",
       "options": {
+        "productFiles": ["bridge-settings.mjs", "panel-preferences.mjs", "settings-main.mjs"],
         "requiredPeerFiles": [
           "bridge-settings.mjs",
           "host-adapter.mjs",

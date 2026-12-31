@@ -986,7 +986,8 @@ test('POST /bridge/quote requires host-confirmed challenge; once and workspace m
     assert.equal(denied.status, 403, denied.text);
     assert.equal(denied.json.ok, false);
     assert.equal(denied.json.code, 'WORKSPACE_SCOPE_DENIED');
-    assert.equal(samePath(denied.json.sessionWorkspaceRoot, layout.wsB), true);
+    assert.equal(denied.json.sessionWorkspaceRoot, undefined);
+    assert.equal(JSON.stringify(denied.json).includes(JSON.stringify(layout.wsB).slice(1, -1)), false);
     assert.equal(denied.json.actionRequired, 'CONFIRM_IN_HOST_UI');
     assert.deepEqual(denied.json.grantModes, ['once', 'workspace']);
     assert.equal(typeof denied.json.challengeId, 'string');

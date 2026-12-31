@@ -294,11 +294,15 @@ test('Batch C UI contract: tool names, DOM hooks, CSS classes and dual-repo mirr
     );
     if (!peerPresent) continue;
     const peer = readText(path.join(PEER_UI_SRC, file));
-    assert.equal(
-      normalizeLf(local),
-      normalizeLf(peer),
-      `dual repo UI source must be LF-identical: ${file}`,
-    );
+    if (file === 'bridge-settings.mjs') {
+      assert.match(local, /pilots\.codexLongWait/);
+      assert.doesNotMatch(peer, /codex|三端/i);
+      for (const token of ['renderUnifiedSettingsView', 'renderPresetSwitchPreview', 'pilots.asyncEventWake']) {
+        assert.ok(local.includes(token) && peer.includes(token), token);
+      }
+    } else {
+      assert.equal(normalizeLf(local), normalizeLf(peer), `shared UI module differs: ${file}`);
+    }
     assert.equal(
       /codex_[A-Za-z0-9_]+/.test(peer),
       false,
