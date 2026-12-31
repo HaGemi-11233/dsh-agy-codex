@@ -20,6 +20,45 @@ export const REVISION_CONFLICT_CODE = REVISION_CONFLICT;
 export const DEFAULT_TOOL_TIMEOUT_MS = 20_000;
 export const FIRST_PACKET_GRACE_MS = 1_200;
 
+/** `dsh_settings` probe actions used by the CDP / dispatch-model cards. */
+export const SETTINGS_PROBE_ACTIONS = Object.freeze({
+  cdpStatus: 'cdp_status',
+  models: 'models',
+});
+
+/** The four independent CDP status lamps rendered by the settings page. */
+export const CDP_STATUS_ITEM_KEYS = Object.freeze([
+  'cdpService',
+  'targetInstance',
+  'bridgeCapsule',
+  'composerDetector',
+]);
+
+/** Launch flags shown when the backend guide is absent or incomplete. */
+export const DEFAULT_CDP_LAUNCH_FLAGS = Object.freeze([
+  '--remote-debugging-port=0',
+  '--remote-debugging-address=127.0.0.1',
+]);
+
+export const MODEL_INHERIT_ID = 'inherit';
+export const MODEL_AUTO_ID = 'auto';
+export const MODEL_INHERIT_LABEL = '跟随目标端默认 (inherit)';
+export const MODEL_AUTO_LABEL = '自动选择 (auto)';
+export const DEFAULT_DISPATCH_MODEL_TARGET = 'agy';
+
+const DEFAULT_CDP_LAUNCH_STEPS = Object.freeze([
+  '完全退出目标实例（浏览器或桌面端）。',
+  '使用启动参数 --remote-debugging-port=0 --remote-debugging-address=127.0.0.1 重新启动目标实例。',
+  '回到本页，点击「重新检测」确认四项状态。',
+]);
+const DEFAULT_CDP_SECURITY_NOTE =
+  '开启远程调试后，本机其他程序可能连接调试端口并读取页面数据。请仅在可信环境临时开启，检测完成后按「关闭方式」恢复。';
+const DEFAULT_CDP_DISABLE_STEPS = Object.freeze([
+  '完全退出目标实例。',
+  '移除启动参数中的 --remote-debugging-port=0 --remote-debugging-address=127.0.0.1 后重新启动。',
+  '点击「重新检测」，确认 CDP 服务重新变为不可用。',
+]);
+
 const PRESET_IDS = Object.freeze(['economy', 'balanced', 'turbo']);
 const CAPABILITY_STATES = Object.freeze(['verified', 'unverified', 'unsupported', 'degraded']);
 const RESERVED_PILOT_KEYS = new Set([
@@ -515,6 +554,369 @@ export function isRevisionConflict(input) {
   return parseToolError(input).conflict === true;
 }
 
+function stringList(value) {
+  if (typeof value === 'string') {
+    const text = value.trim();
+    return text === '' ? [] : [text];
+  }
+  if (!Array.isArray(value)) return [];
+  const out = [];
+  for (const item of value) {
+    if (typeof item === 'string' && item.trim() !== '') out.push(item.trim());
+    else if (isRecord(item) && typeof item.text === 'string' && item.text.trim() !== '') {
+      out.push(item.text.trim());
+    }
+  }
+  return out;
+}
+
+/**
+ * Normalize the launch guide into the six-field shape the UI renders. A
+ * missing, string-only or partial payload falls back to the local defaults so
+ * the flags, security note and disable steps are always visible.
+ */
+export function normalizeCdpLaunchGuide(raw) {
+  const source = isRecord(raw)
+    ? raw
+    : typeof raw === 'string' && raw.trim() !== ''
+      ? { command: raw.trim() }
+      : {};
+  let flags = [];
+  if (Array.isArray(source.flags)) flags = stringList(source.flags);
+  else if (typeof source.flags === 'string') {
+    flags = source.flags.trim() === '' ? [] : source.flags.trim().split(/\s+/);
+  }
+  if (flags.length === 0) flags = [...DEFAULT_CDP_LAUNCH_FLAGS];
+  const steps = stringList(source.steps);
+  const disableSteps = stringList(source.disableSteps);
+  const shutdown = stringList(source.shutdown);
+  const risks = stringList(source.risks);
+  const command = typeof source.command === 'string'
+    ? source.command.trim()
+    : typeof source.launch === 'string'
+      ? source.launch.trim()
+      : '';
+  const securityNote =
+    typeof source.securityNote === 'string' && source.securityNote.trim() !== ''
+      ? source.securityNote.trim()
+      : risks.length > 0
+        ? risks.join('；')
+        : DEFAULT_CDP_SECURITY_NOTE;
+  const resolvedDisableSteps =
+    disableSteps.length > 0
+      ? disableSteps
+      : shutdown.length > 0
+        ? shutdown
+        : [...DEFAULT_CDP_DISABLE_STEPS];
+  return {
+    platform: typeof source.platform === 'string' ? source.platform.trim() : '',
+    flags,
+    command,
+    steps: steps.length > 0 ? steps : [...DEFAULT_CDP_LAUNCH_STEPS],
+    securityNote,
+    disableSteps: resolvedDisableSteps,
+  };
+}
+
+function normalizeCdpItem(value) {
+  if (typeof value === 'string') {
+    const status = value.trim();
+    return { status: status === '' ? 'unknown' : status, reasonCode: '', message: '' };
+  }
+  if (typeof value === 'boolean') {
+    return { status: value ? 'ready' : 'unavailable', reasonCode: '', message: '' };
+  }
+  if (!isRecord(value)) return { status: 'unknown', reasonCode: '', message: '' };
+  const rawStatus = value.status ?? value.state;
+  let status = 'unknown';
+  if (typeof rawStatus === 'string' && rawStatus.trim() !== '') status = rawStatus.trim();
+  else if (typeof rawStatus === 'boolean') status = rawStatus ? 'ready' : 'unavailable';
+  return {
+    status,
+    reasonCode: typeof value.reasonCode === 'string' ? value.reasonCode.trim() : '',
+    message:
+      typeof value.message === 'string'
+        ? value.message.trim()
+        : typeof value.detail === 'string'
+          ? value.detail.trim()
+          : '',
+  };
+}
+
+function cdpOverallFromItems(cdp) {
+  const statuses = CDP_STATUS_ITEM_KEYS.map((key) => (cdp && cdp[key] ? cdp[key].status : 'unknown'));
+  const good = new Set(['ready', 'verified', 'matched', 'active', 'installed', 'ok']);
+  if (statuses.length > 0 && statuses.every((status) => good.has(status))) return 'ready';
+  if (statuses.some((status) => status === 'error')) return 'error';
+  if (statuses.some((status) => status === 'unavailable' || status === 'missing')) return 'unavailable';
+  if (statuses.some((status) => ['degraded', 'ambiguous', 'inactive', 'unsupported'].includes(status))) {
+    return 'degraded';
+  }
+  return 'unknown';
+}
+
+/**
+ * Normalize the `dsh_settings(action="cdp_status")` payload into one stable
+ * shape: four independent lamp entries plus the launch guide. Missing entries
+ * stay `unknown` instead of throwing, so the card can render on first paint.
+ */
+export function normalizeCdpStatusResult(input, options = {}) {
+  const structured = toolStructuredContent(input);
+  const sc = isRecord(structured) ? structured : {};
+  const cdpSource = firstRecord(sc.cdp, sc.status, sc.states, sc.items) || {};
+  const cdp = {};
+  for (const key of CDP_STATUS_ITEM_KEYS) {
+    cdp[key] = normalizeCdpItem(
+      cdpSource[key] !== undefined ? cdpSource[key] : sc[key],
+    );
+  }
+  let overall = normalizeCdpItem(sc.overall);
+  if (overall.status === 'unknown') {
+    const computed = cdpOverallFromItems(cdp);
+    if (computed !== 'unknown') overall = { ...overall, status: computed };
+  }
+  const checkedAtRaw = sc.checkedAt;
+  const checkedAt =
+    typeof checkedAtRaw === 'string' && checkedAtRaw.trim() !== ''
+      ? checkedAtRaw.trim()
+      : typeof checkedAtRaw === 'number' && Number.isFinite(checkedAtRaw)
+        ? String(checkedAtRaw)
+        : null;
+  const degraded = sc.degraded === true || sc.ok === false;
+  return {
+    ok: sc.ok !== false,
+    action: 'cdp_status',
+    cached: sc.cached === true,
+    checkedAt,
+    overall: overall.status,
+    overallDetail: overall,
+    overallStatus: overall.status,
+    cdp,
+    launchGuide: normalizeCdpLaunchGuide(sc.launchGuide ?? sc.launchGuideValue ?? sc.guide),
+    degraded,
+    reasonCode: typeof sc.reasonCode === 'string' ? sc.reasonCode.trim() : '',
+    message: typeof sc.message === 'string' ? sc.message.trim() : '',
+    source: options.source || '',
+    raw: sc,
+  };
+}
+
+function fallbackDispatchModels() {
+  return [
+    { id: MODEL_INHERIT_ID, label: MODEL_INHERIT_LABEL, source: 'builtin', kind: 'inherit' },
+    { id: MODEL_AUTO_ID, label: MODEL_AUTO_LABEL, source: 'builtin', kind: 'auto' },
+  ];
+}
+
+export function normalizeDispatchTarget(value, fallback = DEFAULT_DISPATCH_MODEL_TARGET) {
+  const text = String(value ?? '').trim().toLowerCase();
+  const safe = /^[a-z0-9_-]+$/.test(text) ? text : '';
+  return safe === '' ? fallback : safe;
+}
+
+/**
+ * Normalize the `dsh_settings(action="models")` payload. The two fixed head
+ * options (`inherit` / `auto`) are always present with their stable labels,
+ * even when probing failed or returned `degraded: true`.
+ */
+export function normalizeDispatchModelsResult(input, options = {}) {
+  const structured = toolStructuredContent(input);
+  const sc = isRecord(structured) ? structured : {};
+  const target = normalizeDispatchTarget(
+    sc.target !== undefined ? sc.target : options.target,
+  );
+  const rawModels = Array.isArray(sc.models)
+    ? sc.models
+    : Array.isArray(sc.options)
+      ? sc.options
+      : [];
+  const head = fallbackDispatchModels();
+  const seen = new Set([MODEL_INHERIT_ID, MODEL_AUTO_ID]);
+  const extras = [];
+  for (const raw of rawModels) {
+    let id = '';
+    let label = '';
+    let source = '';
+    if (typeof raw === 'string') id = raw.trim();
+    else if (isRecord(raw)) {
+      id = String(raw.id ?? raw.value ?? raw.model ?? raw.name ?? '').trim();
+      label =
+        typeof raw.label === 'string'
+          ? raw.label.trim()
+          : typeof raw.name === 'string'
+            ? raw.name.trim()
+            : '';
+      source = typeof raw.source === 'string' ? raw.source.trim() : '';
+    }
+    if (id === '') continue;
+    const key = id.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    extras.push({ id, label: label === '' ? id : label, source: source === '' ? 'dynamic' : source });
+  }
+  return {
+    ok: sc.ok !== false,
+    action: 'models',
+    target,
+    cached: sc.cached === true,
+    degraded: sc.degraded === true || sc.ok === false,
+    reasonCode:
+      typeof sc.reasonCode === 'string'
+        ? sc.reasonCode.trim()
+        : typeof sc.code === 'string'
+          ? sc.code.trim()
+          : '',
+    message:
+      typeof sc.message === 'string'
+        ? sc.message.trim()
+        : typeof sc.error === 'string'
+          ? sc.error.trim()
+          : '',
+    models: [...head, ...extras],
+    source: options.source || '',
+    raw: sc,
+  };
+}
+
+/** Build a gentle degraded CDP result (host error / timeout / invalid payload). */
+export function degradeCdpStatusResult(input) {
+  const info = parseToolError(input);
+  const reasonCode = info.code || 'CDP_STATUS_UNAVAILABLE';
+  const message = info.message || 'CDP 状态暂不可用';
+  const cdp = {};
+  for (const key of CDP_STATUS_ITEM_KEYS) {
+    cdp[key] = { status: 'unavailable', reasonCode, message };
+  }
+  return {
+    ok: false,
+    action: 'cdp_status',
+    cached: false,
+    checkedAt: null,
+    overall: 'error',
+    overallDetail: { status: 'error', reasonCode, message },
+    overallStatus: 'error',
+    cdp,
+    launchGuide: normalizeCdpLaunchGuide(null),
+    degraded: true,
+    reasonCode,
+    message,
+    raw: null,
+  };
+}
+
+/** Build a gentle degraded model result that still keeps inherit + auto. */
+export function degradeDispatchModelsResult(input, options = {}) {
+  const info = parseToolError(input);
+  const opts = isRecord(options) ? options : {};
+  const reasonCode = info.code || 'MODELS_UNAVAILABLE';
+  return {
+    ok: false,
+    action: 'models',
+    target: normalizeDispatchTarget(opts.target),
+    cached: false,
+    degraded: true,
+    reasonCode,
+    message: info.message || '模型列表暂不可用',
+    models: fallbackDispatchModels(),
+    raw: null,
+  };
+}
+
+function recoverCdpPayload(error) {
+  const details = isRecord(error) && isRecord(error.details) ? error.details : null;
+  if (!details) return null;
+  if (
+    !isRecord(details.cdp) &&
+    !isRecord(details.overall) &&
+    details.action !== SETTINGS_PROBE_ACTIONS.cdpStatus
+  ) {
+    return null;
+  }
+  const normalized = normalizeCdpStatusResult(details);
+  return { ...normalized, ok: false, degraded: true };
+}
+
+function recoverModelsPayload(error, options = {}) {
+  const details = isRecord(error) && isRecord(error.details) ? error.details : null;
+  if (!details) return null;
+  if (!Array.isArray(details.models) && details.action !== SETTINGS_PROBE_ACTIONS.models) return null;
+  const normalized = normalizeDispatchModelsResult(details, options);
+  return { ...normalized, ok: false, degraded: true };
+}
+
+function standaloneToolCaller(options) {
+  const opts = isRecord(options) ? options : {};
+  if (typeof opts.callTool === 'function') {
+    return (name, args) => opts.callTool({ name, arguments: args });
+  }
+  const host = opts.app || opts.host || null;
+  if (host && typeof host.callServerTool === 'function') {
+    return (name, args) => host.callServerTool({ name, arguments: args });
+  }
+  return null;
+}
+
+async function invokeStandaloneSettingsAction(options, args) {
+  const call = standaloneToolCaller(options);
+  if (!call) throw createClientError('HOST_UNAVAILABLE', 'host tool channel is unavailable');
+  const result = await call(SETTINGS_TOOL_NAMES.settings, args);
+  if (result && typeof result === 'object' && result.isError === true) {
+    throw createClientError('TOOL_ERROR', 'dsh_settings returned an error');
+  }
+  const structured = toolStructuredContent(result);
+  if (!structured) throw createClientError('INVALID_TOOL_RESULT', 'dsh_settings returned no structured content');
+  if (structured.ok === false) throw createToolFailure(structured);
+  return structured;
+}
+
+/**
+ * Standalone (non-client) CDP probe. `options` accepts `{ force, callTool }`,
+ * `{ force, host }`, or `{ force, client }`. Never throws.
+ */
+export async function fetchCdpStatus(options = {}) {
+  const opts = isRecord(options) ? options : {};
+  const force = opts.force === true;
+  try {
+    if (opts.client && typeof opts.client.fetchCdpStatus === 'function') {
+      return await opts.client.fetchCdpStatus({ force });
+    }
+    const sc = await invokeStandaloneSettingsAction(opts, {
+      action: SETTINGS_PROBE_ACTIONS.cdpStatus,
+      force,
+    });
+    return normalizeCdpStatusResult(sc);
+  } catch (error) {
+    return recoverCdpPayload(error) || degradeCdpStatusResult(error);
+  }
+}
+
+/**
+ * Standalone (non-client) dispatch-model probe. `options` accepts
+ * `{ target = 'agy', refresh = false, callTool|host|client }`. Never throws.
+ */
+export async function fetchDispatchModels(options = {}) {
+  const opts = isRecord(options) ? options : {};
+  const target = normalizeDispatchTarget(opts.target);
+  const refresh = opts.refresh === true;
+  try {
+    if (opts.client && typeof opts.client.fetchDispatchModels === 'function') {
+      return await opts.client.fetchDispatchModels({ target, refresh });
+    }
+    const sc = await invokeStandaloneSettingsAction(opts, {
+      action: SETTINGS_PROBE_ACTIONS.models,
+      target,
+      refresh,
+    });
+    return normalizeDispatchModelsResult(sc, { target });
+  } catch (error) {
+    return recoverModelsPayload(error, { target }) || degradeDispatchModelsResult(error, { target });
+  }
+}
+
+export const normalizeCdpStatus = normalizeCdpStatusResult;
+export const normalizeDispatchModels = normalizeDispatchModelsResult;
+export const normalizeModelsResult = normalizeDispatchModelsResult;
+
 function createToolFailure(input) {
   const info = parseToolError(input);
   const error = new Error(info.message || info.code);
@@ -830,6 +1232,7 @@ export function createSettingsClient(options = {}) {
   let firstPacketTimedOut = false;
   let settingsInflight = null;
   let pilotsInflight = null;
+  const dispatchModelsInflight = new Map();
   let disposed = false;
   let lastErrors = [];
   const listeners = new Set();
@@ -1107,6 +1510,51 @@ export function createSettingsClient(options = {}) {
     };
   }
 
+  /**
+   * Read-only CDP status probe. Deliberately not called by `ensureInitial` /
+   * first-packet handling: the page triggers it lazily or from [重新检测].
+   * Never throws; failures come back as a gentle degraded status.
+   */
+  async function fetchCdpStatus(options = {}) {
+    const opts2 = isRecord(options) ? options : options === true ? { force: true } : {};
+    const force = opts2.force === true;
+    try {
+      const sc = await invokeTool(
+        SETTINGS_TOOL_NAMES.settings,
+        { action: SETTINGS_PROBE_ACTIONS.cdpStatus, force },
+        { timeoutMs: positiveInteger(opts2.timeoutMs, timeoutMs) },
+      );
+      return normalizeCdpStatusResult(sc);
+    } catch (error) {
+      return recoverCdpPayload(error) || degradeCdpStatusResult(error);
+    }
+  }
+
+  /**
+   * On-demand dispatch model list probe. Only the settings page (after a
+   * focus/refresh gesture) calls this; it never runs during boot. Results are
+   * normalized with the fixed `inherit` + `auto` head and degrade cleanly.
+   */
+  async function fetchDispatchModels(options = {}) {
+    const opts2 = isRecord(options) ? options : {};
+    const target = normalizeDispatchTarget(opts2.target);
+    const refresh = opts2.refresh === true;
+    if (dispatchModelsInflight.has(target)) return dispatchModelsInflight.get(target);
+    let run;
+    run = invokeTool(
+      SETTINGS_TOOL_NAMES.settings,
+      { action: SETTINGS_PROBE_ACTIONS.models, target, refresh },
+      { timeoutMs: positiveInteger(opts2.timeoutMs, timeoutMs) },
+    )
+      .then((sc) => normalizeDispatchModelsResult(sc, { target }))
+      .catch((error) => recoverModelsPayload(error, { target }) || degradeDispatchModelsResult(error, { target }))
+      .finally(() => {
+        if (dispatchModelsInflight.get(target) === run) dispatchModelsInflight.delete(target);
+      });
+    dispatchModelsInflight.set(target, run);
+    return run;
+  }
+
   function subscribe(listener) {
     if (typeof listener !== 'function') return () => {};
     listeners.add(listener);
@@ -1130,6 +1578,10 @@ export function createSettingsClient(options = {}) {
     save,
     setPilotEnabled,
     togglePilot: setPilotEnabled,
+    fetchCdpStatus,
+    refreshCdpStatus: (options = {}) => fetchCdpStatus({ ...(isRecord(options) ? options : {}), force: true }),
+    fetchDispatchModels,
+    refreshDispatchModels: (options = {}) => fetchDispatchModels({ ...(isRecord(options) ? options : {}), refresh: true }),
     subscribe,
     getSnapshot: () => snapshot,
     getRevision: () => (Number.isInteger(snapshot.revision) ? snapshot.revision : null),

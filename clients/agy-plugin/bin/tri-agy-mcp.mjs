@@ -54,6 +54,13 @@ import {
   getCliSessionDetail,
   listCliSessions,
 } from './lib/cli-sessions.mjs';
+import { createComposerWaitRegistry } from './lib/bridge-capsule.mjs';
+import { probeBridgeCapsuleCapability } from './lib/capsule-injector.mjs';
+import {
+  discoverCdpTarget,
+  getCdpLaunchGuide,
+  toPublicCdpDiagnostics,
+} from './lib/cdp-discovery.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -760,7 +767,12 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['get', 'preview', 'patch'], description: 'get / preview / patch.' },
+        action: {
+          type: 'string',
+          enum: ['get', 'preview', 'patch', 'cdp_status', 'models'],
+          description:
+            'get / preview / patch (settings writes) / cdp_status (read-only sanitized CDP capability probe) / models (read-only on-demand dispatch model catalog).',
+        },
         expectedRevision: { type: 'number', description: 'Optimistic concurrency revision for writes.' },
         basePreset: {
           type: 'string',
@@ -812,6 +824,18 @@ const TOOLS = [
           type: 'string',
           enum: ['economy', 'balanced', 'turbo'],
           description: 'For action=preview: preset to preview.',
+        },
+        force: {
+          type: 'boolean',
+          description: 'For action=cdp_status: bypass the short CDP cache and re-probe (default false).',
+        },
+        target: {
+          type: 'string',
+          description: 'For action=models: dispatch target (agy or codex; default agy).',
+        },
+        refresh: {
+          type: 'boolean',
+          description: 'For action=models: force a fresh on-demand model probe (default false).',
         },
       },
       required: ['action'],
@@ -1467,10 +1491,69 @@ export function consumeSteerInterruptSignal(signalPath, startedAt, context = {})
 const WAIT_TIMING_POINTS = Object.freeze(['T0', 'T1', 'T2', 'T3', 'T4', 'T5']);
 let lastWaitTimingProbe = null;
 let composerWaitMonitor = null;
+let composerWaitMonitorBridge = null;
+let composerWaitMonitorUsers = 0;
+let waitContextSequence = 0;
+
+/**
+ * P1-D: one concurrent-safe registry replaces the old single-slot callback.
+ * Every dsh_wait subscribes with its own waitContextId; the legacy
+ * setComposerWaitMonitor() monitor is bridged into that registry while at
+ * least one wait is active, so overlapping waits never overwrite each other.
+ */
+const composerWaitRegistry = createComposerWaitRegistry();
+
+function attachComposerWaitMonitorBridge() {
+  if (!composerWaitMonitor || composerWaitMonitorBridge) return;
+  const monitor = composerWaitMonitor;
+  let previous = null;
+  try {
+    previous = monitor.onComposerSubmitted;
+  } catch {
+    previous = null;
+  }
+  const wrapped = (event) => {
+    try {
+      composerWaitRegistry.notifyComposerSubmit(event && typeof event === 'object' ? event : {});
+    } catch {
+      /* the registry must never be broken by a malformed host event */
+    }
+    if (typeof previous === 'function') {
+      try {
+        previous(event);
+      } catch {
+        /* the host callback must never break the wait abort */
+      }
+    }
+  };
+  try {
+    monitor.onComposerSubmitted = wrapped;
+    composerWaitMonitorBridge = { monitor, previous, wrapped };
+  } catch {
+    composerWaitMonitorBridge = null;
+  }
+}
+
+function detachComposerWaitMonitorBridge() {
+  const bridge = composerWaitMonitorBridge;
+  composerWaitMonitorBridge = null;
+  if (!bridge) return;
+  try {
+    if (bridge.monitor.onComposerSubmitted === bridge.wrapped) {
+      bridge.monitor.onComposerSubmitted = typeof bridge.previous === 'function' ? bridge.previous : null;
+    }
+  } catch {
+    /* the monitor may already be disposed */
+  }
+}
 
 /** Optional capsule-injector monitor (or compatible object) used while waiting. */
 export function setComposerWaitMonitor(monitor) {
+  detachComposerWaitMonitorBridge();
   composerWaitMonitor = monitor && typeof monitor === 'object' ? monitor : null;
+  if (!composerWaitMonitor) return null;
+  // Mirror the historical per-wait attach: install only while a wait is active.
+  if (composerWaitMonitorUsers > 0) attachComposerWaitMonitorBridge();
   return composerWaitMonitor;
 }
 
@@ -1591,6 +1674,39 @@ function createWaitSteerBridge({ env = process.env, hostSignal, startedAt, conte
     }
   };
 
+  // P1-D: every wait subscribes with an independent context id. A composer
+  // submit event aborts only registry-matched waits, and the subscription is
+  // always released in dispose() (reachable from every finally block).
+  let unsubscribeComposerWait = null;
+  let registrySubscribed = false;
+  if (steerEnabled) {
+    waitContextSequence += 1;
+    const waitContextId = `dsh-wait-${process.pid}-${waitContextSequence}-${randomUUID()}`;
+    const subscription = composerWaitRegistry.subscribe(waitContextId, {
+      abortController: {
+        abort(reason) {
+          composerInterrupted = true;
+          probe.mark('T2');
+          abortController(reason);
+        },
+      },
+      sessionId: context && typeof context.sessionId === 'string' ? context.sessionId.trim() : '',
+    });
+    if (subscription && subscription.ok === true && typeof subscription.unsubscribe === 'function') {
+      registrySubscribed = true;
+      unsubscribeComposerWait = subscription.unsubscribe;
+    }
+  }
+
+  const explicitComposerMonitor =
+    options.composerMonitor ||
+    options.capsuleMonitor ||
+    options.composerSubmissionMonitor ||
+    (options.onComposerSubmitted && typeof options.onComposerSubmitted === 'object'
+      ? options.onComposerSubmitted
+      : null);
+
+
   if (hostSignal && typeof hostSignal === 'object' && typeof hostSignal.aborted === 'boolean') {
     const onHostAbort = () => abortController(hostSignal.reason);
     if (hostSignal.aborted) onHostAbort();
@@ -1614,15 +1730,18 @@ function createWaitSteerBridge({ env = process.env, hostSignal, startedAt, conte
   }
 
   let restoreComposer = () => {};
+  let usesGlobalComposerMonitor = false;
   if (steerEnabled) {
-    const monitor =
-      options.composerMonitor ||
-      options.capsuleMonitor ||
-      options.composerSubmissionMonitor ||
-      (options.onComposerSubmitted && typeof options.onComposerSubmitted === 'object'
-        ? options.onComposerSubmitted
-        : null) ||
-      composerWaitMonitor;
+    // Explicit per-wait monitors keep the legacy temporary wrap (and are fully
+    // restored on dispose). The process-level monitor set through
+    // setComposerWaitMonitor() is bridged into the registry for the duration
+    // of the active waits instead.
+    if (!explicitComposerMonitor && registrySubscribed && composerWaitMonitor) {
+      usesGlobalComposerMonitor = true;
+      composerWaitMonitorUsers += 1;
+      attachComposerWaitMonitorBridge();
+    }
+    const monitor = explicitComposerMonitor || (registrySubscribed ? null : composerWaitMonitor);
     restoreComposer = attachComposerAbort(
       monitor,
       () => {
@@ -1675,6 +1794,19 @@ function createWaitSteerBridge({ env = process.env, hostSignal, startedAt, conte
         } catch {
           /* best effort */
         }
+      }
+      if (typeof unsubscribeComposerWait === 'function') {
+        try {
+          unsubscribeComposerWait();
+        } catch {
+          /* best effort */
+        }
+        unsubscribeComposerWait = null;
+      }
+      if (usesGlobalComposerMonitor) {
+        usesGlobalComposerMonitor = false;
+        composerWaitMonitorUsers = Math.max(0, composerWaitMonitorUsers - 1);
+        if (composerWaitMonitorUsers === 0) detachComposerWaitMonitorBridge();
       }
       try {
         watcher?.dispose();
@@ -2049,6 +2181,182 @@ function buildCliAppStatsPayload(status, windowLabel, error) {
   };
 }
 
+/* ------------------------------------------------------------------ *
+ * P1-D: read-only CDP status (sanitized) + on-demand model catalog
+ * ------------------------------------------------------------------ */
+
+const CDP_SECRET_URL_PATTERN = /wss?:\/\/[^\s"'`<>]+/gi;
+
+/** Defense in depth: never let a debugger endpoint escape any response. */
+function sanitizeCdpValue(value, depth = 0) {
+  if (depth > 12) return null;
+  if (typeof value === 'string') return value.replace(CDP_SECRET_URL_PATTERN, '[redacted]');
+  if (Array.isArray(value)) return value.map((item) => sanitizeCdpValue(item, depth + 1));
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const [key, item] of Object.entries(value)) {
+      if (/webSocket.*Url/i.test(key)) continue;
+      out[key] = sanitizeCdpValue(item, depth + 1);
+    }
+    return out;
+  }
+  return value;
+}
+
+function cdpStateItem(status, reasonCode = '') {
+  const normalized = typeof status === 'string' && status !== '' ? status : 'unavailable';
+  return reasonCode ? { status: normalized, reasonCode } : { status: normalized };
+}
+
+function deriveCdpOverall(cdp) {
+  const statusOf = (item) => (item && typeof item === 'object' ? item.status : item);
+  const cdpService = statusOf(cdp.cdpService);
+  const targetInstance = statusOf(cdp.targetInstance);
+  const bridgeCapsule = statusOf(cdp.bridgeCapsule);
+  const composerDetector = statusOf(cdp.composerDetector);
+  if (cdpService !== 'ready' || targetInstance !== 'matched') return 'unavailable';
+  if (bridgeCapsule === 'mounted' && composerDetector === 'active') return 'ready';
+  return 'degraded';
+}
+
+async function readCodexCdpStatus(force = false) {
+  let discoveryCached = false;
+  let probe = null;
+  try {
+    probe = await probeBridgeCapsuleCapability({
+      force,
+      discoveryOptions: { force },
+      cdpDiscoveryModule: {
+        discoverCdpTarget: async (options = {}) => {
+          const result = await discoverCdpTarget(options);
+          discoveryCached = Boolean(result && result.cached === true);
+          return result;
+        },
+        toPublicCdpDiagnostics,
+        getCdpLaunchGuide,
+      },
+    });
+  } catch {
+    probe = {
+      cdpService: 'error',
+      targetInstance: 'missing',
+      bridgeCapsule: 'unavailable',
+      composerDetector: 'unavailable',
+      reasonCode: 'CDP_PROBE_FAILED',
+      checkedAt: new Date().toISOString(),
+      launchGuide: '',
+    };
+  }
+  const safeProbe = probe && typeof probe === 'object' ? probe : {};
+  const cdp = {
+    cdpService: cdpStateItem(safeProbe.cdpService, safeProbe.reasonCode),
+    targetInstance: cdpStateItem(safeProbe.targetInstance),
+    bridgeCapsule: cdpStateItem(safeProbe.bridgeCapsule),
+    composerDetector: cdpStateItem(safeProbe.composerDetector),
+  };
+  const payload = {
+    ok: true,
+    action: 'cdp_status',
+    cached: discoveryCached === true,
+    checkedAt: safeProbe.checkedAt || new Date().toISOString(),
+    overall: deriveCdpOverall(cdp),
+    cdp,
+    launchGuide: getCdpLaunchGuide(),
+    reasonCode: typeof safeProbe.reasonCode === 'string' ? safeProbe.reasonCode : '',
+    cdpService: safeProbe.cdpService,
+    targetInstance: safeProbe.targetInstance,
+    bridgeCapsule: safeProbe.bridgeCapsule,
+    composerDetector: safeProbe.composerDetector,
+    probeLaunchGuide: typeof safeProbe.launchGuide === 'string' ? safeProbe.launchGuide : '',
+  };
+  return sanitizeCdpValue(payload);
+}
+
+const DISPATCH_MODEL_HEAD = Object.freeze(['inherit', 'auto']);
+
+function normalizeDispatchModelsResult(source, requestedTarget = 'agy') {
+  const input = source && typeof source === 'object' && !Array.isArray(source) ? source : {};
+  const targetRaw =
+    typeof input.target === 'string' && input.target.trim() !== ''
+      ? input.target.trim().toLowerCase()
+      : requestedTarget;
+  const target = targetRaw || 'agy';
+  const degraded = input.ok === false || input.degraded === true;
+  const models = [];
+  const seen = new Set();
+  const push = (value) => {
+    const id = typeof value === 'string' ? value.trim() : '';
+    if (id === '' || seen.has(id)) return;
+    seen.add(id);
+    models.push(id);
+  };
+  for (const id of DISPATCH_MODEL_HEAD) push(id);
+  if (Array.isArray(input.models)) {
+    for (const item of input.models) {
+      if (typeof item === 'string') push(item);
+      else if (item && typeof item === 'object') {
+        if (typeof item.value === 'string') push(item.value);
+        else if (typeof item.id === 'string') push(item.id);
+      }
+    }
+  }
+  const reasonCode =
+    typeof input.reasonCode === 'string' && input.reasonCode.trim() !== ''
+      ? input.reasonCode.trim()
+      : typeof input.fallbackReason === 'string' && input.fallbackReason.trim() !== ''
+        ? input.fallbackReason.trim()
+        : typeof input.code === 'string' && input.code.trim() !== ''
+          ? input.code.trim()
+          : '';
+  const message =
+    typeof input.message === 'string'
+      ? input.message
+      : typeof input.error === 'string'
+        ? input.error
+        : degraded
+          ? `dispatch model probe degraded${reasonCode ? ` (${reasonCode})` : ''}; inherit/auto remain available`
+          : '';
+  return {
+    ok: true,
+    action: 'models',
+    target,
+    cached: input.cached === true || input.cacheHit === true,
+    degraded,
+    reasonCode,
+    message,
+    models,
+  };
+}
+
+async function readCodexDispatchModels(options = {}) {
+  const target =
+    typeof options.target === 'string' && options.target.trim() !== ''
+      ? options.target.trim().toLowerCase()
+      : 'agy';
+  const refresh = options.refresh === true || options.refresh === '1' || options.refresh === 1;
+  let source = null;
+  try {
+    source = await callBridge(
+      `/bridge/models/catalog?target=${encodeURIComponent(target)}&refresh=${refresh ? '1' : '0'}`,
+      {
+        scope: 'read',
+        method: 'GET',
+        timeoutMs: 15_000,
+        ...(typeof options.callerTicket === 'string' && options.callerTicket !== ''
+          ? { callerTicket: options.callerTicket }
+          : {}),
+      },
+    );
+  } catch (error) {
+    source = {
+      ok: false,
+      code: error && typeof error.code === 'string' && error.code ? error.code : 'MODELS_CATALOG_UNAVAILABLE',
+      message: error && error.message ? error.message : String(error),
+    };
+  }
+  return normalizeDispatchModelsResult(source, target);
+}
+
 export async function dispatchTool(toolName, args, context = {}) {
   const contextOptions = context && typeof context === 'object' ? context : {};
   const hostSignal = contextOptions.signal;
@@ -2282,6 +2590,18 @@ export async function dispatchTool(toolName, args, context = {}) {
         ? payload.action.trim().toLowerCase()
         : 'get';
     delete payload.action;
+    if (action === 'cdp_status') {
+      const status = await readCodexCdpStatus(payload.force === true);
+      return okResult(status);
+    }
+    if (action === 'models') {
+      const result = await readCodexDispatchModels({
+        target: payload.target,
+        refresh: payload.refresh,
+        callerTicket,
+      });
+      return okResult(result);
+    }
     if (action === 'get') {
       const result = await callToolBridge('/bridge/settings', {
         scope: 'read',
@@ -2431,6 +2751,8 @@ export async function dispatchTool(toolName, args, context = {}) {
       revision,
       pilots,
       pilotCapability,
+      // P1-D: first paint only carries the static guide; no live CDP probe here.
+      launchGuide: getCdpLaunchGuide(),
       initialView: 'settings',
       _route: '/bridge/settings',
       _scope: 'read',

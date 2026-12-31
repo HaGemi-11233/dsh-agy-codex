@@ -974,4 +974,837 @@ export async function installComposerDetector(options = {}) {
   return { monitor, result };
 }
 
+/* ------------------------------------------------------------------ *
+ * P1-B: read-only capability probe with zero-config CDP discovery
+ * ------------------------------------------------------------------ */
+
+export const CAPABILITY_PROBE_STATES = Object.freeze({
+  cdpService: Object.freeze(['ready', 'unavailable', 'error']),
+  targetInstance: Object.freeze(['matched', 'ambiguous', 'missing']),
+  bridgeCapsule: Object.freeze(['mounted', 'unmounted', 'unavailable']),
+  composerDetector: Object.freeze(['active', 'inactive', 'unavailable']),
+});
+
+export const CAPABILITY_PROBE_FALLBACK_LAUNCH_GUIDE =
+  '请使用应用自带的远程调试启动参数重启 AGY/Electron（优先使用自动分配端口），并确保调试端口只对本机开放；本探针会自动发现可用目标，无需手工指定固定端口。';
+
+const CDP_DISCOVERY_MODULE_SPECIFIER = './cdp-discovery.mjs';
+const CAPABILITY_ENDPOINT_REDACTION = '[redacted]';
+const CAPABILITY_GENERIC_SUCCESS_REASONS = new Set([
+  'OK',
+  'SUCCESS',
+  'READY',
+  'CDP_READY',
+  'CAPABILITY_OK',
+  'CAPABILITY_READY',
+]);
+
+const CAPABILITY_SERVICE_READY_TOKENS = Object.freeze([
+  'ready',
+  'ok',
+  'connected',
+  'available',
+  'discovered',
+  'listening',
+  'running',
+  'up',
+  'online',
+  'found',
+  'success',
+  'reachable',
+  'resolved',
+  'healthy',
+  'active',
+]);
+const CAPABILITY_SERVICE_UNAVAILABLE_TOKENS = Object.freeze([
+  'unavailable',
+  'not_found',
+  'notfound',
+  'missing',
+  'stopped',
+  'closed',
+  'offline',
+  'down',
+  'disabled',
+  'no_cdp',
+  'no_service',
+  'absent',
+  'not_running',
+  'none',
+  'unreachable',
+  'empty',
+  'no_target',
+  'no_targets',
+]);
+const CAPABILITY_SERVICE_ERROR_TOKENS = Object.freeze([
+  'error',
+  'failed',
+  'failure',
+  'timeout',
+  'timed_out',
+  'exception',
+  'denied',
+  'invalid',
+  'refused',
+  'broken',
+]);
+const CAPABILITY_AMBIGUOUS_TOKENS = Object.freeze([
+  'ambiguous',
+  'multiple',
+  'multi',
+  'conflict',
+  'several',
+  'duplicate',
+  'duplicated',
+]);
+
+let cdpDiscoveryModulePromise = null;
+
+function isCapabilityObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function firstCapabilityText(...values) {
+  for (const value of values) {
+    if (typeof value === 'string' && value.trim() !== '') return value.trim();
+  }
+  return '';
+}
+
+function mergeDefinedCapabilityFields(target, source) {
+  if (!isCapabilityObject(source)) return target;
+  for (const [key, value] of Object.entries(source)) {
+    if (value !== undefined) target[key] = value;
+  }
+  return target;
+}
+
+function capabilityRedactText(value) {
+  if (typeof value !== 'string') return '';
+  return value.replace(/\bwss?:\/\/[^\s"'<>`]+/gi, CAPABILITY_ENDPOINT_REDACTION);
+}
+
+function normalizeCapabilityToken(value) {
+  if (typeof value !== 'string') return '';
+  return value.trim().toLowerCase().replace(/[\s-]+/g, '_');
+}
+
+function loadCdpDiscoveryModule() {
+  if (cdpDiscoveryModulePromise === null) {
+    cdpDiscoveryModulePromise = import(CDP_DISCOVERY_MODULE_SPECIFIER).catch(() => {
+      cdpDiscoveryModulePromise = null;
+      return null;
+    });
+  }
+  return cdpDiscoveryModulePromise;
+}
+
+function resolveCapabilityPlatform(raw) {
+  if (typeof raw.platform === 'string' && raw.platform.trim() !== '') {
+    return raw.platform.trim();
+  }
+  try {
+    if (typeof process !== 'undefined' && process && typeof process.platform === 'string') {
+      return process.platform;
+    }
+  } catch {
+    /* browser-like environment */
+  }
+  return 'unknown';
+}
+
+function resolveCapabilityCheckedAt(raw) {
+  if (raw.checkedAt instanceof Date && Number.isFinite(raw.checkedAt.getTime())) {
+    return raw.checkedAt.toISOString();
+  }
+  if (typeof raw.checkedAt === 'string' && raw.checkedAt.trim() !== '') {
+    const parsed = new Date(raw.checkedAt);
+    if (Number.isFinite(parsed.getTime())) return parsed.toISOString();
+    return raw.checkedAt.trim().slice(0, 64);
+  }
+  if (typeof raw.checkedAt === 'number' && Number.isFinite(raw.checkedAt)) {
+    return new Date(raw.checkedAt).toISOString();
+  }
+  try {
+    const nowValue = typeof raw.now === 'function' ? Number(raw.now()) : Date.now();
+    if (Number.isFinite(nowValue)) return new Date(nowValue).toISOString();
+  } catch {
+    /* fall through to the wall clock */
+  }
+  return new Date().toISOString();
+}
+
+async function resolveDiscoveryFunctions(raw) {
+  let discover = null;
+  let toPublic = null;
+  let getLaunchGuide = null;
+  const injectedModule = isCapabilityObject(raw.cdpDiscoveryModule)
+    ? raw.cdpDiscoveryModule
+    : isCapabilityObject(raw.discoveryModule)
+      ? raw.discoveryModule
+      : null;
+  if (injectedModule) {
+    if (typeof injectedModule.discoverCdpTarget === 'function') {
+      discover = injectedModule.discoverCdpTarget.bind(injectedModule);
+    }
+    if (typeof injectedModule.toPublicCdpDiagnostics === 'function') {
+      toPublic = injectedModule.toPublicCdpDiagnostics.bind(injectedModule);
+    }
+    if (typeof injectedModule.getCdpLaunchGuide === 'function') {
+      getLaunchGuide = injectedModule.getCdpLaunchGuide.bind(injectedModule);
+    }
+  }
+  if (typeof raw.discoverFn === 'function') discover = raw.discoverFn;
+  if (toPublic === null && typeof raw.toPublicCdpDiagnostics === 'function') {
+    toPublic = raw.toPublicCdpDiagnostics;
+  }
+  if (getLaunchGuide === null && typeof raw.getCdpLaunchGuide === 'function') {
+    getLaunchGuide = raw.getCdpLaunchGuide;
+  }
+  if (getLaunchGuide === null && typeof raw.getLaunchGuideFn === 'function') {
+    getLaunchGuide = raw.getLaunchGuideFn;
+  }
+  if (discover !== null) {
+    return { discover, toPublic, getLaunchGuide };
+  }
+
+  const module = await loadCdpDiscoveryModule();
+  if (!module || typeof module !== 'object') {
+    return { discover: null, toPublic, getLaunchGuide };
+  }
+  return {
+    discover:
+      typeof module.discoverCdpTarget === 'function'
+        ? module.discoverCdpTarget.bind(module)
+        : null,
+    toPublic:
+      toPublic ||
+      (typeof module.toPublicCdpDiagnostics === 'function'
+        ? module.toPublicCdpDiagnostics.bind(module)
+        : null),
+    getLaunchGuide:
+      getLaunchGuide ||
+      (typeof module.getCdpLaunchGuide === 'function'
+        ? module.getCdpLaunchGuide.bind(module)
+        : null),
+  };
+}
+
+const DISCOVERY_OPTION_KEYS = Object.freeze([
+  'ports',
+  'port',
+  'host',
+  'hosts',
+  'timeoutMs',
+  'timeoutSec',
+  'platform',
+  'targetTitle',
+  'targetTitleMatcher',
+  'targetUrl',
+  'targetUrlPrefix',
+  'titlePrefix',
+  'urlPrefix',
+  'matchTitle',
+  'matchUrl',
+  'probePath',
+  'allowRemote',
+  'maxPorts',
+  'portRange',
+  'discoverPort',
+  'debugPort',
+  'signal',
+]);
+
+function buildDiscoveryOptions(raw, platform) {
+  const options = {};
+  if (isCapabilityObject(raw.discoveryOptions)) Object.assign(options, raw.discoveryOptions);
+  if (isCapabilityObject(raw.discoverOptions)) Object.assign(options, raw.discoverOptions);
+  for (const key of DISCOVERY_OPTION_KEYS) {
+    if (raw[key] !== undefined) options[key] = raw[key];
+  }
+  if (options.platform === undefined) options.platform = platform;
+  return options;
+}
+
+function firstTargetArray(...candidates) {
+  for (const candidate of candidates) {
+    if (Array.isArray(candidate)) return candidate.filter(isCapabilityObject);
+    if (isCapabilityObject(candidate)) {
+      for (const key of ['items', 'list', 'targets', 'pages']) {
+        if (Array.isArray(candidate[key])) return candidate[key].filter(isCapabilityObject);
+      }
+    }
+  }
+  return [];
+}
+
+function normalizeDiscoveryResult(result, publicDiagnostics) {
+  const view = {};
+  mergeDefinedCapabilityFields(view, publicDiagnostics);
+  if (isCapabilityObject(result)) {
+    for (const key of ['diagnostics', 'publicDiagnostics', 'public']) {
+      if (isCapabilityObject(result[key])) mergeDefinedCapabilityFields(view, result[key]);
+    }
+    mergeDefinedCapabilityFields(view, result);
+  }
+  let targets;
+  if (Array.isArray(result)) {
+    targets = result.filter(isCapabilityObject);
+  } else {
+    targets = firstTargetArray(
+      view.targets,
+      view.pages,
+      view.candidates,
+      view.instances,
+      view.results,
+      view.targetList,
+      view.matchedTargets,
+      view.matches,
+      Array.isArray(view.target) ? view.target : null,
+    );
+  }
+  return { view, targets };
+}
+
+function normalizeServiceToken(value) {
+  const token = normalizeCapabilityToken(value);
+  if (token === '') return '';
+  if (CAPABILITY_SERVICE_UNAVAILABLE_TOKENS.includes(token)) return 'unavailable';
+  if (CAPABILITY_SERVICE_ERROR_TOKENS.includes(token)) return 'error';
+  if (CAPABILITY_AMBIGUOUS_TOKENS.includes(token)) return 'ready';
+  if (CAPABILITY_SERVICE_READY_TOKENS.includes(token)) return 'ready';
+  return '';
+}
+
+function serviceStateFromReason(value) {
+  if (typeof value !== 'string' || value.trim() === '') return '';
+  const upper = value.trim().toUpperCase();
+  if (/(TIMEOUT|FAILED|FAILURE|ERROR|EXCEPTION|DENIED|INVALID|REFUSED|BROKEN)/.test(upper)) {
+    return 'error';
+  }
+  if (
+    /(UNAVAILABLE|NO_CDP|NO_SERVICE|NOT_FOUND|MISSING|NOT_RUNNING|DISABLED|OFFLINE|ABSENT|UNREACHABLE)/.test(
+      upper,
+    )
+  ) {
+    return 'unavailable';
+  }
+  if (/(AMBIGUOUS|MULTIPLE|CONFLICT)/.test(upper)) return 'ready';
+  if (
+    /(?:^|_)READY(?:_|$)|^OK$|(?:^|_)FOUND(?:_|$)|MATCHED|CONNECTED|DISCOVERED|LISTENING|SUCCESS/.test(
+      upper,
+    )
+  ) {
+    return 'ready';
+  }
+  return '';
+}
+
+function resolveCdpService(view, targets) {
+  const candidates = [
+    view.cdpService,
+    view.cdpServiceState,
+    view.serviceState,
+    view.cdpStatus,
+    view.status,
+    view.state,
+    typeof view.service === 'string' ? view.service : '',
+    isCapabilityObject(view.cdp) ? view.cdp.service : '',
+    isCapabilityObject(view.cdp) ? view.cdp.status : '',
+  ];
+  for (const candidate of candidates) {
+    const state = normalizeServiceToken(candidate);
+    if (state !== '') return state;
+  }
+  const reason = firstCapabilityText(
+    view.reasonCode,
+    view.code,
+    view.errorCode,
+    view.publicReasonCode,
+  );
+  if (reason !== '') {
+    const fromReason = serviceStateFromReason(reason);
+    if (fromReason !== '') return fromReason;
+  }
+  const flags = [
+    view.cdpAvailable,
+    view.cdpReachable,
+    view.serviceAvailable,
+    view.reachable,
+    view.connected,
+    view.alive,
+    view.discovered,
+    view.found,
+    view.ok,
+    view.success,
+  ];
+  for (const flag of flags) {
+    if (flag === true) return 'ready';
+  }
+  for (const flag of flags) {
+    if (flag === false) return 'unavailable';
+  }
+  if (targets.length > 0) return 'ready';
+  return 'unavailable';
+}
+
+function normalizeTargetInstanceToken(value) {
+  const token = normalizeCapabilityToken(value);
+  if (token === '') return '';
+  if (['matched', 'match', 'selected', 'found', 'resolved', 'unique', 'single', 'one', 'ready'].includes(token)) {
+    return 'matched';
+  }
+  if (CAPABILITY_AMBIGUOUS_TOKENS.includes(token)) return 'ambiguous';
+  if (
+    ['missing', 'none', 'empty', 'absent', 'not_found', 'notfound', 'unavailable', 'zero'].includes(
+      token,
+    )
+  ) {
+    return 'missing';
+  }
+  return '';
+}
+
+function targetIdentityOf(target) {
+  if (!isCapabilityObject(target)) return [];
+  const values = [];
+  for (const key of [
+    'id',
+    'targetId',
+    'pageId',
+    'target_id',
+    'url',
+    'webSocketDebuggerUrl',
+    'webSocketUrl',
+    'wsUrl',
+  ]) {
+    const value = target[key];
+    if (typeof value === 'string' && value.trim() !== '') values.push(value.trim());
+  }
+  return values;
+}
+
+function findSelectedTarget(view, targets) {
+  for (const key of ['selectedTarget', 'selected', 'target', 'match', 'best', 'chosen', 'resolvedTarget']) {
+    const value = view[key];
+    if (isCapabilityObject(value)) return value;
+    if (typeof value === 'string' && value.trim() !== '') {
+      const wanted = value.trim();
+      const found = targets.find((target) => targetIdentityOf(target).includes(wanted));
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+function resolveSingleTarget(view, targets) {
+  const selected = findSelectedTarget(view, targets);
+  if (selected) return selected;
+  if (targets.length === 1) return targets[0];
+  return null;
+}
+
+function resolveTargetInstance(view, targets) {
+  const explicit = normalizeTargetInstanceToken(
+    firstCapabilityText(view.targetInstance, view.targetInstanceState, view.matchState, view.targetMatch),
+  );
+  if (explicit !== '') return explicit;
+  if (view.ambiguous === true || view.multiple === true) return 'ambiguous';
+  const genericState = normalizeCapabilityToken(view.state || view.status || view.kind || view.outcome);
+  if (CAPABILITY_AMBIGUOUS_TOKENS.includes(genericState)) return 'ambiguous';
+  const instanceReason = firstCapabilityText(
+    view.reasonCode,
+    view.publicReasonCode,
+    view.errorCode,
+    view.code,
+  );
+  if (/(AMBIGUOUS|MULTIPLE|CONFLICT|SEVERAL)/i.test(instanceReason)) return 'ambiguous';
+  for (const key of ['matchedTargets', 'matches']) {
+    if (!Array.isArray(view[key])) continue;
+    if (view[key].length === 0) return 'missing';
+    if (view[key].length === 1) return 'matched';
+    return 'ambiguous';
+  }
+  for (const key of ['matchedCount', 'matchCount', 'targetInstanceCount', 'instanceCount', 'candidateCount']) {
+    const rawValue = view[key];
+    if (rawValue === undefined || rawValue === null) continue;
+    const numeric = Number(rawValue);
+    if (!Number.isInteger(numeric) || numeric < 0) continue;
+    return numeric === 0 ? 'missing' : numeric === 1 ? 'matched' : 'ambiguous';
+  }
+  const selected = findSelectedTarget(view, targets);
+  if (targets.length === 0) return selected ? 'matched' : 'missing';
+  if (targets.length === 1) return 'matched';
+  return selected ? 'matched' : 'ambiguous';
+}
+
+function normalizeCapsuleToken(value) {
+  if (typeof value === 'boolean') return value ? 'mounted' : 'unmounted';
+  const token = normalizeCapabilityToken(value);
+  if (token === '') return '';
+  if (
+    ['mounted', 'present', 'ready', 'ok', 'true', 'yes', 'attached', 'installed', 'active'].includes(token)
+  ) {
+    return 'mounted';
+  }
+  if (
+    ['unmounted', 'absent', 'missing', 'false', 'no', 'not_mounted', 'detached', 'not_installed', 'none', 'inactive'].includes(
+      token,
+    )
+  ) {
+    return 'unmounted';
+  }
+  if (['unavailable', 'unknown', 'error', 'failed', 'unsupported', 'unverified'].includes(token)) {
+    return 'unavailable';
+  }
+  return '';
+}
+
+function normalizeDetectorToken(value) {
+  if (typeof value === 'boolean') return value ? 'active' : 'inactive';
+  const token = normalizeCapabilityToken(value);
+  if (token === '') return '';
+  if (
+    ['active', 'present', 'installed', 'running', 'enabled', 'ready', 'true', 'yes', 'on', 'attached'].includes(token)
+  ) {
+    return 'active';
+  }
+  if (
+    ['inactive', 'absent', 'missing', 'stopped', 'disabled', 'false', 'no', 'not_installed', 'not_running', 'off', 'detached', 'none'].includes(
+      token,
+    )
+  ) {
+    return 'inactive';
+  }
+  if (['unavailable', 'unknown', 'error', 'failed', 'unsupported', 'unverified'].includes(token)) {
+    return 'unavailable';
+  }
+  return '';
+}
+
+function pickCapabilityState(sources, keys, normalizer) {
+  for (const source of sources) {
+    if (!isCapabilityObject(source)) continue;
+    for (const key of keys) {
+      if (!Object.prototype.hasOwnProperty.call(source, key)) continue;
+      const value = source[key];
+      if (value === undefined || value === null) continue;
+      const state = normalizer(value);
+      if (state !== '') return state;
+      if (isCapabilityObject(value)) {
+        for (const nestedKey of ['state', 'status', 'mounted', 'active', 'installed']) {
+          const nestedState = normalizer(value[nestedKey]);
+          if (nestedState !== '') return nestedState;
+        }
+      }
+    }
+  }
+  return '';
+}
+
+const CAPSULE_STATE_KEYS = Object.freeze([
+  'bridgeCapsule',
+  'bridgeCapsuleState',
+  'capsuleState',
+  'capsule',
+  'bridgeCapsuleMounted',
+  'capsuleMounted',
+  'bridgeCapsulePresent',
+]);
+
+const DETECTOR_STATE_KEYS = Object.freeze([
+  'composerDetector',
+  'composerDetectorState',
+  'detectorState',
+  'detector',
+  'composerDetectorActive',
+  'composerDetectorInstalled',
+  'detectorInstalled',
+  'composerProbeActive',
+]);
+
+function capabilitySources(pageProbe, view, target) {
+  const sources = [];
+  if (isCapabilityObject(pageProbe)) sources.push(pageProbe);
+  if (isCapabilityObject(view)) {
+    sources.push(view);
+    if (isCapabilityObject(view.capabilities)) sources.push(view.capabilities);
+    if (isCapabilityObject(view.capability)) sources.push(view.capability);
+    if (isCapabilityObject(view.probe)) sources.push(view.probe);
+    if (isCapabilityObject(view.cdp)) sources.push(view.cdp);
+  }
+  if (isCapabilityObject(target)) sources.push(target);
+  return sources;
+}
+
+function resolveCapsuleState(sources) {
+  return pickCapabilityState(sources, CAPSULE_STATE_KEYS, normalizeCapsuleToken) || 'unavailable';
+}
+
+function resolveDetectorState(sources) {
+  return pickCapabilityState(sources, DETECTOR_STATE_KEYS, normalizeDetectorToken) || 'unavailable';
+}
+
+function deriveCapabilityReason(states) {
+  if (states.cdpService === 'unavailable') return 'CDP_SERVICE_UNAVAILABLE';
+  if (states.cdpService === 'error') return 'CDP_DISCOVERY_FAILED';
+  if (states.targetInstance === 'ambiguous') return 'CDP_TARGET_AMBIGUOUS';
+  if (states.targetInstance === 'missing') return 'CDP_TARGET_MISSING';
+  if (states.bridgeCapsule === 'unmounted') return 'BRIDGE_CAPSULE_UNMOUNTED';
+  if (states.bridgeCapsule === 'unavailable') return 'BRIDGE_CAPSULE_UNAVAILABLE';
+  if (states.composerDetector === 'inactive') return 'COMPOSER_DETECTOR_INACTIVE';
+  if (states.composerDetector === 'unavailable') return 'COMPOSER_DETECTOR_UNAVAILABLE';
+  return 'OK';
+}
+
+function publicCapabilityGuideText(value, depth = 0) {
+  if (value === null || value === undefined || depth > 4) return '';
+  if (typeof value === 'string') return value.trim();
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  if (Array.isArray(value)) {
+    return value
+      .map((item) => publicCapabilityGuideText(item, depth + 1))
+      .filter((item) => item !== '')
+      .join('\n');
+  }
+  if (isCapabilityObject(value)) {
+    for (const key of ['guide', 'text', 'message', 'summary', 'steps', 'instructions', 'commands', 'detail', 'reason']) {
+      if (value[key] !== undefined) {
+        const text = publicCapabilityGuideText(value[key], depth + 1);
+        if (text !== '') return text;
+      }
+    }
+    try {
+      return JSON.stringify(value);
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
+function finalizeCapabilityProbe(states, explicitReasonCode, launchGuideValue, checkedAt) {
+  const safe = isCapabilityObject(states) ? states : {};
+  const normalizedStates = {
+    cdpService: CAPABILITY_PROBE_STATES.cdpService.includes(safe.cdpService)
+      ? safe.cdpService
+      : 'error',
+    targetInstance: CAPABILITY_PROBE_STATES.targetInstance.includes(safe.targetInstance)
+      ? safe.targetInstance
+      : 'missing',
+    bridgeCapsule: CAPABILITY_PROBE_STATES.bridgeCapsule.includes(safe.bridgeCapsule)
+      ? safe.bridgeCapsule
+      : 'unavailable',
+    composerDetector: CAPABILITY_PROBE_STATES.composerDetector.includes(safe.composerDetector)
+      ? safe.composerDetector
+      : 'unavailable',
+  };
+  const derived = deriveCapabilityReason(normalizedStates);
+  const explicit = typeof explicitReasonCode === 'string' ? explicitReasonCode.trim() : '';
+  let reasonCode = derived;
+  if (explicit !== '') {
+    const upper = explicit.toUpperCase();
+    if (!(CAPABILITY_GENERIC_SUCCESS_REASONS.has(upper) && derived !== 'OK')) {
+      reasonCode = explicit;
+    }
+  }
+  let guide = publicCapabilityGuideText(launchGuideValue);
+  if (guide === '') guide = CAPABILITY_PROBE_FALLBACK_LAUNCH_GUIDE;
+  return {
+    cdpService: normalizedStates.cdpService,
+    targetInstance: normalizedStates.targetInstance,
+    bridgeCapsule: normalizedStates.bridgeCapsule,
+    composerDetector: normalizedStates.composerDetector,
+    reasonCode: capabilityRedactText(reasonCode).slice(0, 160),
+    checkedAt,
+    launchGuide: capabilityRedactText(guide).slice(0, 8000),
+  };
+}
+
+function readCapabilityLaunchGuide(raw, result, discovery, platform) {
+  let value = raw.launchGuide;
+  if (
+    (value === undefined || value === null) &&
+    discovery &&
+    typeof discovery.getLaunchGuide === 'function'
+  ) {
+    try {
+      value = discovery.getLaunchGuide(platform);
+    } catch {
+      value = undefined;
+    }
+  }
+  if ((value === undefined || value === null) && isCapabilityObject(result)) {
+    value = result.launchGuide;
+  }
+  if (value === undefined || value === null) value = CAPABILITY_PROBE_FALLBACK_LAUNCH_GUIDE;
+  return value;
+}
+
+function pickCapabilityClient(raw, view, target) {
+  const candidates = [
+    raw.cdp,
+    raw.cdpClient,
+    raw.client,
+    view.cdp,
+    view.cdpClient,
+    view.client,
+    target && target.cdp,
+  ];
+  for (const candidate of candidates) {
+    if (isCapabilityObject(candidate) && typeof candidate.send === 'function') return candidate;
+  }
+  return null;
+}
+
+async function evaluateCapabilitiesThroughClient(client) {
+  if (!client || typeof client.send !== 'function') return null;
+  try {
+    const evaluated = await client.send('Runtime.evaluate', {
+      expression: `(function () { try { var d = document; var mounted = !!(d && typeof d.querySelector === 'function' && d.querySelector('[data-dsh-bridge-capsule]')); var flag = ${JSON.stringify(COMPOSER_SCRIPT_FLAG)}; var detector = !!(globalThis && globalThis[flag]); return JSON.stringify({ bridgeCapsule: mounted, composerDetector: detector }); } catch (err) { return ''; } })()`,
+      returnByValue: true,
+      awaitPromise: false,
+    });
+    const value = evaluated && evaluated.result && evaluated.result.value;
+    if (typeof value !== 'string' || value === '') return null;
+    const parsed = JSON.parse(value);
+    return isCapabilityObject(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+async function runCapabilityPageProbe(raw, view, target, platform) {
+  if (typeof raw.probeTarget === 'function' && target) {
+    try {
+      const probed = await raw.probeTarget(target, {
+        platform,
+        targetId: targetIdentityOf(target)[0] || null,
+      });
+      if (isCapabilityObject(probed)) return probed;
+    } catch {
+      /* fall through to an attached CDP client, if any */
+    }
+  }
+  const client = pickCapabilityClient(raw, view, target);
+  if (!client) return null;
+  return evaluateCapabilitiesThroughClient(client);
+}
+
+/**
+ * Read-only capability probe. It discovers a CDP target with
+ * `discoverCdpTarget` from `cdp-discovery.mjs` (or the injected
+ * `discoverFn`) and returns four independent, sanitized states:
+ *
+ *   cdpService:       ready | unavailable | error
+ *   targetInstance:   matched | ambiguous | missing
+ *   bridgeCapsule:    mounted | unmounted | unavailable
+ *   composerDetector: active | inactive | unavailable
+ *
+ * Capability states come from read-only page evaluation (injected
+ * `probeTarget` or a CDP client's `Runtime.evaluate`) or from fields already
+ * present in the discovery result. No raw debugger endpoint, target URL or
+ * page content is ever returned; the launch guide is redacted as well.
+ *
+ * @param {{
+ *   discoverFn?: Function,
+ *   cdpDiscoveryModule?: object,
+ *   discoveryOptions?: object,
+ *   discoverOptions?: object,
+ *   probeTarget?: (target: any, context?: object) => any,
+ *   cdp?: { send?: Function },
+ *   toPublicCdpDiagnostics?: Function,
+ *   getCdpLaunchGuide?: Function,
+ *   launchGuide?: string|object,
+ *   platform?: string,
+ *   checkedAt?: string|number|Date,
+ *   now?: Function,
+ * }} [options]
+ */
+export async function probeBridgeCapsuleCapability(options = {}) {
+  const raw = isCapabilityObject(options) ? options : {};
+  const checkedAt = resolveCapabilityCheckedAt(raw);
+  const platform = resolveCapabilityPlatform(raw);
+
+  let discovery;
+  try {
+    discovery = await resolveDiscoveryFunctions(raw);
+  } catch {
+    discovery = { discover: null, toPublic: null, getLaunchGuide: null };
+  }
+  if (!discovery || typeof discovery.discover !== 'function') {
+    return finalizeCapabilityProbe(
+      {
+        cdpService: 'unavailable',
+        targetInstance: 'missing',
+        bridgeCapsule: 'unavailable',
+        composerDetector: 'unavailable',
+      },
+      'CDP_DISCOVERY_UNAVAILABLE',
+      readCapabilityLaunchGuide(raw, null, discovery, platform),
+      checkedAt,
+    );
+  }
+
+  let result;
+  try {
+    result = await discovery.discover(buildDiscoveryOptions(raw, platform));
+  } catch {
+    return finalizeCapabilityProbe(
+      {
+        cdpService: 'error',
+        targetInstance: 'missing',
+        bridgeCapsule: 'unavailable',
+        composerDetector: 'unavailable',
+      },
+      'CDP_DISCOVERY_FAILED',
+      readCapabilityLaunchGuide(raw, null, discovery, platform),
+      checkedAt,
+    );
+  }
+
+  let publicDiagnostics = null;
+  if (typeof discovery.toPublic === 'function') {
+    try {
+      publicDiagnostics = discovery.toPublic(result);
+    } catch {
+      publicDiagnostics = null;
+    }
+  }
+  const { view, targets } = normalizeDiscoveryResult(
+    result,
+    isCapabilityObject(publicDiagnostics) ? publicDiagnostics : null,
+  );
+  const cdpService = resolveCdpService(view, targets);
+  const targetInstance = resolveTargetInstance(view, targets);
+  const singleTarget = resolveSingleTarget(view, targets);
+
+  let pageProbe = null;
+  if (cdpService === 'ready' && targetInstance === 'matched') {
+    pageProbe = await runCapabilityPageProbe(raw, view, singleTarget, platform);
+  }
+  const sources = capabilitySources(pageProbe, view, singleTarget);
+  let bridgeCapsule = resolveCapsuleState(sources);
+  let composerDetector = resolveDetectorState(sources);
+  if (cdpService !== 'ready' || targetInstance !== 'matched') {
+    bridgeCapsule = 'unavailable';
+    composerDetector = 'unavailable';
+  }
+
+  const explicitReason = firstCapabilityText(
+    view.reasonCode,
+    view.publicReasonCode,
+    view.errorCode,
+    view.code,
+  );
+  return finalizeCapabilityProbe(
+    { cdpService, targetInstance, bridgeCapsule, composerDetector },
+    explicitReason,
+    readCapabilityLaunchGuide(raw, result, discovery, platform),
+    checkedAt,
+  );
+}
+
+export { createComposerWaitRegistry } from './bridge-capsule.mjs';
+
 export default createComposerSubmissionMonitor;

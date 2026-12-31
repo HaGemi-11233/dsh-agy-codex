@@ -76,6 +76,7 @@ import {
 import { BridgeSessionManager } from './session-manager.mjs';
 import { HandoffDraftManager } from './handoff-draft.mjs';
 import { buildPilotCapabilityView, createPilotCoordinator } from './pilot-coordinator.mjs';
+import { probeDispatchModelCatalog } from './model-catalog.mjs';
 
 export const SERVICE_NAME = '@local/dsh-agy-codex';
 export const DEFAULT_BRIDGE_PORT = 47821;
@@ -5482,6 +5483,73 @@ export async function startUnifiedBridgeServer(options = {}) {
     return patch;
   }
 
+  /**
+   * P1-D `GET /bridge/models/catalog` — read-only, on-demand dispatch model
+   * probe. No adapter is invoked at import time and no paid inference or
+   * subprocess is started here; a missing adapter degrades to the fixed
+   * inherit/auto head instead of failing the route.
+   */
+  async function handleModelsCatalog(ctx) {
+    const query =
+      ctx && ctx.query && typeof ctx.query === 'object' && !Array.isArray(ctx.query) ? ctx.query : {};
+    const targetRaw = typeof query.target === 'string' ? query.target.trim().toLowerCase() : '';
+    const target = targetRaw || 'agy';
+    if (target !== 'agy' && target !== 'codex') {
+      return {
+        status: 400,
+        body: { ok: false, code: 'INVALID_TARGET', error: `unsupported models target: ${target}` },
+      };
+    }
+    const refreshRaw = query.refresh;
+    const refresh =
+      refreshRaw === true || refreshRaw === 1 || refreshRaw === '1' || refreshRaw === 'true';
+    let result;
+    try {
+      result = await probeDispatchModelCatalog({ target, refresh });
+    } catch {
+      result = {
+        target,
+        models: [],
+        degraded: true,
+        fallbackReason: 'probe-failed',
+        cacheHit: false,
+      };
+    }
+    const seen = new Set();
+    const models = [];
+    for (const value of [
+      'inherit',
+      'auto',
+      ...(Array.isArray(result && result.models) ? result.models : []),
+    ]) {
+      const id = typeof value === 'string' ? value.trim() : '';
+      if (id === '' || seen.has(id)) continue;
+      seen.add(id);
+      models.push(id);
+    }
+    const degraded = !result || result.degraded === true;
+    const reasonCode =
+      result && typeof result.fallbackReason === 'string' && result.fallbackReason !== ''
+        ? result.fallbackReason
+        : degraded
+          ? 'probe-failed'
+          : '';
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        action: 'models',
+        ...(result && typeof result === 'object' && !Array.isArray(result) ? result : {}),
+        target,
+        models,
+        cached: Boolean(result && result.cacheHit === true),
+        degraded,
+        reasonCode,
+        message: degraded ? `dispatch model probe degraded (${reasonCode}); inherit/auto remain available` : '',
+      },
+    };
+  }
+
   async function handleSettingsGet(ctx) {
     return { status: 200, body: { ok: true, ...settingsSnapshotPayload() } };
   }
@@ -6104,6 +6172,7 @@ export async function startUnifiedBridgeServer(options = {}) {
   define('POST', '/bridge/dialogue-library/sync', 'exec', handleDialogueSync);
 
   // Batch C: shared settings, managed sessions and manual handoff drafts.
+  define('GET', '/bridge/models/catalog', 'read', handleModelsCatalog);
   define('GET', '/bridge/settings', 'read', handleSettingsGet);
   define('POST', '/bridge/settings', 'exec', handleSettingsPost);
   define('POST', '/bridge/settings/preview', 'read', handleSettingsPreview);

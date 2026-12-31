@@ -426,6 +426,175 @@ export function prefillComposerDraft(options = {}) {
 }
 
 /* ------------------------------------------------------------------ *
+ * P1-B: in-process composer submit wait registry
+ * ------------------------------------------------------------------ */
+
+function normalizeWaitContextId(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  if (typeof value === 'string') return value.trim();
+  return '';
+}
+
+function normalizeWaitSessionId(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  if (typeof value === 'string') return value.trim();
+  return '';
+}
+
+function normalizeWaitTimestamp(value) {
+  const numeric = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(numeric) ? numeric : Date.now();
+}
+
+/**
+ * Create a concurrent-safe wait registry for composer submissions.
+ *
+ * Every active `dsh_wait` subscribes with its own `waitContextId`, so two
+ * overlapping waits can never overwrite each other's single-slot callback.
+ * `notifyComposerSubmit` aborts only the matching wait scopes:
+ *   - an explicit `waitContextId` targets exactly that wait;
+ *   - otherwise the event session id must match the subscription session id;
+ *   - a subscription without a session id is a global scope and matches any
+ *     event session, while a session-scoped wait never matches an event that
+ *     has no session id (fail closed, no cross-session interruption).
+ *
+ * The abort payload is exactly `{ reason, text, timestamp }`; the optional
+ * `onSubmit` callback receives the same payload plus `waitContextId` and
+ * `sessionId`. Callback failures are isolated so one wait cannot block the
+ * others. Nothing is triggered after `unsubscribe`/`clear`.
+ *
+ * @returns {{
+ *   subscribe: (waitContextId: string|number, listener?: { abortController?: any, sessionId?: string, onSubmit?: Function }) => { ok: boolean, code: string, waitContextId?: string, unsubscribe?: Function },
+ *   unsubscribe: (waitContextId: string|number) => boolean,
+ *   notifyComposerSubmit: (event?: { text?: string, sessionId?: string, timestamp?: number, waitContextId?: string }) => { ok: boolean, code: string, notified: number, waitContextIds: string[], timestamp?: number },
+ *   getActiveCount: () => number,
+ *   getActiveWaitContextIds: () => string[],
+ *   clear: () => number,
+ * }}
+ */
+export function createComposerWaitRegistry() {
+  const entries = new Map();
+
+  function subscribe(waitContextId, listener = {}) {
+    const id = normalizeWaitContextId(waitContextId);
+    if (id === '') {
+      return { ok: false, code: 'INVALID_WAIT_CONTEXT_ID' };
+    }
+    if (entries.has(id)) {
+      return { ok: false, code: 'WAIT_CONTEXT_ALREADY_ACTIVE', waitContextId: id };
+    }
+    const raw = listener && typeof listener === 'object' ? listener : {};
+    const abortController = raw.abortController ?? null;
+    if (
+      abortController !== null &&
+      (typeof abortController !== 'object' || typeof abortController.abort !== 'function')
+    ) {
+      return { ok: false, code: 'INVALID_ABORT_CONTROLLER', waitContextId: id };
+    }
+    entries.set(id, {
+      waitContextId: id,
+      abortController,
+      sessionId: normalizeWaitSessionId(raw.sessionId),
+      onSubmit: typeof raw.onSubmit === 'function' ? raw.onSubmit : null,
+    });
+    return {
+      ok: true,
+      code: 'OK',
+      waitContextId: id,
+      unsubscribe: () => unsubscribe(id),
+    };
+  }
+
+  function unsubscribe(waitContextId) {
+    const id = normalizeWaitContextId(waitContextId);
+    if (id === '') return false;
+    return entries.delete(id);
+  }
+
+  function matchesScope(entry, eventSessionId) {
+    if (entry.sessionId === '') return true;
+    if (eventSessionId === '') return false;
+    return entry.sessionId === eventSessionId;
+  }
+
+  function notifyComposerSubmit(event = {}) {
+    const raw = event && typeof event === 'object' ? event : null;
+    if (!raw) {
+      return { ok: false, code: 'INVALID_EVENT', notified: 0, waitContextIds: [] };
+    }
+    const text = typeof raw.text === 'string' ? raw.text : '';
+    const eventSessionId = normalizeWaitSessionId(raw.sessionId);
+    const timestamp = normalizeWaitTimestamp(raw.timestamp);
+    const scopedId = normalizeWaitContextId(raw.waitContextId);
+    const basePayload = { reason: 'steer_interrupted', text, timestamp };
+
+    const matched = [];
+    for (const entry of entries.values()) {
+      if (scopedId !== '') {
+        if (entry.waitContextId !== scopedId) continue;
+      } else if (!matchesScope(entry, eventSessionId)) {
+        continue;
+      }
+      matched.push(entry);
+    }
+
+    const waitContextIds = [];
+    for (const entry of matched) {
+      waitContextIds.push(entry.waitContextId);
+      if (entry.abortController && typeof entry.abortController.abort === 'function') {
+        try {
+          entry.abortController.abort({ ...basePayload });
+        } catch {
+          /* an already-aborted or foreign controller must not stop other waits */
+        }
+      }
+      if (entry.onSubmit) {
+        try {
+          entry.onSubmit({
+            ...basePayload,
+            waitContextId: entry.waitContextId,
+            sessionId: eventSessionId || entry.sessionId,
+          });
+        } catch {
+          /* one failing listener must not block the remaining waits */
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      code: 'OK',
+      notified: matched.length,
+      waitContextIds,
+      timestamp,
+    };
+  }
+
+  function getActiveCount() {
+    return entries.size;
+  }
+
+  function getActiveWaitContextIds() {
+    return Array.from(entries.keys());
+  }
+
+  function clear() {
+    const removed = entries.size;
+    entries.clear();
+    return removed;
+  }
+
+  return {
+    subscribe,
+    unsubscribe,
+    notifyComposerSubmit,
+    getActiveCount,
+    getActiveWaitContextIds,
+    clear,
+  };
+}
+
+/* ------------------------------------------------------------------ *
  * Runtime
  * ------------------------------------------------------------------ */
 

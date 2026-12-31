@@ -10,11 +10,20 @@
 
 import { createHostAdapter } from './host-adapter.mjs';
 import {
+  DEFAULT_DISPATCH_MODEL_TARGET,
   FIRST_PACKET_GRACE_MS,
+  MODEL_AUTO_ID,
+  MODEL_AUTO_LABEL,
+  MODEL_INHERIT_ID,
+  MODEL_INHERIT_LABEL,
   REVISION_CONFLICT,
   buildSettingsPatch,
   createSettingsClient,
+  degradeCdpStatusResult,
+  degradeDispatchModelsResult,
   mergeSettingsSnapshots,
+  normalizeCdpLaunchGuide,
+  normalizeDispatchTarget,
   normalizePilotEntry,
   normalizeSettingsSnapshot,
   pilotFieldKey,
@@ -62,7 +71,6 @@ const APPLIES_LABELS = Object.freeze({
 });
 const PILOT_LABELS = Object.freeze({
   asyncEventWake: '异步事件唤醒',
-  codexLongWait: 'Codex 长等待',
   bridgeCapsule: '桥接胶囊',
   autoArchiveOldSession: '旧会话自动归档',
 });
@@ -75,7 +83,6 @@ const PILOT_STATE_LABELS = Object.freeze({
 const PILOT_REASON_LABELS = Object.freeze({
   OK: '能力已验证',
   DUAL_REPO_PILOT_DEFERRED: '双仓产品暂缓该试点',
-  PRODUCT_NO_CODEX: '双仓产品不含 Codex 长等待',
   INVALID_SETTING_VALUE: '配置值无效，按关闭处理',
   INVALID_ENV_VALUE: '环境变量值无效，按关闭处理',
 });
@@ -96,7 +103,47 @@ const VALUE_LABELS = Object.freeze({
   readOnlyRootsMode: Object.freeze({ strict: 'strict · 严格', allowlist: 'allowlist · 白名单' }),
   basePreset: PRESET_LABELS,
 });
-const ENDPOINT_LABELS = Object.freeze({ dsh: 'DSH', agy: 'AGY', codex: 'Codex' });
+const ENDPOINT_LABELS = Object.freeze({ dsh: 'DSH', agy: 'AGY' });
+const CDP_ITEM_DEFS = Object.freeze([
+  Object.freeze({ key: 'cdpService', label: 'CDP 服务' }),
+  Object.freeze({ key: 'targetInstance', label: '目标实例' }),
+  Object.freeze({ key: 'bridgeCapsule', label: '桥接胶囊' }),
+  Object.freeze({ key: 'composerDetector', label: '输入提交检测' }),
+]);
+const CDP_STATUS_LABELS = Object.freeze({
+  ready: '就绪',
+  verified: '已验证',
+  unavailable: '不可用',
+  degraded: '降级',
+  ambiguous: '不明确',
+  unsupported: '不支持',
+  error: '错误',
+  matched: '已匹配',
+  missing: '未发现',
+  active: '运行中',
+  inactive: '未运行',
+  installed: '已安装',
+  unknown: '未检测',
+});
+const CDP_STATUS_FALLBACK = Object.freeze({
+  ready: '服务可用',
+  verified: '能力已验证',
+  unavailable: '未检测到可用通道',
+  degraded: '能力受限',
+  ambiguous: '检测到多个候选，无法唯一确定',
+  unsupported: '当前平台或版本不支持',
+  error: '检测失败',
+  matched: '目标实例已匹配',
+  missing: '未发现目标实例',
+  active: '输入提交检测已激活',
+  inactive: '输入提交检测未激活',
+  unknown: '尚未检测',
+});
+const CDP_LAZY_PROBE_DELAY_MS = 1_200;
+const FALLBACK_MODEL_OPTIONS = Object.freeze([
+  Object.freeze({ id: MODEL_INHERIT_ID, label: MODEL_INHERIT_LABEL, source: 'builtin' }),
+  Object.freeze({ id: MODEL_AUTO_ID, label: MODEL_AUTO_LABEL, source: 'builtin' }),
+]);
 const ENDPOINT_STATUS_LABELS = Object.freeze({
   installed: '已安装可用',
   not_installed: '未安装',
@@ -330,6 +377,20 @@ export function createSettingsPage(options = {}) {
     disposed: false,
     toolResultSeen: false,
     themeFns: null,
+    cdp: {
+      result: null,
+      loading: false,
+      attempted: false,
+      guideOpen: false,
+      error: null,
+      timer: null,
+      idleHandle: null,
+    },
+    models: {
+      results: {},
+      loading: {},
+      requested: {},
+    },
   };
 
   function q(selector) {
@@ -342,6 +403,7 @@ export function createSettingsPage(options = {}) {
       root.addEventListener('click', handleClick);
       root.addEventListener('change', handleChange);
       root.addEventListener('input', handleInput);
+      root.addEventListener('focusin', handleFocusIn);
     }
     state.mounted = true;
     syncChrome();
@@ -487,6 +549,7 @@ export function createSettingsPage(options = {}) {
       <div class="settings-main-column">
         ${renderPresetSection(view, fieldByKey.get('basePreset'))}
         ${renderRepoSection(view, fieldByKey)}
+        ${renderDispatchModelsSection(view, fieldByKey)}
         ${pilotsWarning}
         ${normalHtml}
         ${advancedHtml}
@@ -494,6 +557,7 @@ export function createSettingsPage(options = {}) {
       </div>
       <aside class="settings-side-column">
         ${renderPanelPreferences(view, fieldByKey.get('metrics'))}
+        <div data-cdp-card-host>${renderCdpCard()}</div>
         ${renderEndpointCard(view, fieldByKey)}
         ${renderHiddenPolicyCard()}
       </aside>
@@ -767,7 +831,9 @@ export function createSettingsPage(options = {}) {
   function renderPilotRow(pilotId, field, options = {}) {
     const entry = resolvePilotEntry(pilotId, field);
     const key = entry.key || pilotFieldKey(pilotId);
-    const label = options.label || PILOT_LABELS[pilotId] || entry.label || pilotId;
+    const meta = fieldMetaFor(state.snapshot.view, `pilots.${pilotId}`) || {};
+    const metaLabel = typeof meta.label === 'string' && meta.label.trim() !== '' ? meta.label.trim() : '';
+    const label = options.label || metaLabel || PILOT_LABELS[pilotId] || entry.label || pilotId;
     const capabilityState = PILOT_STATE_LABELS[entry.capabilityState] ? entry.capabilityState : 'unverified';
     const effectiveActive = entry.effectiveActive === true ||
       Boolean(state.snapshot.pilotCapability && state.snapshot.pilotCapability[pilotId] === true);
@@ -775,7 +841,6 @@ export function createSettingsPage(options = {}) {
     const envLocked = entry.source === 'env' || (field && field.source === 'env');
     const stateLabel = PILOT_STATE_LABELS[capabilityState];
     const reason = pilotReasonText(entry, capabilityState, effectiveActive);
-    const meta = fieldMetaFor(state.snapshot.view, `pilots.${pilotId}`) || {};
     const description = typeof meta.description === 'string' && meta.description.trim() !== ''
       ? meta.description.trim()
       : '';
@@ -862,7 +927,7 @@ export function createSettingsPage(options = {}) {
   function renderEndpointCard(view) {
     const states = view.endpointStates || view.endpoints;
     if (!isRecord(states)) return '';
-    const ids = ['dsh', 'agy', 'codex'];
+    const ids = ['dsh', 'agy'];
     for (const id of Object.keys(states)) {
       if (id === 'endpoints' || id === 'states' || id === 'labels' || id === 'visible' || id === 'mode') continue;
       if (!ids.includes(id)) ids.push(id);
@@ -878,7 +943,10 @@ export function createSettingsPage(options = {}) {
       else if (typeof raw === 'string') status = raw;
       else if (isRecord(raw)) status = raw.status || raw.state || '';
       if (status === '') continue;
-      rows.push(`<li data-endpoint="${esc(id)}" data-endpoint-status="${esc(status)}"><span>${esc(ENDPOINT_LABELS[id] || id)}</span><span class="settings-badge">${esc(ENDPOINT_STATUS_LABELS[status] || status)}</span></li>`);
+      const label = isRecord(raw) && typeof raw.label === 'string' && raw.label.trim() !== ''
+        ? raw.label.trim()
+        : ENDPOINT_LABELS[id] || id;
+      rows.push(`<li data-endpoint="${esc(id)}" data-endpoint-status="${esc(status)}"><span>${esc(label)}</span><span class="settings-badge">${esc(ENDPOINT_STATUS_LABELS[status] || status)}</span></li>`);
     }
     if (rows.length === 0) return '';
     return `<section class="settings-section settings-endpoints-card" data-settings-section="endpoints">
@@ -892,6 +960,470 @@ export function createSettingsPage(options = {}) {
       <header class="settings-section-head"><h2>兼容字段</h2></header>
       <p class="settings-section-desc">部分换仓与模型兼容字段不在本页展示；保存只提交增量，不会清除它们的历史覆盖与固定项。</p>
     </section>`;
+  }
+
+  function cdpStatusLabel(status) {
+    const key = String(status ?? '').trim();
+    if (key === '') return CDP_STATUS_LABELS.unknown;
+    return CDP_STATUS_LABELS[key] || CDP_STATUS_LABELS[key.toLowerCase()] || key;
+  }
+
+  function cdpTone(status) {
+    const key = String(status ?? '').trim().toLowerCase();
+    if (['ready', 'verified', 'matched', 'active', 'installed', 'ok'].includes(key)) return 'ok';
+    if (['degraded', 'ambiguous', 'inactive', 'unsupported'].includes(key)) return 'warn';
+    if (['unavailable', 'missing', 'error', 'failed'].includes(key)) return 'bad';
+    return 'idle';
+  }
+
+  function cdpReasonText(item, fallback) {
+    if (!isRecord(item)) return fallback || '';
+    const message = typeof item.message === 'string' ? item.message.trim() : '';
+    const code = typeof item.reasonCode === 'string' ? item.reasonCode.trim() : '';
+    if (message !== '' && code !== '' && message !== code) return `${message}（${code}）`;
+    if (message !== '') return message;
+    if (code !== '') return code;
+    return fallback || '';
+  }
+
+  function renderCdpGuide(guide) {
+    const flags = Array.isArray(guide.flags) && guide.flags.length > 0
+      ? guide.flags.join(' ')
+      : '--remote-debugging-port=0 --remote-debugging-address=127.0.0.1';
+    const steps = Array.isArray(guide.steps) ? guide.steps : [];
+    const disableSteps = Array.isArray(guide.disableSteps) ? guide.disableSteps : [];
+    const listHtml = (items) => items.map((item) => `<li>${esc(item)}</li>`).join('');
+    return `<div class="settings-cdp-guide" data-cdp-guide>
+      <h3>开启 CDP 调试（用于状态检测）</h3>
+      ${guide.platform ? `<p class="settings-cdp-platform">平台：<code>${esc(guide.platform)}</code></p>` : ''}
+      <div class="settings-cdp-flag-row">
+        <span>启动参数</span>
+        <code class="settings-cdp-flags" data-cdp-flags>${esc(flags)}</code>
+      </div>
+      ${guide.command ? `<div class="settings-cdp-flag-row"><span>启动命令</span><code class="settings-cdp-command">${esc(guide.command)}</code></div>` : ''}
+      ${steps.length > 0 ? `<ol class="settings-cdp-steps" data-cdp-steps>${listHtml(steps)}</ol>` : ''}
+      <div class="settings-cdp-note settings-cdp-security">
+        <strong>安全风险</strong>
+        <p>${esc(guide.securityNote)}</p>
+      </div>
+      ${disableSteps.length > 0 ? `<div class="settings-cdp-note settings-cdp-disable">
+        <strong>关闭方式</strong>
+        <ol class="settings-cdp-steps" data-cdp-disable-steps>${listHtml(disableSteps)}</ol>
+      </div>` : ''}
+    </div>`;
+  }
+
+  function renderCdpCard() {
+    const result = state.cdp.result;
+    const loading = state.cdp.loading === true;
+    const guideOpen = state.cdp.guideOpen === true;
+    const attempted = state.cdp.attempted === true;
+    const overallDetail = result && isRecord(result.overallDetail)
+      ? result.overallDetail
+      : result && isRecord(result.overall)
+        ? result.overall
+        : null;
+    const overallStatus = result
+      ? String(
+          result.overallStatus ||
+            (typeof result.overall === 'string' ? result.overall : '') ||
+            (overallDetail ? overallDetail.status : '') ||
+            'unknown',
+        )
+      : 'unknown';
+    const overallLabel = loading && !result
+      ? '检测中'
+      : attempted && !result && !loading
+        ? '未获取'
+        : cdpStatusLabel(overallStatus);
+    const overallTone = loading && !result ? 'idle' : result ? cdpTone(overallStatus) : 'idle';
+    const overallMessage = overallDetail && typeof overallDetail.message === 'string'
+      ? overallDetail.message
+      : '';
+    const items = CDP_ITEM_DEFS.map((def) => {
+      const raw = result && isRecord(result.cdp) ? result.cdp[def.key] : null;
+      const status = raw && typeof raw.status === 'string' && raw.status.trim() !== ''
+        ? raw.status.trim()
+        : 'unknown';
+      let fallback = CDP_STATUS_FALLBACK[status] || CDP_STATUS_FALLBACK[status.toLowerCase()] || '';
+      if (!result) fallback = loading ? '正在检测…' : '尚未检测，点击「重新检测」读取。';
+      return { def, status, tone: cdpTone(status), reason: cdpReasonText(raw, fallback) };
+    });
+    const rows = items.map(({ def, status, tone, reason }) => `<li class="settings-cdp-item" data-cdp-item="${esc(def.key)}" data-cdp-status="${esc(status)}" data-cdp-tone="${tone}">
+      <span class="settings-cdp-light" data-cdp-light="${tone}" aria-hidden="true"></span>
+      <div class="settings-cdp-item-body">
+        <div class="settings-cdp-item-head">
+          <strong>${esc(def.label)}</strong>
+          <code class="settings-field-key">${esc(def.key)}</code>
+          <span class="settings-cdp-state" data-cdp-status-label>${esc(cdpStatusLabel(status))}</span>
+        </div>
+        <p class="settings-cdp-reason" data-cdp-reason>${esc(reason)}</p>
+      </div>
+    </li>`).join('');
+    const metaParts = [];
+    if (result && result.checkedAt) metaParts.push(`检测时间 ${result.checkedAt}`);
+    if (result && result.cached === true) metaParts.push('缓存结果');
+    if (!result && attempted && !loading) metaParts.push('尚未取得结果');
+    const metaHtml = metaParts.length > 0
+      ? `<p class="settings-cdp-meta" data-cdp-meta>${esc(metaParts.join(' · '))}</p>`
+      : '';
+    const errorHtml = state.cdp.error
+      ? `<p class="settings-cdp-error" role="status" data-cdp-error>${esc(state.cdp.error)}</p>`
+      : '';
+    const guideSource = result && result.launchGuide
+      ? result.launchGuide
+      : state.snapshot && state.snapshot.raw && state.snapshot.raw.launchGuide
+        ? state.snapshot.raw.launchGuide
+        : null;
+    const guide = normalizeCdpLaunchGuide(guideSource);
+    return `<section class="settings-section settings-cdp-card" data-cdp-card data-settings-section="cdp-status">
+      <header class="settings-section-head">
+        <h2>CDP 连接状态</h2>
+        <span class="settings-badge settings-cdp-overall" data-cdp-overall="${esc(overallStatus)}" data-cdp-tone="${overallTone}"${overallMessage ? ` title="${esc(overallMessage)}"` : ''}>${esc(overallLabel)}</span>
+      </header>
+      <p class="settings-section-desc">四项状态相互独立；探测只读，不阻塞页面其他操作。</p>
+      <div class="settings-cdp-actions">
+        <button type="button" class="settings-button settings-button-small" data-settings-action="cdp-refresh"${loading ? ' disabled' : ''}>${loading ? '检测中…' : '重新检测'}</button>
+        <button type="button" class="settings-button settings-button-small settings-button-ghost" data-settings-action="cdp-guide" aria-expanded="${guideOpen ? 'true' : 'false'}">${guideOpen ? '收起开启说明' : '查看开启说明'}</button>
+      </div>
+      ${metaHtml}
+      <ul class="settings-cdp-list">${rows}</ul>
+      ${errorHtml}
+      ${guideOpen ? renderCdpGuide(guide) : ''}
+    </section>`;
+  }
+
+  function updateCdpCardDom() {
+    if (state.disposed) return;
+    const host = q('[data-cdp-card-host]');
+    if (host) host.innerHTML = renderCdpCard();
+  }
+
+  function modelFieldValue(field) {
+    if (!isRecord(field)) return '';
+    if (state.draft.values.has(field.key)) return state.draft.values.get(field.key);
+    if (field.savedValue !== undefined && field.savedValue !== null) return field.savedValue;
+    if (field.effectiveValue !== undefined && field.effectiveValue !== null) return field.effectiveValue;
+    return MODEL_INHERIT_ID;
+  }
+
+  function viewIsDualProduct(view) {
+    const pilots = isRecord(view && view.pilots)
+      ? view.pilots
+      : isRecord(state.snapshot.pilots)
+        ? state.snapshot.pilots
+        : null;
+    if (!isRecord(pilots)) return false;
+    for (const entry of Object.values(pilots)) {
+      if (!isRecord(entry)) continue;
+      const reason = typeof entry.reasonCode === 'string' ? entry.reasonCode.trim().toUpperCase() : '';
+      if (reason.startsWith('DUAL_REPO_') || reason.startsWith('PRODUCT_NO_') || reason.startsWith('PRODUCT_DEFERRED')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isModelEndpointVisible(view, field, target) {
+    const meta = fieldMetaFor(view, field.key) || {};
+    const endpoint = (typeof meta.endpoint === 'string' && meta.endpoint.trim() !== ''
+      ? meta.endpoint.trim()
+      : typeof field.endpoint === 'string' && field.endpoint.trim() !== ''
+        ? field.endpoint.trim()
+        : target);
+    const states = isRecord(view.endpointStates)
+      ? view.endpointStates
+      : isRecord(view.endpoints)
+        ? view.endpoints
+        : null;
+    if (!states) return true;
+    let raw = states[endpoint];
+    if (raw === undefined && isRecord(states.endpoints)) raw = states.endpoints[endpoint];
+    if (raw === undefined) return false;
+    let status = '';
+    if (raw === true) status = 'installed';
+    else if (raw === false || raw === null) status = 'not_installed';
+    else if (typeof raw === 'string') status = raw;
+    else if (isRecord(raw)) {
+      status = typeof raw.status === 'string'
+        ? raw.status
+        : typeof raw.state === 'string'
+          ? raw.state
+          : '';
+    }
+    if (status === '') return false;
+    return status !== 'not_installed' && status !== 'unsupported' && status !== 'missing';
+  }
+
+  function dispatchModelRows(view) {
+    const fields = collectViewFields(view);
+    const rows = [];
+    const seen = new Set();
+    const push = (field, target) => {
+      if (!isRecord(field) || typeof field.key !== 'string' || field.key === '') return;
+      if (seen.has(field.key)) return;
+      seen.add(field.key);
+      rows.push({
+        field,
+        key: field.key,
+        target: normalizeDispatchTarget(target, DEFAULT_DISPATCH_MODEL_TARGET),
+      });
+    };
+    const defaultField = fields.find((field) => field && field.key === 'modelScene.defaultModel');
+    if (defaultField) push(defaultField, DEFAULT_DISPATCH_MODEL_TARGET);
+    const dual = viewIsDualProduct(view);
+    for (const field of fields) {
+      if (!isRecord(field) || typeof field.key !== 'string') continue;
+      const match = /^modelScene\.([A-Za-z0-9_]+)Model$/.exec(field.key);
+      if (!match) continue;
+      const target = match[1].toLowerCase();
+      if (target === 'default') continue;
+      if (dual && target !== DEFAULT_DISPATCH_MODEL_TARGET) continue;
+      if (!dual && !isModelEndpointVisible(view, field, target)) continue;
+      push(field, target);
+    }
+    return rows;
+  }
+
+  function dispatchModelOptions(field, target) {
+    const rawValue = modelFieldValue(field);
+    const current = typeof rawValue === 'string' || typeof rawValue === 'number'
+      ? String(rawValue).trim()
+      : '';
+    const result = state.models.results[target];
+    const source = result && Array.isArray(result.models) && result.models.length > 0
+      ? result.models
+      : FALLBACK_MODEL_OPTIONS;
+    const options = [];
+    const seen = new Set();
+    for (const item of source) {
+      const id = typeof item === 'string'
+        ? item.trim()
+        : isRecord(item) && typeof item.id === 'string'
+          ? item.id.trim()
+          : '';
+      if (id === '' || seen.has(id)) continue;
+      seen.add(id);
+      const label = typeof item === 'string'
+        ? item
+        : isRecord(item) && typeof item.label === 'string' && item.label.trim() !== ''
+          ? item.label.trim()
+          : id;
+      options.push({ id, label });
+    }
+    if (options.length === 0) {
+      for (const option of FALLBACK_MODEL_OPTIONS) options.push({ id: option.id, label: option.label });
+    }
+    let selected = current;
+    if (selected === '') selected = options[0] ? options[0].id : '';
+    else if (!options.some((option) => option.id === selected)) {
+      options.push({ id: selected, label: `${selected}（当前值）` });
+    }
+    return { options, selected };
+  }
+
+  function dispatchModelStatus(target) {
+    if (state.models.loading[target] === true) {
+      return { tone: 'idle', text: '正在按需加载模型列表…' };
+    }
+    const result = state.models.results[target];
+    if (!isRecord(result)) {
+      return {
+        tone: 'idle',
+        text: '尚未加载模型列表；聚焦下拉或点击「刷新模型」时按需读取，页面启动时不探测。',
+      };
+    }
+    if (result.degraded === true || result.ok === false) {
+      const message = typeof result.message === 'string' && result.message.trim() !== ''
+        ? `：${result.message.trim()}`
+        : '';
+      return {
+        tone: 'warn',
+        text: `模型列表已降级${message}。已保留 inherit / auto 选项，可稍后点「刷新模型」重试。`,
+      };
+    }
+    const count = Array.isArray(result.models) ? result.models.length : 0;
+    const cached = result.cached === true ? '（使用缓存）' : '';
+    return {
+      tone: 'ok',
+      text: `已按需加载 ${count} 个选项${cached}；选择后通过现有增量保存写入。`,
+    };
+  }
+
+  function modelRowModified(field) {
+    if (!isRecord(field)) return false;
+    if (!state.draft.values.has(field.key)) return false;
+    return !deepEqual(state.draft.values.get(field.key), field.savedValue);
+  }
+
+  function renderModelOptionsHtml(options, selected) {
+    return options
+      .map((option) => `<option value="${esc(option.id)}"${option.id === selected ? ' selected' : ''}>${esc(option.label)}</option>`)
+      .join('');
+  }
+
+  function renderDispatchModelRow(view, row) {
+    const field = row.field;
+    const key = row.key;
+    const target = row.target;
+    const label = fieldLabelForPanel(view, field) || key;
+    const meta = fieldMetaFor(view, key) || {};
+    const envLocked = field.source === 'env';
+    const loading = state.models.loading[target] === true;
+    const status = dispatchModelStatus(target);
+    const options = dispatchModelOptions(field, target);
+    const modified = modelRowModified(field);
+    const description = typeof meta.description === 'string' && meta.description.trim() !== ''
+      ? meta.description.trim()
+      : '选择 inherit 跟随目标端默认，auto 沿用现有自动路由，或指定具体型号。';
+    return `<div class="settings-model-row" data-model-row data-model-key="${esc(key)}" data-model-target="${esc(target)}">
+      <div class="settings-model-head">
+        <strong class="settings-model-title">${esc(label)}</strong>
+        <code class="settings-field-key">${esc(key)}</code>
+        <span class="settings-badge settings-badge-info" data-model-modified${modified ? '' : ' hidden'}>已修改</span>
+      </div>
+      <p class="settings-model-desc">${esc(description)}</p>
+      <div class="settings-model-control">
+        <select class="settings-select" data-model-select data-model-key="${esc(key)}" data-model-target="${esc(target)}"${envLocked ? ' disabled' : ''}>${renderModelOptionsHtml(options.options, options.selected)}</select>
+        <button type="button" class="settings-button settings-button-small" data-model-refresh="${esc(key)}"${loading ? ' disabled' : ''}>${loading ? '加载中…' : '刷新模型'}</button>
+      </div>
+      <p class="settings-model-status" data-model-status="${esc(key)}" data-model-tone="${status.tone}" role="status">${esc(status.text)}</p>
+      ${envLocked ? '<p class="settings-hint">该字段由环境变量控制，页面内不可修改。</p>' : ''}
+    </div>`;
+  }
+
+  function renderDispatchModelsSection(view) {
+    const rows = dispatchModelRows(view);
+    if (rows.length === 0) return '';
+    const rowsHtml = rows.map((row) => renderDispatchModelRow(view, row)).join('');
+    return `<section class="settings-section settings-models-section" data-models-section data-settings-section="dispatch-models">
+      <header class="settings-section-head"><h2>外派模型</h2><span class="settings-section-count">${rows.length}</span></header>
+      <p class="settings-section-desc">模型列表按需加载：页面启动时不探测；首次聚焦下拉或点击「刷新模型」时读取。默认始终保留 inherit 与 auto，选择后随现有增量保存提交。</p>
+      <div class="settings-model-list">${rowsHtml}</div>
+    </section>`;
+  }
+
+  function syncModelRowDom(key) {
+    const view = state.snapshot.view;
+    if (!isRecord(view)) return;
+    const row = dispatchModelRows(view).find((item) => item.key === key);
+    if (!row) return;
+    const options = dispatchModelOptions(row.field, row.target);
+    const select = q(`[data-model-select][data-model-key="${key}"]`);
+    if (select) select.innerHTML = renderModelOptionsHtml(options.options, options.selected);
+    const status = dispatchModelStatus(row.target);
+    const statusNode = q(`[data-model-status="${key}"]`);
+    if (statusNode) {
+      statusNode.textContent = status.text;
+      if (typeof statusNode.setAttribute === 'function') statusNode.setAttribute('data-model-tone', status.tone);
+    }
+    const button = q(`[data-model-refresh="${key}"]`);
+    if (button) {
+      const loading = state.models.loading[row.target] === true;
+      button.disabled = loading;
+      button.textContent = loading ? '加载中…' : '刷新模型';
+    }
+    const badge = q(`[data-model-row][data-model-key="${key}"] [data-model-modified]`);
+    if (badge) badge.hidden = !modelRowModified(row.field);
+    syncChrome();
+  }
+
+  function syncModelRowsForTarget(target) {
+    const view = state.snapshot.view;
+    if (!isRecord(view)) return;
+    for (const row of dispatchModelRows(view)) {
+      if (row.target === target) syncModelRowDom(row.key);
+    }
+  }
+
+  async function refreshCdpStatus(options = {}) {
+    const opts = isRecord(options) ? options : options === true ? { force: true } : {};
+    if (state.disposed || !state.client || state.cdp.loading === true) return;
+    const force = opts.force === true;
+    state.cdp.loading = true;
+    state.cdp.attempted = true;
+    state.cdp.error = null;
+    updateCdpCardDom();
+    let result;
+    try {
+      result = await state.client.fetchCdpStatus({ force });
+    } catch (error) {
+      result = degradeCdpStatusResult(error);
+    }
+    if (state.disposed) return;
+    state.cdp.loading = false;
+    if (result) state.cdp.result = result;
+    if (result && (result.ok === false || result.degraded === true)) {
+      const message = typeof result.message === 'string' && result.message.trim() !== ''
+        ? `：${result.message.trim()}`
+        : '';
+      state.cdp.error = `CDP 状态探测暂不可用${message}。不影响其他设置。`;
+    } else if (!result) {
+      state.cdp.error = 'CDP 状态探测暂不可用。不影响其他设置。';
+    } else {
+      state.cdp.error = null;
+    }
+    updateCdpCardDom();
+  }
+
+  function scheduleCdpLazyProbe() {
+    if (!state.client || state.cdp.attempted === true || state.cdp.timer !== null || state.cdp.idleHandle !== null) {
+      return;
+    }
+    const run = () => {
+      state.cdp.timer = null;
+      state.cdp.idleHandle = null;
+      if (state.disposed || state.cdp.attempted === true) return;
+      void refreshCdpStatus({ force: false });
+    };
+    if (state.win && typeof state.win.requestIdleCallback === 'function') {
+      state.cdp.idleHandle = state.win.requestIdleCallback(run, { timeout: 1_500 });
+    } else {
+      state.cdp.timer = setTimeout(run, CDP_LAZY_PROBE_DELAY_MS);
+    }
+  }
+
+  async function ensureDispatchModels(target, options = {}) {
+    const opts = isRecord(options) ? options : {};
+    const key = normalizeDispatchTarget(target, DEFAULT_DISPATCH_MODEL_TARGET);
+    if (!state.client || state.models.loading[key] === true) return;
+    const refresh = opts.refresh === true;
+    if (!refresh && state.models.requested[key] === true) return;
+    state.models.requested[key] = true;
+    state.models.loading[key] = true;
+    syncModelRowsForTarget(key);
+    let result;
+    try {
+      result = await state.client.fetchDispatchModels({ target: key, refresh });
+    } catch (error) {
+      result = degradeDispatchModelsResult(error, { target: key });
+    }
+    if (state.disposed) return;
+    state.models.loading[key] = false;
+    if (result) state.models.results[key] = result;
+    syncModelRowsForTarget(key);
+  }
+
+  function handleModelSelection(select) {
+    const key = attributeValue(select, 'data-model-key');
+    if (key === '') return;
+    const field = currentField(key);
+    if (!field) return;
+    const value = typeof select.value === 'string' ? select.value : '';
+    if (deepEqual(value, field.savedValue)) state.draft.values.delete(key);
+    else state.draft.values.set(key, value);
+    state.draft.restores.delete(key);
+    syncModelRowsForTarget(normalizeDispatchTarget(attributeValue(select, 'data-model-target'), DEFAULT_DISPATCH_MODEL_TARGET));
+  }
+
+  function handleFocusIn(event) {
+    const target = eventElement(event);
+    if (!target) return;
+    const select = closestElement(target, '[data-model-select]');
+    if (select !== target) return;
+    const targetName = attributeValue(select, 'data-model-target');
+    if (targetName === '') return;
+    void ensureDispatchModels(targetName, { refresh: false });
   }
 
   function applyHostContext(context) {
@@ -1035,6 +1567,7 @@ export function createSettingsPage(options = {}) {
     }
     state.busy = null;
     render();
+    if (state.snapshot.hasView) scheduleCdpLazyProbe();
     return api;
   }
 
@@ -1322,7 +1855,11 @@ export function createSettingsPage(options = {}) {
     if (action === 'save') void saveSettings();
     else if (action === 'reload') void reloadSettings();
     else if (action === 'retry') void retryInitial();
-    else if (action === 'dismiss-conflict') {
+    else if (action === 'cdp-refresh') void refreshCdpStatus({ force: true });
+    else if (action === 'cdp-guide') {
+      state.cdp.guideOpen = !state.cdp.guideOpen;
+      updateCdpCardDom();
+    } else if (action === 'dismiss-conflict') {
       state.conflict = null;
       renderAlerts();
     } else if (action === 'dismiss-notice') {
@@ -1372,6 +1909,13 @@ export function createSettingsPage(options = {}) {
       handleAction(attributeValue(actionElement, 'data-settings-action'));
       return;
     }
+    const modelRefresh = closestElement(target, '[data-model-refresh]');
+    if (modelRefresh) {
+      const row = closestElement(modelRefresh, '[data-model-row]');
+      const targetName = row ? attributeValue(row, 'data-model-target') : '';
+      void ensureDispatchModels(targetName, { refresh: true });
+      return;
+    }
     const fieldAction = closestElement(target, '[data-field-action]');
     if (fieldAction) {
       handleFieldAction(
@@ -1396,6 +1940,10 @@ export function createSettingsPage(options = {}) {
       handlePresetControl(target);
       return;
     }
+    if (closestElement(target, '[data-model-select]') === target) {
+      handleModelSelection(target);
+      return;
+    }
     if (closestElement(target, '[data-settings-field]') === target) {
       handleFieldControl(target);
     }
@@ -1418,9 +1966,23 @@ export function createSettingsPage(options = {}) {
     save: saveSettings,
     retry: retryInitial,
     handleClientSnapshot,
+    refreshCdpStatus: (options = {}) => refreshCdpStatus({ ...(isRecord(options) ? options : {}), force: true }),
+    loadDispatchModels: ensureDispatchModels,
     getState: () => state,
     dispose: () => {
       state.disposed = true;
+      if (state.cdp.timer !== null) {
+        clearTimeout(state.cdp.timer);
+        state.cdp.timer = null;
+      }
+      if (state.cdp.idleHandle !== null && state.win && typeof state.win.cancelIdleCallback === 'function') {
+        try {
+          state.win.cancelIdleCallback(state.cdp.idleHandle);
+        } catch {
+          /* ignore cancellation failures */
+        }
+        state.cdp.idleHandle = null;
+      }
       if (state.client && typeof state.client.dispose === 'function') state.client.dispose();
       if (state.host && typeof state.host.dispose === 'function') state.host.dispose();
     },

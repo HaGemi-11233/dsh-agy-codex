@@ -84,6 +84,11 @@
       "id": "conversation-service",
       "source": "clients/agy-plugin/bin/lib/conversation-service.mjs",
       "peer": "agy-plugin/bin/lib/conversation-service.mjs"
+    },
+    {
+      "id": "cdp-discovery",
+      "source": "clients/agy-plugin/bin/lib/cdp-discovery.mjs",
+      "peer": "agy-plugin/bin/lib/cdp-discovery.mjs"
     }
   ],
   "projection": [
