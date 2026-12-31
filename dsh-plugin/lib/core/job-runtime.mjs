@@ -889,8 +889,16 @@ export class JobRuntime {
     if (requestId) {
       const existing = this.#lookupRequest(requestId);
       if (existing) {
+        // Check ownership before returning either the job or its id. This also
+        // covers persisted requests without changing their existing hashes.
+        const job = existing.snapshot(view);
+        const priorCaller = trimString(job.callerSessionId) || trimString(job.metadata?.callerSessionId) || null;
+        if (priorCaller !== callerSessionId ||
+            trimString(job.metadata?.clientId).toLowerCase() !== trimString(metadata.clientId).toLowerCase()) {
+          return { ok: false, code: 'IDEMPOTENCY_CONFLICT', httpStatus: 409, requestId,
+            detail: '该 requestId 已由其他调用方使用，请换用新的 requestId' };
+        }
         if (existing.requestHash === requestHash) {
-          const job = existing.snapshot(view);
           return { ok: true, reused: true, job, ...job };
         }
         return {
@@ -1405,13 +1413,13 @@ export class JobRuntime {
     if (!id || !isSafeJobId(id)) return { ok: false, code: 'INVALID_JOB_ID', jobId: jobId ?? null };
     const record = this.jobs.get(id);
     if (!record) return { ok: false, code: 'JOB_NOT_FOUND', jobId: id };
-    if (record.settled || isTerminalStatus(record.status)) {
-      return { ok: false, code: 'JOB_TERMINAL', jobId: id, status: record.status };
-    }
     return this.#bindThread(record, threadId);
   }
 
   #bindThread(record, threadId) {
+    if (record.settled || record.controller.signal.aborted || isTerminalStatus(record.status)) {
+      return { ok: false, code: 'JOB_TERMINAL', jobId: record.jobId, status: record.status };
+    }
     const tid = normalizeThreadId(threadId);
     if (!tid) return { ok: false, code: 'INVALID_ARGUMENT', detail: 'threadId 必须是非空字符串' };
     if (record.threadId === tid) return { ok: true, jobId: record.jobId, threadId: tid };

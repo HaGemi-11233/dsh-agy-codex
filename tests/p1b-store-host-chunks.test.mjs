@@ -818,6 +818,32 @@ test('createSession never implicitly registers an unregistered workspace root', 
 // 6. planChunks
 // ---------------------------------------------------------------------------
 
+test('a turn ending with only an explicitly intermediate host message never supplies a final reply', async (t) => {
+  const store = freshStore(t);
+  const ctx = createMockCordis();
+  const adapter = createHostAdapter(ctx, store);
+  t.after(() => adapter.dispose());
+  adapter.attachLifecycleListeners();
+  const { sessionId } = await adapter.createSession({ cwd: wsA, clientId: 'agy' });
+  const emit = (type, data = {}) => ctx.emit('session/event', { id: sessionId }, { type, data });
+  const wait = (messagesMode) => store.waitForActivity({
+    sessionId, sinceSeq: 0, timeoutMs: 0, waitMode: 'turn_end', messagesMode,
+  });
+  emit('turn/start');
+  emit('assistant/message', { final: false, text: 'draft' });
+  emit('assistant/message', { partial: true, text: 'working' });
+  emit('assistant/message', { message: { final: false, content: [{ type: 'text', text: 'preview' }] } });
+  emit('turn/end');
+  const interim = await wait('final_only');
+  assert.equal(interim.replyReceived, false);
+  assert.equal(interim.nextSeq, 0);
+  assert.deepEqual((await wait('all')).messages.map(m => m.text), ['draft', 'working', 'preview']);
+  emit('assistant/message', { text: 'answer' });
+  const final = await wait('final_only');
+  assert.equal(final.replyReceived, true);
+  assert.deepEqual(final.messages.map(m => m.text), ['answer']);
+});
+
 test('failed steer does not create a transcript or pending message', async t => {
   const store = freshStore(t);
   const adapter = createHostAdapter(createMockCordis({failPrompt:true}), store);

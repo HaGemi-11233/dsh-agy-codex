@@ -1072,6 +1072,7 @@ export class DshHostAdapter {
       clientId,
       threadOrConvId,
       title,
+      bindThread: opts.bindThread !== false,
       permissionMode,
       approvalPolicy,
     };
@@ -1134,8 +1135,12 @@ export class DshHostAdapter {
       result.promptSent = delivery.ok === true && (hostSessionId === '' || delivery.transport === 'host');
       result.promptTransport = delivery.transport;
       result.promptNotes = delivery.notes || [];
-      if (!result.promptSent) result.notes.push(`prompt not delivered: ${asText(delivery.code, 'unknown')}`);
-      if (result.promptSent && opts.wait === true) {
+      if (!result.promptSent) {
+        const code = delivery.code || 'PROMPT_NOT_DELIVERED';
+        result.notes.push(`prompt not delivered: ${code}`);
+        return { ...result, ok: false, code, error: 'The session exists but the host did not confirm prompt delivery.' };
+      }
+      if (opts.wait === true) {
         result.reply = await this.store.waitForActivity({
           sessionId,
           sinceSeq: result.baselineSinceSeq,
@@ -2349,7 +2354,8 @@ export class DshHostAdapter {
       if (!store.getSession(id)) return;
       try {
         const role = asText(payload.role ?? payload.author, 'assistant').trim().toLowerCase() || 'assistant';
-        const final = payload.final === true || payload.partial !== true;
+        const final = payload.final !== false && payload.partial !== true
+          && payload.message?.final !== false && payload.message?.partial !== true;
         store.appendMessage(id, { role, text, meta: { source: 'host/event', final } });
       } catch {
         /* message mirroring is best-effort */

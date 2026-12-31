@@ -282,6 +282,7 @@ const TOOLS = [
         toTurn: { type: 'integer', description: 'Last dialogue turn to return (inclusive).' },
         turn: { type: 'integer', description: 'Single turn: a dialogue slice here, the evidence window in view="evidence".' },
         maxChars: { type: 'integer', description: 'Character budget for the returned text (int).' },
+        charOffset: { type: 'integer', minimum: 0, description: 'Resume dialogue at nextCharOffset with the same turn range.' },
         maxMessages: { type: 'number' },
         maxBytes: { type: 'number' },
         sinceSeq: { type: 'number' },
@@ -1074,6 +1075,11 @@ function quoteContinueHint(result) {
   const nextTurn = asFiniteNumber(result.nextTurn);
   const provider = nonEmptyString(result.provider);
   const sessionId = nonEmptyString(result.sessionId);
+  if (Number.isSafeInteger(result.nextCharOffset) && result.returnedRange) {
+    const { fromTurn, toTurn } = result.returnedRange;
+    const resume = { provider, sessionId, fromTurn, toTurn, charOffset: result.nextCharOffset };
+    return `…（正文已截断）\n续读请保持轮次范围，调用 dsh_quote_session(${JSON.stringify(resume)})`;
+  }
 
   /** @type {string[]} */
   const hints = [];

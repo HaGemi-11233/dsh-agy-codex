@@ -2246,6 +2246,7 @@ export async function startUnifiedBridgeServer(options = {}) {
       body.fromTurn !== undefined ||
       body.toTurn !== undefined ||
       body.turn !== undefined ||
+      body.charOffset !== undefined ||
       body.maxChars !== undefined;
     if (!wantsDialogue) return null;
 
@@ -2256,6 +2257,7 @@ export async function startUnifiedBridgeServer(options = {}) {
       fromTurn: toPositiveInt(body.fromTurn, undefined),
       toTurn: toPositiveInt(body.toTurn, undefined),
       turn: toPositiveInt(body.turn, undefined),
+      charOffset: body.charOffset,
       maxChars: toPositiveInt(body.maxChars, undefined),
       force: body.force === true,
       workspaceRoot: asText(body.workspaceRoot).trim(),
@@ -3400,6 +3402,7 @@ export async function startUnifiedBridgeServer(options = {}) {
           workspaceRoot: rawChunk.workspaceRoot ?? body.workspaceRoot,
           clientId: ctx.clientId,
           threadOrConvId: rawChunk.threadOrConvId ?? body.threadOrConvId,
+          bindThread: rawChunk.threadOrConvId != null,
           sessionId: rawChunk.sessionId,
           title: rawChunk.title || (body.titlePrefix ? `${body.titlePrefix}:${chunkId}` : chunkId),
           prompt: rawChunk.prompt,
@@ -3420,9 +3423,8 @@ export async function startUnifiedBridgeServer(options = {}) {
               ? await hostAdapter.createSession(payload)
               : await store.createSession(payload);
           const result = baseResult && typeof baseResult === 'object' ? baseResult : {};
-          const ok = result.ok !== false;
           const sessionId = asText(result.sessionId).trim();
-          if (!ok) {
+          if (result.ok !== true || result.promptSent === false || !sessionId) {
             return {
               chunkId,
               ok: false,
@@ -3437,8 +3439,8 @@ export async function startUnifiedBridgeServer(options = {}) {
             chunkId,
             ok: true,
             sessionId,
-            promptSent: result.promptSent !== false,
-            sinceSeq: baselineSinceSeq,
+            promptSent: true,
+            sinceSeq: result.baselineSinceSeq ?? baselineSinceSeq,
             ...(result.reused === true ? { reused: true } : {}),
           };
         } catch (error) {

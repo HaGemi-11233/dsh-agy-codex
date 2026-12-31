@@ -954,7 +954,8 @@ export class BridgeStore {
       };
     }
 
-    if (threadOrConvId !== '') {
+    // Workers retain the parent thread for scope checks, without claiming its one-to-one binding.
+    if (threadOrConvId !== '' && opts.bindThread !== false) {
       const key = `${workspaceKey}::${clientId}::${threadOrConvId}`;
       const bound = this.bindings.get(key);
       if (bound && bound !== sessionId) {

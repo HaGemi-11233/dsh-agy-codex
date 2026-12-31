@@ -1488,6 +1488,7 @@ function buildQuoteEnvelope(effective, resolved, exported, view, options, rawTex
     fromTurn: toIntegerOrUndefined(opts.fromTurn),
     toTurn: toIntegerOrUndefined(opts.toTurn),
     turn: toIntegerOrUndefined(opts.turn),
+    charOffset: opts.charOffset,
     maxChars: toPositiveInt(opts.maxChars, DEFAULT_SLICE_MAX_CHARS),
   });
   if (slice.ok !== true) {
@@ -1528,6 +1529,8 @@ function buildQuoteEnvelope(effective, resolved, exported, view, options, rawTex
     // returned everything carries neither field (never `null`/`undefined`).
     ...(slice.nextLine === undefined ? {} : { nextLine: slice.nextLine }),
     ...(slice.nextTurn === undefined ? {} : { nextTurn: slice.nextTurn }),
+    ...(slice.charOffset !== undefined ? { charOffset: slice.charOffset } : {}),
+    ...(slice.nextCharOffset !== undefined ? { nextCharOffset: slice.nextCharOffset } : {}),
     turns: slice.turns,
     text: slice.text,
   };

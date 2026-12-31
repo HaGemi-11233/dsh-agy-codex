@@ -314,6 +314,20 @@ test('请求幂等：同 requestId 同输入复用，异输入 IDEMPOTENCY_CONFL
   assert.equal(differentRequest.ok, true);
   assert.notEqual(differentRequest.jobId, first.jobId);
   await otherBoot.waitJob(differentRequest.jobId, { timeoutMs: 2000 });
+
+  const scoped = { ...base, requestId: 'owner-only', metadata: { clientId: 'codex', callerSessionId: 'alpha' } };
+  const owned = otherBoot.submitJob(scoped);
+  assert.equal(owned.ok, true);
+  await otherBoot.waitJob(owned.jobId, { timeoutMs: 2000 });
+  for (const rt of [otherBoot, createJobRuntime({ jobsRoot, bootId: 'boot-c' })]) {
+    assert.equal(rt.submitJob(scoped).jobId, owned.jobId);
+    for (const metadata of [{}, { clientId: 'codex', callerSessionId: 'beta' }, { clientId: 'agy', callerSessionId: 'alpha' }]) {
+      const rejected = rt.submitJob({ ...scoped, metadata });
+      assert.equal(rejected.code, 'IDEMPOTENCY_CONFLICT');
+      assert.equal(rejected.httpStatus, 409);
+      assert.equal(JSON.stringify(rejected).includes(owned.jobId), false);
+    }
+  }
 });
 
 /* ------------------------------------------------------------------ *
@@ -420,6 +434,7 @@ test('并发锁：SESSION_BUSY / THREAD_BUSY，终态后自动释放且 requestI
   secondGate.resolve('second done');
   assert.equal((await runtime.waitJob(running.jobId, { timeoutMs: 2000 })).taskStatus, 'completed');
   assert.equal((await runtime.waitJob(late.jobId, { timeoutMs: 2000 })).taskStatus, 'completed');
+  assert.equal(lateContext.bindThreadId('thread-after-completion').code, 'JOB_TERMINAL');
 
   const afterRelease = runtime.submitJob({
     provider: 'codex',

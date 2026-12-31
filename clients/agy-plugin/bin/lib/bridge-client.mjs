@@ -920,9 +920,10 @@ export async function callBridge(routePath, options = {}) {
       if (REQUEST_INFLIGHT.get(dedupeKey) === task) REQUEST_INFLIGHT.delete(dedupeKey);
     };
     task.then(cleanup, cleanup);
-    if (requestId !== '') {
+    if (requestId !== '' && !(opts.body?.async === true && routePath.startsWith('/bridge/peer/'))) {
       task.then(
         (value) => {
+          if (value?.ok === false) return;
           REQUEST_COMPLETED.set(dedupeKey, { at: Date.now(), value });
           while (REQUEST_COMPLETED.size > RECONNECT_DEDUPE_MAX) {
             const oldest = REQUEST_COMPLETED.keys().next().value;

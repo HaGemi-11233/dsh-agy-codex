@@ -157,13 +157,13 @@ const TOOLS = [
     route: '/bridge/quote',
     timeoutMs: READ_TIMEOUT_MS,
     title: 'Read a session by Session ID (DSH / AGY / Codex)',
-    description: 'Read one DSH/AGY/Codex session by id: dialogue or evidence view.',
+    description: 'Read session dialogue or evidence by ID.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       required: ['sessionId'],
       properties: {
-        sessionId: { type: 'string', description: 'Session id (any host).' },
+        sessionId: { type: 'string', description: 'Session ID.' },
         provider: {
           type: 'string',
           enum: ['auto', 'dsh', 'agy', 'codex'],
@@ -174,10 +174,11 @@ const TOOLS = [
           enum: ['dialogue', 'evidence', 'legacy'],
           description: 'dialogue|evidence|legacy.',
         },
-        fromTurn: { type: 'integer', description: 'First dialogue turn (1-based).' },
-        toTurn: { type: 'integer', description: 'Last dialogue turn.' },
+        fromTurn: { type: 'integer', description: 'First turn (1+).' },
+        toTurn: { type: 'integer', description: 'Last turn.' },
         turn: { type: 'integer', description: 'Single turn.' },
         maxChars: { type: 'integer', description: 'Text char budget.' },
+        charOffset: { type: 'integer', minimum: 0, description: 'Pass nextCharOffset for the same range.' },
         workspaceRoot: { type: 'string', description: 'Owning workspace.' },
         grantToken: {
           type: 'string',
@@ -1557,10 +1558,11 @@ async function requestBridge(scope, method, routePath, payload, timeoutMs, optio
   const dedupeAllowed = opts.dedupe !== false && !isWaitLikeRoute(routePath);
   let dedupeKey = '';
   if (dedupeAllowed) {
+    const caller = callerSessionId();
     if (requestId !== '') {
-      dedupeKey = `rid|${file}|${requestId}|${method}|${routePath}|${digest}`;
+      dedupeKey = `rid|${file}|${caller}|${requestId}|${method}|${routePath}|${digest}`;
     } else if (idempotent) {
-      dedupeKey = `safe|${file}|${method}|${routePath}|${digest}`;
+      dedupeKey = `safe|${file}|${caller}|${method}|${routePath}|${digest}`;
     }
   }
 
@@ -1583,9 +1585,12 @@ async function requestBridge(scope, method, routePath, payload, timeoutMs, optio
       if (requestInflight.get(dedupeKey) === task) requestInflight.delete(dedupeKey);
     };
     task.then(cleanup, cleanup);
-    if (requestId !== '') {
+    // Async submissions are already idempotent at the server. A fresh retry
+    // must see the current job state, including released session locks.
+    if (requestId !== '' && !(payload?.async === true && routePath.startsWith('/bridge/peer/'))) {
       task.then(
         (value) => {
+          if (value.status < 200 || value.status >= 300 || parseBridgeJsonResponse(value)?.ok === false) return;
           requestCompleted.set(dedupeKey, { at: Date.now(), value });
           while (requestCompleted.size > HOT_RESTART_DEDUPE_MAX) {
             const oldest = requestCompleted.keys().next().value;
@@ -1661,11 +1666,42 @@ function compactQuotePayload(payload, options = {}) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return payload;
   if (payload.ok === false) return payload;
   if (payload.view !== 'dialogue') return payload;
-  if (isVerboseResponse({ verbose: opts.verbose === true })) return payload;
-  if (!Object.prototype.hasOwnProperty.call(payload, 'turns')) return payload;
+  const page = { ...payload };
+  const verbose = isVerboseResponse({ verbose: opts.verbose === true });
+  if (!verbose) delete page.turns;
+  if (typeof page.text !== 'string') return page;
 
-  const { turns: _turns, ...rest } = payload;
-  return rest;
+  // Budget the serialized MCP envelope, including JSON escaping. A raw string cut
+  // would destroy both the JSON and the continuation coordinates.
+  const fits = () => JSON.stringify(page).length <= opts.maxChars;
+  if (fits()) return page;
+  if (page.turns) {
+    delete page.turns;
+    page.turnsOmitted = true;
+    if (fits()) return page;
+  }
+  const text = page.text;
+  const start = page.charOffset ?? 0;
+  page.truncated = true;
+  // The server's turn/line coordinates refer to the end of its longer slice.
+  delete page.nextLine;
+  delete page.nextTurn;
+  const setEnd = (end) => {
+    page.text = text.slice(0, end);
+    page.nextCharOffset = start + end;
+  };
+  let lo = 0;
+  let hi = Math.min(text.length, opts.maxChars);
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    setEnd(mid);
+    if (fits()) lo = mid;
+    else hi = mid - 1;
+  }
+  if (text.codePointAt(lo - 1) > 0xffff) lo--;
+  if (lo === 0) return { ok: false, code: 'QUOTE_TOO_LARGE', error: 'Select a smaller turn range.' };
+  setEnd(lo);
+  return page;
 }
 
 /**
@@ -3078,7 +3114,9 @@ async function callTool(name, args, options = {}) {
       name === 'dsh_wait'
         ? shapeWaitResponse(sparse, economyState, { sessionId: deliveredSid, verbose })
         : sparse;
-    const quoted = compactQuotePayload(shaped, { tool: name, verbose });
+    const quoted = compactQuotePayload(shaped, {
+      tool: name, verbose, maxChars: MAX_RESULT_CHARS - `HTTP ${response.status}\n`.length,
+    });
     let finalPayload = quoted;
     let pagination = null;
     if (
@@ -3111,7 +3149,7 @@ async function callTool(name, args, options = {}) {
       recordBatchDeliveredCursors(economyState, cursorPayload);
     }
     pretty = JSON.stringify(finalPayload);
-    if (parsed && typeof parsed === 'object' && parsed.ok === false) bodyOk = false;
+    if (finalPayload?.ok === false) bodyOk = false;
     // 正常跑完但退出码非零的命令仍是「工具调用成功」：桥回
     // { ok:false, code:'EXEC_FAILED', exitCode:N, timedOut:false }。
     // spawn 失败、超时、越权与 HTTP 4xx/5xx 依然按工具错误上报。

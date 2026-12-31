@@ -1,8 +1,8 @@
 /**
  * P2-D: POST /bridge/chunks/dispatch — contract validation + Wave 0 dispatch.
  *
- * Everything runs in-process against a real HTTP loopback bridge with a fake
- * hostAdapter. No child_process, no external services, nothing touches ~/.dsh.
+ * Everything runs in-process against a real HTTP loopback bridge. The
+ * controller is local to the test and never touches the installed host.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -11,12 +11,14 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { startUnifiedBridgeServer } from '../dsh-plugin/lib/core/bridge-server.mjs';
+import { BridgeStore } from '../dsh-plugin/lib/core/bridge-store.mjs';
+import { createHostAdapter } from '../dsh-plugin/lib/core/dsh-host-adapter.mjs';
 
 /* ------------------------------------------------------------------ *
  * Harness
  * ------------------------------------------------------------------ */
 
-async function startHarness(t, hostAdapter) {
+async function startHarness(t, hostAdapter, store) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-p2d-dispatch-'));
   const workspace = path.join(tmpDir, 'workspace');
   fs.mkdirSync(workspace, { recursive: true });
@@ -26,6 +28,7 @@ async function startHarness(t, hostAdapter) {
     discoveryDir: tmpDir,
     allowedWorkspaces: [workspace],
     ...(hostAdapter ? { hostAdapter } : {}),
+    store,
   });
   t.after(async () => {
     try {
@@ -39,8 +42,8 @@ async function startHarness(t, hostAdapter) {
   return { server, workspace, discovery };
 }
 
-async function postDispatch(server, secret, body) {
-  const response = await fetch(`${server.url}/bridge/chunks/dispatch`, {
+async function postDispatch(server, secret, body, route = '/bridge/chunks/dispatch') {
+  const response = await fetch(`${server.url}${route}`, {
     method: 'POST',
     headers: {
       authorization: `Bearer ${secret}`,
@@ -221,6 +224,62 @@ test('Wave 0 is dispatched concurrently and returns remainingWaves + wait-ready 
     ['tri:alpha', 'tri:beta', 'tri:gamma'],
   );
 });
+test('workers share a parent conversation without replacing its binding or waiting for rejected prompts', async (t) => {
+  const store = new BridgeStore();
+  const agents = new Map();
+  const prompts = [];
+  const services = {
+    sessionController: {
+      async create() {
+        const id = 'host-' + (agents.size + 1);
+        agents.set(id, { session: { id, header: { id } } });
+        return { sessionId: id };
+      },
+      async prompt({ sessionId, content }) {
+        prompts.push(sessionId);
+        return { accepted: content[0].text !== 'reject' };
+      },
+    },
+    agents,
+    workspaceRegistry: { resolveByPath: (dir) => ({ workspaceId: 'ws', path: dir }) },
+    permissionPresets: { set: () => true, current: () => 'workspace-write' },
+    approval: { setPolicy: () => true, getPolicy: () => 'ask' },
+  };
+  const adapter = createHostAdapter({ get: (name) => services[name] }, store);
+  t.after(() => { adapter.dispose(); store.dispose(); });
+  const { server, workspace, discovery } = await startHarness(t, adapter, store);
+  store.registerWorkspace(workspace, { source: 'host' });
+  const scope = { workspaceRoot: workspace, clientId: 'agy', threadOrConvId: 'parent' };
+  const primary = store.createSession(scope);
+  const post = (chunks) => postDispatch(server, discovery.execSecret, {
+    cwd: workspace, threadOrConvId: scope.threadOrConvId, chunks,
+  });
+  const accepted = await post([chunk('first'), chunk('second')]);
+  assert.equal(accepted.body.ok, true, JSON.stringify(accepted.body));
+  assert.equal(new Set(accepted.body.targets.map(x => x.sessionId)).size, 2);
+  assert.equal(store.resolveBoundSession(scope).sessionId, primary.sessionId);
+  const rejected = chunk('reject', { prompt: 'reject' });
+  const partial = await post([chunk('ok'), rejected]);
+  assert.equal(partial.body.ok, false);
+  assert.equal(partial.body.partialFailure, true);
+  assert.deepEqual(partial.body.targets.map(x => x.chunkId), ['ok']);
+  assert.equal(partial.body.dispatched[1].code, 'HOST_CALL_FAILED');
+  const none = await post([rejected]);
+  assert.equal(none.status, 400);
+  assert.equal(none.body.ok, false);
+  assert.deepEqual(none.body.targets, []);
+  const direct = await postDispatch(server, discovery.execSecret, {
+    cwd: workspace, prompt: 'reject', requestId: 'refused', waitTimeoutSec: 5,
+  }, '/bridge/session/create');
+  assert.equal(direct.body.ok, false);
+  assert.equal(direct.body.promptSent, false);
+  assert.equal(direct.body.code, 'HOST_CALL_FAILED');
+  assert.ok(direct.body.sessionId);
+  assert.equal(direct.body.waitId, undefined);
+  assert.equal(prompts.length, 6);
+  assert.equal(store.resolveBoundSession(scope).sessionId, primary.sessionId);
+});
+
 
 test('a partial Wave 0 failure returns 200 + partialFailure and only successful targets', async (t) => {
   const hostAdapter = {

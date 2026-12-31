@@ -2190,7 +2190,8 @@ function computeContinuationCursors(pieces, limit) {
  * content, both of which may name the partially returned line/turn again; an
  * untruncated slice omits both fields entirely.
  *
- * @param {{ archiveRoot?: string, provider?: string, sessionId?: string, dialoguePath?: string, manifest?: unknown, fromTurn?: number, toTurn?: number, turn?: number, maxChars?: number }} [options]
+ * Pass nextCharOffset as charOffset with the same turn range for an exact continuation.
+ * @param {{ archiveRoot?: string, provider?: string, sessionId?: string, dialoguePath?: string, manifest?: unknown, fromTurn?: number, toTurn?: number, turn?: number, maxChars?: number, charOffset?: number }} [options]
  * @returns {Record<string, any>}
  */
 export function readDialogueSlice(options = {}) {
@@ -2279,15 +2280,21 @@ export function readDialogueSlice(options = {}) {
   const limit = Number.isFinite(options.maxChars) && Number(options.maxChars) > 0
     ? Math.floor(Number(options.maxChars))
     : DEFAULT_SLICE_MAX_CHARS;
-  let text = pieces.map((piece) => piece.text).join('\n');
-  let truncated = false;
-  /** @type {{ nextLine: number, nextTurn: number } | null} */
-  let cursors = null;
-  if (text.length > limit) {
-    text = text.slice(0, limit);
-    truncated = true;
-    cursors = computeContinuationCursors(pieces, limit);
+  const rangeText = pieces.map((piece) => piece.text).join('\n');
+  const charOffset = options.charOffset ?? 0;
+  if (!Number.isSafeInteger(charOffset) || charOffset < 0 || charOffset > rangeText.length
+      || rangeText.codePointAt(charOffset - 1) > 0xffff) {
+    return { ok: false, error: 'INVALID_CHAR_OFFSET', provider, sessionId };
   }
+  // Cursor positions use UTF-16 code units, but a page must never split a surrogate pair.
+  let end = Math.min(rangeText.length, charOffset + limit);
+  if (rangeText.codePointAt(end - 1) > 0xffff) end--;
+  if (end === charOffset && end < rangeText.length) {
+    return { ok: false, error: 'CHAR_BUDGET_TOO_SMALL', provider, sessionId };
+  }
+  const text = rangeText.slice(charOffset, end);
+  const truncated = end < rangeText.length;
+  const cursors = truncated ? computeContinuationCursors(pieces, end) : null;
 
   const fromTurn = selection[0].turn;
   const toTurn = selection[selection.length - 1].turn;
@@ -2312,6 +2319,8 @@ export function readDialogueSlice(options = {}) {
     })),
     text,
     truncated,
+    ...(charOffset ? { charOffset } : {}),
+    ...(truncated ? { nextCharOffset: end } : {}),
     maxChars: limit,
     // A resume point exists only for a truncated slice; never `null`/`0`.
     ...(cursors ? { nextLine: cursors.nextLine, nextTurn: cursors.nextTurn } : {}),

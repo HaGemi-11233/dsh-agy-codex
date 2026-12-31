@@ -423,6 +423,80 @@ test('Codex MCP: 401 stale secret refreshes discovery and requestId write retrie
   }
 });
 
+test('async peer retries see released locks and current status from both MCP clients', async () => {
+  const dir = makeSandbox('peer-replay-');
+  const codexFile = path.join(dir, 'dsh-codex-client.json');
+  process.env.DSH_CODEX_CLIENT_FILE = codexFile;
+  process.env.DSH_BRIDGE_DSH_HOME = dir;
+  const agyFile = path.join(dir, 'dsh-agy-client.json');
+  const env = { DSH_AGY_CLIENT_FILE: agyFile, DSH_BRIDGE_DSH_HOME: dir };
+  const codexPath = '/bridge/peer/codex/consult';
+  const agyPath = '/bridge/peer/agy/consult';
+  const handler = ({ res, state }) => {
+    const busy = !state.taskStatus;
+    res.writeHead(busy ? 409 : 200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(busy ? { ok: false, code: 'SESSION_BUSY' } : { ok: true, taskStatus: state.taskStatus }));
+  };
+  const mock = await startMockBridge({ bootId: 'busy', prefix: 'R', handlers: { [agyPath]: handler, [codexPath]: handler } });
+  try {
+    writeDiscoveryAtomic(codexFile, codexDiscovery(mock.port, 'busy', 'R'));
+    writeDiscoveryAtomic(agyFile, agyDiscovery(mock.port, 'busy', 'R'));
+    const body = { prompt: 'same prompt', hopDepth: 0, requestId: 'same-retry', async: true };
+    const submit = () => callCodexTool('agy_consult', body);
+    const peer = () => callBridge(codexPath, { scope: 'consult', method: 'POST', body, env });
+    assert.match((await submit()).content[0].text, /SESSION_BUSY/);
+    await assert.rejects(peer, { code: 'SESSION_BUSY' });
+    for (const status of ['running', 'completed']) {
+      mock.state.taskStatus = status;
+      assert.match((await submit()).content[0].text, new RegExp(status));
+      assert.equal((await peer()).taskStatus, status);
+    }
+  } finally {
+    await mock.close();
+  }
+});
+
+test('Codex MCP preserves JSON and the exact cursor under escaped and verbose quote budgets', async () => {
+  const dir = makeSandbox('quote-wire-');
+  const file = path.join(dir, 'dsh-codex-client.json');
+  process.env.DSH_CODEX_CLIENT_FILE = file;
+  process.env.DSH_BRIDGE_DSH_HOME = dir;
+  const full = '长文"\\\n🚀'.repeat(7200);
+  const mock = await startMockBridge({
+    bootId: 'quotes', prefix: 'Q',
+    handlers: {
+      '/bridge/quote': ({ res, body }) => {
+        const charOffset = body.charOffset ?? 0;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, view: 'dialogue', provider: 'agy', sessionId: 'one',
+          returnedRange: { fromTurn: 2, toTurn: 2 }, charOffset, truncated: false,
+          text: full.slice(charOffset), turns: [{ heading: 'details'.repeat(4000) }] }));
+      },
+    },
+  });
+  try {
+    writeDiscoveryAtomic(file, codexDiscovery(mock.port, 'quotes', 'Q'));
+    for (const verbose of [true, false]) {
+      let joined = '';
+      while (joined.length < full.length) {
+        const result = await callCodexTool('dsh_quote_session', {
+          provider: 'agy', sessionId: 'one', view: 'dialogue', fromTurn: 2, toTurn: 2,
+          charOffset: joined.length, maxChars: 80000, verbose,
+        });
+        const wire = result.content[0].text;
+        assert.ok(wire.length <= 24000);
+        const page = JSON.parse(wire.slice(wire.indexOf('\n') + 1));
+        assert.ok(page.text.length && page.text.isWellFormed());
+        joined += page.text;
+        assert.equal(page.nextCharOffset, joined.length < full.length ? joined.length : undefined);
+      }
+      assert.equal(joined, full);
+    }
+  } finally {
+    await mock.close();
+  }
+});
+
 test('Codex MCP: unsafe exec without requestId is never resent and returns structured error', async () => {
   const dir = makeSandbox('p2b-codex-unsafe-');
   const file = path.join(dir, 'dsh-codex-client.json');

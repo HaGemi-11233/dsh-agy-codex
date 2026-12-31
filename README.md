@@ -82,6 +82,7 @@ npm run install:dry-run
    - 插件启动时挂载 `hostAdapter.attachLifecycleListeners()`，按 `(session, event)` 双参数监听 `session/event`：跟踪 `turn/start` / `turn/end` 运行态，过滤 `reasoning` / `thinking` 块，将 `assistant/message` 写入 `BridgeStore` 并实时唤醒 `dsh_wait`。
 4. **三端对话库与默认稀疏回传**
    - `dsh_dialogue_library`（read 域）提供 `list` / `search` / `status`，支持 `query`、`providers`、`scope`、`limit`、`cursor`、`jobId`、`verbose`；回包行与 `dsh_quote_session` 入参同构，构成 `list → search → quote` **零转换闭环**，翻页只用 `cursor`。
+- `dsh_quote_session` 读取 `view="dialogue"` 时，若返回 `nextCharOffset`，请保持 `provider`、`sessionId` 和 `returnedRange` 中的 `fromTurn`、`toTurn` 不变，将它作为 `charOffset` 继续读取，直接拼接每页 `text`，直到 `truncated=false`。`nextTurn` 用于重读所在轮，超长单轮也能按偏移量续读。
    - `dsh_dialogue_sync`（exec 域）触发**异步**后台增量同步并立即返回 `202 + jobId`，支持 `providers`、`sinceMs`、`limit`、`concurrency`；MCP 侧**不暴露 `force`**，全量重建仅限离线 CLI `node scripts/sync-dialogue-library.mjs --force`。
    - `dsh_cli_sessions` 附带受鉴权过滤的轻量 `hostSessions` 摘要（`sessionId` / `workspaceRoot` / `title` / `running` / `updatedAt`），不隐式触发全量同步。
    - 所有桥接工具与 HTTP 响应**默认稀疏**：省略零值、空数组与冗余诊断字段并输出紧凑 JSON，显著降低 Token 开销；排查时显式传 `verbose: true`（或 `DSH_BRIDGE_VERBOSE_RESPONSE=1`）展开全量字段。

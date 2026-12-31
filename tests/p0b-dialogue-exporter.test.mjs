@@ -1218,6 +1218,24 @@ test('a truncated slice reports the exact nextLine / nextTurn to resume from', (
   assert.equal(full.truncated, false);
   assert.equal(full.text, parts.join('\n'));
   assert.equal(full.text, documentText(docLines, offsets[0].startLine, offsets[3].endLine));
+  const page = (charOffset, maxChars = 5) => readDialogueSlice({ dialoguePath: paths.dialoguePath, manifest, charOffset, maxChars });
+  let joined = '';
+  while (joined.length < full.text.length) {
+    const next = page(joined.length);
+    assert.equal(next.ok, true);
+    assert.ok(next.text.length > 0 && next.text.length <= 5);
+    assert.equal(next.text.isWellFormed(), true);
+    joined += next.text;
+    assert.equal(next.nextCharOffset, next.truncated ? joined.length : undefined);
+  }
+  assert.equal(joined, full.text);
+  const emojiOffset = full.text.indexOf('🙂');
+  assert.ok(emojiOffset > 0);
+  assert.equal(page(emojiOffset, 1).error, 'CHAR_BUDGET_TOO_SMALL');
+  for (const bad of [-1, 1.5, '5', emojiOffset + 1, joined.length + 1]) {
+    assert.equal(page(bad).error, 'INVALID_CHAR_OFFSET');
+  }
+
 
   // Contract 2: an untruncated slice carries no resume point at all.
   assert.equal(Object.hasOwn(full, 'nextLine'), false);
@@ -1263,8 +1281,9 @@ test('a truncated slice reports the exact nextLine / nextTurn to resume from', (
   // emoji's own line, so a resume can never start inside the character.
   const splitEmoji = parts[0].length + 1 + parts[1].length + 1 + parts[2].indexOf('🙂') + 1;
   const atEmoji = read(splitEmoji);
-  assert.equal(atEmoji.text.length, splitEmoji);
-  assert.equal(atEmoji.text.charCodeAt(atEmoji.text.length - 1), 0xd83d);
+  assert.equal(atEmoji.text.length, splitEmoji - 1);
+  assert.equal(atEmoji.text.isWellFormed(), true);
+  assert.equal(page(atEmoji.nextCharOffset, 2).text, '🙂');
   assert.equal(atEmoji.nextTurn, 3);
   assert.equal(atEmoji.nextLine, offsets[2].startLine + 1);
   assert.equal(docLines[atEmoji.nextLine - 1], '🙂emoji 与中文');
@@ -1277,7 +1296,7 @@ test('a truncated slice reports the exact nextLine / nextTurn to resume from', (
   for (let limit = 1; limit < full.text.length; limit += 1) {
     const slice = read(limit);
     assert.equal(slice.truncated, true, `limit ${limit}`);
-    assert.equal(slice.text.length, limit, `limit ${limit}`);
+    assert.equal(slice.text.length, limit === splitEmoji ? limit - 1 : limit, `limit ${limit}`);
     assert.equal(Number.isInteger(slice.nextLine), true, `limit ${limit}`);
     assert.equal(Number.isInteger(slice.nextTurn), true, `limit ${limit}`);
     assert.ok(slice.nextLine >= 1, `limit ${limit}`);
@@ -1287,7 +1306,7 @@ test('a truncated slice reports the exact nextLine / nextTurn to resume from', (
     previousLine = slice.nextLine;
     previousTurn = slice.nextTurn;
 
-    const tail = full.text.slice(limit);
+    const tail = full.text.slice(slice.nextCharOffset);
     const resumeText = documentText(docLines, slice.nextLine, offsets[3].endLine);
     assert.ok(resumeText.endsWith(tail), `limit ${limit}: the tail must survive from nextLine`);
     const reRead = resumeText.length - tail.length;
