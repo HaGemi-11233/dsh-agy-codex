@@ -380,6 +380,38 @@ test('root, plugin, AGY client and Codex client all declare 0.100.0', () => {
   assert.equal(root.scripts['install:dry-run'], 'node scripts/install.mjs --dry-run');
 });
 
+test('upgrade preview and apply reject the same mixed profile or occupied target before writing', (t) => {
+  for (const kind of ['mixed', 'occupied']) {
+    const f = buildLegacyFixture();
+    t.after(() => fs.rmSync(f.root, { recursive: true, force: true }));
+    const codex = path.join(f.root, 'codex');
+    const env = cleanEnv({ DSH_BRIDGE_DSH_HOME: f.dsh, DSH_BRIDGE_AGY_HOME: f.agy, CODEX_HOME: codex });
+    const target = path.join(f.profileDir, 'node_modules', '@local', 'dsh-agy-codex');
+    if (kind === 'mixed') {
+      f.initialPackage.dependencies['@local/dsh-agy-codex'] = 'link:./other';
+      writeFile(f.profileFile, JSON.stringify(f.initialPackage));
+    } else {
+      // A legacy link alone makes detectState report mixed. Isolate the target conflict.
+      for (const name of ['dsh-agy-bridge', 'dsh-codex-bridge']) {
+        fs.unlinkSync(path.join(f.profileDir, 'node_modules', '@local', name));
+      }
+      writeFile(f.profileFile, '{}');
+      writeFile(path.join(target, 'keep'), 'original');
+    }
+    const original = fs.readFileSync(f.profileFile);
+    for (const flags of [['--dry-run'], []]) {
+      const result = spawnSync(process.execPath, [path.join(REPO_ROOT, 'scripts', 'upgrade.mjs'), ...flags],
+        { env, encoding: 'utf8', windowsHide: true });
+      assert.equal(result.status, 1, result.stdout);
+      assert.match(result.stderr, kind === 'mixed' ? /Mixed legacy/ : /target conflict/);
+      assert.deepEqual(fs.readFileSync(f.profileFile), original);
+      assert.equal(fs.existsSync(path.join(f.dsh, 'backups')), false);
+      assert.equal(fs.existsSync(codex), false);
+      if (kind === 'occupied') assert.equal(fs.readFileSync(path.join(target, 'keep'), 'utf8'), 'original');
+    }
+  }
+});
+
 test('upgrade selects the only bridge profile, refreshes independently and restores physical legacy directories', t => {
   const f = buildLegacyFixture();
   t.after(() => fs.rmSync(f.root,{recursive:true,force:true}));

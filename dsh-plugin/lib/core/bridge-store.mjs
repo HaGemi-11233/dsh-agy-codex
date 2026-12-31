@@ -1962,7 +1962,7 @@ export class BridgeStore {
       return cancelledWaitResult(opts, {
         traceId,
         sinceSeq,
-        nextSeq: session?.lastSeq ?? 0,
+        nextSeq: sinceSeq,
       });
     }
     // A user-question tool is a host-level block, so it only applies to a
@@ -2109,7 +2109,7 @@ export class BridgeStore {
       return cancelledWaitResult(opts, {
         traceId,
         sinceSeq,
-        nextSeq: session?.lastSeq ?? 0,
+        nextSeq: sinceSeq,
         ...(runId ? { runId } : {}),
         ...(chunkId ? { chunkId } : {}),
       });
@@ -2144,10 +2144,12 @@ export class BridgeStore {
           : approvalSettled()
         : !running && messages.length > 0 && (!marker || markerFound);
 
+    // Keep the same fence in the reply, the receipt and implicit run/chunk continuations.
+    const nextSeq = running ? sinceSeq : Math.max(sinceSeq, messages.at(-1)?.seq ?? 0);
     if (cursorKey && !waiting) {
       // A still-running snapshot must not consume a reply before turn/end.
       const cursors = session.waitCursors ??= new Map();
-      cursors.set(cursorKey, Math.max(cursors.get(cursorKey) ?? 0, replyReceived ? session.lastSeq : sinceSeq));
+      cursors.set(cursorKey, Math.max(cursors.get(cursorKey) ?? 0, replyReceived ? nextSeq : sinceSeq));
       trimMapBySize(cursors, 128);
     }
     const result = {
@@ -2163,7 +2165,7 @@ export class BridgeStore {
         : marker && !running && messages.length && !markerFound
           ? 'incomplete' : waitStatus(running && !waitingOnInbox, replyReceived, stalled),
       sinceSeqUsed: sinceSeq,
-      nextSeq: session?.lastSeq ?? 0,
+      nextSeq,
       _timing: {traceId, totalMs: Date.now() - startedAt, sinceSeqUsed: sinceSeq,
         sinceSeqSource: Number.isFinite(Number(opts.sinceSeq)) ? 'explicit' : saved !== undefined ? 'run-store' : 'legacy'},
       sinceSeq,

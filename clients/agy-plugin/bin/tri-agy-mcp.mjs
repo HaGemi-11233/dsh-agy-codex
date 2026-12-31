@@ -2715,6 +2715,9 @@ export async function dispatchTool(toolName, args, context = {}) {
       return okResult({ ...sparse, _route: '/bridge/dialogue-library/status', _scope: 'read' });
     }
 
+      if ((!payload.scope || payload.scope === 'current') && !payload.currentWorkspace?.trim()) {
+        payload.currentWorkspace = process.cwd();
+      }
     const routePath =
       action === 'search' ? '/bridge/dialogue-library/search' : '/bridge/dialogue-library/list';
     const result = await callToolBridge(routePath, {

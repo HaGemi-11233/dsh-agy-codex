@@ -799,6 +799,65 @@ async function withBridge(script, fn) {
   }
 }
 
+test('short waits reach the host once, including zero-time snapshots, and keep the turn fence', async () => {
+  await withBridge(
+    (count, url, body) => ({
+      ok: true, sessionId: body.sessionId, running: count === 1,
+      status: count === 1 ? 'still_running' : 'completed',
+      replyReceived: count !== 1, messages: [{ seq: 4, role: 'assistant', text: 'final' }],
+    }),
+    async ({ requests, discoveryFile }) => {
+      const client = startMcpClient({ DSH_CODEX_CLIENT_FILE: discoveryFile });
+      try {
+        for (const options of [{ timeoutMs: 0, sinceSeq: 3 }, { timeoutMs: 300 }, { timeoutMs: 999 }, { timeoutSec: 0 }]) {
+          const result = await client.callTool('dsh_wait', { sessionId: 'short', ...options });
+          assert.equal(result.isError, false);
+          assert.match(result.content[0].text, /final/);
+        }
+        assert.deepEqual(requests.map(({ body }) => body.timeoutMs), [0, 300, 999, 0]);
+        assert.ok((requests[1].body.sinceSeq ?? 0) < 4, 'an unfinished turn remains visible');
+        assert.equal(requests[2].body.sinceSeq, 4);
+      } finally {
+        await client.close();
+      }
+    },
+  );
+});
+
+test('a batch exceeding the MCP output budget exposes a resumable cursor for each omitted reply', async () => {
+  const rows = ['a', 'b'].map((sessionId) => ({
+    sessionId, status: 'completed', replyReceived: true, sinceSeqUsed: 2, nextSeq: 3,
+    messages: [{ seq: 3, role: 'assistant', text: sessionId.repeat(13000) + 'END' }],
+  }));
+  await withBridge(
+    (count, url) => url === '/bridge/wait-batch'
+      ? { ok: true, results: rows, targetCursors: rows.map(({ sessionId }) => ({ sessionId, sinceSeq: 2, nextSeq: 3 })) }
+      : { ok: true, ...rows[1] },
+    async ({ requests, discoveryFile }) => {
+      const client = startMcpClient({ DSH_CODEX_CLIENT_FILE: discoveryFile });
+      try {
+        const result = await client.callTool('dsh_wait', {
+          targets: rows.map(({ sessionId }) => ({ sessionId, sinceSeq: 2 })), timeoutMs: 1000, verbose: true,
+        });
+        const raw = result.content[0].text;
+        assert.ok(raw.length <= 24000);
+        const body = JSON.parse(raw.slice(raw.indexOf('\n') + 1));
+        assert.equal(body.truncated, true);
+        assert.match(body.resumeHint, /sinceSeq/);
+        assert.equal(body.results[0].messages[0].text, rows[0].messages[0].text);
+        assert.equal(body.results[1].messagesTruncated, true);
+        assert.equal(body.results[1].nextSeq, 2);
+        assert.deepEqual(body.targetCursors.map((cursor) => cursor.nextSeq), [3, 2]);
+        const retry = await client.callTool('dsh_wait', { sessionId: 'b', sinceSeq: body.results[1].nextSeq, timeoutMs: 0 });
+        assert.equal(requests.at(-1).body.sinceSeq, 2);
+        assert.ok(retry.content[0].text.includes(rows[1].messages[0].text));
+      } finally {
+        await client.close();
+      }
+    },
+  );
+});
+
 test('MCP dsh_wait auto-continues active still_running and advances cursor only from delivered messages', async () => {
   let waitCalls = 0;
   const waitReplies = [

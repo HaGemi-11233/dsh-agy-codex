@@ -179,6 +179,19 @@ after(async () => {
  * 1. P0-D：/bridge/wait 的统一状态与预算透出
  * ------------------------------------------------------------------ */
 
+test('dialogue list and search require a workspace unless allowed is explicitly selected', async () => {
+  const h = await startHarness();
+  for (const action of ['list', 'search']) {
+    const route = '/bridge/dialogue-library/' + action;
+    const call = (params) => h.post(route, h.discovery.agy.readSecret, { query: 'test', ...params });
+    const missing = await call({});
+    assert.equal(missing.status, 400, missing.text);
+    assert.equal(missing.json.code, 'WORKSPACE_UNKNOWN');
+    assert.equal((await call({ currentWorkspace: h.workspace })).status, 200);
+    assert.equal((await call({ scope: 'allowed' })).status, 200);
+  }
+});
+
 test('/bridge/wait 透出统一 waitStatus/taskStatus 与预算字段，旧字段全部保留', async () => {
   const h = await startHarness();
   const secret = h.discovery.agy.readSecret;
@@ -661,6 +674,7 @@ test('agy async consult/review 默认 stallTimeoutSec=240、支持显式覆盖�
   assert.equal(waited.json.taskStatus, 'completed');
 
   const custom = await h.post('/bridge/peer/agy/review', secret, {
+    requestId: 'review-inputs',
     async: true,
     cwd: h.workspace,
     prompt: 'custom agy stall check',
@@ -673,6 +687,15 @@ test('agy async consult/review 默认 stallTimeoutSec=240、支持显式覆盖�
   assert.equal(h.agy.calls.length, 2);
   assert.equal(h.agy.calls[1].action, 'review');
   assert.equal(typeof h.agy.calls[1].options.onProgress, 'function');
+  for (const changed of [{ files: ['another.md'] }, { model: 'another' }, { conversationId: 'another' }]) {
+    const conflict = await h.post('/bridge/peer/agy/review', secret, {
+      async: true, requestId: 'review-inputs', cwd: h.workspace, prompt: 'custom agy stall check',
+      diffText: 'diff --git a/x b/x', requirementText: 'x', stallTimeoutSec: 360, ...changed,
+    });
+    assert.equal(conflict.status, 409, conflict.text);
+    assert.equal(conflict.json.code, 'IDEMPOTENCY_CONFLICT');
+  }
+  assert.equal(h.agy.calls.length, 2);
   h.agy.release('custom review done');
 
   const zero = await h.post('/bridge/peer/agy/consult', secret, {

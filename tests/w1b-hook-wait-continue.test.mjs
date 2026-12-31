@@ -595,7 +595,7 @@ test('PostToolUse: single still_running_budget continues with same waitId and me
   assert.equal(waits.length, 1);
   assert.equal(waits[0].path, '/bridge/wait');
   assert.equal(waits[0].body.waitId, waitId, 'continuation must reuse the same waitId');
-  assert.equal(waits[0].body.sinceSeq, 1);
+  assert.equal(waits[0].body.sinceSeq, 0);
   assert.equal(waits[0].body.timeoutSec, 7);
   assert.equal(waits[0].body.timeoutMs, 7000);
   assert.equal(waits[0].body.sessionId, sessionId);
@@ -729,7 +729,7 @@ test('PostToolUse: batch advances only running target cursor and stops early on 
         timedOut: false,
         messages: [{ seq: 2, role: 'assistant', text: 'B needs approval' }],
         lastSeq: 2,
-        sinceSeqUsed: 1,
+        sinceSeqUsed: 0,
       },
     ],
     summary: {
@@ -773,7 +773,7 @@ test('PostToolUse: batch advances only running target cursor and stops early on 
   assert.equal(waits[0].body.returnWhen, 'all_or_urgent');
   assert.equal(waits[0].body.targets.length, 1, 'only the unfinished target is continued');
   assert.equal(waits[0].body.targets[0].sessionId, runningSession);
-  assert.equal(waits[0].body.targets[0].sinceSeq, 1);
+  assert.equal(waits[0].body.targets[0].sinceSeq, 0);
   assert.equal(waits[0].body.targets[0].chunkId, 'chunkB');
 
   assert.equal(payload.waitId, waitId);

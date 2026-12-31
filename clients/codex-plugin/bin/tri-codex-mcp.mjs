@@ -700,7 +700,7 @@ const TOOLS = [
         scope: {
           type: 'string',
           enum: ['current', 'allowed', 'all'],
-          description: 'current|allowed|all.',
+          description: 'Current workspace by default.',
         },
         status: { type: 'string', description: 'Library status filter.' },
         searchableOnly: { type: 'boolean', description: 'Searchable only.' },
@@ -1598,6 +1598,33 @@ async function requestBridge(scope, method, routePath, payload, timeoutMs, optio
     }
   }
   return task;
+}
+
+// The server receipt describes the complete HTTP reply. The MCP page may
+// contain less, so expose only cursors the recipient can safely resume from.
+function pageWaitReply(reply, options) {
+  let page = paginateMessagePayload(reply, options);
+  if (!page.truncated) return page;
+  const batch = Array.isArray(reply.results);
+  const count = batch ? reply.results.length : 1;
+  // Leave space for the continuation instructions and per-target flags.
+  page = paginateMessagePayload(reply, { ...options, maxChars: Math.max(1, options.maxChars - 200 - count * 72) });
+  const output = page.payload;
+  output.truncated = true;
+  output.resumeHint = 'Retry dsh_wait for the truncated sessionId with sinceSeq=nextSeq. For a split message use messageSeq and messageOffset=nextOffset.';
+  const rows = batch ? output.results : [output];
+  for (const [index, row] of rows.entries()) {
+    const original = batch ? reply.results[index] : reply;
+    const delivered = batch ? page.delivered.results[index] : page.delivered;
+    if (!Array.isArray(original?.messages) || original.messages.length === delivered?.messages?.length) continue;
+    const cursor = output.targetCursors?.[index];
+    const sinceSeq = cursor?.sinceSeq ?? row.sinceSeqUsed ?? row.sinceSeq ?? 0;
+    const nextSeq = row.running ? sinceSeq : Math.max(sinceSeq, ...delivered.messages.map((m) => Number(m?.seq) || 0));
+    row.nextSeq = nextSeq;
+    row.messagesTruncated = true;
+    if (cursor) cursor.nextSeq = nextSeq;
+  }
+  return page;
 }
 
 /** @param {unknown} text */
@@ -2770,6 +2797,11 @@ async function callTool(name, args, options = {}) {
     if (dialogueLibraryAction(callArgs) === 'search' && !(typeof callArgs.query === 'string' && callArgs.query.trim() !== '')) {
       return textResult('QUERY_REQUIRED: action="search" requires a non-empty query', true);
     }
+    if (dialogueLibraryAction(callArgs) !== 'status') {
+      if ((!callArgs.scope || callArgs.scope === 'current') && !callArgs.currentWorkspace?.trim()) {
+        callArgs.currentWorkspace = process.cwd();
+      }
+    }
     delete callArgs.action;
   }
   // 纵深防御：即使有人在 schema 之外硬塞 `force`，也不允许它抵达 sync 端点。
@@ -2858,14 +2890,14 @@ async function callTool(name, args, options = {}) {
       Math.ceil(Math.min(600, Number(callArgs.timeoutSec))) * 1000 + BRIDGE_HTTP_TIMEOUT_MARGIN_MS,
     );
   } else if (isWaitRoute(routePath)) {
-    if (isD2LongWaitActive(discovery) && isAutoContinueEnabled()) {
+    const resolved = waitOptions(callArgs);
+    if (resolved.payload.timeoutMs >= 1000 && isD2LongWaitActive(discovery) && isAutoContinueEnabled()) {
       // D-2 bypasses waitOptions so `timeoutSec: 540` is not truncated to 270.
       d2LongWaitActive = true;
       d2RequestedWaitMs = requestedD2WaitMs(callArgs);
       payload = createD2InitialPayload(callArgs, d2RequestedWaitMs);
       timeoutMs = D2_WAIT_HTTP_FRAGMENT_MAX_MS;
     } else {
-      const resolved = waitOptions(callArgs);
       payload = resolved.payload;
       timeoutMs = resolved.httpMs;
     }
@@ -2940,7 +2972,7 @@ async function callTool(name, args, options = {}) {
         runtimeDir,
         provenHostBudgetMs: proof ? proof.provenHostBudgetMs : 0,
       });
-    } else if ((routePath === '/bridge/wait' || routePath === '/bridge/wait-batch') && autoContinue) {
+    } else if (isWaitRoute(routePath) && autoContinue && payload.timeoutMs >= 1000) {
       response = await requestWaitWithAutoContinue(
         scope,
         method,
@@ -3056,7 +3088,8 @@ async function callTool(name, args, options = {}) {
       !Array.isArray(finalPayload)
     ) {
       const envelopeLength = `HTTP ${response.status}\\n`.length;
-      pagination = paginateMessagePayload(finalPayload, {
+      const paginate = name === 'dsh_wait' ? pageWaitReply : paginateMessagePayload;
+      pagination = paginate(finalPayload, {
         maxChars: Math.max(1, MAX_RESULT_CHARS - envelopeLength),
         messageSeq: pagingMessageSeq,
         offset: pagingOffsetRaw,

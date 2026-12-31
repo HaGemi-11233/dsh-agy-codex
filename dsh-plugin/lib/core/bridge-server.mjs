@@ -2986,6 +2986,7 @@ export async function startUnifiedBridgeServer(options = {}) {
       ? store.waitReceipts
       : fallbackWaitReceipts;
   const fallbackSessionCreateIdempotency = new Map();
+  const pendingSessionCreates = new Map();
 
   /** Session facts for receipt/cursor building; degrades gracefully for custom stores. */
   function resolveSessionWaitInfo(sessionId) {
@@ -3221,10 +3222,7 @@ export async function startUnifiedBridgeServer(options = {}) {
           running: Number(summary.stillRunning) > 0 || waitingForUserCount > 0,
           replyReceived: Number(summary.replyReceived) > 0,
           stalled: Number(summary.stalled) > 0,
-          timedOut:
-            Number(summary.stillRunning) === 0 &&
-            waitingForUserCount === 0 &&
-            results.length > 0,
+            timedOut: Number(summary.timeout) > 0 && Number(summary.stillRunning) === 0 && waitingForUserCount === 0,
           ...(waitingForUserCount > 0 ? { blockedOnUserQuestion: true } : {}),
         }
       : {
@@ -3683,14 +3681,13 @@ export async function startUnifiedBridgeServer(options = {}) {
    * @param {Record<string, unknown>} params
    * @returns {Promise<Record<string, unknown>>}
    */
-  async function dialoguePolicyOptions(params, ctx = null) {
+  async function dialoguePolicyOptions(params, ctx = null, { status = false } = {}) {
     /** @type {Record<string, unknown>} */
     const options = { registeredRoots: registeredWorkspaceRoots(), env: process.env };
     const scope = asOptionalText(params.scope);
     const currentWorkspace = asOptionalText(params.currentWorkspace);
     const callerRoots = params.callerRoots === undefined ? undefined : parseAllowRoots(params.callerRoots);
-    if (scope !== undefined) options.scope = scope;
-    else if (currentWorkspace === undefined) options.scope = 'allowed';
+    options.scope = scope ?? (status && currentWorkspace === undefined ? 'allowed' : 'current');
     if (currentWorkspace !== undefined) {
       options.currentWorkspace = currentWorkspace;
       if (!scope || scope === 'current' || scope === 'allowed') {
@@ -3744,10 +3741,20 @@ export async function startUnifiedBridgeServer(options = {}) {
   }
 
   /** `GET` / `POST /bridge/dialogue-library/list` */
+  function missingDialogueWorkspace(request) {
+    if (request.scope !== 'current' || request.currentWorkspace) return null;
+    return {
+      ok: false, code: 'WORKSPACE_UNKNOWN',
+      error: 'Provide currentWorkspace for this project or explicitly select scope="allowed" to search authorized workspaces.',
+    };
+  }
+
   async function handleDialogueList(ctx) {
     if (!dialogueLibrary) return dialogueUnavailable('list');
     const params = dialogueParams(ctx);
     const request = await dialoguePolicyOptions(params, ctx);
+    const missing = missingDialogueWorkspace(request);
+    if (missing) return { status: 400, body: missing };
     putFilter(request, 'providers', asOptionalList(params.providers));
     putFilter(request, 'status', asOptionalList(params.status));
     putFilter(request, 'searchableOnly', asOptionalBoolean(params.searchableOnly));
@@ -3774,6 +3781,8 @@ export async function startUnifiedBridgeServer(options = {}) {
     if (!dialogueLibrary) return dialogueUnavailable('search');
     const params = dialogueParams(ctx);
     const request = await dialoguePolicyOptions(params, ctx);
+    const missing = missingDialogueWorkspace(request);
+    if (missing) return { status: 400, body: missing };
     putFilter(request, 'query', asOptionalText(params.query));
     putFilter(request, 'providers', asOptionalList(params.providers));
     putFilter(request, 'sessionIds', asOptionalList(params.sessionIds));
@@ -3806,7 +3815,7 @@ export async function startUnifiedBridgeServer(options = {}) {
 
     let libraryStatus;
     try {
-      libraryStatus = await dialogueLibrary.status(await dialoguePolicyOptions(params, ctx));
+      libraryStatus = await dialogueLibrary.status(await dialoguePolicyOptions(params, ctx, { status: true }));
     } catch (error) {
       return dialogueFailure('status', error);
     }
@@ -4004,6 +4013,10 @@ export async function startUnifiedBridgeServer(options = {}) {
       workspaceRoot,
       sessionKey: asText(forwarded.sessionKey).trim() || asText(body.sessionKey).trim() || undefined,
       threadId: asText(forwarded.threadId).trim() || undefined,
+      model: asText(forwarded.model).trim(),
+      conversationId: asText(forwarded.conversationId).trim(),
+      files: forwarded.files,
+      addDirs: forwarded.addDirs,
       requestId: asText(forwarded.requestId).trim() || undefined,
       prompt: asText(forwarded.prompt !== undefined ? forwarded.prompt : forwarded.question),
       metadata: {
@@ -4770,14 +4783,15 @@ export async function startUnifiedBridgeServer(options = {}) {
       }
     }
 
+    if (action === 'review' && (forwarded.requirementText || forwarded.diffText)) {
+      forwarded.prompt = [
+        asText(forwarded.prompt).trim() || 'Review the supplied material for concrete defects.',
+        forwarded.requirementText && 'Requirements:\n' + asText(forwarded.requirementText),
+        forwarded.diffText && 'Diff:\n' + asText(forwarded.diffText),
+      ].filter(Boolean).join('\n\n');
+    }
+
     if (provider === 'agy') {
-      if (action === 'review' && (forwarded.requirementText || forwarded.diffText)) {
-        forwarded.prompt = [
-          asText(forwarded.prompt).trim() || 'Review the supplied material for concrete defects.',
-          forwarded.requirementText && 'Requirements:\n' + asText(forwarded.requirementText),
-          forwarded.diffText && 'Diff:\n' + asText(forwarded.diffText),
-        ].filter(Boolean).join('\n\n');
-      }
       let root = '';
       if (requestedTarget !== '') {
         root = policyReadOk ? requestedTarget : hostReadRoot;
@@ -5231,55 +5245,43 @@ export async function startUnifiedBridgeServer(options = {}) {
     const effectiveWaitSec = Math.min(150, requestedWaitSec);
     const waitClamped = requestedWaitSec > 150;
 
-    let baseResult = null;
+    // Share only creation and prompt delivery. Each caller owns its wait budget and receipt.
+    const create = () => hostAdapter && typeof hostAdapter.createSession === 'function'
+      ? hostAdapter.createSession(payload)
+      : store.createSession(payload);
+    const existing = requestId && (pendingSessionCreates.get(requestId) || readSessionCreateIdempotency(requestId));
+    let baseResult;
     let idempotentHit = false;
-
-    // 1) requestId idempotency is checked BEFORE creating or prompting anything.
-    if (requestId !== '') {
-      const existing = readSessionCreateIdempotency(requestId);
-      if (existing) {
-        if (existing.fingerprint !== fingerprint) {
-          return {
-            status: 409,
-            body: {
-              ok: false,
-              code: 'IDEMPOTENCY_CONFLICT',
-              error: `requestId ${requestId} was already used with different parameters`,
-              requestId,
-            },
-          };
-        }
-        idempotentHit = true;
-        baseResult = {
-          ...(existing.baseResult && typeof existing.baseResult === 'object' ? existing.baseResult : {}),
-          ok: true,
-          sessionId: existing.sessionId,
+    if (existing) {
+      if (existing.fingerprint !== fingerprint) {
+        return {
+          status: 409,
+          body: {
+            ok: false,
+            code: 'IDEMPOTENCY_CONFLICT',
+            error: `requestId ${requestId} was already used with different parameters`,
+            requestId,
+          },
         };
       }
-    }
-
-    // 2) First creation: never pass `wait: true` to the adapter; the unified
-    //    wait/receipt path below must remain the only wait implementation.
-    if (!idempotentHit) {
-      baseResult =
-        hostAdapter && typeof hostAdapter.createSession === 'function'
-          ? await hostAdapter.createSession(payload)
-          : store.createSession(payload);
-      if (
-        requestId !== '' &&
-        baseResult &&
-        baseResult.ok === true &&
-        asText(baseResult.sessionId).trim() !== ''
-      ) {
-        // Persist BEFORE any wait so a retry (or concurrent retry) reuses the
-        // same session and never sends the prompt twice.
-        writeSessionCreateIdempotency(requestId, {
-          fingerprint,
-          sessionId: asText(baseResult.sessionId).trim(),
-          baseResult,
-          createdAt: Date.now(),
-        });
+      baseResult = existing.pending
+        ? await existing.pending
+        : { ...existing.baseResult, ok: true, sessionId: existing.sessionId };
+      idempotentHit = baseResult?.ok === true;
+    } else if (requestId) {
+      const pending = Promise.resolve().then(create);
+      pendingSessionCreates.set(requestId, { fingerprint, pending });
+      try {
+        baseResult = await pending;
+        const sessionId = asText(baseResult?.sessionId).trim();
+        if (baseResult?.ok === true && sessionId) {
+          writeSessionCreateIdempotency(requestId, { fingerprint, sessionId, baseResult, createdAt: Date.now() });
+        }
+      } finally {
+        pendingSessionCreates.delete(requestId);
       }
+    } else {
+      baseResult = await create();
     }
 
     const sessionId = asText(baseResult && baseResult.sessionId).trim();
@@ -5303,7 +5305,7 @@ export async function startUnifiedBridgeServer(options = {}) {
     const waitStartedAt = Date.now();
     const waitResult = await store.waitForActivity({
       sessionId,
-      sinceSeq: 0,
+      sinceSeq: baseResult.baselineSinceSeq ?? 0,
       timeoutMs: effectiveWaitSec * 1000,
       waitMode: body.waitMode,
       messagesMode: body.messagesMode,

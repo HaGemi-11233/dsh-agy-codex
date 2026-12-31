@@ -1573,6 +1573,58 @@ async function postBridgeJson(server, route, secret, body) {
   return { status: response.status, json: await response.json() };
 }
 
+test('codex_review delivers the actual inputs to sync and async turns and isolates text-only reviews', async (t) => {
+  const dir = fs.mkdtempSync(path.join(sandboxRoot, 'review-input-'));
+  const fake = path.join(dir, 'capture.mjs');
+  const log = path.join(dir, 'inputs.jsonl');
+  fs.writeFileSync(fake, `
+    import { appendFileSync } from 'node:fs';
+    let input = '';
+    for await (const chunk of process.stdin) input += chunk;
+    appendFileSync(${JSON.stringify(log)}, JSON.stringify({ input, args: process.argv.slice(2) }) + '\\n');
+    console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'reviewed' } }));
+    console.log(JSON.stringify({ type: 'turn.completed' }));
+  `);
+  const driver = makeCodexDriverWith(fake, { allowedWorkspaces: [gitDirRoot] });
+  const server = await startUnifiedBridgeServer({
+    pluginRoot: PLUGIN_ROOT, host: '127.0.0.1', port: 0,
+    discoveryDir: dir, jobsRoot: path.join(dir, 'jobs'),
+    allowedWorkspaces: [gitDirRoot], codexDriver: driver,
+  });
+  t.after(async () => {
+    await server.close();
+    await driver.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const { consultSecret } = JSON.parse(fs.readFileSync(path.join(dir, 'dsh-agy-client.json'), 'utf8'));
+  const post = (action, body) => postBridgeJson(server, '/bridge/peer/codex/' + action, consultSecret,
+    { ...body, callerSessionId: 'review-input-test' });
+  const review = { cwd: gitDirRoot, requirementText: 'keep order', diffText: '+sort()', files: ['entry.js'] };
+  const sync = await post('review', review);
+  assert.equal(sync.json.ok, true, JSON.stringify(sync.json));
+  const job = { ...review, async: true, requestId: 'review-input' };
+  const submitted = await post('review', job);
+  assert.ok(submitted.json.jobId, JSON.stringify(submitted.json));
+  const waited = await post('wait', { jobId: submitted.json.jobId, timeoutSec: 5 });
+  assert.equal(waited.json.status, 'completed', JSON.stringify(waited.json));
+  for (const change of [{ diffText: '-sort()' }, { requirementText: 'sort' }, { files: ['other.js'] }]) {
+    const conflict = await post('review', { ...job, ...change });
+    assert.equal(conflict.status, 409);
+    assert.equal(conflict.json.code, 'IDEMPOTENCY_CONFLICT');
+  }
+  const inline = await post('review', { requirementText: 'inline only', diffText: '+foo()' });
+  assert.equal(inline.json.ok, true, JSON.stringify(inline.json));
+  const calls = fs.readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  assert.equal(calls.length, 3);
+  for (const { input, args } of calls.slice(0, 2)) {
+    assert.ok(args.includes('review'));
+    for (const part of [review.requirementText, review.diffText, ...review.files]) assert.ok(input.includes(part), input);
+  }
+  assert.ok(calls[2].args.includes('--skip-git-repo-check'));
+  assert.ok(calls[2].args.includes('--ephemeral'));
+  assert.ok(calls[2].input.includes('inline only') && calls[2].input.includes('+foo()'));
+});
+
 test('bridge codex_consult: omitted cwd runs in an isolated temp dir with --skip-git-repo-check', async () => {
   const bridgeDir = fs.mkdtempSync(path.join(sandboxRoot, 'bridge-isolated-'));
   const spawns = [];

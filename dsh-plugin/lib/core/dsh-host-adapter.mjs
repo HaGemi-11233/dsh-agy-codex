@@ -1032,13 +1032,18 @@ export class DshHostAdapter {
     const clientId = asText(opts.clientId, 'default') || 'default';
     const threadOrConvId = asText(opts.threadOrConvId).trim();
     const title = asText(opts.title);
-    const permissionMode = asText(opts.permissionMode).trim() || DEFAULT_PERMISSION_PRESET;
-    const approvalPolicy = asText(opts.approvalPolicy).trim() || DEFAULT_APPROVAL_POLICY;
+    const requestedId = asText(opts.sessionId).trim();
+    const existing = requestedId ? this.store.getSession(requestedId) : null;
+    const controller = opts.preferHost !== false ? this.getService('sessionController') : null;
+    if (requestedId && controller && !existing) {
+      return { ok: false, code: 'SESSION_NOT_FOUND', sessionId: requestedId, promptSent: false };
+    }
+    const permissionMode = asText(opts.permissionMode).trim() || existing?.permissionMode || DEFAULT_PERMISSION_PRESET;
+    const approvalPolicy = asText(opts.approvalPolicy).trim() || existing?.approvalPolicy || DEFAULT_APPROVAL_POLICY;
 
-    let hostSessionId = '';
+    let hostSessionId = controller ? requestedId : '';
     let hostMethod = '';
-    if (opts.preferHost !== false) {
-      const controller = this.getService('sessionController');
+    if (!requestedId && opts.preferHost !== false) {
       const attempt = await this.#tryVariants({
         service: controller,
         label: 'sessionController',
@@ -1061,11 +1066,6 @@ export class DshHostAdapter {
       }
     }
 
-    let policyOutcome = { ok: true, reason: '', verification: 'none' };
-    if (hostSessionId !== '') {
-      policyOutcome = await this.#applyHostPolicy({ sessionId: hostSessionId, permissionMode, approvalPolicy, notes });
-    }
-
     const storeOptions = {
       workspaceRoot: workspace.workspaceRoot,
       cwd: workspace.workspaceRoot,
@@ -1075,8 +1075,7 @@ export class DshHostAdapter {
       permissionMode,
       approvalPolicy,
     };
-    if (asText(opts.sessionId).trim() !== '') storeOptions.sessionId = asText(opts.sessionId).trim();
-    else if (hostSessionId !== '') storeOptions.sessionId = hostSessionId;
+    if (requestedId || hostSessionId) storeOptions.sessionId = requestedId || hostSessionId;
 
     const created = this.store.createSession(storeOptions);
     if (!created.ok) return { ...created, source: 'store', notes };
@@ -1085,6 +1084,8 @@ export class DshHostAdapter {
     if (hostSessionId) record.hostManaged = true;
     let permissionState = null;
     if (hostSessionId !== '') {
+      // The store has checked workspace, client and thread ownership before any policy change.
+      const policyOutcome = await this.#applyHostPolicy({ sessionId, permissionMode, approvalPolicy, notes });
       permissionState = this.#recordPermissionOutcome(sessionId, policyOutcome, {
         hostSessionId,
         permissionMode,
@@ -1122,6 +1123,7 @@ export class DshHostAdapter {
 
     const prompt = asText(opts.prompt);
     if (prompt.trim() !== '') {
+      result.baselineSinceSeq = record.lastSeq;
       const delivery = await this.sendMessage({
         sessionId,
         text: prompt,
@@ -1136,7 +1138,7 @@ export class DshHostAdapter {
       if (result.promptSent && opts.wait === true) {
         result.reply = await this.store.waitForActivity({
           sessionId,
-          sinceSeq: 0,
+          sinceSeq: result.baselineSinceSeq,
           timeoutMs: opts.timeoutMs,
           messagesMode: opts.messagesMode,
         });

@@ -587,6 +587,37 @@ test('cancelJob：abort + 注入 killPid + 原子落盘 cancelled + 释放锁 + 
   assert.equal(runtime.cancelJob('../escape').code, 'INVALID_JOB_ID');
 });
 
+test('execution and stall deadlines abort work and terminate owned PIDs before unlocking', async () => {
+  for (const budget of ['executionTimeoutSec', 'stallTimeoutSec']) {
+    const { jobsRoot, workspaceRoot } = tempJobsRoot(budget);
+    const steps = [];
+    const sameTarget = { provider: 'agy', action: 'run', workspaceRoot, prompt: 'test', sessionKey: 'one', threadId: 'two' };
+    const submitAgain = () => runtime.submitJob({ ...sameTarget, run: () => 'next' });
+    const runtime = createJobRuntime({ jobsRoot, killPid(pid) {
+      steps.push(pid, submitAgain().code);
+    } });
+    const late = makeGate();
+    const job = runtime.submitJob({
+      ...sameTarget,
+      budgets: { [budget]: 0.05 },
+      run(ctx) {
+        ctx.signal.addEventListener('abort', () => steps.push('abort'), { once: true });
+        ctx.registerPid(12345);
+        ctx.registerSharedPid(12346);
+        return late.promise;
+      },
+    });
+    const waited = await runtime.waitJob(job.jobId, { timeoutMs: 3000 });
+    assert.equal(waited.taskStatus, 'timed_out');
+    assert.deepEqual(steps, ['abort', 12345, 'SESSION_BUSY']);
+    late.resolve('too late');
+    const next = submitAgain();
+    assert.equal(next.ok, true);
+    assert.equal((await runtime.waitJob(next.jobId, { timeoutMs: 3000 })).taskStatus, 'completed');
+    assert.equal(runtime.getJob(job.jobId).status, 'timed_out');
+  }
+});
+
 test('executionTimeoutSec 到期：终态屏障写 timed_out 并释放锁', async () => {
   const { jobsRoot, workspaceRoot } = tempJobsRoot('timeout');
   const runtime = createJobRuntime({ jobsRoot, bootId: 'boot-timeout' });

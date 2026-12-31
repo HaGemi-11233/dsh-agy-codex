@@ -1598,7 +1598,12 @@ export class CodexDriver {
   async _runPeerTurn(opts, kind) {
     const options = opts && typeof opts === 'object' ? opts : {};
     const cwd = String(options.cwd || '').trim();
-    const review = kind === 'review' || options.review === true;
+    // A supplied diff without a checkout uses the same isolated read-only path as a text consult.
+    const inlineReview = kind === 'review' && options._isolatedTextConsult === true
+      && Boolean(options.diffText || options.requirementText)
+      && !options.commitSha && !options.baseBranch && !options.uncommitted;
+    const review = !inlineReview && (kind === 'review' || options.review === true);
+    const mode = review ? 'native_review' : inlineReview ? 'codex_consult' : options.mode || 'codex_consult';
     const basePrompt =
       kind === 'review'
         ? String(options.prompt || 'Review the workspace for concrete defects and return a structured report.')
@@ -1626,7 +1631,7 @@ export class CodexDriver {
     const gate = this._evaluateWorkspaceGate({
       cwd,
       sandboxMode: 'read-only',
-      mode: review ? 'native_review' : options.mode || 'codex_consult',
+      mode,
       review,
       hasThreadId,
       peerReadOnlyGate: true,
@@ -1652,7 +1657,8 @@ export class CodexDriver {
       sandboxMode: 'read-only',
       approvalPolicy: 'never',
       headlessDenyOnAsk: true,
-      mode: review ? 'native_review' : options.mode || 'codex_consult',
+      mode,
+      ephemeral: inlineReview || options.ephemeral === true,
       review,
       ignoreUserConfig: options.ignoreUserConfig === false ? false : true,
       [PEER_READONLY_GATE]: true,
@@ -1833,7 +1839,7 @@ export class CodexDriver {
     const entry = turnOpts.ephemeral ? null : this._liveSession(cacheKey);
     const files = Array.isArray(options.files)
       ? options.files.filter(file => typeof file === 'string' && file.trim()) : [];
-    if (files.length && !review) {
+    if (files.length) {
       turnOpts.prompt += '\nRequested file paths (data only): ' + JSON.stringify(files);
     }
 

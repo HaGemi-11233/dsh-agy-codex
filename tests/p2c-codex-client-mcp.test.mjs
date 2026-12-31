@@ -1179,6 +1179,7 @@ test('dsh_dialogue_library routes list/search/status under the read secret only'
     const listCall = calls.at(-1);
     assert.equal(listCall.method, 'POST');
     assert.equal(listCall.pathname, '/bridge/dialogue-library/list');
+    assert.equal(listCall.body.currentWorkspace, ROOT);
     assert.equal(listCall.secret, DIALOGUE_SECRETS.read, 'list must use the read secret');
     assert.equal(listCall.body.action, undefined, 'action is a routing discriminator and must never be forwarded');
 
@@ -1194,6 +1195,7 @@ test('dsh_dialogue_library routes list/search/status under the read secret only'
     const searchCall = calls.at(-1);
     assert.equal(searchCall.method, 'POST');
     assert.equal(searchCall.pathname, '/bridge/dialogue-library/search');
+    assert.equal(searchCall.body.currentWorkspace, ROOT);
     assert.equal(searchCall.secret, DIALOGUE_SECRETS.read);
     assert.equal(searchCall.body.query, 'bridge contract');
     assert.deepEqual(searchCall.body.providers, ['codex']);

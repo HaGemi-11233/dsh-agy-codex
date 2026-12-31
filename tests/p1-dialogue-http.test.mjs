@@ -450,7 +450,7 @@ test('read 密钥可读 list/search/status，但 sync 是硬 403 INSUFFICIENT_SC
     const base = `${server.url}/bridge/dialogue-library`;
 
     // list: GET and POST both reach the library.
-    const listGet = await requestJson(`${base}/list`, { headers: readAuth });
+    const listGet = await requestJson(`${base}/list?currentWorkspace=${encodeURIComponent(where.workspace)}`, { headers: readAuth });
     assert.equal(listGet.status, 200, listGet.text);
     assert.equal(listGet.json.ok, true);
     assert.equal(listGet.json.items.length, 1);
@@ -459,14 +459,14 @@ test('read 密钥可读 list/search/status，但 sync 是硬 403 INSUFFICIENT_SC
     const listPost = await requestJson(`${base}/list`, {
       method: 'POST',
       headers: readAuth,
-      body: { limit: 5 },
+      body: { currentWorkspace: where.workspace, limit: 5 },
     });
     assert.equal(listPost.status, 200, listPost.text);
     assert.equal(listPost.json.total, 1);
     assert.equal(calls.list.at(-1).limit, 5);
 
     // search: GET and POST both reach the library.
-    const searchGet = await requestJson(`${base}/search?query=session`, { headers: readAuth });
+    const searchGet = await requestJson(`${base}/search?scope=allowed&query=session`, { headers: readAuth });
     assert.equal(searchGet.status, 200, searchGet.text);
     assert.equal(searchGet.json.ok, true);
     assert.equal(searchGet.json.hits.length, 1);
@@ -474,7 +474,7 @@ test('read 密钥可读 list/search/status，但 sync 是硬 403 INSUFFICIENT_SC
     const searchPost = await requestJson(`${base}/search`, {
       method: 'POST',
       headers: readAuth,
-      body: { query: 'session', maxMatchesPerSession: 3, caseSensitive: true },
+      body: { scope: 'allowed', query: 'session', maxMatchesPerSession: 3, caseSensitive: true },
     });
     assert.equal(searchPost.status, 200, searchPost.text);
     assert.equal(calls.search.at(-1).maxMatchesPerSession, 3);
@@ -744,7 +744,7 @@ test('回传默认稀疏、verbose: true 恢复被裁剪字段，且不泄露本
   try {
     // Sparse (default): a falsy `truncated` is noise and disappears, while a real
     // count and a null cursor stay.
-    const sparse = await requestJson(`${base}/list`, { headers });
+    const sparse = await requestJson(`${base}/list?scope=allowed`, { headers });
     assert.equal(sparse.status, 200, sparse.text);
     assert.equal(sparse.json.ok, true);
     assert.equal(sparse.json.total, 1);
@@ -752,7 +752,7 @@ test('回传默认稀疏、verbose: true 恢复被裁剪字段，且不泄露本
     assert.equal(sparse.json.nextCursor, null);
 
     // Verbose: the same request with the flag keeps everything.
-    const verbose = await requestJson(`${base}/list?verbose=true`, { headers });
+    const verbose = await requestJson(`${base}/list?scope=allowed&verbose=true`, { headers });
     assert.equal(verbose.status, 200, verbose.text);
     assert.equal(verbose.json.truncated, false);
     assert.equal(verbose.json.total, 1);
@@ -761,7 +761,7 @@ test('回传默认稀疏、verbose: true 恢复被裁剪字段，且不泄露本
     // env escape hatch: the documented variable also disables shaping.
     process.env[VERBOSE_ENV] = '1';
     try {
-      const viaEnv = await requestJson(`${base}/list`, { headers });
+      const viaEnv = await requestJson(`${base}/list?scope=allowed`, { headers });
       assert.equal(viaEnv.status, 200, viaEnv.text);
       assert.equal(viaEnv.json.truncated, false);
     } finally {
@@ -770,7 +770,7 @@ test('回传默认稀疏、verbose: true 恢复被裁剪字段，且不泄露本
 
     // No machine-local path in any of the three surfaces.
     assertNoLocalPaths(sparse, archiveRoot);
-    const search = await requestJson(`${base}/search?query=session&verbose=true`, { headers });
+    const search = await requestJson(`${base}/search?scope=allowed&query=session&verbose=true`, { headers });
     assertNoLocalPaths(search, archiveRoot);
     const status = await requestJson(`${base}/status?verbose=true`, { headers });
     assertNoLocalPaths(status, archiveRoot);

@@ -290,10 +290,9 @@ function maxMessageSeq(messages) {
 /**
  * Build one per-target cursor.
  *
- * Cursor safety rule: a still-running target with no delivered messages NEVER
- * advances `nextSeq` past `sinceSeq` (an undelivered reply must stay visible to
- * the next wait). A completed target or one that delivered messages moves
- * `nextSeq` to max(sinceSeq, lastDeliveredSeq, session.lastSeq).
+ * While a turn is running the last streamed message may also be its final
+ * message. Replay from the original fence until completion is observed.
+ * A later session snapshot may include replies never delivered by this wait.
  *
  * @param {object} result one wait result
  * @param {{ session?: object, resolveSession?: Function, sessionId?: string,
@@ -321,25 +320,11 @@ export function buildTargetCursor(result, options = {}) {
     0,
   );
   const lastDeliveredSeq = maxMessageSeq(messages);
-  const hasSessionLast =
-    session && Object.prototype.hasOwnProperty.call(session, 'lastSeq') && Number.isFinite(Number(session.lastSeq));
-  const hasResultLast = r.lastSeq !== undefined && r.lastSeq !== null && Number.isFinite(Number(r.lastSeq));
-  const lastSeq = hasSessionLast
-    ? toNonNegativeInt(session.lastSeq, 0)
-    : hasResultLast
-      ? toNonNegativeInt(r.lastSeq, 0)
-      : Math.max(lastDeliveredSeq, sinceSeq);
+  const lastSeq = toNonNegativeInt(r.lastSeq ?? session.lastSeq, Math.max(lastDeliveredSeq, sinceSeq));
   const replyReceived = r.replyReceived === true;
   const running = r.running === true;
 
-  let nextSeq;
-  if (running && !replyReceived && messages.length === 0) {
-    nextSeq = sinceSeq;
-  } else if (replyReceived || messages.length > 0) {
-    nextSeq = Math.max(sinceSeq, lastDeliveredSeq, lastSeq);
-  } else {
-    nextSeq = sinceSeq;
-  }
+  const nextSeq = running ? sinceSeq : Math.max(sinceSeq, lastDeliveredSeq);
 
   const receiptStatus = classifyReceiptStatus(enriched, { cancelReason: enriched.cancelReason });
   const urgentReason = urgentReasonFor(enriched);

@@ -2746,6 +2746,12 @@ function unifiedApplyOverrideEntries(document, entries) {
 
 /** @param {string} key @param {unknown} value */
 function unifiedFieldValueError(key, value) {
+  if (['groupBy', 'automatic', 'metrics'].includes(key)) {
+    return {
+      ok: false, code: 'INVALID_VALUE', field: key,
+      error: `${key} is a local panel preference. Change it in the panel settings.`,
+    };
+  }
   const definition = unifiedFindFieldDefinition(key);
   if (!definition) return null;
   if (definition.key === 'tokenUsageMode') {

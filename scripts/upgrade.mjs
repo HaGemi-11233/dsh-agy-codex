@@ -142,27 +142,33 @@ function upgrade() {
   const updateCodex = !matches(CODEX_PLUGIN_SOURCE,cache);
   const updateCodexEconomy = !matches(CODEX_ECONOMY_PLUGIN_SOURCE,economyCache);
   const summary = {profile,action:refresh?'refresh':'switch',updateAgy,updateCodex,updateCodexEconomy};
-  if (argv.includes('--dry-run')) {
-    const agyPermissions = syncAgyPermissions({ dryRun: true, skipPermissions, revertPermissions });
-    if (!agyPermissions.ok) {
-      throw new Error('AGY permissions plan failed: ' + (agyPermissions.error || agyPermissions.code || 'unknown'));
-    }
-    return {
-      ...summary,
-      dryRun: true,
-      agyPermissions: {
-        ok: true,
-        skipped: Boolean(agyPermissions.skipped),
-        changed: Boolean(agyPermissions.changed),
-        agyHome: agyPermissions.agyHome,
-      },
-    };
-  }
   if (plan.stateBefore === 'mixed') throw new Error('Mixed legacy and unified dependencies: resolve the conflicting profile before switching');
   if (plan.agyClient.error || plan.link.status === 'conflict') throw new Error('Installation target conflict');
   if (refresh && updateAgy && lstatOrNull(agy)?.isSymbolicLink()) throw new Error('Unexpected AGY junction');
   for (const target of codexTargets) {
     if (lstatOrNull(target.dest)?.isSymbolicLink()) throw new Error('Unexpected Codex cache junction');
+    if (existsSync(target.dest) && !matches(target.source,target.dest)) {
+      const manifest = readJsonSafe(join(target.dest,'.codex-plugin','plugin.json')).value;
+      if (manifest?.name !== target.name || manifest.version !== BRIDGE_VERSION) {
+        throw new Error('Unexpected cached plugin: '+target.name);
+      }
+    }
+  }
+  const permissionPlan = syncAgyPermissions({ dryRun: true, skipPermissions, revertPermissions });
+  if (!permissionPlan.ok) {
+    throw new Error('AGY permissions plan failed: ' + (permissionPlan.error || permissionPlan.code || 'unknown'));
+  }
+  if (argv.includes('--dry-run')) {
+    return {
+      ...summary,
+      dryRun: true,
+      agyPermissions: {
+        ok: true,
+        skipped: Boolean(permissionPlan.skipped),
+        changed: Boolean(permissionPlan.changed),
+        agyHome: permissionPlan.agyHome,
+      },
+    };
   }
   const backups = join(dshHome(),'backups');
   if (updateCodex || updateCodexEconomy || updateAgy || !refresh) {
@@ -186,10 +192,6 @@ function upgrade() {
     // Refresh existing Codex plugin caches in place with backup + stale cleanup.
     for (const target of codexTargets) {
       if (!existsSync(target.dest) || matches(target.source,target.dest)) continue;
-      const manifest = readJsonSafe(join(target.dest,'.codex-plugin','plugin.json')).value;
-      if (manifest?.name !== target.name || manifest.version !== BRIDGE_VERSION) {
-        throw new Error('Unexpected cached plugin: '+target.name);
-      }
       const saved = join(summary.backup,target.backupKey);
       copyTree(target.dest,saved);
       refreshFiles(target.source,target.dest,saved,undo);

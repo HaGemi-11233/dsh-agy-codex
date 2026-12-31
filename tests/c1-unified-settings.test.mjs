@@ -430,6 +430,19 @@ test('C1 endpoint states: five strict states, endpoint adapters, dualModeCopy ma
  * 7. writer protocol compatibility
  * ------------------------------------------------------------------ */
 
+test('panel-only preferences cannot silently advance the shared settings revision', (t) => {
+  const { env } = isolate(t);
+  const options = { env, expectedRevision: 0 };
+  for (const [key, value] of Object.entries({ groupBy: 'workspace', metrics: false, automatic: true })) {
+    const result = patchSharedSettings({ overrides: { [key]: value } }, options);
+    assert.equal(result.ok, false);
+    assert.equal(result.code, 'INVALID_VALUE');
+    assert.equal(result.field, key);
+    assert.match(result.error, /panel settings/);
+  }
+  assert.equal(patchSharedSettings({ overrides: { 'modeBudget.maxRounds': 4 } }, options).ok, true);
+});
+
 test('C1 writer: server-side merge, unsetKeys/null/fieldActions inherit, and ordinary edits never auto-pin', (t) => {
   const { env } = isolate(t);
   const first = patchSharedSettings(

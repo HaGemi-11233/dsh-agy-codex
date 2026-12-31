@@ -554,6 +554,89 @@ test('c) batch targetCursors advance delivered targets, hold running targets, an
  * d) /bridge/session/create idempotency + optional short wait
  * ------------------------------------------------------------------ */
 
+test('turn_end continuation observes completion without a new message', async (t) => {
+  const fixture = await startFixture(t);
+  const { store, server, headers } = fixture;
+  const sessionId = runningSession(store, { conv: 'streaming' });
+  store.appendMessage(sessionId, { role: 'assistant', text: 'final text' });
+  const wait = (sinceSeq) => requestJson(`${server.url}/bridge/wait`, {
+    method: 'POST', headers, body: { sessionId, sinceSeq, timeoutMs: 0, waitMode: 'turn_end' },
+  });
+  const { json: partial } = await wait(0);
+  assert.equal(partial.messages[0].text, 'final text');
+  const cursor = partial.targetCursors[0];
+  assert.equal(cursor.running, true);
+  assert.equal(cursor.nextSeq, 0);
+  assert.equal(partial.nextSeq, cursor.nextSeq);
+  store.noteSessionActivity(sessionId, false);
+  const { json: complete } = await wait(cursor.nextSeq);
+  assert.equal(complete.receiptStatus, 'completed');
+  assert.equal(complete.targetCursors[0].nextSeq, 1);
+  assert.equal(complete.nextSeq, complete.targetCursors[0].nextSeq);
+  assert.equal(complete.messages[0].text, 'final text');
+});
+
+test('a completed batch consumes only the replies in each result', async (t) => {
+  const { store, server, headers } = await startFixture(t);
+  const a = makeSession(store, { conv: 'a' });
+  const b = makeSession(store, { conv: 'b' });
+  store.appendMessage(a, { role: 'assistant', text: 'a1' });
+  store.appendMessage(b, { role: 'assistant', text: 'b1' });
+  const wait = store.waitForActivity.bind(store);
+  store.waitForActivity = async (options) => {
+    const result = await wait(options);
+    if (options.sessionId === a) store.appendMessage(a, { role: 'assistant', text: 'a2' });
+    return result;
+  };
+  const { json } = await requestJson(`${server.url}/bridge/wait-batch`, {
+    method: 'POST', headers,
+    body: { targets: [a, b].map((sessionId) => ({ sessionId, sinceSeq: 0 })), waitMode: 'turn_end', timeoutMs: 100 },
+  });
+  assert.equal(json.results[0].messages[0].text, 'a1');
+  assert.equal(json.timedOut, false);
+  assert.equal(json.targetCursors[0].nextSeq, 1);
+  assert.equal(json.results[0].nextSeq, json.targetCursors[0].nextSeq);
+  const next = await wait({ sessionId: a, sinceSeq: json.targetCursors[0].nextSeq, timeoutMs: 0 });
+  assert.equal(next.messages[0].text, 'a2');
+});
+
+test('concurrent retries share creation, reject conflicts and keep separate wait budgets', async (t) => {
+  const store = new BridgeStore();
+  const adapter = makeTestHostAdapter(store);
+  t.after(() => adapter.dispose());
+  const { server, execHeaders: headers } = await startFixture(t, { store, hostAdapter: adapter });
+  const base = server.url;
+  const create = adapter.createSession.bind(adapter);
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  adapter.createSession = async (...args) => {
+    entered.resolve();
+    await release.promise;
+    return create(...args);
+  };
+  const post = (params = {}) => requestJson(`${base}/bridge/session/create`, {
+    method: 'POST', headers,
+    body: { cwd: wsA, requestId: 'race', prompt: 'once', ...params },
+  });
+  const first = post();
+  await entered.promise;
+  const second = post({ waitTimeoutSec: 2 });
+  try {
+    const conflict = await post({ prompt: 'different' });
+    assert.equal(conflict.status, 409);
+    assert.equal(conflict.json.code, 'IDEMPOTENCY_CONFLICT');
+  } finally {
+    release.resolve();
+  }
+  const [a, b] = await Promise.all([first, second]);
+  assert.equal(a.json.ok, true);
+  assert.equal(b.json.sessionId, a.json.sessionId);
+  assert.equal(b.json.idempotentHit, true);
+  assert.equal(b.json.waitCompleted, true);
+  assert.equal(adapter.createCalls(), 1);
+  assert.equal(adapter.promptCalls(), 1);
+});
+
 test('d) create-session requestId idempotency, waitTimeoutSec completion/timeout/clamp', async (t) => {
   const store = new BridgeStore();
   const adapter = makeTestHostAdapter(store);

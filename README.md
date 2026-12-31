@@ -86,6 +86,7 @@ npm run install:dry-run
    - `dsh_cli_sessions` 附带受鉴权过滤的轻量 `hostSessions` 摘要（`sessionId` / `workspaceRoot` / `title` / `running` / `updatedAt`），不隐式触发全量同步。
    - 所有桥接工具与 HTTP 响应**默认稀疏**：省略零值、空数组与冗余诊断字段并输出紧凑 JSON，显著降低 Token 开销；排查时显式传 `verbose: true`（或 `DSH_BRIDGE_VERBOSE_RESPONSE=1`）展开全量字段。
    - 工作区鉴权：`scope: "current" | "allowed" | "all"`（默认 `current`），可见面 = 服务白名单 ∩ 调用方授权 ∩ `scope`；`all` 需服务与调用方开关同时为真，缺省失败关闭且零本机绝对路径泄露。白名单环境变量 `DSH_BRIDGE_DIALOGUE_ALLOW_ROOTS`。
+   - 列表和搜索默认由 MCP 传入启动目录。启动目录不同于项目根时，传 `currentWorkspace` 指定项目。直接调用 HTTP 时缺少当前工作区会返回 `WORKSPACE_UNKNOWN`。跨项目检索需显式传 `scope: "allowed"`，仅覆盖已授权工作区。
    - 离线 CLI：`node scripts/sync-dialogue-library.mjs [--check-capabilities] [--dry-run] [--providers dsh,agy,codex] [--limit N] [--since 7d] [--force] [--json]`；无 zstd 解码器时显式返回 `degraded` + `ZSTD_DECODER_UNAVAILABLE` + `retryable: true`，能力恢复后增量同步自动重试。
 5. **AGY BYOK 受控透传（默认关闭）**
    - 默认关闭：AGY 子进程环境经 `sanitizePeerSpawnEnv` 剥离 `GEMINI_API_KEY`、`OPENAI_API_KEY`、`CODEX_API_KEY`、`GOOGLE_API_KEY`、`*_AUTH_TOKEN` 与全部 `*BRIDGE*`。

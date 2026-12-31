@@ -401,6 +401,8 @@ export function computeRequestHash(input = {}) {
     normalizedWorkspace,
     prompt: canonicalizePrompt(input.prompt),
     sessionKey: normalizeSessionKey(input.sessionKey),
+    files: Array.isArray(input.files) ? input.files : [],
+    addDirs: Array.isArray(input.addDirs) ? input.addDirs : [],
     model: policy.model || '',
     taskId: policy.taskId || '',
     sandboxMode: policy.sandboxMode || '',
@@ -871,6 +873,8 @@ export class JobRuntime {
       normalizedWorkspace,
       prompt,
       sessionKey,
+      files: options.files,
+      addDirs: options.addDirs,
       model: executionPolicy.model || undefined,
       taskId: executionPolicy.taskId || undefined,
       sandboxMode: executionPolicy.sandboxMode || undefined,
@@ -1372,18 +1376,7 @@ export class JobRuntime {
 
     const reason = trimString(options.reason) || 'cancelled';
     record.cancelReason = reason;
-    // P0 [401]: abort first so the driver's AbortSignal listener stops
-    // spawning/retrying and tears down its own process tree (app-server sends
-    // a graceful turn/interrupt), then fall back to terminating every one-shot
-    // PID registered through ctx.registerPid(). Shared persistent-pool PIDs
-    // (ctx.registerSharedPid / pool handles) belong to other active turns too
-    // and are never force-killed in per-job cleanup.
-    try {
-      record.controller.abort(reason);
-    } catch (error) {
-      this.#log('warn', 'abort_failed', { jobId: record.jobId, message: error && error.message });
-    }
-    this.#killAllPids(record);
+    this.#stopExecution(record, reason);
     this.#finalize(record, { status: 'cancelled', reason, error: { code: 'CANCELLED', message: reason, name: 'Cancelled' } });
 
     const job = snapshotFromRecord(record);
@@ -2407,6 +2400,21 @@ export class JobRuntime {
 
   /* ---------------- 内部：终态屏障 ---------------- */
 
+  #stopExecution(record, reason) {
+    // P0 [401]: abort first so the driver's AbortSignal listener stops
+    // spawning/retrying and tears down its own process tree (app-server sends
+    // a graceful turn/interrupt), then fall back to terminating every one-shot
+    // PID registered through ctx.registerPid(). Shared persistent-pool PIDs
+    // (ctx.registerSharedPid / pool handles) belong to other active turns too
+    // and are never force-killed in per-job cleanup.
+    try {
+      record.controller.abort(reason);
+    } catch (error) {
+      this.#log('warn', 'abort_failed', { jobId: record.jobId, message: error && error.message });
+    }
+    this.#killAllPids(record);
+  }
+
   /**
    * 终态屏障。全程同步、无 await：
    * finalizing → result.md → meta.json 终态字段 → 释放锁 → 终态事件 → 唤醒等待者。
@@ -2415,6 +2423,8 @@ export class JobRuntime {
     if (record.settled) return null;
     record.settled = true;
     this.#clearTimers(record);
+    // Stop owned work while this job still holds the session and thread locks.
+    if (outcome.status === 'timed_out') this.#stopExecution(record, outcome.reason);
 
     const now = this.now();
     const startedAt = Number.isFinite(record.startedAt) ? record.startedAt : record.createdAt;

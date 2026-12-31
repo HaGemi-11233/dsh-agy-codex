@@ -594,6 +594,32 @@ test('renderPromptContext wraps peer text in a single untrusted boundary', (t) =
 // 5. createHostAdapter：Mock Cordis + 纯内存降级
 // ---------------------------------------------------------------------------
 
+test('explicit host reuse checks ownership before applying policy and sending to the existing session', async (t) => {
+  const store = freshStore(t);
+  const ctx = createMockCordis();
+  const adapter = createHostAdapter(ctx, store);
+  t.after(() => adapter.dispose());
+  store.registerWorkspace(wsA, { source: 'host' });
+  const opts = { cwd: wsA, clientId: 'agy', threadOrConvId: 'reuse' };
+  const { sessionId } = await adapter.createSession(opts);
+  store.appendMessage(sessionId, { role: 'assistant', text: 'old answer' });
+  ctx.calls.length = 0;
+  const reuse = { ...opts, sessionId, prompt: 'another question' };
+  const conflict = await adapter.createSession({ ...reuse, clientId: 'codex' });
+  assert.equal(conflict.code, 'SESSION_EXISTS');
+  const missing = await adapter.createSession({ ...reuse, sessionId: 'missing' });
+  assert.equal(missing.code, 'SESSION_NOT_FOUND');
+  assert.deepEqual(ctx.calls, []);
+  const result = await adapter.createSession(reuse);
+  assert.equal(result.sessionId, sessionId);
+  assert.equal(result.reused, true);
+  assert.equal(result.promptSent, true);
+  assert.equal(result.permissionConfirmed, true);
+  assert.equal(result.baselineSinceSeq, 1);
+  assert.deepEqual(ctx.calls.map(([name]) => name), ['setPreset', 'setPolicy', 'prompt']);
+  assert.equal(ctx.calls.at(-1)[1].sessionId, sessionId);
+});
+
 test('createHostAdapter drives the Cordis services and never calls agent.inject', async (t) => {
   const store = freshStore(t);
   const ctx = createMockCordis();

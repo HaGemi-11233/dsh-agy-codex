@@ -234,6 +234,9 @@ export function recordDeliveredCursor(state, sessionId, payload) {
   if (sid === '') return;
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return;
   if (payload.ok === false) return;
+  // A streamed answer can be the final message of the turn. Keep the
+  // previous cursor until the host observes the turn ending.
+  if (payload.running === true && payload.replyReceived !== true) return;
 
   const deliveredMaxSeq = collectDeliveredMaxSeq(payload);
   let candidate = -Infinity;
@@ -1123,11 +1126,13 @@ function buildDeliveredPayload(original, slots, completeBySlot) {
     delivered.results = original.results.map((item) => {
       if (!isPlainRecord(item)) return item;
       const copy = pickBatchIdentity(item);
+      if (item.running === true) copy.running = true;
       copy.messages = byOwner.get(item) || [];
       return copy;
     });
     return delivered;
   }
+  if (original.running === true) delivered.running = true;
   for (let index = 0; index < slots.length; index += 1) {
     const slot = slots[index];
     if (slot.kind === 'top') delivered.messages = completeBySlot[index] || [];
