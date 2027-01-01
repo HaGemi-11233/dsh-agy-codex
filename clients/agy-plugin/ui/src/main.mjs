@@ -1395,6 +1395,7 @@ function renderSessionManagerSlot() {
 /* --------------------------- 统一设置页接线 --------------------------- */
 
 async function callSettingsTool(args, timeoutMs = SETTINGS_TOOL_TIMEOUT_MS) {
+  if (!state.caps?.serverTools && state.connecting) await state.connecting;
   if (!state.caps?.serverTools) return null;
   let timer = null;
   try {
@@ -1536,11 +1537,13 @@ function attachUnifiedSettingsPreview(dialog, view) {
   const select = dialog.querySelector('[data-preset-select]');
   const host = dialog.querySelector('[data-preset-preview-host]');
   if (!select || !host) return;
+  const original = select.value;
   let sequence = 0;
   select.onchange = async () => {
     const nextPreset = String(select.value || '');
     if (!nextPreset) return;
     const request = ++sequence;
+    host.hidden = nextPreset === original;
     host.innerHTML = '<p class="settings-preview-loading" data-preset-preview-loading>正在预览预设变更...</p>';
     const preview = await fetchUnifiedSettingsPreview(view, nextPreset);
     if (request !== sequence || select.value !== nextPreset) return;
@@ -3373,8 +3376,12 @@ document.addEventListener('visibilitychange', () => {
 // 窗口获得焦点也补一次：切回窗口时标签页可能一直可见，visibilitychange 不会触发。
 window.addEventListener('focus', () => refreshOnResume());
 
-await connectPanel(app);
-state.caps = app.getHostCapabilities() || {};
+// The local dialog is usable before the host handshake. Its shared controls join that same request.
+state.connecting = connectPanel(app).then(() => {
+  state.caps = app.getHostCapabilities() || {};
+});
+await state.connecting;
+state.connecting = null;
 const hostCtx = app.getHostContext();
 if (hostCtx?.theme) applyDocumentTheme(hostCtx.theme);
 if (hostCtx?.styles?.variables) applyHostStyleVariables(hostCtx.styles.variables);

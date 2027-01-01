@@ -796,7 +796,6 @@ export function supportsPanelField(key, endpoint) {
       return text
         .replace('  collectPilotIds,', '  collectPilotIds,\n  supportsPanelField,')
         .replace('    const list = Array.isArray(items) ? items : [];', '    const list = Array.isArray(items) ? items.filter((item) => supportsPanelField(item?.key ?? item)) : [];')
-        .replace(/        const pilotCount = isRecord\(view\.pilots\)[\s\S]+?\.length;\n/, '        const pilotCount = collectPilotIds({ ...view, pilots: view.pilots || state.snapshot.pilots }).length;\n')
         .replace("id !== '' && id !== 'autoArchiveOldSession'", "supportsPanelField('pilots.' + id) && id !== 'autoArchiveOldSession'")
         .replace(/    const ids = \['dsh', 'agy'\];\n    for \(const id of Object.keys\(states\)\) \{[\s\S]+?\n    \}/, '    const ids = Object.keys(ENDPOINT_LABELS);')
         .replace(/  function viewIsDualProduct\(view\) \{[\s\S]+?\n  \}\n\n/, '')

@@ -538,6 +538,29 @@ test('handoff draft: prepare opens dialog and continue creates/seeds without sen
  * 3. 统一设置页
  * ------------------------------------------------------------------ */
 
+test('settings: opening during host startup paints local controls and waits for capabilities once', async () => {
+  let connected;
+  const connecting = new Promise((resolve) => { connected = resolve; });
+  const shown = [];
+  const setup = loadBatch({
+    state: { caps: {}, connecting },
+    app: { callServerTool: async () => ({ structuredContent: { ok: true, view: { groups: [] } } }) },
+    openBridgeSettings() {
+      shown.push('local');
+      return { showShared: (view) => { shown.push(view?.groups ? 'shared' : 'unavailable'); } };
+    },
+  });
+  const opened = setup.api.openSettingsDialog();
+  await flush();
+  assert.deepEqual(shown, ['local']);
+  assert.equal(setup.requests.length, 0);
+  setup.ctx.state.caps = { serverTools: true };
+  connected();
+  await opened;
+  assert.deepEqual(shown, ['local', 'shared']);
+  assert.equal(setup.requests.filter((req) => req.name === 'dsh_settings').length, 1);
+});
+
 test('settings: get failure silently falls back to the legacy local panel dialog', async () => {
   let opened = null;
   const setup = loadBatch({

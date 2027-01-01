@@ -32,6 +32,7 @@ const UI_SOURCE_FILES = [
   'host-adapter.mjs',
   'main.mjs',
   'styles.css',
+  'settings-groups.mjs',
   'settings-main.mjs',
   'settings-client.mjs',
   'panel-preferences.mjs',

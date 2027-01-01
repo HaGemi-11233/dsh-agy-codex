@@ -558,7 +558,9 @@ test('C1 UI: four daily groups + collapsible diagnostics, field metadata, endpoi
   assert.ok(html.includes('data-settings-group="diagnostics"'));
   assert.ok(html.includes('<details class="settings-group settings-group-advanced"'));
   assert.ok(html.includes('data-advanced-section="true"'));
-  assert.equal(/<details[^>]*data-settings-group="mode_budget"/.test(html), false);
+  assert.equal((html.match(/<details[^>]*name="bridge-dialog-category"/g) || []).length, 5);
+  assert.doesNotMatch(html, /<details[^>]*name="bridge-dialog-category"[^>]* open/);
+  assert.match(html, /data-settings-group="mode_budget"[\s\S]*data-preset-select[\s\S]*data-settings-advanced="mode_budget"[\s\S]*data-field-key="modeBudget.maxRounds"/);
 
   assert.ok(html.includes('data-dual-mode-copy="true"'));
   assert.ok(html.includes('双端自适应文案'));

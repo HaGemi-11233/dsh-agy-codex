@@ -1,3 +1,4 @@
+import { DAILY_COPY, SETTINGS_GROUPS, VALUE_LABELS, followsDefault, settingsAdvanced, splitSettingsFields } from './settings-groups.mjs';
 const key = 'dsh-agy-bridge.panel.v1';
 
 const UNIFIED_PRESET_LABELS = Object.freeze({
@@ -12,21 +13,7 @@ const UNIFIED_DEFAULT_PRESET_OPTIONS = Object.freeze([
   Object.freeze({ id: 'turbo', label: '全速', description: '放宽限流/换仓催促，但保留读去重、工具打包与减少思考轮次。' }),
 ]);
 
-const UNIFIED_GROUP_ORDER = Object.freeze([
-  'mode_budget',
-  'collab_wait',
-  'model_scene',
-  'security_perms',
-  'diagnostics',
-]);
-
-const UNIFIED_GROUP_LABELS = Object.freeze({
-  mode_budget: '工作模式与预算',
-  collab_wait: '协作与等待',
-  model_scene: '模型与场景',
-  security_perms: '安全与权限',
-  diagnostics: '连接与诊断',
-});
+const UNIFIED_GROUP_ORDER = Object.keys(SETTINGS_GROUPS);
 
 const UNIFIED_SOURCE_LABELS = Object.freeze({
   env: '环境变量',
@@ -125,7 +112,7 @@ function normalizeGroupsFromView(input) {
     if (!byGroup.has(id)) {
       byGroup.set(id, {
         id,
-        label: UNIFIED_GROUP_LABELS[id] || id,
+        label: SETTINGS_GROUPS[id]?.title || id,
         advanced: id === 'diagnostics',
         fields: [],
       });
@@ -155,7 +142,7 @@ function groupLabel(group) {
     return group.label.trim();
   }
   const id = group && typeof group.id === 'string' ? group.id : '';
-  return UNIFIED_GROUP_LABELS[id] || id || '设置';
+  return SETTINGS_GROUPS[id]?.title || id || '设置';
 }
 
 function endpointStatesFromInput(input) {
@@ -489,30 +476,37 @@ function renderUnifiedField(field, input, meta, states) {
   const fieldKey = typeof field.key === 'string' ? field.key : '';
   const endpoint = fieldEndpoint(field, input, meta);
   if (endpoint && !endpointVisible(states, endpoint)) return '';
-  const label = fieldLabel(field, input, meta);
+  const label = DAILY_COPY[fieldKey]?.[0] || fieldLabel(field, input, meta);
   const source = typeof field.source === 'string' ? field.source : 'default';
   const appliesWhen = typeof field.appliesWhen === 'string' ? field.appliesWhen : 'immediate';
   const pinned = field.pinned === true;
   const saved = formatUnifiedValue(field.savedValue);
   const effective = formatUnifiedValue(field.effectiveValue);
+  const display = followsDefault(field) ? '使用默认模型'
+    : typeof field.effectiveValue === 'boolean' ? (field.effectiveValue ? '开' : '关')
+    : VALUE_LABELS[fieldKey]?.[effective] || effective;
   const sourceLabel = UNIFIED_SOURCE_LABELS[source] || source;
   const appliesLabel = UNIFIED_APPLIES_LABELS[appliesWhen] || appliesWhen;
   return `<div class="settings-field" data-field-key="${escapeHtml(fieldKey)}" data-key="${escapeHtml(fieldKey)}" data-field-source="${escapeHtml(source)}" data-source="${escapeHtml(source)}" data-field-applies-when="${escapeHtml(appliesWhen)}" data-applies-when="${escapeHtml(appliesWhen)}" data-field-pinned="${pinned ? 'true' : 'false'}">
     <div class="settings-field-head">
       <strong>${escapeHtml(label)}</strong>
-      <code>${escapeHtml(fieldKey)}</code>
+      <span>${escapeHtml(display)}</span>
       ${pinned ? '<span data-pinned-badge="true">已固定</span>' : ''}
     </div>
-    <dl class="settings-field-values">
-      <div><dt>保存值</dt><dd data-field-saved>${escapeHtml(saved)}</dd></div>
-      <div><dt>有效值</dt><dd data-field-effective>${escapeHtml(effective)}</dd></div>
-      <div><dt>来源</dt><dd data-field-source-label="${escapeHtml(source)}">${escapeHtml(sourceLabel)}</dd></div>
-      <div><dt>生效时机</dt><dd data-field-applies-label="${escapeHtml(appliesWhen)}">${escapeHtml(appliesLabel)}</dd></div>
-    </dl>
-    <div class="settings-field-actions">
-      <button type="button" class="btn btn-sm" data-field-action="restore" data-key="${escapeHtml(fieldKey)}">恢复继承</button>
-      <button type="button" class="btn btn-sm" data-field-action="pin" data-key="${escapeHtml(fieldKey)}">固定当前值</button>
-    </div>
+    <details class="settings-origin">
+      <summary>来源与生效方式</summary>
+      <code>${escapeHtml(fieldKey)}</code>
+      <dl class="settings-field-values">
+        <div><dt>保存值</dt><dd data-field-saved>${escapeHtml(saved)}</dd></div>
+        <div><dt>有效值</dt><dd data-field-effective>${escapeHtml(effective)}</dd></div>
+        <div><dt>来源</dt><dd data-field-source-label="${escapeHtml(source)}">${escapeHtml(sourceLabel)}</dd></div>
+        <div><dt>生效时机</dt><dd data-field-applies-label="${escapeHtml(appliesWhen)}">${escapeHtml(appliesLabel)}</dd></div>
+      </dl>
+      <div class="settings-field-actions">
+        <button type="button" class="btn btn-sm" data-field-action="restore" data-key="${escapeHtml(fieldKey)}">恢复继承</button>
+        <button type="button" class="btn btn-sm" data-field-action="pin" data-key="${escapeHtml(fieldKey)}">固定当前值</button>
+      </div>
+    </details>
   </div>`;
 }
 
@@ -557,39 +551,34 @@ export function renderUnifiedSettingsView(view) {
     <label>行为预设
       <select name="preset" data-preset-select>${optionsHtml}</select>
     </label>
-    <div class="settings-preset-preview" data-preset-preview-host>${renderPresetSwitchPreview(initialPreview)}</div>
+    <div class="settings-preset-preview" data-preset-preview-host hidden>${renderPresetSwitchPreview(initialPreview)}</div>
   </div>`;
   const groupHtml = groups
     .map((group) => {
       const id = typeof group.id === 'string' ? group.id : '';
       const advanced = group.advanced === true || id === 'diagnostics';
       const fields = Array.isArray(group.fields) ? group.fields : [];
-      const renderedFields = fields
-        .map((field) => renderUnifiedField(field, source, meta, states))
-        .join('');
-      const description =
-        typeof group.description === 'string' && group.description.trim() !== ''
-          ? `<p>${escapeHtml(group.description)}</p>`
-          : '';
-      if (advanced) {
-        return `<details class="settings-group settings-group-advanced" data-settings-group="${escapeHtml(id)}" data-advanced-section="true">
-          <summary>${escapeHtml(groupLabel(group))}</summary>
-          ${description}
-          ${renderEndpointSummary(states)}
-          <div class="settings-group-fields">${renderedFields}</div>
-          ${id === 'diagnostics' ? renderExperimentalAutomationSection(source) : ''}
-        </details>`;
-      }
-      return `<section class="settings-group" data-settings-group="${escapeHtml(id)}" data-advanced-section="false">
-        <h3>${escapeHtml(groupLabel(group))}</h3>
-        ${description}
-        <div class="settings-group-fields">${renderedFields}</div>
-      </section>`;
+      const visible = fields.filter((field) => field && !['basePreset', 'metrics',
+        'modeBudget.repoSwitchNudgeAfterTokens', 'modelScene.sceneRouting',
+        'modelScene.fallbackToOtherEndpoint'].includes(field.key) && !field.key?.startsWith('pilots.'));
+      const parts = splitSettingsFields(id, visible, (field) => renderUnifiedField(field, source, meta, states));
+      const key = escapeHtml(id);
+      const diagnostics = id === 'diagnostics'
+        ? `<p class="settings-mode-copy" data-dual-mode-copy="${dualModeCopy ? 'true' : 'false'}">${escapeHtml(copyText)}</p>${renderEndpointSummary(states)}`
+        : '';
+      const pilots = id === 'diagnostics' ? renderExperimentalAutomationSection(source) : '';
+      return `<details class="settings-group${advanced ? ' settings-group-advanced' : ''}" name="bridge-dialog-category" data-settings-group="${key}" data-advanced-section="${advanced}">
+        <summary>${escapeHtml(SETTINGS_GROUPS[id]?.title || groupLabel(group))}</summary>
+        ${id === 'mode_budget' ? presetHtml : ''}
+        ${id === 'collab_wait' ? '<div data-local-slot></div>' : ''}
+        ${diagnostics}
+        <div class="settings-group-fields">${parts.basic}</div>
+        ${settingsAdvanced(key, parts.advanced + pilots)}
+      </details>`;
     })
     .join('');
   return `<div class="unified-settings" data-unified-settings>
-    <p class="settings-mode-copy" data-dual-mode-copy="${dualModeCopy ? 'true' : 'false'}">${escapeHtml(copyText)}</p>
-    ${presetHtml}
+    ${groups.some((group) => group.id === 'mode_budget') ? '' : presetHtml}
     ${groupHtml}
   </div>`;
 }
@@ -611,24 +600,26 @@ export function openBridgeSettings(doc, current, apply, options) {
   dialog.setAttribute('aria-labelledby', 'bridge-settings-title');
   dialog.innerHTML = `
     <form>
-      <small>DSH-AGY-Bridge</small>
       <h2 id="bridge-settings-title">插件设置</h2>
-      <button type="button" class="btn" data-archive-settings>DSH 会话整理与自动归档</button>
-      <label>默认分组
-        <select name="groupBy">
-          <option value="time">按时间</option>
-          <option value="workspace">按项目</option>
-          <option value="task">按任务</option>
-        </select>
-      </label>
-      <label>自动刷新会话<input type="checkbox" name="automatic"></label>
-      <p>关闭后，打开面板仍会加载一次。需要更新时点「刷新」。</p>
-      <label>查询额度与用量统计<input type="checkbox" name="metrics"></label>
-      <p>查询可能触发 AGY 授权。关闭后，面板停止请求这两项数据。</p>
-      <details>
-        <summary>哪些操作还会要求确认？</summary>
-        <p>桥默认放行会话列表、进度和等待。派发任务、执行脚本、引用历史等由 AGY 根据已有授权决定。DSH 会话另有审批规则。</p>
-        <p>这里只改面板偏好，不修改全局权限。要查看已有放行项，请到 AGY 的 Settings → General → Global Permissions。</p>
+      <details class="settings-group" data-local-settings>
+        <summary>会话列表与自动归档</summary>
+        <button type="button" class="btn" data-archive-settings>DSH 会话整理与自动归档</button>
+        <label>默认分组
+          <select name="groupBy">
+            <option value="time">按时间</option>
+            <option value="workspace">按项目</option>
+            <option value="task">按任务</option>
+          </select>
+        </label>
+        <label>自动刷新会话<input type="checkbox" name="automatic"></label>
+        <p>关闭后，打开面板仍会加载一次。需要更新时点「刷新」。</p>
+        <label>查询额度与用量统计<input type="checkbox" name="metrics"></label>
+        <p>查询可能触发 AGY 授权。关闭后，面板停止请求这两项数据。</p>
+        <details>
+          <summary>哪些操作还会要求确认？</summary>
+          <p>桥默认放行会话列表、进度和等待。派发任务、执行脚本、引用历史等由 AGY 根据已有授权决定。DSH 会话另有审批规则。</p>
+          <p>这里只改面板偏好，不修改全局权限。要查看已有放行项，请到 AGY 的 Settings → General → Global Permissions。</p>
+        </details>
       </details>
       <div data-shared-panel>${unifiedMarkup}</div>
       <footer>
@@ -657,6 +648,14 @@ export function openBridgeSettings(doc, current, apply, options) {
   const pendingActions = [];
   let presetSelect = null;
   function bindSharedControls() {
+    // Reuse the live controls so that typing during a slow settings read survives hydration.
+    const local = dialog.querySelector('[data-local-settings]');
+    const slot = dialog.querySelector('[data-local-slot]');
+    if (local && slot) {
+      if (local.open) slot.closest('details').open = true;
+      if (slot.moveBefore) slot.moveBefore(local, null);
+      else slot.append(local);
+    }
     presetSelect = typeof dialog.querySelector === 'function'
       ? dialog.querySelector('[data-preset-select]')
       : null;
@@ -666,6 +665,7 @@ export function openBridgeSettings(doc, current, apply, options) {
     if (presetSelect) {
       presetSelect.onchange = () => {
         if (!previewHost) return;
+        previewHost.hidden = presetSelect.value === presetDataFromInput(unified).current;
         const nextPreview = previewForPreset(unified, presetSelect.value);
         previewHost.innerHTML = renderPresetSwitchPreview(nextPreview);
       };

@@ -8,6 +8,7 @@
  * `dsh_settings(get)` / `dsh_pilots(status)`.
  */
 
+import { DAILY_COPY, SETTINGS_GROUPS, VALUE_LABELS, followsDefault, isTargetModel, settingsAdvanced, splitSettingsFields } from './settings-groups.mjs';
 import { openArchiveSettings } from './session-controls.mjs';
 import { createHostAdapter, connectPanel } from './host-adapter.mjs';
 import {
@@ -52,13 +53,6 @@ import {
 const PAGE_VERSION = '0.3.0';
 const PRESET_IDS = Object.freeze(['economy', 'balanced', 'turbo']);
 const PRESET_LABELS = Object.freeze({ economy: '省流', balanced: '均衡', turbo: '全速' });
-const GROUP_LABELS = Object.freeze({
-  mode_budget: '工作模式与预算',
-  collab_wait: '协作与等待',
-  model_scene: '模型与场景',
-  security_perms: '安全与权限',
-  diagnostics: '连接与诊断',
-});
 const SOURCE_LABELS = Object.freeze({
   env: '环境变量',
   override: '用户覆盖',
@@ -86,23 +80,6 @@ const PILOT_REASON_LABELS = Object.freeze({
   DUAL_REPO_PILOT_DEFERRED: '双仓产品暂缓该试点',
   INVALID_SETTING_VALUE: '配置值无效，按关闭处理',
   INVALID_ENV_VALUE: '环境变量值无效，按关闭处理',
-});
-const VALUE_LABELS = Object.freeze({
-  tokenUsageMode: Object.freeze({
-    both: 'both · 轮次与步骤都注入',
-    turn: 'turn · 仅每轮注入',
-    step: 'step · 仅每步注入',
-    off: 'off · 关闭注入',
-  }),
-  approvalPolicy: Object.freeze({ never: 'never', 'on-request': 'on-request', untrusted: 'untrusted' }),
-  sandboxMode: Object.freeze({
-    'read-only': 'read-only',
-    'workspace-write': 'workspace-write',
-    'danger-full-access': 'danger-full-access',
-  }),
-  allowedWorkspacesMode: Object.freeze({ registered_only: 'registered_only · 仅已登记', all: 'all · 全部' }),
-  readOnlyRootsMode: Object.freeze({ strict: 'strict · 严格', allowlist: 'allowlist · 白名单' }),
-  basePreset: PRESET_LABELS,
 });
 const ENDPOINT_LABELS = Object.freeze({ dsh: 'DSH', agy: 'AGY' });
 const CDP_ITEM_DEFS = Object.freeze([
@@ -262,7 +239,7 @@ function optionLabel(key, option) {
     if (typeof option.label === 'string' && option.label.trim() !== '') return option.label.trim();
     if (typeof option.name === 'string' && option.name.trim() !== '') return option.name.trim();
   }
-  const map = VALUE_LABELS[key] || {};
+  const map = key === 'basePreset' ? PRESET_LABELS : VALUE_LABELS[key] || {};
   return map[value] || value;
 }
 
@@ -281,12 +258,11 @@ function shellHtml() {
     <div class="settings-progress" data-settings-progress data-active="true" role="progressbar" aria-label="正在加载设置"><span></span></div>
     <header class="settings-header">
       <div class="settings-brand">
-        <p class="settings-kicker">DSH-AGY-BRIDGE</p>
         <h1 class="settings-title" id="settings-title">Bridge 设置</h1>
-        <p class="settings-subtitle" data-settings-subtitle>正在读取独立设置快照…</p>
+        <p class="settings-subtitle" data-settings-subtitle>正在读取设置…</p>
       </div>
       <div class="settings-header-actions">
-        <span class="settings-revision" data-settings-revision>revision —</span>
+        <span class="settings-revision" data-settings-revision hidden></span>
         <span class="settings-dirty" data-settings-dirty hidden>有未保存修改</span>
         <button type="button" class="settings-button" data-settings-action="reload">重新加载</button>
         <button type="button" class="settings-button settings-button-primary" data-settings-action="save" data-settings-save disabled>保存</button>
@@ -294,10 +270,6 @@ function shellHtml() {
     </header>
     <div class="settings-alerts" data-settings-alerts></div>
     <main class="settings-content" data-settings-content>${skeletonHtml()}</main>
-    <footer class="settings-footer">
-      <span>独立设置页 · 仅使用 dsh_settings / dsh_pilots 协议</span>
-      <span>保存始终携带 expectedRevision 与增量补丁</span>
-    </footer>
   </div>`;
 }
 
@@ -317,7 +289,7 @@ function skeletonHtml() {
   </div>`;
 }
 
-function renderPresetPreview(preview) {
+function renderPresetPreview(preview, view) {
   if (!isRecord(preview)) {
     return '<p class="settings-hint" data-preset-preview-empty>预览暂不可用，保存后将按所选预设生效。</p>';
   }
@@ -328,7 +300,8 @@ function renderPresetPreview(preview) {
     if (list.length === 0) return '<span class="settings-hint">无</span>';
     return list.map((item) => {
       const key = typeof item === 'string' ? item : isRecord(item) && typeof item.key === 'string' ? item.key : String(item);
-      return `<code class="settings-preview-key">${esc(key)}</code>`;
+      const label = DAILY_COPY[key]?.[0] || fieldMetaFor(view, key)?.label || key;
+      return `<span class="settings-preview-key">${esc(label)}</span>`;
     }).join(' ');
   };
   return `<div class="settings-preset-preview" data-preset-preview data-from-preset="${esc(from)}" data-to-preset="${esc(to)}">
@@ -405,6 +378,9 @@ export function createSettingsPage(options = {}) {
       root.addEventListener('change', handleChange);
       root.addEventListener('input', handleInput);
       root.addEventListener('focusin', handleFocusIn);
+      root.addEventListener('toggle', ({ target }) => {
+        if (target.open && target.dataset?.settingsGroup === 'diagnostics') scheduleCdpLazyProbe();
+      }, true);
     }
     state.mounted = true;
     syncChrome();
@@ -456,14 +432,11 @@ export function createSettingsPage(options = {}) {
     const subtitle = q('[data-settings-subtitle]');
     if (subtitle) {
       if (isRecord(view)) {
-        const pilotCount = isRecord(view.pilots)
-          ? Object.keys(view.pilots).length
-          : Object.keys(state.snapshot.pilots || {}).length;
-        subtitle.textContent = `统一共享设置 · revision ${revision === null ? '—' : revision} · 试点 ${pilotCount} 项`;
+        subtitle.textContent = '展开一项，查看或调整设置';
       } else if (state.error) {
         subtitle.textContent = '读取失败';
       } else {
-        subtitle.textContent = '正在读取独立设置快照…';
+        subtitle.textContent = '正在读取设置…';
       }
     }
     const dirty = draftIsDirty();
@@ -520,7 +493,12 @@ export function createSettingsPage(options = {}) {
       }
       return;
     }
+    // Saving, pinning and toggling pilots replace the form. Keep the current task in view.
+    const expanded = new Set(Array.from(slot.querySelectorAll?.('details[data-fold][open]') || [], (el) => el.dataset.fold));
     slot.innerHTML = renderSettingsForm();
+    for (const el of slot.querySelectorAll?.('details[data-fold]') || []) {
+      if (expanded.has(el.dataset.fold)) el.open = true;
+    }
   }
 
   function renderSettingsForm() {
@@ -533,41 +511,43 @@ export function createSettingsPage(options = {}) {
     const groups = Array.isArray(display.groups) && display.groups.length > 0
       ? display.groups
       : fallbackGroups(Array.isArray(display.fields) ? display.fields : []);
-    const normalGroups = [];
-    const advancedGroups = [];
-    for (const group of groups) {
-      if (!isRecord(group)) continue;
-      const id = typeof group.id === 'string' ? group.id : '';
-      if (group.advanced === true || id === 'diagnostics') advancedGroups.push(group);
-      else normalGroups.push(group);
-    }
-    const normalHtml = normalGroups.map((group) => renderGroup(view, group, false)).join('');
-    const advancedHtml = advancedGroups.map((group) => renderGroup(view, group, true)).join('');
-    const pilotsWarning = !state.snapshot.hasPilots
-      ? '<div class="settings-alert settings-alert-warning" data-settings-pilots-warning>试点状态暂不可用：dsh_pilots 未返回能力数据。</div>'
-      : '';
-    return `<div class="settings-layout">
-      <div class="settings-main-column">
-        ${renderPresetSection(view, fieldByKey.get('basePreset'))}
-        ${renderRepoSection(view, fieldByKey)}
-        ${renderDispatchModelsSection(view, fieldByKey)}
-        ${pilotsWarning}
-        ${normalHtml}
-        ${advancedHtml}
-        ${renderPilotsSection(view, fieldByKey)}
-      </div>
-      <aside class="settings-side-column">
-        <section class="settings-section" data-settings-section="session-archive">
+    // Model selectors are rendered separately and can be the only controls in model_scene.
+    const byGroup = new Map(groups.map((group) => [group.id, group]));
+    const ids = new Set([...Object.keys(SETTINGS_GROUPS), ...byGroup.keys()]);
+    const sections = Array.from(ids, (id) => {
+      const group = byGroup.get(id);
+      const { basic, advanced } = splitSettingsFields(id, group?.fields || [], (field) => renderField(view, field));
+      const fields = (html) => html ? `<div class="settings-fields">${html}</div>` : '';
+      let content = fields(basic);
+      let more = fields(advanced);
+      if (id === 'mode_budget') {
+        content = renderPresetSection(view, fieldByKey.get('basePreset')) + content;
+      } else if (id === 'collab_wait') {
+        content += `<section class="settings-section" data-settings-section="session-archive">
           <header class="settings-section-head"><h2>DSH 会话整理</h2></header>
           <p class="settings-section-desc">按工作区自动收起已完成的会话，或先预览，再选择要归档的旧会话。</p>
           <button type="button" class="settings-button" data-settings-action="archive-settings">设置自动归档与整理</button>
-        </section>
-        ${renderPanelPreferences(view, fieldByKey.get('metrics'))}
-        <div data-cdp-card-host>${renderCdpCard()}</div>
-        ${renderEndpointCard(view, fieldByKey)}
-        ${renderHiddenPolicyCard()}
-      </aside>
-    </div>`;
+        </section>`;
+        content += `<details class="settings-list-options" data-fold="session-list">
+          <summary>会话列表的分组、刷新与用量</summary>
+          ${renderPanelPreferences(view, fieldByKey.get('metrics'))}
+        </details>`;
+        more += renderRepoSection(view, fieldByKey);
+      } else if (id === 'model_scene') {
+        const models = renderDispatchModelsSection(view);
+        content += models.basic;
+        more = models.advanced + more;
+      } else if (id === 'diagnostics') {
+        content = renderEndpointCard(view) + `<div data-cdp-card-host>${renderCdpCard()}</div>`;
+        if (!state.snapshot.hasPilots) {
+          more += '<p class="settings-hint" data-settings-pilots-warning>暂时无法查看实验功能的状态。</p>';
+        }
+        more += renderPilotsSection(view, fieldByKey) + renderHiddenPolicyCard();
+      }
+      if (!content && !more) return '';
+      return renderGroup(id, group, content, more);
+    });
+    return `<div class="settings-layout">${sections.join('')}</div>`;
   }
 
   function fallbackGroups(fields) {
@@ -578,7 +558,7 @@ export function createSettingsPage(options = {}) {
       if (!map.has(id)) {
         map.set(id, {
           id,
-          label: GROUP_LABELS[id] || id,
+          label: SETTINGS_GROUPS[id]?.title || id,
           description: '',
           advanced: id === 'diagnostics',
           fields: [],
@@ -589,28 +569,18 @@ export function createSettingsPage(options = {}) {
     return [...map.values()];
   }
 
-  function renderGroup(view, group, advanced) {
-    const id = typeof group.id === 'string' ? group.id : '';
-    const label = typeof group.label === 'string' && group.label.trim() !== ''
-      ? group.label.trim()
-      : GROUP_LABELS[id] || id || '设置';
-    const fields = Array.isArray(group.fields) ? group.fields : [];
-    const fieldsHtml = fields.map((field) => renderField(view, field)).join('');
-    const description = typeof group.description === 'string' && group.description.trim() !== ''
-      ? `<p class="settings-section-desc">${esc(group.description)}</p>`
-      : '';
-    if (advanced) {
-      return `<details class="settings-section settings-section-advanced" data-settings-group="${esc(id)}" data-advanced-section="true">
-        <summary><span>${esc(label)}</span><span class="settings-section-count">${fields.length}</span></summary>
-        ${description}
-        <div class="settings-fields">${fieldsHtml || '<p class="settings-hint">暂无字段</p>'}</div>
-      </details>`;
-    }
-    return `<section class="settings-section" data-settings-group="${esc(id)}" data-advanced-section="false">
-      <header class="settings-section-head"><h2>${esc(label)}</h2><span class="settings-section-count">${fields.length}</span></header>
-      ${description}
-      <div class="settings-fields">${fieldsHtml || '<p class="settings-hint">暂无字段</p>'}</div>
-    </section>`;
+  function renderGroup(id, group, content, more) {
+    const spec = SETTINGS_GROUPS[id] || {};
+    const title = spec.title || group?.label || id;
+    const hint = spec.hint || group?.description || '';
+    const diagnostic = id === 'diagnostics' || group?.advanced === true;
+    return `<details class="settings-category" name="bridge-category" data-fold="group-${esc(id)}" data-settings-group="${esc(id)}" data-advanced-section="${diagnostic}">
+      <summary>
+        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="${spec.icon || SETTINGS_GROUPS.mode_budget.icon}"/></svg>
+        <span><strong>${esc(title)}</strong><small>${esc(hint)}</small></span>
+      </summary>
+      <div class="settings-category-body">${content}${settingsAdvanced(esc(id), more)}</div>
+    </details>`;
   }
 
   function renderControl(key, type, value, meta, disabled) {
@@ -672,10 +642,12 @@ export function createSettingsPage(options = {}) {
     const storage = (typeof meta.storage === 'string' && meta.storage) || (typeof field.storage === 'string' ? field.storage : 'shared');
     const envLocked = field.source === 'env';
     const editable = storage === 'shared' && runtime === '' && !envLocked;
-    const type = fieldTypeOf(view, field);
     const value = controlValue(field);
-    const label = options.label || fieldLabelForPanel(view, field) || key;
-    const description = typeof meta.description === 'string' ? meta.description : '';
+    const customProgress = key === 'progressRules' && typeof value !== 'boolean';
+    const type = key === 'progressRules' && !customProgress ? 'boolean' : fieldTypeOf(view, field);
+    const copy = customProgress ? null : DAILY_COPY[key];
+    const label = options.label || copy?.[0] || fieldLabelForPanel(view, field) || key;
+    const description = copy?.[1] || (typeof meta.description === 'string' ? meta.description : '');
     const source = typeof field.source === 'string' ? field.source : 'default';
     const appliesWhen = typeof field.appliesWhen === 'string'
       ? field.appliesWhen
@@ -704,28 +676,32 @@ export function createSettingsPage(options = {}) {
     return `<div class="settings-field${options.compact ? ' settings-field-compact' : ''}" data-field-card data-field-key="${esc(key)}" data-field-type="${esc(type)}" data-field-source="${esc(source)}" data-field-pinned="${pinned && !restoreSelected ? 'true' : 'false'}">
       <div class="settings-field-head">
         <label class="settings-field-title" for="settings-field-${safeId(key)}">${esc(label)}</label>
-        <code class="settings-field-key">${esc(key)}</code>
         <span class="settings-badges">
           ${pinnedBadge}
           ${modifiedBadge}
           ${restoreBadge}
-          <span class="settings-badge" data-field-source-badge>${esc(sourceLabel)}</span>
-          <span class="settings-badge" data-field-applies-badge>${esc(appliesLabel)}</span>
         </span>
       </div>
       ${description ? `<p class="settings-field-desc">${esc(description)}</p>` : ''}
       <div class="settings-field-control">${renderControl(key, type, value, meta, !editable)}</div>
       <p class="settings-field-error" data-field-error hidden></p>
-      <div class="settings-field-meta">
-        <span>保存值 <code>${esc(formatValue(field.savedValue))}</code></span>
-        <span>有效值 <code>${esc(formatValue(field.effectiveValue))}</code></span>
-        ${envHint}
-        ${runtimeHint}
-      </div>
-      <div class="settings-field-actions">
-        <button type="button" class="settings-button settings-button-small" data-field-action="restore" data-key="${esc(key)}"${restoreDisabled ? ' disabled' : ''}>${restoreSelected ? '已选择恢复继承' : '恢复继承'}</button>
-        <button type="button" class="settings-button settings-button-small" data-field-action="pin" data-key="${esc(key)}"${pinDisabled ? ' disabled' : ''}>${pinned ? '更新固定值' : '固定当前值'}</button>
-      </div>
+      ${envLocked ? '<p class="settings-hint">由环境变量控制，无法在这里修改。</p>' : ''}
+      <details class="settings-origin" data-fold="source-${esc(key)}">
+        <summary>来源与生效方式</summary>
+        <div class="settings-field-meta">
+          <code class="settings-field-key">${esc(key)}</code>
+          <span class="settings-badge" data-field-source-badge>${esc(sourceLabel)}</span>
+          <span class="settings-badge" data-field-applies-badge>${esc(appliesLabel)}</span>
+          <span>保存值 <code>${esc(formatValue(field.savedValue))}</code></span>
+          <span>有效值 <code>${esc(formatValue(field.effectiveValue))}</code></span>
+          ${envHint}
+          ${runtimeHint}
+        </div>
+        <div class="settings-field-actions">
+          <button type="button" class="settings-button settings-button-small" data-field-action="restore" data-key="${esc(key)}"${restoreDisabled ? ' disabled' : ''}>${restoreSelected ? '已选择恢复继承' : '恢复继承'}</button>
+          <button type="button" class="settings-button settings-button-small" data-field-action="pin" data-key="${esc(key)}"${pinDisabled ? ' disabled' : ''}>${pinned ? '更新固定值' : '固定当前值'}</button>
+        </div>
+      </details>
     </div>`;
   }
 
@@ -758,9 +734,7 @@ export function createSettingsPage(options = {}) {
       ? view.presets.previews[current]
       : null;
     const label = typeof meta.label === 'string' && meta.label.trim() !== '' ? meta.label.trim() : '行为预设';
-    const description = typeof meta.description === 'string' && meta.description.trim() !== ''
-      ? meta.description.trim()
-      : '基础预设。单字段覆盖写入 overrides，跨预设固定值写入 pinnedKeys。';
+    const description = '切换预设时，已固定的选择会保留。保存前可以预览变化。';
     return `<section class="settings-section settings-preset-section" data-settings-section="preset">
       <header class="settings-section-head">
         <h2>${esc(label)}</h2>
@@ -772,8 +746,7 @@ export function createSettingsPage(options = {}) {
         <select id="settings-preset-select" class="settings-select" data-preset-select data-field-key="basePreset"${envLocked ? ' disabled' : ''}>${optionsHtml}</select>
       </div>
       ${envLocked ? '<p class="settings-hint" data-preset-env-note>基础预设由环境变量控制，页面内不可修改。</p>' : ''}
-      <div data-preset-preview-host>${renderPresetPreview(preview)}</div>
-      <p class="settings-hint">切换预设会移除未固定字段的覆盖；保存时携带 basePreset 与 expectedRevision。</p>
+      <div data-preset-preview-host${current === currentPresetOf(view) ? ' hidden' : ''}>${renderPresetPreview(preview, view)}</div>
     </section>`;
   }
 
@@ -887,15 +860,9 @@ export function createSettingsPage(options = {}) {
     const rows = ids
       .map((pilotId) => renderPilotRow(pilotId, fieldByKey.get(`pilots.${pilotId}`) || null))
       .join('');
-    const autoShown = Boolean(
-      fieldByKey.get('pilots.autoArchiveOldSession') ||
-      (state.snapshot.pilots && state.snapshot.pilots.autoArchiveOldSession) ||
-      (view.pilots && view.pilots.autoArchiveOldSession),
-    );
     return `<section class="settings-section settings-pilots-section" data-pilots-section>
-      <header class="settings-section-head"><h2>试点开关</h2><span class="settings-section-count">${ids.length + (autoShown ? 1 : 0)}</span></header>
-      <p class="settings-section-desc">每个试点同时展示三态：enabled 配置开关、capabilityState 能力探测状态、effectiveActive 实际生效状态与原因。开关更新会立即保存为 override，不自动 pin。</p>
-      ${autoShown ? '<p class="settings-hint">旧会话自动归档在「换仓与归档」中展示。</p>' : ''}
+      <header class="settings-section-head"><h2>实验性自动化</h2></header>
+      <p class="settings-section-desc">这里的开关会立即保存。开启后，只有设备支持的功能才会生效。旧会话自动归档在「协作与等待」的「换仓与归档」中。</p>
       ${rows || '<p class="settings-hint">暂无其他试点数据。</p>'}
     </section>`;
   }
@@ -905,12 +872,10 @@ export function createSettingsPage(options = {}) {
     const metricsLabel = typeof meta.label === 'string' && meta.label.trim() !== ''
       ? meta.label.trim()
       : '面板查询额度与用量';
-    const metricsDescription = typeof meta.description === 'string' && meta.description.trim() !== ''
-      ? meta.description.trim()
-      : '面板本地偏好；不写入共享设置。';
+    const metricsDescription = '显示额度与用量统计，查询时可能需要授权。';
     const prefs = state.draft.preferences;
     return `<section class="settings-section settings-panel-prefs" data-settings-section="panel-preferences">
-      <header class="settings-section-head"><h2>面板本地偏好</h2></header>
+      <header class="settings-section-head"><h2>会话列表</h2></header>
       <p class="settings-section-desc">这些偏好只保存在当前面板，不影响其他客户端。</p>
       <label class="settings-pref-row" for="settings-pref-automatic">
         <span><strong>自动刷新</strong><small>关闭后打开面板仍加载一次；需要更新时手动刷新。</small></span>
@@ -1111,11 +1076,9 @@ export function createSettingsPage(options = {}) {
   }
 
   function modelFieldValue(field) {
-    if (!isRecord(field)) return '';
     if (state.draft.values.has(field.key)) return state.draft.values.get(field.key);
-    if (field.savedValue !== undefined && field.savedValue !== null) return field.savedValue;
-    if (field.effectiveValue !== undefined && field.effectiveValue !== null) return field.effectiveValue;
-    return MODEL_INHERIT_ID;
+    if (followsDefault(field) || state.draft.restores.has(field.key)) return '';
+    return field.savedValue ?? field.effectiveValue ?? MODEL_INHERIT_ID;
   }
 
   function viewIsDualProduct(view) {
@@ -1225,6 +1188,7 @@ export function createSettingsPage(options = {}) {
     if (options.length === 0) {
       for (const option of FALLBACK_MODEL_OPTIONS) options.push({ id: option.id, label: option.label });
     }
+    if (isTargetModel(field.key)) options.unshift({ id: '', label: '使用上面的默认模型' });
     let selected = current;
     if (selected === '') selected = options[0] ? options[0].id : '';
     else if (!options.some((option) => option.id === selected)) {
@@ -1241,7 +1205,7 @@ export function createSettingsPage(options = {}) {
     if (!isRecord(result)) {
       return {
         tone: 'idle',
-        text: '尚未加载模型列表；聚焦下拉或点击「刷新模型」时按需读取，页面启动时不探测。',
+        text: '打开下拉菜单即可获取可用模型。',
       };
     }
     if (result.degraded === true || result.ok === false) {
@@ -1262,9 +1226,7 @@ export function createSettingsPage(options = {}) {
   }
 
   function modelRowModified(field) {
-    if (!isRecord(field)) return false;
-    if (!state.draft.values.has(field.key)) return false;
-    return !deepEqual(state.draft.values.get(field.key), field.savedValue);
+    return state.draft.values.has(field.key) || state.draft.restores.has(field.key);
   }
 
   function renderModelOptionsHtml(options, selected) {
@@ -1278,24 +1240,22 @@ export function createSettingsPage(options = {}) {
     const key = row.key;
     const target = row.target;
     const label = fieldLabelForPanel(view, field) || key;
-    const meta = fieldMetaFor(view, key) || {};
     const envLocked = field.source === 'env';
     const loading = state.models.loading[target] === true;
     const status = dispatchModelStatus(target);
     const options = dispatchModelOptions(field, target);
     const modified = modelRowModified(field);
-    const description = typeof meta.description === 'string' && meta.description.trim() !== ''
-      ? meta.description.trim()
-      : '选择 inherit 跟随目标端默认，auto 沿用现有自动路由，或指定具体型号。';
+    const description = key === 'modelScene.defaultModel'
+      ? '任务没有指定型号时使用。高级设置中的单独选择优先。'
+      : '选「使用上面的默认模型」即可取消单独设置。';
     return `<div class="settings-model-row" data-model-row data-model-key="${esc(key)}" data-model-target="${esc(target)}">
       <div class="settings-model-head">
-        <strong class="settings-model-title">${esc(label)}</strong>
-        <code class="settings-field-key">${esc(key)}</code>
+        <label class="settings-model-title" for="model-${safeId(key)}">${esc(label)}</label>
         <span class="settings-badge settings-badge-info" data-model-modified${modified ? '' : ' hidden'}>已修改</span>
       </div>
       <p class="settings-model-desc">${esc(description)}</p>
       <div class="settings-model-control">
-        <select class="settings-select" data-model-select data-model-key="${esc(key)}" data-model-target="${esc(target)}"${envLocked ? ' disabled' : ''}>${renderModelOptionsHtml(options.options, options.selected)}</select>
+        <select id="model-${safeId(key)}" class="settings-select" data-model-select data-model-key="${esc(key)}" data-model-target="${esc(target)}"${envLocked ? ' disabled' : ''}>${renderModelOptionsHtml(options.options, options.selected)}</select>
         <button type="button" class="settings-button settings-button-small" data-model-refresh="${esc(key)}"${loading ? ' disabled' : ''}>${loading ? '加载中…' : '刷新模型'}</button>
       </div>
       <p class="settings-model-status" data-model-status="${esc(key)}" data-model-tone="${status.tone}" role="status">${esc(status.text)}</p>
@@ -1305,13 +1265,21 @@ export function createSettingsPage(options = {}) {
 
   function renderDispatchModelsSection(view) {
     const rows = dispatchModelRows(view);
-    if (rows.length === 0) return '';
-    const rowsHtml = rows.map((row) => renderDispatchModelRow(view, row)).join('');
-    return `<section class="settings-section settings-models-section" data-models-section data-settings-section="dispatch-models">
-      <header class="settings-section-head"><h2>外派模型</h2><span class="settings-section-count">${rows.length}</span></header>
-      <p class="settings-section-desc">模型列表按需加载：页面启动时不探测；首次聚焦下拉或点击「刷新模型」时读取。默认始终保留 inherit 与 auto，选择后随现有增量保存提交。</p>
-      <div class="settings-model-list">${rowsHtml}</div>
-    </section>`;
+    const { basic, advanced } = splitSettingsFields('model_scene', rows, (row) => renderDispatchModelRow(view, row));
+    const models = basic ? `<section class="settings-models-section" data-models-section data-settings-section="dispatch-models">${basic}
+      <p class="settings-hint" data-target-summary>${esc(targetSummary(rows))}</p>
+    </section>` : '';
+    const targets = advanced ? `<section class="settings-section">
+      <header class="settings-section-head"><h2>按目标端指定模型</h2></header>
+      <div class="settings-model-list">${advanced}</div>
+    </section>` : '';
+    return { basic: models, advanced: targets };
+  }
+
+  function targetSummary(rows) {
+    const names = rows.filter(({ key, field }) => isTargetModel(key) && modelFieldValue(field) !== '')
+      .map(({ target }) => ENDPOINT_LABELS[target] || target);
+    return names.length ? `${names.join('、')} 已单独设置模型，可在高级设置中修改。` : '';
   }
 
   function syncModelRowDom(key) {
@@ -1427,9 +1395,15 @@ export function createSettingsPage(options = {}) {
     const field = currentField(key);
     if (!field) return;
     const value = typeof select.value === 'string' ? select.value : '';
-    if (deepEqual(value, field.savedValue)) state.draft.values.delete(key);
-    else state.draft.values.set(key, value);
+    state.draft.values.delete(key);
     state.draft.restores.delete(key);
+    if (isTargetModel(key) && value === '') {
+      if (!followsDefault(field)) state.draft.restores.add(key);
+    } else if (followsDefault(field) || !deepEqual(value, field.savedValue)) {
+      state.draft.values.set(key, value);
+    }
+    const summary = q('[data-target-summary]');
+    if (summary) summary.textContent = targetSummary(dispatchModelRows(state.snapshot.view));
     syncModelRowsForTarget(normalizeDispatchTarget(attributeValue(select, 'data-model-target'), DEFAULT_DISPATCH_MODEL_TARGET));
   }
 
@@ -1586,7 +1560,6 @@ export function createSettingsPage(options = {}) {
     }
     state.busy = null;
     render();
-    if (state.snapshot.hasView) scheduleCdpLazyProbe();
     return api;
   }
 
@@ -1607,6 +1580,8 @@ export function createSettingsPage(options = {}) {
     });
     return {
       values,
+      // Explicit "auto" differs from inheriting a parent that currently resolves to "auto".
+      setKeys: Object.keys(values).filter(isTargetModel),
       pinKeys,
       restoreKeys: [...state.draft.restores],
       basePreset: state.draft.basePreset,
@@ -1812,7 +1787,8 @@ export function createSettingsPage(options = {}) {
       const preview = view.presets && view.presets.previews && view.presets.previews[value]
         ? view.presets.previews[value]
         : null;
-      previewHost.innerHTML = renderPresetPreview(preview);
+      previewHost.hidden = value === currentPresetOf(view);
+      previewHost.innerHTML = renderPresetPreview(preview, view);
     }
     syncChrome();
   }

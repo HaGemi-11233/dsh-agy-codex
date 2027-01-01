@@ -1137,8 +1137,10 @@ details.process-fold > .process-body {
 .bridge-settings option { background: Canvas; color: CanvasText; }
 .bridge-settings input { width: 16px; height: 16px; accent-color: #5479ed; }
 .bridge-settings p, .bridge-settings small { opacity: .8; font-size: 12px; line-height: 1.6; margin: 5px 0; }
-.bridge-settings details { border-top: 1px solid #8885; margin-top: 14px; padding-top: 12px; }
-.bridge-settings summary { cursor: pointer; }
+.bridge-settings details { margin-top: 10px; }
+.bridge-settings summary { cursor: pointer; padding: 6px 0; }
+.bridge-settings .settings-more > summary { color: var(--color-accent-primary, #5479ed); }
+.bridge-settings .settings-origin > summary { opacity: .8; font-size: 12px; font-weight: 400; }
 .bridge-settings footer { flex-wrap: wrap; }
 .bridge-settings [data-defaults] { margin-right: auto; }
 .search-bar .btn { flex-shrink: 0; }
@@ -1200,15 +1202,9 @@ details.process-fold > .process-body {
   border: 1px solid var(--color-border-primary, rgba(128, 134, 150, 0.25));
   border-radius: 8px;
 }
-.settings-group h3,
-.settings-group summary {
-  margin: 0 0 6px;
-  font-size: 13px;
-  font-weight: 600;
-}
-.settings-group summary {
-  cursor: pointer;
-}
+.settings-group > summary { font-size: 14px; font-weight: 600; }
+.settings-group[open] > summary { margin-bottom: 8px; }
+.settings-group { overflow-wrap: anywhere; }
 .settings-group-advanced {
   border-style: dashed;
 }

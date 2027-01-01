@@ -137,7 +137,8 @@ function createFakeDom() {
   };
   const root = {
     innerHTML: '',
-    addEventListener() {},
+    listeners: {},
+    addEventListener(type, fn) { this.listeners[type] = fn; },
     querySelector: get,
     querySelectorAll() {
       return [];
@@ -441,6 +442,25 @@ test('P0 gate 6: daily settings hides six compatibility fields and keeps repo-sw
     throw new Error('unexpected tool call for a complete first packet');
   });
   const content = page.dom.elements.get('[data-settings-content]').innerHTML;
+  // The four daily tasks and diagnostics start folded. Narrow each check to its own group.
+  const groups = new Map(content.split('<details class="settings-category"').slice(1).map((html) => {
+    const header = html.slice(0, html.indexOf('>'));
+    assert.doesNotMatch(header, /\bopen\b/);
+    const id = header.match(/data-settings-group="([^"]+)"/)[1];
+    return [id, html.split(`data-settings-advanced="${id}"`)];
+  }));
+  assert.deepEqual([...groups.keys()], ['mode_budget', 'collab_wait', 'model_scene', 'security_perms', 'diagnostics']);
+  assert.match(groups.get('mode_budget')[0], /data-preset-select/);
+  assert.match(groups.get('mode_budget')[1], /modeBudget\.maxRounds/);
+  assert.match(groups.get('collab_wait')[0], /data-settings-action="archive-settings"/);
+  assert.match(groups.get('collab_wait')[1], /data-settings-section="repo-switch"/);
+  assert.match(groups.get('model_scene')[0], /data-model-key="modelScene\.defaultModel"/);
+  assert.doesNotMatch(groups.get('model_scene')[0], /data-model-key="modelScene\.agyModel"/);
+  assert.match(groups.get('model_scene')[1], /data-model-key="modelScene\.agyModel"/);
+  assert.match(groups.get('security_perms')[0], /securityPerms\.approvalPolicy/);
+  assert.match(groups.get('security_perms')[1], /securityPerms\.readOnlyRootsMode/);
+  assert.match(groups.get('diagnostics')[0], /data-cdp-card-host/);
+  assert.match(groups.get('diagnostics')[1], /data-pilots-section/);
   for (const key of HIDDEN_DAILY_FIELD_KEYS) {
     assert.equal(content.includes(`data-field-key="${key}"`), false, `daily page must hide ${key}`);
   }
@@ -449,6 +469,32 @@ test('P0 gate 6: daily settings hides six compatibility fields and keeps repo-sw
   }
   assert.match(content, /data-pilot-key="pilots\.autoArchiveOldSession"/);
   page.page.dispose();
+});
+
+test('target models can follow the shared default, explicitly select auto, and return to inheritance', async (t) => {
+  const { env, runtimeDir } = isolatedEnv(tempRoot(t, 'dsh-settings-models-'));
+  const key = 'modelScene.agyModel';
+  for (const overridden of [false, true]) {
+    const packet = fullSettingsPacket(env, runtimeDir);
+    if (overridden) {
+      packet.view = resolveSettingsView({ overrides: { [key]: 'auto' } }, env, { agy: true, dsh: true });
+    }
+    const { page, dom, calls } = await bootPage(packet, () => ({ structuredContent: packet }));
+    const target = {
+      nodeType: 1,
+      dataset: { modelKey: key, modelTarget: 'agy' },
+      closest(selector) { return selector === '[data-model-select]' ? this : null; },
+      value: overridden ? '' : 'auto',
+    };
+    dom.root.listeners.change({ target });
+    await page.save();
+    const patch = calls.find((call) => call.arguments.action === 'patch')?.arguments;
+    assert.ok(patch);
+    if (overridden) assert.deepEqual(patch.unsetKeys, [key]);
+    else assert.equal(patch.overrides[key], 'auto');
+    assert.equal(patch.overrides?.['modelScene.defaultModel'], undefined);
+    page.dispose();
+  }
 });
 
 test('P0 gates 3 & 4: edits, explicit pin, inherit restoration, 409 conflict, and draft retention', async (t) => {
