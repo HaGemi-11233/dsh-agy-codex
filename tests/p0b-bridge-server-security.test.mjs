@@ -367,6 +367,26 @@ test('D1 intent-grant unlocks one session dialogue/evidence view without touchin
   assert.equal(typeof denied.json.challengeId, 'string');
   assert.equal(denied.json.grantToken, undefined, 'model must never receive a redeemable grantToken');
 
+  const destination = '43214321-1111-4111-8111-111111111111';
+  const register = ids => requestJson(server.url + '/v1/dialogue/intent-grant', {
+    method: 'POST', headers: hookAuth(discovery, 'agy-handoff'),
+    body: { source:'agy-handoff', callerSessionId:destination, targetSessionIds:ids },
+  });
+  assert.equal((await register([sessionId, destination])).status, 403);
+  assert.equal((await register([sessionId.slice(0,8)])).status, 403);
+  assert.equal((await register([destination])).status, 403);
+  assert.equal((await register([sessionId])).status, 200);
+  const read = (caller, view) => requestJson(server.url + '/bridge/quote', {
+    method:'POST', headers:callerTicketAuth(discovery, caller),
+    body:{sessionId, provider:'agy', view, lastTurns:1},
+  });
+  const last = await read(destination,'dialogue');
+  assert.equal(last.status,200,last.text);
+  assert.equal(last.json.accessMode,'user-intent-session-grant');
+  assert.deepEqual(last.json.returnedRange,{fromTurn:2,toTurn:2});
+  assert.equal((await read(destination,'evidence')).status,403);
+  assert.equal((await read('unrelated','dialogue')).status,403);
+
   // Hook registers explicit user intent for the single session via an >=8 char prefix.
   const intent = await requestJson(`${server.url}/v1/dialogue/intent-grant`, {
     method: 'POST',

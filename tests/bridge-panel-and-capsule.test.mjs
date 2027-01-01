@@ -9,6 +9,7 @@ import { ignoresQuota, patchSharedSettings, readSharedSettings, resolveSettingsV
 import { usageChanges } from '../dsh-plugin/lib/core/usage-policy.mjs';
 import { quickHandoff, capsuleScript, createHandoffMonitor } from '../clients/agy-plugin/bin/lib/quick-handoff.mjs';
 import { BridgeCapsuleRuntime } from '../clients/agy-plugin/bin/lib/bridge-capsule.mjs';
+import { buildIntentGrantBody } from '../clients/agy-plugin/bin/hook-pre-invocation.mjs';
 
 const providers = ['agy', 'codex'];
 const src = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
@@ -213,7 +214,6 @@ test('the AGY capsule recovers when the composer arrives after initial page load
 test('empty handoff never sends a prompt, coalesces clicks, links once and preserves the complete source ID', async () => {
   let calls = 0, links = 0;
   const deps = {
-    detail: async () => ({ conversationId: src, quoteSummaryMarkdown: '文'.repeat(5000) }),
     create: async input => {
       calls++;
       assert.equal(input.requireIdleSource, true);
@@ -227,8 +227,11 @@ test('empty handoff never sends a prompt, coalesces clicks, links once and prese
   assert.equal(calls, 1);
   assert.equal(links, 1);
   assert.equal(first.target, target);
-  assert.ok(first.draft.includes(src) && first.draft.endsWith('（已截短）'));
-  assert.ok(Buffer.byteLength(first.draft) <= 4096);
+  assert.ok(first.draft.includes(src));
+  assert.match(first.draft, /dsh_quote_session.*provider="agy".*view="dialogue".*lastTurns=6/);
+  assert.ok(first.draft.length < 180);
+  const intent = buildIntentGrantBody({ conversationId:target, prompt:first.draft + '\n\n未发送的草稿：\n另一个 ID ' + target });
+  assert.deepEqual(intent, { callerSessionId:target, targetSessionIds:[src], source:'agy-handoff' });
   assert.doesNotThrow(() => new Function(capsuleScript()));
 });
 
@@ -236,19 +239,17 @@ test('handoff supplies the clipboard draft before creating and preserves it on f
   const id='cccccccc-1111-2222-3333-444444444444';
   const order=[];
   const reply=await quickHandoff(id,{
-    detail:async () => ({ conversationId:id,quoteSummaryMarkdown:'summary' }),
     onDraft:async x=>order.push(x.draft),
     create:async input=>{order.push('create');return {ok:false,errorCode:'SOURCE_METADATA_MISSING'};},
   });
   assert.deepEqual(order,[reply.draft,'create']);
-  assert.ok(reply.draft.includes('summary') && reply.draft.includes(id));
+  assert.ok(reply.draft.includes('dsh_quote_session') && reply.draft.includes(id));
   assert.match(reply.error,/工作区/);
   assert.doesNotMatch(reply.error,/Bridge/);
   const fallback=await quickHandoff(id,{
-    detail:async()=>{throw Error('no history');},
     create:async()=>{throw Error('unknown');},
   });
-  assert.equal(fallback.referenceOnly,true);
+  assert.equal(fallback.draft, reply.draft);
   assert.ok(fallback.draft.includes(id));
   assert.equal(fallback.uncertain,true);
   assert.doesNotMatch(capsuleScript(),/showModal\(/);
@@ -257,14 +258,17 @@ test('handoff supplies the clipboard draft before creating and preserves it on f
 test('a reload carries the explicitly included draft to the verified destination only', async t => {
   const from = 'aaaacccc-1111-2222-3333-444444444444';
   const prepared = await quickHandoff(from, {
-    detail: async () => null,
     create: async () => ({ ok:true, verified:true, targetConversationId:target }),
     link: async () => {},
   });
   const carried = prepared.draft + '\n\n未发送的草稿：\n刚才的输入';
-  const tasks = [], resumed = [];
+  const tasks = [], resumed = [], grants = [];
   let page, route = from;
   const monitor = createHandoffMonitor({
+    request: async (path, options) => {
+      grants.push({path, options});
+      return {ok:true, granted:[{scope:'dialogue-session-only', targetSessionId:from}]};
+    },
     discover: async () => ({ matched:true, verified:true }),
     schedule(fn) { tasks.push(fn); return { unref() {} }; },
     connect: async () => {
@@ -284,7 +288,14 @@ test('a reload carries the explicitly included draft to the verified destination
   });
   t.after(() => monitor.stop());
   await monitor.start();
+  const activate = page.listeners('Runtime.bindingCalled')[0];
+  await activate({ name:'__bridgeQuickHandoff', executionContextId:42, payload:from });
+  assert.equal(grants.length,0);
   await page.listeners('Runtime.bindingCalled')[0]({ name:'__bridgeQuickHandoff', executionContextId:12, payload:from });
+  assert.equal(grants.length,1);
+  assert.equal(grants[0].path,'/v1/dialogue/intent-grant');
+  assert.equal(grants[0].options.hookSource,'agy-handoff');
+  assert.deepEqual(grants[0].options.body,{source:'agy-handoff', callerSessionId:target, targetSessionIds:[from]});
   for (route of [src, target, target]) {
     page.emit('Runtime.executionContextsCleared');
     await tasks.shift()();
@@ -292,16 +303,17 @@ test('a reload carries the explicitly included draft to the verified destination
   }
   assert.equal(resumed.length,1);
   assert.ok(resumed[0].includes(JSON.stringify(carried)));
+  assert.ok(resumed[0].includes('"granted":true'));
   assert.equal(prepared.draft.includes('刚才的输入'),false);
 });
 
 test('busy, unverified and uncertain creates do not switch the active conversation', async () => {
   let linked = false, reconciled = 0;
   const run = result => quickHandoff(target, {
-    detail: async () => null, create: async () => result, link: async () => { linked = true; },
+    create: async () => result, link: async () => { linked = true; },
     reconcile: async () => { reconciled++; return { ok: false }; },
   });
-  assert.match((await run({ ok: false, errorCode: 'SOURCE_NOT_IDLE' })).error, /空闲/);
+  assert.match((await run({ ok: false, errorCode: 'SOURCE_NOT_IDLE' })).error, /还在运行/);
   assert.equal((await run({ ok: true, verified: false })).target, undefined);
   assert.equal((await run({ status: 'create_uncertain' })).uncertain, true);
   assert.equal(reconciled, 1);

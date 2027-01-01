@@ -1005,6 +1005,7 @@ export class WorkspacePolicy {
       callerSessionId,
       targetSessionId,
       scope,
+      ...(opts.agyHandoff === true ? { agyHandoff: true } : {}),
       expiresAt,
       policyVersion,
       lifecycle: 'session',
@@ -1051,6 +1052,7 @@ export class WorkspacePolicy {
       if (grant.callerSessionId !== callerSessionId) continue;
       if (grant.targetSessionId.toLowerCase() !== targetRaw.toLowerCase()) continue;
       if (grant.scope !== POLICY_SCOPES.DIALOGUE_SESSION_ONLY) continue;
+      if (grant.agyHandoff && (requestedView !== 'dialogue' || opts.provider !== 'agy')) continue;
       if (grant.policyVersion !== this.policyVersion) continue;
       if (grant.expiresAt <= nowMs) {
         expiredMatch = grant;

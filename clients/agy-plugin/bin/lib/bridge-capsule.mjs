@@ -1125,7 +1125,7 @@ export class BridgeCapsuleRuntime {
     root = doc.createElement(interactive ? 'button' : 'div');
     if (interactive) {
       root.type = 'button';
-      root.title = '在同一工作区开新会话，带入交接草稿，不自动发送';
+      root.title = '在同一工作区开新对话，允许它回读当前对话。复制并填入草稿，由你发送';
       root.className = 'capsule';
       Object.assign(root.style, { color: 'inherit', font: 'inherit', border: 'none', cursor: 'pointer', gap: '4px' });
       root.addEventListener('click', this.options.onActivate);

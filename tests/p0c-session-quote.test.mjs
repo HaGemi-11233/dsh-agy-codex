@@ -803,6 +803,15 @@ test('POST /bridge/quote keeps the legacy response and serves view: "dialogue"',
     assert.equal('nextLine' in dialogue.json, false, JSON.stringify(dialogue.json));
     assert.equal('nextTurn' in dialogue.json, false, JSON.stringify(dialogue.json));
 
+    const latest = await requestJson(quoteUrl, {
+      method: 'POST', headers: auth,
+      body: { sessionId: agyId, provider: 'agy', view: 'dialogue', lastTurns: 1 },
+    });
+    assert.equal(latest.status, 200, latest.text);
+    assert.deepEqual(latest.json.returnedRange, { fromTurn: 2, toTurn: 2 });
+    assert.match(latest.json.text, /服务端答/);
+    assert.doesNotMatch(latest.json.text, /服务端问/);
+
     // A truncated dialogue answer carries the resume point over HTTP too.
     const truncatedDialogue = await requestJson(quoteUrl, {
       method: 'POST',

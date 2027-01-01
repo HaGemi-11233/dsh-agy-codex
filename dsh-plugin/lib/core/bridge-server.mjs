@@ -2271,6 +2271,7 @@ export async function startUnifiedBridgeServer(options = {}) {
       view === 'evidence' ||
       asText(body.provider).trim() !== '' ||
       body.fromTurn !== undefined ||
+      body.lastTurns !== undefined ||
       body.toTurn !== undefined ||
       body.turn !== undefined ||
       body.charOffset !== undefined ||
@@ -2282,6 +2283,7 @@ export async function startUnifiedBridgeServer(options = {}) {
       view: view === 'dialogue' || view === 'evidence' ? view : 'dialogue',
       sessionId: asText(body.sessionId).trim(),
       fromTurn: toPositiveInt(body.fromTurn, undefined),
+      lastTurns: toPositiveInt(body.lastTurns, undefined),
       toTurn: toPositiveInt(body.toTurn, undefined),
       turn: toPositiveInt(body.turn, undefined),
       charOffset: body.charOffset,
@@ -2342,6 +2344,7 @@ export async function startUnifiedBridgeServer(options = {}) {
           caller: { bootId, clientId: ctx.clientId, callerSessionId: d1CallerSessionId },
           targetSessionId: dialogueRequest.sessionId,
           view: dialogueRequest.view,
+          provider: providerRaw,
         });
         if (grant.ok === true) dialogueGrant = grant;
       }
@@ -2555,7 +2558,8 @@ export async function startUnifiedBridgeServer(options = {}) {
     }
     const source = asText(ctx.headers['x-bridge-hook-source']).trim();
     const expectedSource = HOOK_SOURCE_BY_CLIENT[ctx.clientId] || '';
-    if (source === '' || expectedSource === '' || source !== expectedSource) {
+    const desktop = ctx.clientId === 'agy' && source === 'agy-handoff';
+    if (!desktop && (source === '' || expectedSource === '' || source !== expectedSource)) {
       return {
         ok: false,
         outcome: {
@@ -2613,7 +2617,16 @@ export async function startUnifiedBridgeServer(options = {}) {
         },
       };
     }
-    const candidates = collectSessionCandidates();
+    const agyHandoff = ctx.clientId === 'agy' &&
+      (ctx.headers['x-bridge-hook-source'] === 'agy-handoff' || body.source === 'agy-handoff');
+    if (agyHandoff) {
+      const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+      if (targets.length !== 1 || !uuid.test(targets[0]) || !uuid.test(callerSessionId) ||
+          targets[0].toLowerCase() === callerSessionId.toLowerCase()) {
+        return { status: 403, body: { ok: false, code: 'GRANT_SCOPE_DENIED', error: 'Expected one distinct source conversation' } };
+      }
+    }
+    const candidates = agyHandoff ? [] : collectSessionCandidates();
     if (Array.isArray(body.candidates)) {
       for (const item of body.candidates) {
         const value = asText(item).trim();
@@ -2632,6 +2645,7 @@ export async function startUnifiedBridgeServer(options = {}) {
         requestedTarget: target,
         candidates,
         scope: WORKSPACE_POLICY_SCOPES.DIALOGUE_SESSION_ONLY,
+        agyHandoff,
       });
       if (grant.ok === true) {
         granted.push({

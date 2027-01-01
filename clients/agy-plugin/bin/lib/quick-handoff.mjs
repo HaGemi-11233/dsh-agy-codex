@@ -2,7 +2,8 @@ import { handoffBrief } from './handoff-brief.mjs';
 import { readFileSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { discoverCdpTarget } from './cdp-discovery.mjs';
-import { getCliSessionDetail, linkCliHandoff } from './cli-sessions.mjs';
+import { linkCliHandoff } from './cli-sessions.mjs';
+import { callBridge } from './bridge-client.mjs';
 import { createEmptyHandoffConversation, reconcileUncertainConversation } from './conversation-service.mjs';
 
 const binding = '__bridgeQuickHandoff';
@@ -22,20 +23,14 @@ export async function quickHandoff(id, deps = {}) {
   if (!uuid.test(id)) return { error: '这里是新会话，暂时没有内容可交接。' };
   if (awaiting.has(id)) return awaiting.get(id);
   const promise = (async () => {
-    const detail = await within(() => (deps.detail || getCliSessionDetail)({
-      conversationId: id, maxSteps: 50, warmProvider: async () => ({ warmIds: new Set(), channels: {} }),
-    }), 1200);
-    const summary = detail?.conversationId === id && typeof detail.quoteSummaryMarkdown === 'string'
-      ? detail.quoteSummaryMarkdown.trim() : '';
-    const draft = handoffBrief(id, summary);
-    const prepared = { draft, referenceOnly: !summary };
+    const prepared = { draft: handoffBrief(id) };
     if (deps.onDraft) await within(() => deps.onDraft(prepared), 600);
     const now = new Date();
     const pad = n => String(n).padStart(2, '0');
     const date = pad(now.getMonth()+1) + '-' + pad(now.getDate()) + ' ' + pad(now.getHours()) + ':' + pad(now.getMinutes());
     try {
       let result = await (deps.create || createEmptyHandoffConversation)({
-        sourceConversationId: id, requireIdleSource: true, title: '续接 · ' + date + ' · ' + id.slice(0, 5),
+        sourceConversationId: id, requireIdleSource: true, title: '继续 · ' + date + ' · ' + id.slice(0, 5),
         signal: AbortSignal.timeout(8500), timeoutMs: 3500,
       });
       if (result?.status === 'create_uncertain') {
@@ -45,10 +40,10 @@ export async function quickHandoff(id, deps = {}) {
       const target = result?.targetConversationId;
       if (!result?.ok || !result.verified || target === id || !uuid.test(target)) {
         const errors = {
-          SOURCE_NOT_IDLE: '原会话还在运行，请等它空闲后再换窗。',
+          SOURCE_NOT_IDLE: '原会话还在运行，请等它结束后再开新对话。',
           SOURCE_READ_FAILED: '暂时读不到原会话，请稍后重试。',
           SOURCE_METADATA_MISSING: '无法确定当前工作区，已留在原会话。',
-          WORKSPACE_PROJECT_MISMATCH: '当前工作区已变化，已停止换窗。',
+          WORKSPACE_PROJECT_MISMATCH: '当前工作区已变化，已留在原对话。',
           TARGET_METADATA_MISMATCH: '新会话的工作区不匹配，已留在原会话。',
           TARGET_VERIFICATION_FAILED: '新会话已创建，暂时无法确认工作区。',
           UNEXPECTED_NON_IDLE_NEW_SESSION: '新会话已在运行，未写入草稿。',
@@ -137,7 +132,7 @@ function install(Capsule, send) {
     box.onpointerleave = () => { dismiss = setTimeout(removeNotice, duration); };
   }
   function busy(value) {
-    runtime.setStatus(value ? '准备中…' : '续接');
+    runtime.setStatus(value ? '准备中…' : '继续');
     const btn = runtime._rootElement;
     if (btn) { btn.disabled = value; btn.setAttribute('aria-busy', String(value)); }
     if (runtime._iconElement) runtime._iconElement.textContent = value ? '…' : '↗';
@@ -182,21 +177,21 @@ function install(Capsule, send) {
     state.timer = setTimeout(() => {
       if (pending !== state) return;
       finish(state);
-      recovery(state, '连接超时，换窗按钮已恢复。');
+      recovery(state, '连接超时，可以重新点击「新对话继续」。');
     }, 15000);
     try { send(id); } catch {
       finish(state);
-      notice('换窗服务暂时不可用，请稍后重试。');
+      notice('暂时无法打开新对话，请稍后重试。');
     }
   }
   const runtime = new Capsule({
-    sceneLabel: '换窗', iconGlyph: '↗', statusLabel: '续接', getComposerInput: input, getActiveSessionId: current,
+    sceneLabel: '新对话', iconGlyph: '↗', statusLabel: '继续', getComposerInput: input, getActiveSessionId: current,
     onActivate(event) {
       if (!event.isTrusted || pending) return;
       const id = current();
       if (!id || location.pathname === '/') return notice('这里是新会话，暂时没有内容可交接。');
       const el = input();
-      if (!usable(el)) return notice('请先完成输入或处理附件，再换窗。');
+      if (!usable(el)) return notice('请先完成输入或处理附件，再开新对话。');
       const before = textOf(el);
       if (before.trim()) {
         return notice('输入框里还有草稿，将它一起带到新会话？', [['带上草稿', () => start(id, before)]], 8500);
@@ -209,7 +204,6 @@ function install(Capsule, send) {
     if (!state || state.id !== source || !prepared?.draft) return;
     if (state.copying) return state.draft;
     state.draft = prepared.draft + (state.before.trim() ? '\n\n未发送的草稿：\n' + state.before : '');
-    state.referenceOnly = prepared.referenceOnly;
     if (!sameSource(state)) return;
     state.copying = write(state.draft).then(success => {
       state.copied = success;
@@ -247,7 +241,7 @@ function install(Capsule, send) {
         document.execCommand('insertText', false, state.draft);
         await new Promise(resolve => requestAnimationFrame(resolve));
         if (current() === target && textOf(el).includes(state.id)) {
-          const hint = state.referenceOnly ? '未取到摘要，已附原会话 ID。' : '确认后再发送。';
+          const hint = state.granted ? '新对话可回读原对话，确认后发送。' : '发送时会按原会话 ID 申请读取。';
           if (!state.copied) return recovery(state, '已填入新会话，剪贴板写入失败。' + hint);
           return notice('交接词已复制并填入新会话。' + hint, [], 4400);
         }
@@ -265,7 +259,8 @@ function install(Capsule, send) {
       await state.copying;
       if (pending !== state) return;
       const target = reply?.target;
-      if (!valid(target) || target === source) return recovery(state, reply?.error || '暂时无法换窗。');
+      if (!valid(target) || target === source) return recovery(state, reply?.error || '暂时无法打开新对话。');
+      state.granted = reply.granted === true;
       if (!sameSource(state) || !state.draft) return recovery(state, '新会话已创建，当前输入已保留。');
       if (state.before.trim() && !state.copied) {
         return recovery(state, '新会话已创建。复制失败，已保留原草稿。', target);
@@ -297,7 +292,7 @@ function install(Capsule, send) {
     try { saved = JSON.parse(sessionStorage.getItem(marker)); sessionStorage.removeItem(marker); } catch { return; }
     if (!saved || pending || !valid(reply?.target) || !valid(source) || saved.target !== reply.target ||
         Date.now() - saved.time > 30000 || location.pathname !== '/c/' + reply.target) return;
-    const state = pending = {id:source, draft:reply.draft, copied:saved.copied, referenceOnly:reply.referenceOnly};
+    const state = pending = {id:source, draft:reply.draft, copied:saved.copied, granted:reply.granted === true};
     busy(true);
     try { await fill(state,reply.target,null); } finally { finish(state); }
   };
@@ -367,7 +362,9 @@ export async function connectComposerPage(discovery) {
   return client;
 }
 
-async function attachHandoff(discover, connect, onLost, resume) {
+// Only the trusted desktop button reaches this path. The MCP createEmpty
+// action and the copy-only panel never grant access on their own.
+async function attachHandoff(discover, connect, onLost, resume, request) {
   const discovery = await discover({ force: true, timeoutMs: 700 });
   if (!discovery?.matched || !discovery.verified) return null;
   const page = await connect(discovery);
@@ -402,17 +399,30 @@ async function attachHandoff(discover, connect, onLost, resume) {
         JSON.stringify(event.payload) + ',' + JSON.stringify(data) + ')').catch(() => null);
       const reply = await quickHandoff(event.payload, { onDraft: stage });
       if (stale) return;
+      let delivered = reply;
       if (reply.target) {
         clearTimeout(resume.timer);
         const draft = (await (prepared || stage(reply)))?.result?.value;
         if (stale) return;
-        resume.value = [event.payload, typeof draft === 'string' && draft.startsWith(reply.draft)
-          ? { ...reply, draft } : reply];
+        const included = typeof draft === 'string' && draft.startsWith(reply.draft);
+        if (included) {
+          const receipt = await within(() => request('/v1/dialogue/intent-grant', {
+            method: 'POST', scope: 'read', hook: true, hookChannel: true, hookSource: 'agy-handoff',
+            callerSessionId: reply.target, timeoutMs: 450,
+            body: { source: 'agy-handoff', callerSessionId: reply.target, targetSessionIds: [event.payload] },
+          }), 500);
+          if (stale) return;
+          const grants = receipt?.granted ?? receipt?.grants;
+          const granted = receipt?.ok === true && Array.isArray(grants) && grants.length === 1 &&
+            grants[0].scope === 'dialogue-session-only' && grants[0].targetSessionId === event.payload;
+          delivered = { ...reply, granted };
+        }
+        resume.value = [event.payload, included ? { ...delivered, draft } : delivered];
         resume.timer = setTimeout(() => { resume.value = null; }, 30000);
         resume.timer.unref?.();
       }
       await evaluate('void window.__bridgeHandoffResult(' + JSON.stringify(event.payload) +
-        ',' + JSON.stringify(reply) + ')').catch(() => {});
+        ',' + JSON.stringify(delivered) + ')').catch(() => {});
     });
     const result = await evaluate(capsuleScript());
     if (stale || result?.result?.value !== true) throw new Error('Unsupported editor');
@@ -432,7 +442,7 @@ async function attachHandoff(discover, connect, onLost, resume) {
 
 // The desktop can expose its main frame after the sidecar starts.
 export function createHandoffMonitor({
-  discover = discoverCdpTarget, connect = connectComposerPage, schedule = setTimeout,
+  discover = discoverCdpTarget, connect = connectComposerPage, schedule = setTimeout, request = callBridge,
 } = {}) {
   const resume = {};
   let active, pending, timer, retry = 0, stopped = false;
@@ -449,7 +459,7 @@ export function createHandoffMonitor({
   }
   function start() {
     if (stopped || pending || active || timer) return pending;
-    pending = attachHandoff(discover, connect, disconnected, resume).catch(() => null).then(result => {
+    pending = attachHandoff(discover, connect, disconnected, resume, request).catch(() => null).then(result => {
       pending = null;
       if (stopped) return detach(result);
       if (!result || result.stale) return retryLater();

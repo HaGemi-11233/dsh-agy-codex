@@ -284,6 +284,7 @@ const TOOLS = [
           description: 'dialogue = visible input/output; evidence = raw tool log around one turn; legacy = v0.2 DSH quote.',
         },
         fromTurn: { type: 'integer', description: 'First dialogue turn to return (1-based).' },
+        lastTurns: { type: 'integer', minimum: 1, description: 'Read the most recent N dialogue turns. Each message is a turn. For a handoff start with lastTurns: 6. Omit turn/fromTurn/toTurn.' },
         toTurn: { type: 'integer', description: 'Last dialogue turn to return (inclusive).' },
         turn: { type: 'integer', description: 'Single turn: a dialogue slice here, the evidence window in view="evidence".' },
         maxChars: { type: 'integer', description: 'Character budget for the returned text (int).' },

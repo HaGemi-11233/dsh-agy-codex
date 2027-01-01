@@ -1,8 +1,6 @@
-// Shared by the desktop composer and the manual panel. Keep a complete
-// source ID even if the trailing quote has to be truncated.
-export function handoffBrief(id, summary) {
-  const text = '请继续原任务。前序 AGY 会话 ID 为 ' + id + '。需要细节时按 ID 回看。\n' + (summary || '');
-  const bytes = new TextEncoder().encode(text);
-  return bytes.length <= 4096 ? text
-    : new TextDecoder().decode(bytes.subarray(0, 4050), { stream: true }) + '\n（已截短）';
+// The clipboard is also the next user message. Never let quoted history
+// contribute unrelated session IDs to the user-intent grant hook.
+export function handoffBrief(id) {
+  return '请用 dsh_quote_session 读取上次对话的最近 6 条消息（provider="agy"，sessionId="' + id +
+    '"，view="dialogue"，lastTurns=6）。按我最后的要求接着做，信息不足再往前读。读不到原对话请告诉我。';
 }

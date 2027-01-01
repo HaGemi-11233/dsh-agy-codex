@@ -1479,13 +1479,16 @@ function buildQuoteEnvelope(effective, resolved, exported, view, options, rawTex
     };
   }
 
+  // Anchor recent turns to this export, never to a cached preview count.
+  const lastTurns = toPositiveInt(opts.lastTurns, 0);
+  const recent = lastTurns > 0 && opts.turn == null && opts.fromTurn == null && opts.toTurn == null;
   const slice = readDialogueSlice({
     provider,
     sessionId,
     archiveRoot: effective.archiveRoot,
     dialoguePath: exported.dialoguePath,
     manifest: exported.manifest,
-    fromTurn: toIntegerOrUndefined(opts.fromTurn),
+    fromTurn: recent ? Math.max(1, turnCount - lastTurns + 1) : toIntegerOrUndefined(opts.fromTurn),
     toTurn: toIntegerOrUndefined(opts.toTurn),
     turn: toIntegerOrUndefined(opts.turn),
     charOffset: opts.charOffset,

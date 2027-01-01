@@ -2106,22 +2106,21 @@ async function newAgyConversation() {
   } catch { /* keep the copy path available offline */ }
   finally {
     state.handoffBusy = false;
-    if (button) { button.disabled = false; button.textContent = '换窗续接'; }
+    if (button) { button.disabled = false; button.textContent = '新对话继续'; }
   }
   const ok = result?.ok && result.verified && result.targetConversationId && result.targetConversationId !== id;
-  const hint = ok ? '同一工作区的新会话已建好。请复制草稿，打开「续接 · ' + id.slice(0, 8) +
-    '」并粘贴。新会话 ID 为 ' + result.targetConversationId :
+  const hint = ok ? '同一工作区的新对话已建好。请复制草稿，粘贴到新对话并发送。新对话 ID 为 ' + result.targetConversationId :
     (result?.error || '无法确认新会话。请先查看 AGY 会话列表，避免重复创建。');
   const dialog = document.createElement('dialog');
   dialog.className = 'handoff-dialog';
   dialog.onclose = () => dialog.remove();
-  dialog.innerHTML = `<h2>换窗续接</h2><p>${escHtml(hint)}</p>
+  dialog.innerHTML = `<h2>新对话继续</h2><p>${escHtml(hint)}</p>
     <p>草稿未发送。原会话保留。</p>
     <textarea class="handoff-copy-fallback-text" readonly rows="8"></textarea>
     <footer><button class="btn btn-primary" type="button">复制草稿</button>
     <button class="btn" type="button" data-close>关闭</button></footer>`;
   const box = dialog.querySelector('textarea');
-  box.value = handoffBrief(id, source.quoteSummaryMarkdown || source.lastReplyPreview || source.preview);
+  box.value = handoffBrief(id);
   const copy = dialog.querySelector('button');
   copy.onclick = async () => {
     try { await navigator.clipboard.writeText(box.value); copy.textContent = '已复制'; }
@@ -2842,7 +2841,7 @@ function renderDetail() {
                  <button type="button" class="btn btn-sm" id="btn-ide-export-ledger">导出 Token 账单</button>`
               : ''
           }
-          <button type="button" class="btn btn-sm" id="btn-quick-handoff" title="同工作区新建 AGY 会话并准备草稿，不自动发送">换窗续接</button>
+          <button type="button" class="btn btn-sm" id="btn-quick-handoff" title="在同一工作区新建 AGY 对话，复制草稿后由你发送">新对话继续</button>
           <button type="button" class="btn btn-sm" id="btn-handoff-draft" title="准备手动新会话续接草稿（本地零费用）">续接草稿</button>
           <button type="button" class="btn btn-sm btn-primary" id="btn-quote-summary">
             ${canQuoteContext() ? '@[Quote] 引用摘要' : '复制 @[Quote]'}
