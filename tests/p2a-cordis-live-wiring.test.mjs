@@ -475,7 +475,7 @@ test('ctx.inject mounts the tool surface and the inbox system-prompt digest', as
     });
     await service.toolsReady;
 
-    assert.deepEqual(live.injected, [['tools'], ['systemPrompt']], 'both injections must happen in order');
+    assert.deepEqual(live.injected, [['commands'], ['tools'], ['systemPrompt']], 'mount the session command, tools and inbox in order');
     assert.equal(service.toolsMode, 'inject');
     assert.equal(service.systemPromptHook, 'inject:systemPrompt');
 

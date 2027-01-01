@@ -588,6 +588,19 @@ export function createHostAdapter({ name = 'CLI 会话 (DSH)', version = '0.2.3'
     : new McpAppHostAdapter({ name, version, AppClass });
 }
 
+// The host may send the initial input after connect() and even after the
+// default list arrives. User selections and edits always win that race.
+export function applySessionInput(state, args) {
+  if (state.creatingNew || state.queryEdited || state.selectedId) return false;
+  if (args?.conversationId) {
+    state.selectedId = String(args.conversationId);
+    state.narrowView = 'detail';
+  }
+  if (typeof args?.query !== 'string' || args.query === state.query) return false;
+  state.query = args.query;
+  return Boolean(state.caps?.serverTools);
+}
+
 // Keep the real host handshake alive. A slow host can still finish while the
 // user sees a recovery action, without retrying a mutation or opening a socket.
 export async function connectPanel(host, doc = globalThis.document) {

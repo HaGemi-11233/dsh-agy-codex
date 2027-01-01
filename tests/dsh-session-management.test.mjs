@@ -1,0 +1,376 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { DshSessionManager } from '../dsh-plugin/lib/core/dsh-session-management.mjs';
+import { startUnifiedBridgeServer } from '../dsh-plugin/lib/core/bridge-server.mjs';
+import { createHostAdapter } from '../dsh-plugin/lib/core/dsh-host-adapter.mjs';
+import { BridgeStore } from '../dsh-plugin/lib/core/bridge-store.mjs';
+import { dispatchTool as callTool } from '../clients/agy-plugin/bin/tri-agy-mcp.mjs';
+
+const DAY = 86400000;
+const bridgeRpc = 'agy-bridge-94597da9-75ed-4417-9638-2947edb29bc4';
+
+function fixture(t) {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-sessions-'));
+  t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+  const workspaceRoot = path.join(stateDir, 'alpha');
+  const other = path.join(stateDir, 'beta');
+  const now = { time: 1700000000000 };
+  const pending = new Set(), busy = new Set(), pinned = new Set();
+  const items = [], history = new Map(), operations = [];
+  const registry = {
+    archivedSessionIds: [], pinnedSessionIds: [],
+    async archiveSession(id, options) {
+      assert.equal(options, undefined);
+      operations.push(['archive', id]);
+      if (id === 'activity') throw new Error('still active');
+      if (id !== 'unconfirmed') this.archivedSessionIds.push(id);
+    },
+    async unarchiveSession(id) {
+      operations.push(['restore', id]);
+      this.archivedSessionIds = this.archivedSessionIds.filter(x => x !== id);
+    },
+  };
+  const services = {
+    workspaceRegistry: registry,
+    sessionController: { list: async () => ({ items }) },
+    sessionQuery: { readSession: async id => history.get(id) },
+  };
+  let command, removed = 0;
+  let notify;
+  const host = { on(name, fn) {
+    assert.equal(name, 'domain/changed');
+    notify = () => fn({ domain: 'workspace', table: '', operation: 'put', value: registry });
+  }, inject(keys, fn) {
+    assert.deepEqual(keys, ['commands']);
+    fn({ commands: { register(def) { command = def; return () => removed++; } } });
+  } };
+  function makeManager() {
+    const manager = new DshSessionManager({
+      getService: key => services[key], stateDir, now: () => now.time,
+      busy: id => busy.has(id), preference: id => ({ pinned: pinned.has(id) }),
+      store: { listPendingAsks: ({ sessionId }) => pending.has(sessionId) ? [{}] : [] },
+    });
+    manager.start(host);
+    t.after(() => manager.dispose());
+    return manager;
+  }
+  const manager = makeManager();
+  const add = (sessionId, end = 'completed', cwd = workspaceRoot, tracked = true) => {
+    const item = { sessionId, cwd, updatedAt: now.time, running: false, title: 'Session ' + sessionId };
+    items.push(item);
+    const events = [];
+    history.set(sessionId, { header: { id: sessionId, cwd }, events });
+    if (tracked) manager.remember({ sessionId, workspaceRoot: cwd, clientId: 'agy' });
+    if (end) {
+      events.push({ type: 'turn/start', time: now.time },
+        { type: 'user/message', time: now.time, data: { source: { kind: 'user', rpcId: bridgeRpc }, content: 'private body' } },
+        { type: 'turn/end', time: now.time, data: { reason: { kind: end } } });
+      for (const event of events) manager.onEvent(sessionId, event);
+    }
+    return item;
+  };
+  const local = rawInput => command.handler({ agent: { session: { id: 'local' } }, rawInput });
+  add('local', '', workspaceRoot, false);
+  return { manager, makeManager, local, now, add, workspaceRoot, other, pending, busy, pinned, history, registry,
+    operations, services, notify: () => notify(), removed: () => removed, allowed: root => root === workspaceRoot };
+}
+
+test('native command classifies historical sessions, previews without changes, and persists workspace opt-in', async t => {
+  const f = fixture(t);
+  f.add('done');
+  f.add('empty', '');
+  f.add('foreign', 'completed', f.other);
+  f.add('legacy', 'completed', f.workspaceRoot, false);
+  f.now.time += DAY;
+  assert.deepEqual((await f.manager.sweep()).completed, []);
+  assert.match((await f.local('preview')).text, /Session done/);
+  assert.doesNotMatch((await f.local('preview')).text, /Session empty/);
+  assert.deepEqual(f.operations, []);
+  assert.equal((await f.local('auto on')).kind, 'success');
+  assert.deepEqual((await f.manager.sweep()).completed.map(x => x.sessionId), ['done']);
+  f.now.time += 7 * DAY;
+  assert.match((await f.local('old')).text, /历史桥调用/);
+  assert.equal((await f.local('archive foreign')).kind, 'error');
+  assert.equal((await f.local('archive local')).kind, 'error');
+  assert.deepEqual((await f.manager.sweep()).completed.map(x => x.sessionId), ['empty']);
+  assert.match((await f.local('archived')).text, /Session done/);
+  assert.equal((await f.local('restore done')).kind, 'success');
+  assert.doesNotMatch(fs.readFileSync(f.manager.file, 'utf8'), /private body|Session done|rpcId/);
+  f.manager.dispose();
+  assert.equal(f.removed(), 1);
+  const restarted = f.makeManager();
+  f.now.time += 10 * DAY;
+  const done = (await restarted.list(f.allowed)).find(row => row.sessionId === 'done');
+  assert.equal(done.keep, true);
+  assert.equal(done.automatic, true);
+  assert.equal(done.canArchive, false);
+  assert.deepEqual((await restarted.sweep()).completed, []);
+  assert.equal((await f.local('auto off')).kind, 'success');
+  assert.equal(restarted.enabled.size, 0);
+});
+
+test('explicit historical cleanup requires an all-bridge, completed, quiet transcript', async t => {
+  const f = fixture(t);
+  const old = (id, end = 'completed') => f.add(id, end, f.workspaceRoot, false);
+  old('marked');
+  old('just-title').title = 'Agent Invoke';
+  f.history.get('just-title').events[1].data.source.rpcId = 'native-ui';
+  old('adopted');
+  f.history.get('adopted').events.push({ type: 'user/message', data: {}, time: f.now.time },
+    { type: 'turn/end', data: { reason: { kind: 'completed' } }, time: f.now.time });
+  old('interrupted', 'aborted');
+  old('unreadable');
+  f.history.delete('unreadable');
+  old('empty', '');
+  old('active').running = true;
+  old('pinned'); f.registry.pinnedSessionIds.push('pinned');
+  old('typed-command'); f.history.get('typed-command').events.push({ type: 'command/run' });
+  f.add('foreign', 'completed', f.other, false);
+  f.now.time += 7 * DAY;
+  old('recent');
+  await f.local('auto on');
+  assert.deepEqual((await f.manager.sweep()).completed, []);
+  assert.deepEqual((await f.manager.sweep({ historical: true })).completed, []);
+  const preview = await f.local('preview-old');
+  assert.match(preview.text, /历史桥调用 · 已完成.*Session marked/);
+  assert.doesNotMatch(preview.text, /Agent Invoke|Session (adopted|interrupted|empty|unreadable|typed-command|recent)/);
+  assert.deepEqual(f.operations, []);
+  assert.match((await f.local('tidy-old')).text, /已归档 1 个/);
+  assert.deepEqual(f.operations, [['archive', 'marked']]);
+  assert.equal((await f.manager.list(f.allowed)).length, 0);
+  assert.equal((await f.local('restore marked')).kind, 'success');
+  assert.equal((await f.local('tidy-old')).text.includes('已归档 0 个'), true);
+});
+
+test('no auto archive for active jobs, questions, pinned, manually adopted, failed or uncertain sessions', async t => {
+  const f = fixture(t);
+  f.add('active').running = true;
+  delete f.add('unknown').running;
+  f.add('waiting'); f.pending.add('waiting');
+  f.add('bridge-job'); f.busy.add('bridge-job');
+  f.add('pinned'); f.registry.pinnedSessionIds.push('pinned');
+  f.add('pinned-view'); f.pinned.add('pinned-view');
+  f.add('human'); f.history.get('human').events[1].data.source.rpcId = 'native-ui';
+  f.add('command'); f.manager.onEvent('command', { type: 'command/run' });
+  assert.equal((await f.manager.list(f.allowed)).find(row => row.sessionId === 'command').keep, true);
+  f.add('taken'); f.manager.onEvent('taken', { type: 'user/message', data: { source: { kind: 'user' } } });
+  f.add('sub').origin = 'subagent';
+  f.add('failed', 'error'); f.add('cancelled', 'aborted');
+  f.add('unreadable'); f.history.delete('unreadable');
+  f.add('manual'); await f.local('keep manual');
+  f.add('moved').cwd = f.other;
+  f.now.time += 9 * DAY;
+  const report = await f.manager.sweep({ workspaceRoot: f.workspaceRoot });
+  assert.equal(report.completed.length, 0);
+  assert.deepEqual(f.operations, []);
+  for (const id of ['waiting', 'pinned', 'active', 'unknown', 'sub', 'moved', 'pinned-view', 'manual']) {
+    assert.equal((await f.local('archive ' + id)).kind, 'error', id);
+  }
+});
+
+test('host readback, workspace scope, manual archives and send versus cleanup races', async t => {
+  const f = fixture(t);
+  for (const id of ['owned', 'manual', 'unconfirmed', 'activity', 'sending', 'race']) f.add(id);
+  f.add('outside', 'completed', f.other);
+  const change = (sessionId, action = 'dshArchive') => f.manager.request({ sessionId, action, allowed: f.allowed });
+  assert.equal((await change('outside')).status, 404);
+  assert.equal((await change('activity')).code, 'DSH_ARCHIVE_REFUSED');
+  assert.equal((await change('unconfirmed')).code, 'DSH_ARCHIVE_UNCONFIRMED');
+  f.registry.archivedSessionIds.push('manual');
+  assert.equal((await f.manager.deliver('manual', () => assert.fail('must stay archived'))).code, 'DSH_SESSION_ARCHIVED');
+  assert.equal((await change('manual', 'dshRestore')).ok, false);
+  assert.equal((await change('owned')).archived, true);
+  assert.equal((await f.manager.list(f.allowed)).find(row => row.sessionId === 'owned').archived, true);
+  assert.equal(f.registry.archivedSessionIds.includes('owned'), true);
+  const result = await f.manager.deliver('owned', async () => {
+    assert.equal(f.registry.archivedSessionIds.includes('owned'), false);
+    return 'accepted';
+  });
+  assert.equal(result, 'accepted');
+  let finish;
+  const sending = f.manager.deliver('sending', () => new Promise(resolve => { finish = resolve; }));
+  assert.equal((await change('sending')).code, 'SESSION_BUSY');
+  finish(true);
+  await sending;
+  f.now.time += 2 * DAY;
+  f.services.sessionQuery.readSession = async id => {
+    if (id === 'race') f.registry.pinnedSessionIds.push(id);
+    return f.history.get(id);
+  };
+  await f.manager.sweep({ workspaceRoot: f.workspaceRoot });
+  assert.equal(f.registry.archivedSessionIds.includes('race'), false);
+  delete f.registry.unarchiveSession;
+  assert.equal((await change('owned')).code, 'DSH_ARCHIVE_UNAVAILABLE');
+});
+
+test('a native restore or human takeover invalidates bridge wake permission before a cold agent resolves', async t => {
+  const f = fixture(t);
+  for (const id of ['manual', 'cycled', 'taken']) f.add(id);
+  f.registry.archivedSessionIds.push('manual');
+  for (const id of ['cycled', 'taken']) assert.equal((await f.local('archive ' + id)).kind, 'success');
+  await f.registry.unarchiveSession('cycled');
+  f.notify();
+  await f.registry.archiveSession('cycled');
+  f.notify();
+  f.manager.onEvent('taken', { type: 'user/message', data: { source: { kind: 'user', rpcId: 'human' } } });
+  f.manager.dispose();
+  const restarted = f.makeManager();
+  let resolutions = 0;
+  f.services.sessionController.resolveAgent = async () => { resolutions++; };
+  for (const id of ['manual', 'cycled', 'taken']) {
+    const r = await restarted.recover(id, 'agy', f.allowed);
+    assert.equal(r.code, 'DSH_SESSION_ARCHIVED', id);
+    assert.equal(restarted.cold.has(id), true);
+    assert.equal((await restarted.deliver(id, () => assert.fail('unexpected delivery'))).code, 'DSH_SESSION_ARCHIVED');
+    assert.equal(f.registry.archivedSessionIds.includes(id), true);
+  }
+  assert.equal(resolutions, 0);
+});
+
+test('AGY MCP to DSH host: scoped list, read versus exec, native archive, wake by id and restart', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'native-dsh-'));
+  const cwd = path.join(root, 'project');
+  fs.mkdirSync(cwd);
+  const config = { port: 0, allowedWorkspaces: [cwd], jobsRoot: path.join(root, 'jobs'),
+    stateDir: path.join(root, 'state'), discoveryDir: root, discoveryFile: path.join(root, 'bridge.json') };
+  const sessionId = '019ff1aa-1a2b-7c3d-8e4f-000000000001';
+  const dshHome = path.join(root, 'dsh');
+  const sessions = path.join(dshHome, 'sessions');
+  fs.mkdirSync(sessions, { recursive: true });
+  const transcript = path.join(sessions, sessionId + '.jsonl');
+  const originalText = [
+    { cwd, role: 'user', text: 'Question' },
+    { role: 'assistant', text: 'DSH original answer' },
+  ].map(row => JSON.stringify(row)).join('\n') + '\n';
+  fs.writeFileSync(transcript, originalText);
+  config.dshSessionsRoot = sessions;
+  const actions = [];
+  const items = [{ sessionId: 'personal', cwd, running: false }];
+  const workspaces = [{ id: 'workspace', workspaceId: 'workspace', path: cwd }];
+  const registry = {
+    list: () => workspaces, get: id => workspaces.find(ws => ws.id === id), resolveByPath: () => workspaces[0],
+    archivedSessionIds: [], pinnedSessionIds: [],
+    async archiveSession(id) { actions.push('archive'); this.archivedSessionIds.push(id); },
+    async unarchiveSession(id) { actions.push('restore'); this.archivedSessionIds = this.archivedSessionIds.filter(i => i !== id); },
+  };
+  const agents = new Map();
+  const services = {
+    agents, workspaceRegistry: registry,
+    permissionPresets: { names: ['workspace-write'], set: () => true, current: () => 'workspace-write' },
+    approval: { setPolicy: () => true, getPolicy: () => 'ask' },
+    sessionController: {
+      async list() { return { items }; },
+      async create() {
+        actions.push('create');
+        agents.set(sessionId, { session: { id: sessionId, header: { id: sessionId, cwd } } });
+        items.push({ sessionId, cwd, running: false, updatedAt: Date.now() });
+        return { sessionId };
+      },
+      async prompt(input) {
+        assert.equal(input.sessionId, sessionId);
+        assert.deepEqual(registry.archivedSessionIds, []);
+        actions.push('send');
+        return { ok: true, accepted: true };
+      },
+    },
+  };
+  const ctx = { ...services, get: key => services[key] };
+  const envKey = 'DSH_AGY_CLIENT_FILE';
+  const previous = process.env[envKey];
+  const previousHome = process.env.DSH_BRIDGE_DSH_HOME;
+  process.env.DSH_BRIDGE_DSH_HOME = dshHome;
+  let server, store, adapter;
+  const stop = async () => {
+    await server?.close();
+    adapter?.dispose();
+    store?.dispose();
+  };
+  t.after(async () => {
+    await stop();
+    if (previous === undefined) delete process.env[envKey];
+    else process.env[envKey] = previous;
+    if (previousHome === undefined) delete process.env.DSH_BRIDGE_DSH_HOME;
+    else process.env.DSH_BRIDGE_DSH_HOME = previousHome;
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const start = async () => {
+    store = new BridgeStore();
+    store.registerWorkspace(cwd, { source: 'host' });
+    adapter = createHostAdapter(ctx, store);
+    server = await startUnifiedBridgeServer({ ...config, hostAdapter: adapter, store });
+    process.env[envKey] = server.discoveryFiles.agy;
+  };
+  await start();
+  const tool = async (name, args = {}) => {
+    const result = await callTool(name, { ...args, callerSessionId: 'agy-panel' });
+    const data = result.structuredContent ?? result;
+    assert.notEqual(data.ok, false, data.code || data.error);
+    return data;
+  };
+  const manage = action => tool('dsh_session_manage', { action, ...(action === 'dshList' ? {} : { sessionId }) });
+  const send = () => tool('dsh_send_message', { sessionId, text: 'new turn' });
+  const empty = await manage('dshList');
+  assert.equal(empty.available, true);
+  assert.deepEqual(empty.sessions, []);
+  const nativeRestore = registry.unarchiveSession;
+  delete registry.unarchiveSession;
+  assert.equal((await manage('dshList')).available, false);
+  registry.unarchiveSession = nativeRestore;
+  const created = await tool('dsh_create_session', { cwd, prompt: 'initial turn' });
+  assert.equal(created.sessionId, sessionId);
+  assert.deepEqual(actions, ['create', 'send']);
+  const list = await manage('dshList');
+  assert.equal(list.available, true);
+  assert.deepEqual(list.sessions.map(s => s.sessionId), [sessionId]);
+  const read = JSON.parse(fs.readFileSync(server.discoveryFiles.agy)).readSecret;
+  const visible = await fetch('http://127.0.0.1:' + server.port + '/bridge/sessions/manage?action=dshList', {
+    headers: { authorization: 'Bearer ' + read },
+  });
+  assert.equal(visible.status, 200);
+  assert.deepEqual((await visible.json()).sessions.map(s => s.sessionId), [sessionId]);
+  const denied = await fetch('http://127.0.0.1:' + server.port + '/bridge/sessions/manage', {
+    method: 'POST', headers: { authorization: 'Bearer ' + read, 'content-type': 'application/json' },
+    body: JSON.stringify({ action: 'dshArchive', sessionId }),
+  });
+  assert.ok([401, 403].includes(denied.status), String(denied.status));
+  assert.deepEqual(actions, ['create', 'send']);
+  assert.equal((await manage('dshArchive')).archived, true);
+  assert.equal((await manage('dshList')).sessions[0].archived, true);
+  await send();
+  assert.deepEqual(actions, ['create', 'send', 'archive', 'restore', 'send']);
+  await manage('dshArchive');
+  await stop();
+  await start();
+  assert.equal((await manage('dshList')).sessions[0].archived, true);
+  const quote = await callTool('dsh_quote_session', {
+    provider: 'dsh', sessionId, view: 'dialogue', callerSessionId: 'agy-panel',
+  });
+  assert.match(quote.content[0].text, /DSH original answer/);
+  assert.equal(fs.readFileSync(transcript, 'utf8'), originalText);
+  assert.deepEqual(registry.archivedSessionIds, [sessionId]);
+  // A cold host may need to resolve the agent before reading permissions.
+  const original = agents.get(sessionId);
+  agents.delete(sessionId);
+  services.sessionController.resolveAgent = async id => id === sessionId ? { agent: original } : null;
+  const policy = services.permissionPresets.current;
+  services.permissionPresets.current = () => 'read-only';
+  await assert.rejects(send, /PERMISSION_NOT_CONFIRMED|403/);
+  assert.deepEqual(registry.archivedSessionIds, [sessionId]);
+  services.permissionPresets.current = policy;
+  const restore = registry.unarchiveSession;
+  registry.unarchiveSession = async () => { throw new Error('refused'); };
+  await assert.rejects(send, /DSH_RESTORE_REFUSED/);
+  registry.unarchiveSession = async () => {};
+  await assert.rejects(send, /DSH_RESTORE_UNCONFIRMED/);
+  registry.unarchiveSession = restore;
+  services.permissionPresets.current = () => 'read-only';
+  await assert.rejects(send, /PERMISSION_NOT_CONFIRMED|403/);
+  services.permissionPresets.current = policy;
+  assert.deepEqual(registry.archivedSessionIds, [sessionId]);
+  assert.deepEqual(actions, ['create', 'send', 'archive', 'restore', 'send', 'archive']);
+  await send();
+  assert.deepEqual(actions, ['create', 'send', 'archive', 'restore', 'send', 'archive', 'restore', 'send']);
+});

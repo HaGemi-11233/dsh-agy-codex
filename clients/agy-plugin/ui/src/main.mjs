@@ -9,7 +9,7 @@ import {
   applyDocumentTheme,
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
-import { createHostAdapter, connectPanel } from './host-adapter.mjs';
+import { createHostAdapter, connectPanel, applySessionInput } from './host-adapter.mjs';
 
 // P0 Wave 0: 本面板只承载 Bridge 会话首屏。设置入口由侧栏按钮打开独立设置对话框，
 // 启动时不再把会话页包装成设置页。
@@ -37,6 +37,7 @@ const state = {
   selectedSession: null,
   selectedId: '',
   query: '',
+  queryEdited: false,
   bridgeOnline: null,
   warmSessionIds: [],
   loadingList: false,
@@ -1213,6 +1214,129 @@ function renderManagerSlotHtml() {
   return `${alerts}${toolbar}${supported ? dispatchHistoryHtml() : ''}`;
 }
 
+// Fetch native DSH state only when requested. The CLI startup path is independent.
+function openDshSessions() {
+  if (document.getElementById('dsh-session-dialog')) return;
+  const dialog = document.createElement('dialog');
+  dialog.className = 'dsh-sessions';
+  dialog.id = 'dsh-session-dialog';
+  dialog.setAttribute('aria-labelledby', 'dsh-session-title');
+  dialog.innerHTML = `<header><h2 id="dsh-session-title">DSH 会话</h2>
+      <button class="btn btn-sm" data-refresh>刷新</button><button class="btn btn-sm" data-close>关闭</button></header>
+    <div class="dsh-tools">
+      <input type="search" class="search-input" aria-label="查找 DSH 会话" placeholder="搜索标题、工作区或会话 ID" />
+      <div class="dsh-tabs" role="group" aria-label="会话分类"></div>
+    </div>
+    <div class="dsh-notice" role="status" aria-live="polite"></div>
+    <div class="dsh-results"></div>
+    <footer>只显示本桥创建的 DSH 会话。归档会隐藏会话，历史仍可按 ID 引用。<br>
+      在 DSH 用 <code>/bridge preview-old</code> 预览历史桥调用，<code>/bridge tidy-old</code> 整理。
+      用 <code>/bridge auto on</code> 开启当前工作区自动归档。</footer>`;
+  document.body.append(dialog);
+  const query = dialog.querySelector('input');
+  const notice = dialog.querySelector('.dsh-notice');
+  const results = dialog.querySelector('.dsh-results');
+  const tabs = dialog.querySelector('.dsh-tabs');
+  const refresh = dialog.querySelector('[data-refresh]');
+  let rows = [];
+  let available = false;
+  let active = 'current';
+  let pending = false;
+  const groups = [
+    ['current', '当前', row => !row.archived && row.status !== 'kept'],
+    ['kept', '已保留', row => !row.archived && row.status === 'kept'],
+    ['archived', '已归档', row => row.archived],
+  ];
+
+  function draw() {
+    const needle = query.value.trim().toLowerCase();
+    const filtered = rows.filter(row => [row.title, row.workspaceRoot, row.sessionId, row.label]
+      .some(value => String(value || '').toLowerCase().includes(needle)));
+    tabs.innerHTML = groups.map(([id, label, matches]) =>
+      `<button data-tab="${id}" aria-pressed="${id === active}">${label} <span>${filtered.filter(matches).length}</span></button>`
+    ).join('');
+    const matches = groups.find(([id]) => id === active)[2];
+    const visible = filtered.filter(matches);
+    const items = visible.map(row => {
+      const id = escHtml(row.sessionId);
+      const at = row.updatedAt ? new Date(row.updatedAt).toLocaleDateString() : '';
+      const button = (action, title) => `<button class="btn btn-sm" data-action="${action}"${pending ? ' disabled' : ''}>${title}</button>`;
+      return `<article data-id="${id}">
+        <div class="dsh-row-top"><strong>${escHtml(row.title || row.sessionId)}</strong>
+          <span class="dsh-state" data-state="${escHtml(row.status)}">${escHtml(row.label)}</span></div>
+        <div class="dsh-path" title="${escHtml(row.workspaceRoot)}">${escHtml(row.workspaceRoot)}</div>
+        <div class="dsh-row-bottom"><span>${escHtml(at)} · 自动归档${row.automatic ? '开' : '关'}</span>
+          ${button('copy', '复制 ID')}
+          ${!available || row.archived || row.pinned ? '' : row.keep ? button('dshRelease', '取消保留') :
+            row.status === 'kept' ? '' : button('dshKeep', '保留')}
+          ${available && row.canArchive ? button('dshArchive', '归档') : ''}
+          ${available && row.canRestore ? button('dshRestore', '恢复') : ''}
+        </div>
+      </article>`;
+    }).join('');
+    results.innerHTML = items || (pending ? '' :
+      `<p class="empty-state">${needle ? '没有匹配的会话' : '此分类暂无会话'}</p>`);
+  }
+
+  async function call(action, sessionId) {
+    const response = await app.callServerTool({
+      name: 'dsh_session_manage', arguments: { action, ...(sessionId ? { sessionId } : {}) },
+    });
+    const data = response?.structuredContent;
+    if (!data || response?.isError || data.ok === false) {
+      throw new Error(data?.error || data?.message || '无法管理 DSH 会话，请检查桥连接和权限。');
+    }
+    return data;
+  }
+  async function load(action, id) {
+    if (pending) return;
+    pending = true;
+    refresh.disabled = true;
+    notice.textContent = action ? '正在更新会话…' : '正在读取 DSH 会话…';
+    draw();
+    try {
+      const result = action ? await call(action, id) : null;
+      if (!dialog.open) return;
+      const data = await call('dshList');
+      if (!Array.isArray(data.sessions) || typeof data.available !== 'boolean') throw new Error('请同步更新 DSH 桥插件。');
+      if (!dialog.open) return;
+      available = data.available;
+      rows = data.sessions;
+      const messages = { dshArchive: '已归档，可在已归档分类恢复。', dshRestore: '已恢复，默认保留。', dshKeep: '已保留。', dshRelease: '已取消保留。' };
+      notice.textContent = !available ? '宿主未提供可验证的归档能力，当前只读。' :
+        result?.persisted === false ? '宿主状态已更新，本地记录保存失败。' : messages[action] || '';
+    } catch (error) {
+      notice.textContent = String(error?.message || error);
+    } finally {
+      pending = false;
+      refresh.disabled = false;
+      if (dialog.open) draw();
+    }
+  }
+
+  query.addEventListener('input', draw);
+  dialog.addEventListener('click', async event => {
+    const button = event.target.closest('button');
+    if (!button) return;
+    if (button.hasAttribute('data-close')) return dialog.close();
+    if (button.hasAttribute('data-refresh')) return load();
+    if (button.dataset.tab) {
+      active = button.dataset.tab;
+      results.scrollTop = 0;
+      return draw();
+    }
+    const id = button.closest('article')?.dataset.id;
+    if (!id) return;
+    if (button.dataset.action === 'copy') {
+      try { await navigator.clipboard.writeText(id); notice.textContent = '已复制会话 ID。'; }
+      catch { notice.textContent = id; }
+    } else await load(button.dataset.action, id);
+  });
+  dialog.addEventListener('close', () => dialog.remove(), { once: true });
+  dialog.showModal();
+  void load();
+}
+
 function renderSessionManagerSlot() {
   const slot = document.getElementById('session-manager-slot');
   if (!slot) return;
@@ -2336,8 +2460,9 @@ function renderSidebar() {
   if (!slot.querySelector('.session-list')) {
     slot.innerHTML = `
       <div class="search-bar">
-        <input id="search-input" class="search-input" type="search" placeholder="搜索 CLI 会话 / 目录 / 模型..." />
+        <input id="search-input" class="search-input" type="search" placeholder="搜索会话…" title="搜索标题、目录或模型" />
         <button type="button" class="btn btn-sm" id="btn-refresh">刷新</button>
+        <button type="button" class="btn btn-sm" id="btn-dsh-sessions">DSH 会话</button>
         <button type="button" class="btn btn-sm" id="btn-bridge-settings">插件设置</button>
       </div>
       <div class="sidebar-controls">
@@ -2386,6 +2511,7 @@ function bindSidebarEvents() {
   const search = document.getElementById('search-input');
   if (search) {
     search.addEventListener('input', (e) => {
+      state.queryEdited = true;
       state.query = e.target.value;
     });
     search.addEventListener('keydown', (e) => {
@@ -2402,6 +2528,7 @@ function bindSidebarEvents() {
   document.getElementById('btn-bridge-settings')?.addEventListener('click', () => {
     void openSettingsDialog();
   });
+  document.getElementById('btn-dsh-sessions')?.addEventListener('click', openDshSessions);
   const managerSlot = document.getElementById('session-manager-slot');
   if (managerSlot) {
     managerSlot.addEventListener('change', (e) => {
@@ -3121,13 +3248,10 @@ function render() {
 
 // Register handlers BEFORE connect()
 app.ontoolinput = ({ arguments: args }) => {
-  if (args?.conversationId) {
-    state.selectedId = String(args.conversationId);
-    state.narrowView = 'detail';
-  }
-  if (typeof args?.query === 'string') {
-    state.query = args.query;
-  }
+  const refresh = applySessionInput(state, args);
+  render();
+  loadFirstDetail();
+  if (refresh) void refreshList();
   render();
 };
 

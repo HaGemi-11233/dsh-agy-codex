@@ -4,6 +4,27 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { listCliSessions, panelEntry, openPanel } from '../clients/agy-plugin/bin/lib/cli-sessions.mjs';
+import { applySessionInput } from '../clients/agy-plugin/ui/src/host-adapter.mjs';
+
+test('late session launch arguments refresh the active list without overwriting a user action', () => {
+  const args = { conversationId: 'target', query: 'focused' };
+  const blank = () => ({ query: '', selectedId: '', caps: { serverTools: {} } });
+  const state = blank();
+  assert.equal(applySessionInput(state, args), true);
+  assert.equal(state.selectedId, 'target');
+  assert.equal(state.narrowView, 'detail');
+  assert.equal(state.query, 'focused');
+  assert.equal(applySessionInput(state, args), false);
+  const early = { ...blank(), caps: null };
+  assert.equal(applySessionInput(early, args), false);
+  assert.equal(early.selectedId, 'target');
+  assert.equal(early.query, 'focused');
+  for (const user of [{ queryEdited: true, query: 'mine' }, { selectedId: 'other' }, { creatingNew: true }]) {
+    const edited = { ...blank(), ...user };
+    assert.equal(applySessionInput(edited, args), false);
+    assert.deepEqual(edited, { ...blank(), ...user });
+  }
+});
 
 test('only unfiltered launches may return a pending packet and cancel a slow read', async () => {
   assert.equal(panelEntry('dsh_cli_sessions', {}), 'sessions');

@@ -83,7 +83,7 @@ function createMockCordis({ failPrompt = false } = {}) {
         assert.ok(signal instanceof AbortSignal);
         signal.throwIfAborted();
         assert.equal(request.sessionId, hostSession.header.id);
-        assert.match(request.requestId, /^[a-f0-9-]{36}$/);
+        assert.match(request.requestId, /^tri-bridge-[a-f0-9-]{36}$/);
         assert.ok(['queue', 'steer'].includes(request.mode));
         assert.equal(request.content.length, 1);
         assert.equal(request.content[0].type, 'text');

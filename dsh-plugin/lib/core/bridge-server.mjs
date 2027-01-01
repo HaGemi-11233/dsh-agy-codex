@@ -74,6 +74,7 @@ import {
   restoreSettingsInheritance,
 } from './plugin-settings.mjs';
 import { BridgeSessionManager, isSessionAuthorized } from './session-manager.mjs';
+import { DshSessionManager } from './dsh-session-management.mjs';
 import { HandoffDraftManager } from './handoff-draft.mjs';
 import { buildPilotCapabilityView, createPilotCoordinator } from './pilot-coordinator.mjs';
 import { createProductionModelAdapters, createDispatchModelCatalogCache, probeDispatchModelCatalog } from './model-catalog.mjs';
@@ -1062,6 +1063,20 @@ export async function startUnifiedBridgeServer(options = {}) {
       : new BridgeSessionManager(
           customSettingsRoot ? { statePath: path.join(stateDir, 'bridge-session-manager.json') } : {},
         );
+  const dshSessions = new DshSessionManager({
+    stateDir: !customSettingsRoot && asText(opts.discoveryDir).trim() && discoveryDir
+      ? path.join(discoveryDir, 'bridge-state') : stateDir,
+    store,
+    getService: name => hostAdapter?.getService?.(name),
+    preference: id => sessionManager.getDisplayPreference?.(id),
+    busy: id => {
+      for (const job of jobRuntime?.jobs?.values?.() || []) {
+        if (!job.settled && (job.callerSessionId || job.metadata?.sessionId) === id) return true;
+      }
+      return false;
+    },
+  });
+  hostAdapter?.attachDshSessions?.(dshSessions);
 
   /**
    * Locate an optional host conversation service. Without one the handoff
@@ -5195,6 +5210,11 @@ export async function startUnifiedBridgeServer(options = {}) {
     return record;
   }
 
+  async function recoverDshSession(ctx, id, caller) {
+    return hostAdapter?.recoverManagedSession?.(id, ctx.clientId, root =>
+      authorizeWorkspacePolicy('exec', { workspaceRoot: root, targetPath: root, caller }).ok === true);
+  }
+
   async function handleSessionCreate(ctx) {
     const body = ctx.body && typeof ctx.body === 'object' ? ctx.body : {};
     const identity = requireCallerSession(ctx, body);
@@ -5248,9 +5268,15 @@ export async function startUnifiedBridgeServer(options = {}) {
     const waitClamped = requestedWaitSec > 150;
 
     // Share only creation and prompt delivery. Each caller owns its wait budget and receipt.
-    const create = () => hostAdapter && typeof hostAdapter.createSession === 'function'
-      ? hostAdapter.createSession(payload)
-      : store.createSession(payload);
+    const create = async () => {
+      if (payload.sessionId) {
+        const denied = await recoverDshSession(ctx, payload.sessionId, identity.caller);
+        if (denied) return denied;
+      }
+      return hostAdapter && typeof hostAdapter.createSession === 'function'
+        ? hostAdapter.createSession(payload)
+        : store.createSession(payload);
+    };
     const existing = requestId && (pendingSessionCreates.get(requestId) || readSessionCreateIdempotency(requestId));
     let baseResult;
     let idempotentHit = false;
@@ -5353,6 +5379,8 @@ export async function startUnifiedBridgeServer(options = {}) {
     const body = ctx.body && typeof ctx.body === 'object' ? ctx.body : {};
     const identity = requireCallerSession(ctx, body);
     if (!identity.ok) return identity.outcome;
+    const denied = await recoverDshSession(ctx, body.sessionId, identity.caller);
+    if (denied) return { status: denied.status || 403, body: denied };
     const target = store.getSession(body.sessionId);
     if (target && target.clientId !== ctx.clientId) {
       return {
@@ -5847,8 +5875,20 @@ export async function startUnifiedBridgeServer(options = {}) {
     return roots;
   }
 
+  async function manageDsh(ctx, action, sessionId = '') {
+    const caller = callerFromRequest(ctx);
+    const scope = action === 'dshList' ? 'read' : 'exec';
+    const result = await dshSessions.request({
+      action, sessionId,
+      allowed: (root, record) => !!root && record?.clientId === ctx.clientId &&
+        authorizeWorkspacePolicy(scope, { targetPath: root, workspaceRoot: root, caller }).ok === true,
+    });
+    return { status: result.status || 200, body: result };
+  }
+
   async function handleSessionsManageGet(ctx) {
     const source = requestSource(ctx);
+    if (source.action === 'dshList') return manageDsh(ctx, 'dshList');
     const workspaceRoot = asText(source.workspaceRoot).trim() || asText(source.cwd).trim();
     const status = asText(source.status).trim().toLowerCase();
     const provider = asText(source.provider).trim().toLowerCase();
@@ -5914,6 +5954,7 @@ export async function startUnifiedBridgeServer(options = {}) {
         body: { ok: false, code: 'SESSION_ID_REQUIRED', error: 'sessionId is required' },
       };
     }
+    if (['dshArchive', 'dshRestore', 'dshKeep', 'dshRelease'].includes(action)) return manageDsh(ctx, action, sessionId);
     if (!['pin', 'unpin', 'autoFold', 'hostArchive', 'manualTakeover'].includes(action)) {
       return {
         status: 400,
@@ -6561,6 +6602,7 @@ export async function startUnifiedBridgeServer(options = {}) {
     healthRefreshTimer.unref?.();
   }
 
+  dshSessions.start(hostAdapter?.ctx);
   const handle = {
     ok: true,
     service: SERVICE_NAME,
@@ -6600,6 +6642,7 @@ export async function startUnifiedBridgeServer(options = {}) {
     dialogueLibrary,
     dialogueSyncScheduler,
     sessionManager,
+    dshSessions,
     handoffDraftManager,
     settingsPath: explicitSettingsPath || resolveSettingsPaths(process.env).settingsPath,
     bridgeStateDir: stateDir,
@@ -6616,6 +6659,7 @@ export async function startUnifiedBridgeServer(options = {}) {
     async close() {
       if (closed) return { ok: true, alreadyClosed: true };
       closed = true;
+      dshSessions.dispose();
       serverClosed = true;
       if (healthRefreshTimer) {
         clearInterval(healthRefreshTimer);

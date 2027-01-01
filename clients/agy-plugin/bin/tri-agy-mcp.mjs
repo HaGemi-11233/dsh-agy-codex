@@ -853,7 +853,7 @@ const TOOLS = [
   {
     name: 'dsh_session_manage',
     description:
-      'List bridge workspace groups, sessions and DSH -> AGY/Codex dispatch history, or set a session display preference (pin/unpin/autoFold/hostArchive/manualTakeover).',
+      'List bridge workspace groups, sessions and DSH -> AGY/Codex dispatch history, or set a session display preference (pin/unpin/autoFold/hostArchive/manualTakeover). Use dshList/dshArchive/dshRestore/dshKeep/dshRelease for native DSH sessions.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -866,6 +866,7 @@ const TOOLS = [
             'autoFold',
             'hostArchive',
             'manualTakeover',
+            'dshList', 'dshArchive', 'dshRestore', 'dshKeep', 'dshRelease',
             'createEmpty',
             'reconcile',
             'archive',
@@ -3129,7 +3130,7 @@ async function dispatchToolImpl(toolName, args, context) {
     const trackAAction = TRACK_A_ACTIONS[action] || TRACK_A_ACTIONS[action.toLowerCase()] || '';
     if (
       trackAAction === '' &&
-      !['list', 'pin', 'unpin', 'autoFold', 'hostArchive', 'manualTakeover'].includes(action)
+      !['list', 'pin', 'unpin', 'autoFold', 'hostArchive', 'manualTakeover', 'dshList', 'dshArchive', 'dshRestore', 'dshKeep', 'dshRelease'].includes(action)
     ) {
       return failResult({
         tool: toolName,
@@ -3216,15 +3217,16 @@ async function dispatchToolImpl(toolName, args, context) {
       if (payloadOut.ok === false) out.isError = true;
       return out;
     }
-    if (action === 'list') {
-      const result = await callToolBridge('/bridge/sessions/manage', {
+    if (action === 'list' || action === 'dshList') {
+      const path = action === 'dshList' ? '/bridge/sessions/manage?action=dshList' : '/bridge/sessions/manage';
+      const result = await callToolBridge(path, {
         scope: 'read',
         method: 'GET',
         timeoutMs: 30_000,
         ...(callerTicket !== '' ? { callerTicket } : {}),
       });
       const sparse = compactResponse(result, { verbose });
-      return okResult({ ...sparse, _route: '/bridge/sessions/manage', _scope: 'read' });
+      return okResult({ ...sparse, _route: path, _scope: 'read' });
     }
     const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId.trim() : '';
     if (sessionId === '') {

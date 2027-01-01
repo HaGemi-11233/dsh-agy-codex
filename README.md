@@ -98,6 +98,25 @@ npm run install:dry-run
 
 ---
 
+## 整理 DSH 工作区里的 Bridge 会话
+
+在 DSH 输入 `/bridge` 查看当前工作区的桥会话、状态和完整 ID。想清理以前留下的 Agent Invoke 会话，先用 `/bridge preview-old` 核对清单，再用 `/bridge tidy-old` 一次归档。**归档只从工作区隐藏会话，保留原文和会话 ID。**
+
+| 在 DSH 输入 | 用途 |
+| --- | --- |
+| `/bridge old` | 分类查看旧会话。加页码翻页，例如 `/bridge old 2`。仅凭标题或普通 UUID 无法确认来源时，需按 ID 手动处理。 |
+| `/bridge preview-old`、`/bridge tidy-old` | 预览、批量整理历史会话。仅处理用户消息全部带桥调用标记、最后一轮已完成且静置满 7 天的会话。 |
+| `/bridge preview`、`/bridge tidy` | 预览、立即整理本桥登记的会话。已完成的会话静置 24 小时，未发过消息的空会话静置 7 天。 |
+| `/bridge auto on`、`/bridge auto off` | 按工作区开启或关闭定时整理，默认关闭。开启后约 1 分钟首次检查，之后每小时检查。只处理 `preview` 范围。 |
+| `/bridge keep <ID>`、`/bridge release <ID>` | 保留会话或取消保留。请填完整 ID。 |
+| `/bridge archive <ID>`、`/bridge archived`、`/bridge restore <ID>` | 手动归档、查看归档列表、恢复并保留。 |
+
+定时和批量整理会跳过运行中、等待答复或审批、置顶、人工接手、异常中止和无法核实的会话。手动归档也不会强停任务。宿主缺少归档服务时，不会直接改写工作区文件。
+
+在 AGY 打开 **Bridge 会话 → DSH 会话**，可按工作区、标题或 ID 搜索当前客户端创建且有权管理的会话。面板用 `dsh_session_manage` 的 `dshList` 读取清单，`dshArchive`、`dshRestore`、`dshKeep`、`dshRelease` 需要执行权限。首屏先显示会话或设置框架，后台补齐数据，打开 DSH 会话时才读管理清单。
+
+按 ID 引用已归档内容仍需原有的读取授权，引用不会恢复会话。向本桥创建并归档的会话按原 ID 续发时，桥会核对工作区和当前权限，确认宿主恢复成功后再投递。用户在 DSH 原生界面手动归档的会话和未登记的历史会话，请先在 DSH 恢复。
+
 ## 变更记录（版本里程碑）
 
 - **对话库与稀疏回传（Wave 3 增量）**

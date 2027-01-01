@@ -1103,6 +1103,10 @@ export class DshHostAdapter {
           notes,
         };
       }
+      if (!requestedId && !created.reused) {
+        this.dshSessions?.remember({ sessionId, workspaceRoot: created.workspaceRoot, clientId: created.clientId,
+          threadOrConvId, permissionMode, approvalPolicy });
+      }
     }
 
     const result = {
@@ -1178,7 +1182,7 @@ export class DshHostAdapter {
       const abortController = new AbortController();
       const request = {
         sessionId,
-        requestId: randomUUID(),
+        requestId: `tri-bridge-${randomUUID()}`,
         mode,
         content: [{ type: 'text', text }],
       };
@@ -1262,13 +1266,14 @@ export class DshHostAdapter {
     const effectiveMode = requestedMode === 'auto' ? (running ? 'steer' : 'queue') : requestedMode;
 
     // One host request per message. A local transcript is not a delivery receipt.
-    const delivery = await this.#deliverPrompt({
+    const send = () => this.#deliverPrompt({
       sessionId, text, mode: effectiveMode, interrupt, timeoutMs: opts.timeoutMs,
     });
+    const delivery = this.dshSessions ? await this.dshSessions.deliver(sessionId, send) : await send();
     const offline = !this.getService('sessionController') && effectiveMode === 'queue';
     if (!delivery.ok && !offline) {
       return { ok: false, sessionId, mode: effectiveMode, queued: false, accepted: false,
-        transport: 'host', degraded: true, code: delivery.code, notes: delivery.notes };
+        transport: 'host', degraded: true, code: delivery.code, ...(delivery.error ? { error: delivery.error } : {}), notes: delivery.notes };
     }
     const appended = this.store.appendMessage(sessionId, {
       role: 'user', text,
@@ -1280,6 +1285,29 @@ export class DshHostAdapter {
       transport: delivery.ok ? 'host' : 'store', degraded: !delivery.ok,
       method: delivery.ok ? delivery.method : 'store.appendMessage', notes: delivery.notes,
     };
+  }
+
+  async recoverManagedSession(sessionId, clientId, allowed) {
+    const id = asText(sessionId).trim();
+    if (!id) return null;
+    const recovered = await this.dshSessions?.recover(id, clientId, allowed);
+    if (!recovered?.ok) return recovered;
+    if (this.store.getSession(id)) return null;
+    const { workspaceRoot, permissionMode, approvalPolicy, threadOrConvId } = recovered.record;
+    const restored = this.store.createSession({ sessionId: id, workspaceRoot, clientId,
+      permissionMode, approvalPolicy, threadOrConvId, bindThread: false });
+    if (!restored.ok) return restored;
+    const session = this.store.getSession(id);
+    session.hostManaged = true;
+    session.running = recovered.running;
+    this.#recordPermissionOutcome(id, { ok: true, verification: 'readback' },
+      { hostSessionId: id, permissionMode, approvalPolicy });
+    this.dshSessions.cold.delete(id);
+    return null;
+  }
+
+  attachDshSessions(manager) {
+    this.dshSessions = manager;
   }
 
   /** Attach (or replace) the shared JobRuntime used for callback delivery. */
@@ -2394,6 +2422,7 @@ export class DshHostAdapter {
       const id = session?.id ?? session?.header?.id ?? payload.sessionId ?? payload.session?.id ?? payload.data?.sessionId;
       const type = asText(payload.type).trim().toLowerCase();
       const data = payload.data ?? payload;
+      this.dshSessions?.onEvent(id, payload);
       if (type === 'turn/start') record(id, true);
       else if (type === 'turn/end') record(id, false);
       else if (typeof payload.running === 'boolean') record(id, payload.running);
