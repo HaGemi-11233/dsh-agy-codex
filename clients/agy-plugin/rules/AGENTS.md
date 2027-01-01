@@ -56,7 +56,7 @@
 | `dsh_send_message` | 追发提示（`auto`/`steer`/`queue`），`interrupt:true` 硬打断 | `dsh_send_message({ sessionId?, text, mode?, interrupt? })` |
 | `tri_status` | 桥/构建/驱动在线性与计数；**仅在派发失败或排查异常时调用，勿作每次派发前门禁** | `tri_status({})` |
 | `dsh_cancel_turn` | 取消 DSH 当前运行回合 | `dsh_cancel_turn({ sessionId? })` |
-| `dsh_quote_session` | 按 Session ID 读 **DSH/AGY/Codex** 任一端的纯对话（`view:"dialogue"`，可按轮切片）或工具证据（`view:"evidence"` + `turn`）；多宿主同 ID 拒绝静默选错 | `dsh_quote_session({ sessionId, provider?: "auto"\|"dsh"\|"agy"\|"codex", view?, fromTurn?, toTurn?, turn?, maxChars? })` |
+| `dsh_quote_session` | 按 Session ID 读 **DSH/AGY/Codex** 任一端的纯对话（`view:"dialogue"`，可按轮切片）或工具证据（`view:"evidence"` + `turn`）；多宿主同 ID 拒绝静默选错 | `dsh_quote_session({ sessionId, provider?: "auto"\|"dsh"\|"agy"\|"codex", view?, lastTurns?, fromTurn?, toTurn?, turn?, maxChars? })` |
 | `dsh_dialogue_library` | 三端对话库只读检索；`list → search → dsh_quote_session` **零转换闭环**；翻页只用 `cursor` | `dsh_dialogue_library({ action: "list"\|"search"\|"status", query?, providers?, scope?: "current"\|"allowed"\|"all", limit?, cursor?, jobId?, verbose? })` |
 | `dsh_dialogue_sync` | 触发**异步**后台增量同步（立即 `202 + jobId`）；**不暴露 `force`** | `dsh_dialogue_sync({ providers?, sinceMs?, limit?, concurrency? })` |
 | `dsh_cli_sessions` | 打开 CLI 会话与配额面板；附带受鉴权过滤的轻量 `hostSessions` 摘要（不隐式触发全量同步） | |
@@ -134,7 +134,8 @@
 
    - **精准小读留 AGY**：已知 1–3 个文件（<30KB）或架构决策必看源码，用免云端审查的原生 `read_file` **同轮并行读完**，禁止单文件串行切碎增加回合。
    - **写后零整文件重读**：DSH 改完代码后一律由宿主 `dsh_exec` 末尾附 `git diff --stat` / 关键 diff 验收，严禁 AGY 用 `read_file` 整文件重读刚写完的代码。
-   - **单会话对话优先切片**：用户给出 Session ID、要看某会话的「可见输入输出 / 纯对话 / 历史讨论」时，一律 `dsh_quote_session({ sessionId, provider: "auto", view: "dialogue", fromTurn?, toTurn? })`，**禁止直接读原生** `transcript_full.jsonl` / `rollout-*.jsonl`；`provider:"auto"` 撞多宿主会返回 `AMBIGUOUS_SESSION_ID`，按 `candidates` 显式指定宿主即可。
+   - **单会话对话优先切片**。已知宿主就指定它，未知用 `dsh_quote_session({ sessionId, provider: "auto", view: "dialogue" })`，重名按 `candidates` 选宿主。**禁止直接读原生** `transcript_full.jsonl` / `rollout-*.jsonl`。
+   - 只在等用户操作时简述进度和下一步，如“已同步登录修复，请重启客户端。回复后我会核对登录日志。”勿逐轮写交接稿。原对话直接按反馈继续，新对话先按提示的 `lastTurns` 读一次，缺什么补什么。空闲不代表已操作，历史只供参考。
    - **工具原始日志才用 evidence**：仅在用户追问某轮的工具调用/命令/输出时切 `view: "evidence"` 并给 `turn`（可加 `maxChars` 限长）。
 9. **轮次压制与 W2 Read Guard（强制）**：
    - 独立只读操作必须同轮并发发出，压制单工具串行轮次；`update_focus` / `update_steps` 禁止单独占工具轮次，必须与实质工具同轮并行（1–2 步简单任务直接跳过）。

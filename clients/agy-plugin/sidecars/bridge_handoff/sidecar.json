@@ -4,7 +4,7 @@
     "start.mjs"
   ],
   "display_name": "Bridge 新对话继续",
-  "description": "在同一工作区开新对话，复制并填入续聊提示。允许新对话回读原对话的文字，先看最近 6 条。可带上草稿，由你发送。",
+  "description": "在同一工作区开新对话并填入提示。等你验证时先读上一条回复，其他情况先读最近 6 条。可带上草稿，由你发送。",
   "has_web_ui": false,
   "restart_policy": "always"
 }

@@ -3,9 +3,54 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { listCliSessions, assignCliTask, linkCliHandoff, withParentTasks, panelEntry, openPanel } from '../clients/agy-plugin/bin/lib/cli-sessions.mjs';
+import { waitingForUserCheck, listCliSessions, assignCliTask, linkCliHandoff, withParentTasks, panelEntry, openPanel } from '../clients/agy-plugin/bin/lib/cli-sessions.mjs';
+import { quickHandoff } from '../clients/agy-plugin/bin/lib/quick-handoff.mjs';
+import { buildIntentGrantBody } from '../clients/agy-plugin/bin/hook-pre-invocation.mjs';
 import { applySessionInput } from '../clients/agy-plugin/ui/src/host-adapter.mjs';
 import { taskGroups } from '../clients/agy-plugin/ui/src/session-controls.mjs';
+
+test('a short verification handoff survives idle time without copying or writing history', async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-wait-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const from = 'aaaaaaaa-3333-4333-8333-111111111111';
+  const to = 'bbbbbbbb-3333-4333-8333-222222222222';
+  const logs = path.join(home, 'brain', from, '.system_generated', 'logs');
+  fs.mkdirSync(logs, { recursive:true });
+  const file = path.join(logs, 'transcript_full.jsonl');
+  const reply = { source:'MODEL', type:'PLANNER_RESPONSE',
+    content:'已同步登录修复，请重启客户端。回复后我会核对登录日志和版本。' };
+  const earlier = JSON.stringify({ source:'USER_EXPLICIT', type:'USER_INPUT', content:'长'.repeat(50000) });
+  const transcript = earlier + '\n' + JSON.stringify(reply) + '\n';
+  fs.writeFileSync(file, transcript);
+  const idle = new Date(Date.now() - 360000);
+  fs.utimesSync(file, idle, idle);
+  const waiting = id => waitingForUserCheck(id, [home]);
+  const result = await quickHandoff(from, { waiting, create:async () =>
+    ({ ok:true, verified:true, targetConversationId:to }), link:async () => {} });
+  assert.equal(result.waiting, true);
+  assert.match(result.draft, /lastTurns=1\b/);
+  assert.ok(!result.draft.includes('登录'));
+  const intent = buildIntentGrantBody({conversationId:to,prompt:result.draft + '\n已重启，附另一个 ID ' + to});
+  assert.deepEqual(intent,{source:'agy-handoff',callerSessionId:to,targetSessionIds:[from]});
+  assert.deepEqual(fs.readdirSync(logs), ['transcript_full.jsonl']);
+  assert.equal(fs.readFileSync(file, 'utf8'), transcript);
+  fs.appendFileSync(file, JSON.stringify({type:'SYSTEM_MESSAGE',content:'Usage footer'}));
+  assert.equal(await waiting(from), true);
+  for (const event of [
+    { source:'USER_EXPLICIT', type:'USER_INPUT', content:'已重启' },
+    { ...reply, content:'已经验证通过，无需重启。' },
+    { ...reply, content:'已完成。请不要重启客户端，稍后我会检查。' },
+    { ...reply, content:'请试试看。' },
+    { ...reply, content:'已解决。', thinking:reply.content },
+    { ...reply, source:'TOOL' }, { ...reply, tool_calls:[{}] },
+  ]) {
+    fs.writeFileSync(file, transcript + JSON.stringify(event));
+    assert.equal(await waiting(from), false, JSON.stringify(event));
+  }
+  fs.writeFileSync(file, transcript + '{"incomplete":');
+  assert.equal(await waiting(from), false);
+  assert.equal(await waiting('../elsewhere'), false);
+});
 
 test('preserve an explicit task through a new handoff without merging lookalike titles or editing transcripts', async t => {
   const cliHome = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-task-'));

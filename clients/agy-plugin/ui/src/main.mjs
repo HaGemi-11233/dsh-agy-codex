@@ -2120,7 +2120,7 @@ async function newAgyConversation() {
     <footer><button class="btn btn-primary" type="button">复制草稿</button>
     <button class="btn" type="button" data-close>关闭</button></footer>`;
   const box = dialog.querySelector('textarea');
-  box.value = handoffBrief(id);
+  box.value = handoffBrief(id, result?.waiting);
   const copy = dialog.querySelector('button');
   copy.onclick = async () => {
     try { await navigator.clipboard.writeText(box.value); copy.textContent = '已复制'; }

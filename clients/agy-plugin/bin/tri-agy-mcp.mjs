@@ -284,7 +284,7 @@ const TOOLS = [
           description: 'dialogue = visible input/output; evidence = raw tool log around one turn; legacy = v0.2 DSH quote.',
         },
         fromTurn: { type: 'integer', description: 'First dialogue turn to return (1-based).' },
-        lastTurns: { type: 'integer', minimum: 1, description: 'Read the most recent N dialogue turns. Each message is a turn. For a handoff start with lastTurns: 6. Omit turn/fromTurn/toTurn.' },
+        lastTurns: { type: 'integer', minimum: 1, description: 'Read the most recent N dialogue turns. Each message is a turn. Follow the handoff prompt: 1 for a pending user check, otherwise 6. Omit turn/fromTurn/toTurn.' },
         toTurn: { type: 'integer', description: 'Last dialogue turn to return (inclusive).' },
         turn: { type: 'integer', description: 'Single turn: a dialogue slice here, the evidence window in view="evidence".' },
         maxChars: { type: 'integer', description: 'Character budget for the returned text (int).' },
@@ -3119,7 +3119,7 @@ async function dispatchToolImpl(toolName, args, context) {
         }
         if (payload.quickHandoff === true) {
           const reply = await quickHandoff(sourceConversationId);
-          result = reply.target ? { ok: true, verified: true, targetConversationId: reply.target }
+          result = reply.target ? { ok: true, verified: true, targetConversationId: reply.target, waiting: reply.waiting }
             : { ok: false, error: reply.error };
         } else {
           const input = { sourceConversationId };

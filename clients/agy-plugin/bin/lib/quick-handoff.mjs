@@ -2,7 +2,7 @@ import { handoffBrief } from './handoff-brief.mjs';
 import { readFileSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { discoverCdpTarget } from './cdp-discovery.mjs';
-import { linkCliHandoff } from './cli-sessions.mjs';
+import { linkCliHandoff, waitingForUserCheck } from './cli-sessions.mjs';
 import { callBridge } from './bridge-client.mjs';
 import { createEmptyHandoffConversation, reconcileUncertainConversation } from './conversation-service.mjs';
 
@@ -23,7 +23,8 @@ export async function quickHandoff(id, deps = {}) {
   if (!uuid.test(id)) return { error: '这里是新会话，暂时没有内容可交接。' };
   if (awaiting.has(id)) return awaiting.get(id);
   const promise = (async () => {
-    const prepared = { draft: handoffBrief(id) };
+    const waiting = await within(() => (deps.waiting || waitingForUserCheck)(id), 150);
+    const prepared = { draft: handoffBrief(id, waiting), waiting: waiting === true };
     if (deps.onDraft) await within(() => deps.onDraft(prepared), 600);
     const now = new Date();
     const pad = n => String(n).padStart(2, '0');

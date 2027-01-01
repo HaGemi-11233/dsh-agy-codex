@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { readdir, readFile, stat } from 'node:fs/promises';
+import { open, readdir, readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { callBridge } from './bridge-client.mjs';
@@ -296,7 +296,7 @@ export function normalizeToolCalls(toolCalls) {
   });
 }
 
-async function readSummariesMap(cliHome) {
+async function readSummariesMap(cliHome, id) {
   const map = new Map();
   const dbPath = join(cliHome, 'conversation_summaries.db');
   if (!existsSync(dbPath)) return map;
@@ -306,12 +306,11 @@ async function readSummariesMap(cliHome) {
     db = new DatabaseSync(dbPath, { open: true, readOnly: true });
     // 不按 app_data_dir 过滤：IDE / CLI / 桌面共用同一张摘要表，列本身可能不存在于旧库，
     // 因此只挑选与来源无关的公共列，并在 SQL 层完全不引用 app_data_dir。
-    const rows = db
-      .prepare(
-        `SELECT conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status
-         FROM conversation_summaries`,
-      )
-      .all();
+    const query = db.prepare(
+      `SELECT conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status
+       FROM conversation_summaries` + (id ? ' WHERE conversation_id = ? LIMIT 1' : ''),
+    );
+    const rows = id ? query.all(id) : query.all();
     for (const r of rows) {
       if (r?.conversation_id) {
         map.set(String(r.conversation_id), r);
@@ -703,15 +702,79 @@ export async function assignCliTask({ sessionIds, taskName, roots = discoverDefa
   }
 }
 
+// A continuation already identifies the source. Avoid a catalog scan or a
+// full transcript read just to choose the first quote and inherit its group.
+async function handoffFile(id, specs) {
+  for (const spec of specs) {
+    const logs = join(spec.path, 'brain', id, '.system_generated', 'logs');
+    for (const name of ['transcript_full.jsonl', 'transcript.jsonl']) {
+      const file = join(logs, name);
+      try {
+        const info = await stat(file);
+        if (info.isFile() && info.size) return { spec, file };
+      } catch { /* Try the next native layout. */ }
+    }
+  }
+  return null;
+}
+
+async function handoffEdge(file, tail) {
+  const fd = await open(file, 'r');
+  try {
+    const { size } = await fd.stat();
+    const bytes = Buffer.alloc(Math.min(size, 32768));
+    const start = tail ? size - bytes.length : 0;
+    const { bytesRead } = await fd.read(bytes, 0, bytes.length, start);
+    if (bytesRead !== bytes.length) return '';
+    const text = bytes.toString('utf8');
+    if (bytes.length === size) return text;
+    // Never parse a partial record at a chunk boundary.
+    const cut = tail ? text.indexOf('\n') : text.lastIndexOf('\n');
+    return cut < 0 ? '' : tail ? text.slice(cut + 1) : text.slice(0,cut);
+  } finally { await fd.close(); }
+}
+
+// Inspect only the latest final reply on demand. No history leaves this
+// function and elapsed time alone never implies that a user test is done.
+export async function waitingForUserCheck(id, roots = discoverDefaultRoots()) {
+  if (!isValidConversationId(id)) return false;
+  try {
+    const row = await handoffFile(id, normalizeRootSpecs(roots, resolveCliHome()));
+    if (!row) return false;
+    const tail = await handoffEdge(row.file, true);
+    // The host can append a usage footer after a final reply. Never look
+    // past a newer user message, unfinished tool step, or broken record.
+    const lines = tail.trimEnd().split('\n');
+    let step;
+    do {
+      if (!lines.length) return false;
+      step = JSON.parse(lines.pop());
+    } while (step?.type === 'SYSTEM_MESSAGE' && step.status !== 'ERROR');
+    if (step?.source !== 'MODEL' || step.type !== 'PLANNER_RESPONSE' ||
+        step.injected || step.synthetic || step.status === 'ERROR' || step.tool_calls?.length) return false;
+    const text = typeof step.content === 'string' ? step.content.trim() : '';
+    if (!text || text.length > 800 || /\x60{3}|^\s*>|[“「"]请/m.test(text)) return false;
+    const closing = text.slice(-280).replace(/[*_]/g, '');
+    const ask = /请[^。！？\n]{0,48}?(?:重启|重开|重新打开|试用|试一下|实测|测试|验证|复测|点击|点一下|确认|反馈|回复)/.exec(closing);
+    if (!ask || /(?:不用|无需|不必|不要|不需要|勿)/.test(ask[0])) return false;
+    if (!/(?:已完成|已经|已修|已改|已更新|已同步|已安装|已部署|已上线|已通过|测试通过|验证通过|待验证)/.test(text)) return false;
+    const next = closing.slice(ask.index + ask[0].length);
+    return /(?:我会|我将|我再|我来|将自动|再帮你)[^。！？\n]{0,65}(?:检查|核对|复查|排查|验证|复测|探针|继续|修复|定位|确认|比对|测试)/.test(next);
+  } catch { return false; }
+}
+
 // A verified handoff can precede the first transcript of its new target.
 export async function linkCliHandoff(source, target, roots = discoverDefaultRoots()) {
   if (!isValidConversationId(source) || !isValidConversationId(target) || source === target) return;
   try {
     const specs = normalizeRootSpecs(roots, resolveCliHome());
-    const row = (await Promise.all(specs.map(scanRoot))).flat().find(item => item.cid === source);
+    const row = await handoffFile(source, specs);
     if (!row) return;
-    const card = await sessionCard(row, await readSummariesMap(row.spec.path));
-    const label = card.title.replace(/\s+/g, ' ').trim().slice(0, 60) || '接续任务';
+    const meta = (await readSummariesMap(row.spec.path, source)).get(source);
+    const title = String(meta?.title || '').trim() ||
+      summarizeTranscriptLines(await handoffEdge(row.file, false)).firstUser.slice(0,46) ||
+      stripPromptEnvelope(String(meta?.preview || '')).slice(0,46);
+    const label = title.replace(/\s+/g, ' ').trim().slice(0, 60) || '接续任务';
     await saveTask(specs, [source, target], label + ' · ' + source.slice(0, 8), true);
   } catch { /* Metadata failure does not invalidate a successful handoff. */ }
 }

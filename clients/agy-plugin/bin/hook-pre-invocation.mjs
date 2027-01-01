@@ -438,7 +438,7 @@ export function buildIntentGrantBody(input, env = process.env, deps = {}) {
   const ids = extractSessionIdsFromUserText(userText);
   if (ids.length === 0) return null;
   // Refresh only the original read grant, even if a carried draft mentions other IDs.
-  const handoff = userText.startsWith(handoffBrief(ids[0]));
+  const handoff = userText.startsWith(handoffBrief(ids[0])) || userText.startsWith(handoffBrief(ids[0], true));
   const targetSessionIds = handoff ? [ids[0]] : ids;
   const callerSessionId = firstString(
     safeInput.conversationId,
