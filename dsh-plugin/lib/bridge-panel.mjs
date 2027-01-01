@@ -34,7 +34,7 @@ async function resultPreview(runtime, id) {
   } finally { await handle.close(); }
 }
 
-export function createBridgePanel({ runtime, providers, ignoreQuota = () => false }) {
+export function createBridgePanel({ runtime, sessions, providers, ignoreQuota = () => false }) {
   const routes = new Map();
   const recent = new Map();
   const known = job => providers.includes(job?.provider) &&
@@ -85,6 +85,28 @@ export function createBridgePanel({ runtime, providers, ignoreQuota = () => fals
     }
   }
   async function handle(endpoint, input) {
+    if (endpoint === 'history') {
+      const manager = sessions?.();
+      if (!manager) return invalid('DSH 会话服务尚未就绪，请稍后刷新。');
+      const action = input?.action || 'list';
+      let result;
+      if (action === 'scan') {
+        result = await manager.indexAgents();
+      } else if (action === 'archive') {
+        result = await manager.tidyAgents(input.ids);
+      } else if (action === 'restore' || action === 'auto') {
+        const row = (await manager.agentHistory()).find(r => r.id === input.id);
+        if (!row) return invalid('找不到这条调用记录，请刷新。');
+        if (action === 'auto') result = manager.setAuto(row.root, input.value);
+        else if (row.canRestore) result = await manager.change('dshRestore', row.id, {
+          local: true, allowed: (_cwd, record) => record?.sessionId === row.id && record.archivedByBridge,
+        });
+        else return invalid('请在 DSH 中恢复手动归档的会话。');
+      } else if (action !== 'list') return invalid('未知的历史操作。');
+      if (result && !result.ok) return invalid(result.error);
+      return success({ rows: await manager.agentHistory(), count: result?.count, unreadable: result?.unreadable,
+        archived: result?.archived, skipped: result?.skipped });
+    }
     if (endpoint === 'route') {
       const id = input?.session;
       if (typeof id !== 'string' || !id.trim() || id.length > 200) return invalid('请先打开一个 DSH 会话。');
@@ -125,7 +147,7 @@ export function mountBridgePanel(ctx, panel, sessionIdOf) {
     // Shared /api Fetch routes are owner-only in both the desktop and web carriers.
     const routes = scope.connection?.fetch;
     if (!routes?.register) return;
-    for (const method of ['route', 'list', 'detail']) {
+    for (const method of ['route', 'list', 'detail', 'history']) {
       const endpoint = 'bridge-panel/' + method;
       routes.register({
         path: '/api/' + endpoint, methods: ['POST'], requestBody: 'buffered',

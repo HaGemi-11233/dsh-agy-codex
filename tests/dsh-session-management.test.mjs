@@ -5,6 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { registerUnifiedDshTools } from '../dsh-plugin/lib/tools/dsh-tools.mjs';
 import { DshSessionManager } from '../dsh-plugin/lib/core/dsh-session-management.mjs';
+import { addReceipt, matchAgentSession, normalizeSessionSnapshot } from '../dsh-plugin/lib/core/agent-history.mjs';
 import { startUnifiedBridgeServer } from '../dsh-plugin/lib/core/bridge-server.mjs';
 import { createHostAdapter } from '../dsh-plugin/lib/core/dsh-host-adapter.mjs';
 import { BridgeStore } from '../dsh-plugin/lib/core/bridge-store.mjs';
@@ -78,6 +79,105 @@ function fixture(t) {
   return { manager, makeManager, local, now, add, workspaceRoot, other, pending, busy, pinned, history, registry,
     operations, services, notify: () => notify(), removed: () => removed, allowed: root => root === workspaceRoot };
 }
+
+test('normalize known host envelopes without accepting conflicting workspace, parent or missing data', () => {
+  const cwd = os.tmpdir(), named = { sessionId: 'native', workspaceRoot: cwd }, plain = { id: 'native', cwd };
+  const events = [{ type: 'turn/end', data: { reason: { kind: 'completed' } } }];
+  for (const snapshot of [
+    { header: plain, events }, { session: plain, events }, { session:{ header: named, events } },
+    { session: { header: plain }, events }, { ...named, events }, { session: named, header: plain, events },
+  ]) {
+    const normal = normalizeSessionSnapshot(snapshot);
+    assert.equal(normal.header.id, 'native');
+    assert.equal(normal.header.cwd, cwd);
+  }
+  for (const conflict of [
+    { session: { ...plain, id: 'other' } }, { session:{ cwd:path.join(cwd,'other') } },
+    { parentSessionId: 'parent' }, { session: { origin:'subagent' } }, { inheritedEventCount:1 },
+    { header: { id: 'native' }, session: { cwd } }, { events:null }, { events:[{type:'user/message'}] },
+    { session: { header: named, events: [] } }, { cwd:'relative' }, { session: { carved: true } },
+  ]) assert.equal(normalizeSessionSnapshot({ header:plain, events, ...conflict }), null);
+});
+
+test('unrecognized plugin messages, mixed headers and missing histories remain untouched', async t => {
+  const f = fixture(t);
+  for (const id of ['mixed', 'missing', 'unknown', 'context-with-rpc']) f.add(id);
+  f.history.get('mixed').session = { sessionId: 'someone-else', workspaceRoot:f.workspaceRoot };
+  f.history.delete('missing');
+  for (const [id,source] of [['unknown',{kind:'plugin:other'}],['context-with-rpc',{kind:'runtime-context',rpcId:'someone'}]]) {
+    f.history.get(id).events.splice(1,0,{type:'user/message',data:{source}});
+  }
+  f.now.time += 9 * DAY;
+  assert.equal((await f.manager.tidyAgents(['mixed','missing','unknown','context-with-rpc'])).archived, 0);
+  assert.deepEqual(f.operations, []);
+});
+
+test('desktop session headers and injected context do not prevent verified cleanup', async t => {
+  const f = fixture(t);
+  const row = f.add('native');
+  const original = f.history.get(row.sessionId);
+  const context = { type: 'user/message', time: f.now.time, data: { source: { kind:'runtime-context' } } };
+  original.events.splice(2, 0, context);
+  f.history.set(row.sessionId, { session: original.header, events: original.events });
+  f.manager.onEvent(row.sessionId, context);
+  assert.equal(f.manager.records.get(row.sessionId).keep, undefined);
+  f.now.time += DAY + 1;
+  assert.equal((await f.manager.tidyAgents(['native'])).archived, 1);
+  assert.equal((await f.manager.agentHistory())[0].canRestore, true);
+});
+
+test('legacy Agent Invoke proof ties the project, initiating session and wave together without granting remote access', async t => {
+  const f = fixture(t);
+  const id = 'f5738cc5-8fed-4441-81aa-22ce99954cf0';
+  const index = new Map();
+  const inputs = ['left', 'right', 'manual', 'later', 'elsewhere', 'aborted', 'expiry'];
+  for (const key of inputs) {
+    f.add(key, key === 'aborted' ? 'aborted' : 'completed', key === 'elsewhere' ? f.other : f.workspaceRoot, false);
+    const original = f.history.get(key), event = original.events[1];
+    event.data.source.rpcId = 'legacy-' + key;
+    event.data.content = [{ type: 'text', text: 'Implement routine ' + key }];
+    original.header.createdAt = f.now.time;
+    if (key === 'manual') original.events.push({ ...event, data: { ...event.data, source: { kind:'user', rpcId:'desktop-ui' } } });
+    f.history.set(key, { session: original.header, events: original.events });
+  }
+  addReceipt(index, { type: 'PLANNER_RESPONSE', created_at: f.now.time, step_index: 5, tool_calls: [{
+    name:'call_mcp_tool', args: { ServerName:'dsh-bridge_dsh', ToolName:'dsh_dispatch_chunks',
+      Arguments:{ cwd: f.workspaceRoot, chunks: inputs.map(key=>({ title:key+' v1.2.3', prompt:'Implement routine '+key })) } },
+  }] }, id, new Map([[id, '应用适配']]));
+  f.now.time += 3 * DAY;
+  assert.equal((await f.manager.indexAgents(index)).count, 6);
+  const rows = await f.manager.agentHistory();
+  assert.equal(rows.length, 6);
+  assert.equal(rows.find(x => x.id === 'left').series, '应用适配');
+  assert.equal(rows.find(x => x.id === 'right').seriesId, id);
+  assert.ok(rows.every(x => x.batch === '5' && x.version === 'v1.2.3'));
+  assert.ok(!rows.find(x=>x.id==='manual').candidate);
+  assert.equal((await f.manager.list(f.allowed)).length, 0);
+  assert.equal(await f.manager.recover('left','agy', f.allowed), null);
+  assert.deepEqual(f.operations, []);
+  for (const r of f.manager.records.values()) r.cleanupUntil = f.now.time + (r.sessionId === 'expiry' ? -1 : DAY);
+  f.pinned.add('right');
+  f.history.get('later').events[1].data.content[0].text = 'Edited after preview';
+  await f.manager.resumeCleanup();
+  await f.manager.resumeCleanup();
+  assert.deepEqual(f.operations, [['archive', 'left']]);
+  assert.ok((await f.local('restore left')).kind === 'success');
+  assert.equal((await f.manager.tidyAgents(['left'])).archived, 0);
+  assert.equal((await f.manager.indexAgents(index)).count, 0);
+  assert.ok(!fs.readFileSync(f.manager.file, 'utf8').includes('Implement routine'));
+});
+
+test('a title or conflicting parent receipts cannot identify an old human conversation', () => {
+  const index = new Map(), cwd = os.tmpdir();
+  const event = { type:'user/message', time:1500, data:{ source:{kind:'user',rpcId:'ui'}, content:'sample prompt only' } };
+  const snapshot = { header: { id:'old', cwd, createdAt:1500, title:'Agent Invoke' }, events:[event] };
+  assert.equal(matchAgentSession(snapshot, index), null);
+  for (const id of ['f5738cc5-8fed-4441-81aa-22ce99954cf0','f5738cc5-8fed-4441-81aa-22ce99954cf1']) {
+    addReceipt(index,{type:'PLANNER_RESPONSE',created_at:1500,tool_calls:[{name:'call_mcp_tool',
+      args:{ ServerName:'dsh', ToolName:'dsh_create_session', Arguments:{ cwd, prompt:event.data.content } } }]},id);
+  }
+  assert.equal(matchAgentSession(snapshot, index), null);
+});
 
 test('one dispatched batch retains its common origin even when workers use separate thread bindings', async t => {
   const f = fixture(t);

@@ -629,6 +629,7 @@ async function bootPlugin(ctx, config) {
   // Probes are computed once so the inject callback can mount synchronously.
   const bridgePanel = createBridgePanel({
     runtime: () => serverHandle.jobRuntime,
+    sessions: () => serverHandle.dshSessions,
     providers: ['agy', 'codex'],
     ignoreQuota: app => ignoresQuota(readSharedSettings(), app),
   });

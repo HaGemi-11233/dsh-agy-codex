@@ -169,11 +169,15 @@ export async function connectComposerPage(discovery) {
   const client = new EventEmitter();
   client.targetId = discovery.target.id;
   const pending = new Map();
+  let closed = false;
   let seq = 0;
   const close = () => {
+    if (closed) return;
+    closed = true;
     for (const request of pending.values()) request.reject(new Error('CDP_DISCONNECTED'));
     pending.clear();
     if (socket.readyState < WebSocket.CLOSING) socket.close();
+    client.emit('disconnected');
   };
   client.close = close;
   socket.addEventListener('close', close);
@@ -212,33 +216,85 @@ export async function connectComposerPage(discovery) {
   return client;
 }
 
-let attached;
-export async function startQuickHandoff() {
-  if (attached || !process.env.ANTIGRAVITY_LS_ADDRESS || !process.env.ANTIGRAVITY_CSRF_TOKEN) return;
-  let page;
+async function attachHandoff(discover, connect, onLost) {
+  const discovery = await discover({ force: true, timeoutMs: 700 });
+  if (!discovery?.matched || !discovery.verified) return null;
+  const page = await connect(discovery);
+  if (!page) return null;
+  let stale = false;
+  const lost = () => {
+    if (stale) return;
+    stale = true;
+    page.close();
+    onLost(page);
+  };
+  page.once('disconnected', lost);
   try {
-    page = await connectComposerPage(await discoverCdpTarget());
-    if (!page) return;
     const { frameTree } = await page.send('Page.getFrameTree', {});
     const { executionContextId } = await page.send('Page.createIsolatedWorld', {
       frameId: frameTree.frame.id, worldName: 'bridge-quick-handoff',
     });
     if (!executionContextId) throw new Error('No isolated world');
+    page.on('Runtime.executionContextDestroyed', event => {
+      if (event.executionContextId === executionContextId) lost();
+    });
+    page.on('Runtime.executionContextsCleared', lost);
     const evaluate = expression => page.send('Runtime.evaluate', { contextId: executionContextId, expression, returnByValue: true });
     await page.send('Runtime.enable', {});
     await page.send('Runtime.addBinding', { name: binding, executionContextId });
     page.on('Runtime.bindingCalled', async event => {
-      if (event.executionContextId !== executionContextId || event.name !== binding || !uuid.test(event.payload)) return;
+      if (stale || event.executionContextId !== executionContextId || event.name !== binding || !uuid.test(event.payload)) return;
       const reply = await quickHandoff(event.payload);
       await evaluate('window.__bridgeHandoffResult(' + JSON.stringify(event.payload) + ',' + JSON.stringify(reply) + ')').catch(() => {});
     });
     const result = await evaluate(capsuleScript());
-    if (result?.result?.value !== true) throw new Error('Unsupported editor');
-    attached = { page, evaluate };
-  } catch { page?.close(); }
+    if (stale || result?.result?.value !== true) throw new Error('Unsupported editor');
+    return { page, evaluate, get stale() { return stale; } };
+  } catch {
+    lost();
+    return null;
+  }
+}
+
+// The MCP child can start before the desktop exposes its main frame. Do not
+// keep stdio alive during shutdown or poll the page once a binding is active.
+export function createHandoffMonitor({
+  discover = discoverCdpTarget, connect = connectComposerPage, schedule = setTimeout,
+} = {}) {
+  let active, pending, timer, retry = 0;
+  const delays = [400, 800, 1500, 3000, 5000, 8000, 12000];
+  function retryLater() {
+    if (timer || retry >= delays.length) return;
+    timer = schedule(() => { timer = null; return start(); }, delays[retry++]);
+    timer.unref?.();
+  }
+  function disconnected(page) {
+    if (active?.page !== page) return;
+    active = null;
+    retryLater();
+  }
+  function start() {
+    if (pending || active || timer) return pending;
+    pending = attachHandoff(discover, connect, disconnected).catch(() => null).then(result => {
+      pending = null;
+      if (!result || result.stale) return retryLater();
+      active = result;
+      retry = 0;
+    });
+    return pending;
+  }
+  async function mounted() {
+    const proof = await active?.evaluate('!!document.querySelector("[data-dsh-bridge-capsule]")').catch(() => null);
+    return proof?.result?.value === true;
+  }
+  return { start, mounted };
+}
+
+const monitor = createHandoffMonitor();
+export async function startQuickHandoff() {
+  if (process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN) await monitor.start();
 }
 
 export async function quickHandoffMounted() {
-  const proof = await attached?.evaluate('!!document.querySelector("[data-dsh-bridge-capsule]")').catch(() => null);
-  return proof?.result?.value === true;
+  return monitor.mounted();
 }

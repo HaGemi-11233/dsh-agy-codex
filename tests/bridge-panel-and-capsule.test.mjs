@@ -1,12 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createBridgePanel, mountBridgePanel } from '../dsh-plugin/lib/bridge-panel.mjs';
 import { ignoresQuota, patchSharedSettings, readSharedSettings, resolveSettingsView } from '../dsh-plugin/lib/core/plugin-settings.mjs';
 import { usageChanges } from '../dsh-plugin/lib/core/usage-policy.mjs';
-import { quickHandoff, capsuleScript } from '../clients/agy-plugin/bin/lib/quick-handoff.mjs';
+import { quickHandoff, capsuleScript, createHandoffMonitor } from '../clients/agy-plugin/bin/lib/quick-handoff.mjs';
 import { BridgeCapsuleRuntime } from '../clients/agy-plugin/bin/lib/bridge-capsule.mjs';
 
 const providers = ['agy', 'codex'];
@@ -94,6 +95,62 @@ test('DSH shows active jobs and synchronous runs, and opens results only by a kn
   assert.equal(sync.status, 'failed');
   assert.equal(sync.model, 'local-model');
   assert.equal((await panel.handle('detail', { id: sync.id })).value.text, 'failed');
+});
+
+test('AGY waits for a verified editor and reattaches once after navigation or disconnection', async () => {
+  const tasks = [], pages = [];
+  let attempts = 0;
+  const monitor = createHandoffMonitor({
+    schedule(fn) { tasks.push(fn); return { unref() {} }; },
+    discover: async opts => {
+      assert.equal(opts.force, true);
+      return { verified: true, matched: ++attempts > 1 };
+    },
+    connect: async () => {
+      const page = new EventEmitter();
+      pages.push(page);
+      page.close = () => page.emit('disconnected');
+      page.send = async method => {
+        if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } };
+        if (method === 'Page.createIsolatedWorld') return { executionContextId: 123 };
+        if (method === 'Runtime.evaluate') return { result: { value: attempts > 2 } };
+      };
+      return page;
+    },
+  });
+  await Promise.all([monitor.start(), monitor.start()]);
+  assert.equal(pages.length, 0);
+  assert.equal(tasks.length, 1);
+  await tasks.shift()();
+  assert.equal(await monitor.mounted(), false);
+  await tasks.shift()();
+  assert.equal(await monitor.mounted(), true);
+  pages.at(-1).emit('Runtime.executionContextDestroyed', { executionContextId: 321 });
+  assert.equal(tasks.length, 0);
+  pages.at(-1).emit('Runtime.executionContextDestroyed', { executionContextId: 123 });
+  pages.at(-1).close();
+  assert.equal(tasks.length, 1);
+  await tasks.shift()();
+  pages.at(-1).close();
+  await tasks.shift()();
+  assert.equal(attempts, 5);
+  assert.equal(tasks.length, 0);
+  assert.equal(await monitor.mounted(), true);
+});
+
+test('AGY stops retrying when no unique verified editor becomes available', async () => {
+  const tasks = [];
+  let connections = 0;
+  const monitor = createHandoffMonitor({
+    schedule(fn) { tasks.push(fn); return {}; },
+    discover: async () => ({ verified: false, matched: true }),
+    connect: async () => { connections++; },
+  });
+  await monitor.start();
+  for (let i = 0; i < 10 && tasks.length; i++) await tasks.shift()();
+  assert.equal(tasks.length, 0);
+  assert.equal(connections, 0);
+  assert.equal(await monitor.mounted(), false);
 });
 
 test('the AGY capsule recovers when the composer arrives after initial page loading', t => {

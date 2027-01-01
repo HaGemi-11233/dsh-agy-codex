@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { injectedContext, normalizeSessionSnapshot, matchAgentSession, readAgentReceipts, verifiedInputs } from './agent-history.mjs';
 
 export const DSH_MANAGE_ACTIONS = Object.freeze([
   'dshList', 'dshSettings', 'dshSetAuto', 'dshPreview', 'dshTidy', 'dshAssignTask',
@@ -44,6 +45,7 @@ function archiveState(registry) {
 function inspectHistory(snapshot, historicalClient = '') {
   let lastTurn = '', firstRpc = '', manual = false, touched = 0, prompts = 0;
   for (const event of snapshot.events) {
+    if (injectedContext(event)) continue;
     const source = event.data?.source;
     if (event.type === 'user/message') {
       const rpc = source?.kind === 'user' ? text(source.rpcId) : '';
@@ -124,6 +126,7 @@ export class DshSessionManager {
       sessionId, workspaceRoot, clientId, permissionMode, approvalPolicy, threadOrConvId,
       sourceConversationId: /^mcp-(agy|codex)-/.test(origin) ? '' : origin,
       batchId: text(batchId), taskTitle: text(taskTitle).slice(0, 80),
+      createdAt: this.now(),
       updatedAt: this.now(), createdByBridge: true,
     });
     this.persist();
@@ -147,7 +150,7 @@ export class DshSessionManager {
 
   onEvent(sessionId, event) {
     const record = this.records.get(sessionId);
-    if (!record || this.stopped) return;
+    if (!record || this.stopped || injectedContext(event)) return;
     if (event?.type === 'turn/start') record.end = 'running';
     else if (event?.type === 'turn/end') record.end = event.data?.reason?.kind || 'unknown';
     else if (event?.type === 'user/message' || event?.type === 'command/run') {
@@ -215,13 +218,13 @@ export class DshSessionManager {
       this.store?.listPendingApprovals?.({ sessionId: id, includeExpiredWait: true })?.length > 0;
     const archived = !!native?.archived.has(id);
     const pinned = !!native?.pinned.has(id) || pref.pinned === true;
-    const keep = !!record?.keep || (!archived && !!record?.archivedByBridge);
+    const keep = !!record?.keep || !!record?.needsReview || (!archived && !!record?.archivedByBridge);
     const protectedSession = pinned || pref.manualTakeover === true || id === current;
     const updatedAt = Math.max(stamp(item.updatedAt), stamp(record?.updatedAt), stamp(activity?.lastEventAt));
     const age = updatedAt ? this.now() - updatedAt : 0;
     const failed = record?.end && !['completed', 'pending', 'running'].includes(record.end);
     const status = archived ? 'archived' : running ? 'running' : waiting ? 'waiting' :
-      protectedSession || keep ? 'kept' : !record?.createdByBridge ? 'history' : failed ? 'failed' :
+      protectedSession || keep ? 'kept' : !record?.createdByBridge && !record?.agentInvoked ? 'history' : failed ? 'failed' :
       record.end === 'completed' ? 'completed' : age >= 7 * DAY ? 'idle' : 'recent';
     const canArchive = !!native && !archived && !running && !waiting && !protectedSession && !keep;
     return {
@@ -234,7 +237,7 @@ export class DshSessionManager {
       sourceConversationId: text(record?.sourceConversationId ?? record?.threadOrConvId),
       taskDetached: record?.taskDetached === true,
       batchId: text(record?.batchId), historical: !record?.createdByBridge,
-      candidate: canArchive && !!record?.createdByBridge &&
+      candidate: canArchive && !!(record?.createdByBridge || (record?.agentInvoked && record.fingerprint)) &&
         ((status === 'completed' && age >= DAY) || (status === 'idle' && !record.end)),
     };
   }
@@ -254,6 +257,90 @@ export class DshSessionManager {
     return rows.sort((a, b) => b.updatedAt - a.updatedAt);
   }
 
+  // Only the local owner can index historical calls. A matched receipt never
+  // grants either MCP client permission to read, resume or write another session.
+  async indexAgents(receipts) {
+    if (this.indexing || this.unreadable || this.stopped || !this.canTidy()) return unavailable();
+    this.indexing = true;
+    try {
+      const items = await this.hostItems();
+      const index = receipts || await readAgentReceipts(undefined, () => this.stopped);
+      const matches = [];
+      let unreadable = 0;
+      for (const item of items) {
+        if (this.stopped) return fail('CANCELLED', '已停止识别。');
+        if (this.records.has(item.sessionId) || item.running !== false) continue;
+        try {
+          const snapshot = await this.service('sessionQuery').readSession(item.sessionId);
+          const normalized = normalizeSessionSnapshot(snapshot);
+          if (!normalized || normalized.header.id !== item.sessionId || rootKey(normalized.header.cwd) !== rootKey(item.cwd)) {
+            unreadable++;
+            continue;
+          }
+          const match = matchAgentSession(normalized, index);
+          if (match) matches.push(match);
+        } catch { unreadable++; }
+      }
+      const added = matches.filter(m => !this.records.has(m.sessionId));
+      for (const m of added) this.records.set(m.sessionId, m);
+      if (added.length && !this.persist()) {
+        for (const m of added) this.records.delete(m.sessionId);
+        return fail('HISTORY_WRITE_FAILED', '未能保存历史索引。');
+      }
+      return { ok: true, count: added.length, unreadable };
+    } finally { this.indexing = false; }
+  }
+
+  async agentHistory() {
+    const rows = await this.list(() => true, '', null, true);
+    return rows.flatMap(row => {
+      const r = this.records.get(row.sessionId);
+      if (!r?.agentInvoked && !r?.createdByBridge && !r?.managedLegacy) return [];
+      const title = row.taskTitle || row.title;
+      const series = row.taskName || r.seriesTitle || '';
+      const label = !row.archived && r.needsReview ? '待核实' : row.label;
+      return [{
+        id: row.sessionId, project: path.basename(row.workspaceRoot) || row.workspaceRoot, projectKey: rootKey(row.workspaceRoot), root: row.workspaceRoot,
+        title, series: series || title, source: row.sourceConversationId,
+        seriesId: row.taskName ? 'task:' + row.taskName : row.sourceConversationId || row.batchId || row.sessionId,
+        batch: row.batchId || row.sessionId, created: r.createdAt || row.updatedAt,
+        version: (title + ' ' + series).match(/\bv\d+\.\d+(?:\.\d+)?\b/i)?.[0] || '',
+        app: r.sourceApp || (r.clientId === 'agy' ? 'AGY' : r.clientId === 'codex' ? 'Codex' : 'Bridge'),
+        label, archived: row.archived, canRestore: row.canRestore && !!r.archivedByBridge,
+        candidate: row.candidate, automatic: this.automatic(row.workspaceRoot),
+      }];
+    });
+  }
+
+  async tidyAgents(ids) {
+    if (!Array.isArray(ids) || !ids.length || ids.length > 2000 || !this.canTidy()) return unavailable();
+    const items = new Map((await this.hostItems()).map(item => [item.sessionId, item]));
+    let archived = 0;
+    const selected = new Set(ids);
+    for (const id of selected) {
+      const r = this.records.get(id), item = items.get(id);
+      if (!item || (!r?.agentInvoked && !r?.createdByBridge) || this.stopped) continue;
+      const result = await this.change('dshArchive', id, {
+        local: true, allowed: dir => rootKey(dir) === rootKey(r.workspaceRoot), item, automatic: true,
+      });
+      if (result.ok && !result.unchanged) archived++;
+    }
+    return { ok: true, archived, skipped: selected.size - archived };
+  }
+
+  // An offline upgrade can stage a single, expiring selection. Consume it
+  // before writing to the workspace so a restore can never replay the batch.
+  async resumeCleanup() {
+    if (this.stopped || !this.canTidy()) return;
+    const selected = [];
+    for (const r of this.records.values()) {
+      if (!r.cleanupUntil || !r.agentInvoked) continue;
+      if (r.cleanupUntil > this.now() && r.cleanupUntil <= this.now() + DAY) selected.push(r.sessionId);
+      delete r.cleanupUntil;
+    }
+    if (selected.length && this.persist()) await this.tidyAgents(selected);
+  }
+
   candidate(row, historical) {
     if (this.unreadable || !row?.canArchive) return false;
     if (!historical) return row.candidate;
@@ -264,11 +351,15 @@ export class DshSessionManager {
   async eligible(row, historical = false, clientId = '') {
     if (!this.candidate(row, historical)) return false;
     try {
-      const snapshot = await this.service('sessionQuery').readSession(row.sessionId);
-      const h = snapshot?.header;
-      if (h?.id !== row.sessionId || rootKey(h.cwd) !== rootKey(row.workspaceRoot) ||
-          h.origin === 'subagent' || h.parentSession || !Array.isArray(snapshot.events)) return false;
+      const snapshot = normalizeSessionSnapshot(await this.service('sessionQuery').readSession(row.sessionId));
+      if (!snapshot || snapshot.header.id !== row.sessionId ||
+          rootKey(snapshot.header.cwd) !== rootKey(row.workspaceRoot)) return false;
       const info = inspectHistory(snapshot, historical ? clientId : '');
+      const record = this.records.get(row.sessionId);
+      if (record?.agentInvoked && !historical) {
+        return !!record.fingerprint && record.fingerprint === verifiedInputs(snapshot) &&
+          info.lastTurn === 'completed' && this.now() - Math.max(row.updatedAt, info.touched) >= DAY;
+      }
       if (info.manual) return false;
       const age = this.now() - Math.max(row.updatedAt, info.touched);
       if (historical) return BRIDGE_RPC.test(info.firstRpc) && info.lastTurn === 'completed' && age >= 7 * DAY;
@@ -403,7 +494,7 @@ export class DshSessionManager {
     let skipped = 0;
     if (this.stopped || this.unreadable || (!root && (historical || !this.hasSchedule()))) return { completed, skipped };
     items ||= await this.hostItems();
-    const rows = await this.list(allowed, current, items, historical);
+    const rows = await this.list(allowed, current, items, true);
     const byId = new Map(items.map(item => [item.sessionId, item]));
     for (const row of rows) {
       if (this.stopped || signal?.aborted) break;
@@ -412,7 +503,7 @@ export class DshSessionManager {
         if (await this.eligible(row, historical)) completed.push(row);
       } else {
         const result = await this.change('dshArchive', row.sessionId, {
-          item: byId.get(row.sessionId), allowed, current, automatic: true, local: historical, historical,
+          item: byId.get(row.sessionId), allowed, current, automatic: true, local: true, historical,
           scheduled: !root, signal,
         });
         if (result.ok && !result.unchanged) completed.push(row);
@@ -459,6 +550,10 @@ export class DshSessionManager {
       if (typeof off === 'function') this.disposers.push(off);
       this.observeArchives(this.service('workspaceRegistry')?.archivedSessionIds);
     } catch { /* Older hosts may provide only the session events. */ }
+    if ([...this.records.values()].some(r => r.cleanupUntil)) {
+      this.cleanupTimer = setTimeout(() => { void this.resumeCleanup().catch(() => {}); }, 4000);
+      this.cleanupTimer.unref?.();
+    }
     this.schedule();
   }
 
@@ -466,6 +561,7 @@ export class DshSessionManager {
     this.stopped = true;
     this.previews.clear();
     clearTimeout(this.timer);
+    clearTimeout(this.cleanupTimer);
     for (const off of this.disposers.splice(0)) {
       try { off(); } catch { /* already detached by the host */ }
     }

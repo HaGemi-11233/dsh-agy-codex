@@ -91,6 +91,11 @@
       "peer": "dsh-plugin/lib/l2-worker-supervisor.mjs"
     },
     {
+      "id": "agent-history",
+      "source": "dsh-plugin/lib/core/agent-history.mjs",
+      "peer": "dsh-plugin/lib/agent-history.mjs"
+    },
+    {
       "id": "archive-policy",
       "source": "dsh-plugin/lib/core/archive-policy.mjs",
       "peer": "dsh-plugin/lib/archive-policy.mjs"

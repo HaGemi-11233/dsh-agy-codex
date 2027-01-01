@@ -25,10 +25,30 @@ window.__ModuleLoader__.load({
       .bridge-sessions summary{cursor:pointer;list-style:none}
       .bridge-sessions summary>span{flex:1;min-width:140px}
       .bridge-sessions summary:after{content:'⌄'}
-      .bridge-sessions details[open] summary:after{content:'⌃'}
+      .bridge-sessions details[open]>summary:after{content:'⌃'}
       .bridge-sessions pre{max-height:42vh;overflow:auto;white-space:pre-wrap;background:color-mix(in srgb,currentColor 5%,transparent);border-radius:10px;padding:14px;font:inherit;font-size:13px;line-height:1.65}
       .bridge-sessions .live{color:#478bf5}
       .bridge-sessions .failure{color:#e07852}
+      .bridge-sessions .modes{gap:4px;margin:16px 0 0;border-bottom:1px solid color-mix(in srgb,currentColor 14%,transparent)}
+      .bridge-sessions .modes button{padding:9px 12px;border:none;border-radius:0;border-bottom:2px solid transparent}
+      .bridge-sessions .modes button[aria-pressed=true]{background:transparent;color:inherit;border-color:#548cf6}
+      .bridge-sessions .project{padding:10px 0}
+      .bridge-sessions .project>summary{font-size:15px;font-weight:600;padding:7px 0}
+      .bridge-sessions .project>summary small{font-weight:400}
+      .bridge-sessions .project-head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:4px 0 14px}
+      .bridge-sessions .series{margin-left:14px;padding:12px 0 12px 14px;border-left:2px solid color-mix(in srgb,currentColor 13%,transparent);border-top:none}
+      .bridge-sessions .series[open]{border-left-color:#548cf6}
+      .bridge-sessions .series summary>span{font-weight:500}
+      .bridge-sessions .round{padding:8px 12px;margin:12px 0 0;border-radius:9px;background:color-mix(in srgb,currentColor 4%,transparent)}
+      .bridge-sessions .round footer{padding:6px 0}
+      .bridge-sessions .round footer>span{flex:1;min-width:min(100%,180px);font-size:13px}
+      .bridge-sessions .round b{font-size:12px;font-weight:500;color:color-mix(in srgb,#6695ff 76%,currentColor)}
+      .bridge-sessions .round footer+footer{border-top:1px solid color-mix(in srgb,currentColor 9%,transparent)}
+      .bridge-sessions .preview{padding:12px;margin-bottom:18px;border:1px solid #548cf680;border-radius:10px}
+      .bridge-sessions .preview>div{max-height:230px;overflow:auto;margin:12px 0}
+      .bridge-sessions .preview label{display:block;margin:6px 0;font-size:13px}
+      .bridge-sessions .preview input{min-width:0;vertical-align:middle;margin-right:8px}
+      .bridge-sessions button:disabled{opacity:.5;cursor:default}
     `;
     function Icon({ size }) {
       return h('svg', { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
@@ -81,7 +101,115 @@ window.__ModuleLoader__.load({
             catch { notify(item.thread); }
           } }, '复制 ' + names[item.provider] + ' 会话 ID'), h('small', null, notice)));
     }
-    function Panel({ rpc, open }) {
+    function grouped(items, key) {
+      const groups = new Map();
+      for (const row of items) {
+        if (!groups.has(row[key])) groups.set(row[key], []);
+        groups.get(row[key]).push(row);
+      }
+      return [...groups.values()];
+    }
+
+    function History({ rpc, open, back }) {
+      const [rows, setRows] = useState(null);
+      const [query, search] = useState('');
+      const [scope, select] = useState('');
+      const [busy, setBusy] = useState('');
+      const [message, notify] = useState('');
+      const [preview, review] = useState(null);
+      const [chosen, choose] = useState([]);
+      async function request(action, args = {}) {
+        if (busy) return;
+        setBusy(action);
+        notify('');
+        try {
+          const result = await rpc('history', { action, ...args });
+          setRows(result.rows);
+          if (action === 'scan') notify('新增 ' + result.count + ' 条已核实的调用记录。' +
+            (result.unreadable ? '另有 ' + result.unreadable + ' 条无法核实结构或来源，已跳过。' : ''));
+          if (action === 'archive') notify('已归档 ' + result.archived + ' 条，跳过 ' + result.skipped + ' 条。');
+          if (action === 'restore') notify('已恢复。自动整理会保留这条会话。');
+          review(null);
+        } catch (e) { notify(e.message || '暂时无法读取历史，请刷新。'); }
+        finally { setBusy(''); }
+      }
+      useEffect(() => { request('list'); }, []);
+      const date = t => new Date(t).toLocaleDateString('zh-CN');
+      const groupRows = grouped((rows || []).slice().sort((a,b) => b.created - a.created), 'projectKey');
+      const q = query.trim().toLowerCase();
+      const match = r => (!scope || (scope === 'archived' ? r.archived : !r.archived)) &&
+        (!q || [r.title, r.series, r.root, r.version, r.id, r.source, r.app].join(' ').toLowerCase().includes(q));
+      const visible = (rows || []).filter(match);
+      const candidates = visible.filter(r => r.candidate);
+      function series(items) {
+        const lead = items[0];
+        const rounds = grouped([...items].reverse(), 'batch');
+        const label = items.find(t => t.series)?.series || lead.title;
+        if (!items.some(match)) return null;
+        return h('details', { className: 'series', key: lead.seriesId },
+          h('summary', null, h('span', null, label), h('small', null, lead.app + ' · ' + rounds.length + ' 轮 · ' + date(lead.created))),
+          lead.source && h('footer', null, h('small', null, '发起会话 · ' + lead.source.slice(0, 8)),
+            h('button', { onClick: async () => {
+              try { await navigator.clipboard.writeText(lead.source); notify('已复制发起会话 ID。'); }
+              catch { notify(lead.source); }
+            } }, '复制来源 ID')),
+          ...rounds.map((step,i) => {
+            const hits = step.filter(match);
+            if (!hits.length) return null;
+            const versions = [...new Set(step.map(r => r.version).filter(Boolean))];
+            return h('div', { className: 'round', key: step[0].batch },
+              h('b', null, ['第 ' + (i+1) + ' 轮', date(step[0].created), ...versions].join(' · ')),
+              ...hits.map(r => h('footer', { key: r.id }, h('span', { title: r.id }, r.title),
+                h('small', null, r.label),
+                r.canRestore && h('button', { disabled: !!busy, onClick: () => request('restore', { id:r.id }) }, '恢复'),
+                h('button', { onClick: () => open(r.id) }, '查看会话'))));
+          }));
+      }
+      function project(items) {
+        const lead = items[0], hits = items.filter(match);
+        if (!hits.length) return null;
+        const groups = grouped(items, 'seriesId');
+        const versions = new Set(hits.map(t => t.version).filter(Boolean));
+        return h('details', { className: 'project', key: lead.root },
+          h('summary', null, h('span', { title: lead.root }, lead.project),
+            h('small', null, groups.filter(xs => xs.some(match)).length + ' 个系列 · ' + (versions.size ? versions.size + ' 个版本 · ' : '') + hits.length + ' 条 · 已归档 ' + hits.filter(x => x.archived).length)),
+          h('div', { className: 'project-head' }, h('small', null, lead.root),
+            h('button', { disabled: !!busy || !!preview, 'aria-pressed': lead.automatic,
+              title: '只处理此项目中已核实的 Agent 调用，不清理手动会话。',
+              onClick: () => request('auto', { id: lead.id, value: !lead.automatic }) },
+            lead.automatic ? '自动归档 · 已开启' : '开启自动归档')),
+          ...groups.map(series));
+      }
+      return h('div', { className: 'bridge-sessions' }, h('section', null,
+        h('header', null, h('h2', null, 'Bridge 会话'), h('button', { disabled: !!busy, onClick: () => request('list') }, '刷新')),
+        h('nav', { className: 'modes' }, h('button', { onClick: back }, '外派任务'), h('button', { 'aria-pressed': true }, '调用历史')),
+        h('p', null, 'Agent 调用 · 按工作区和发起会话分组。同一批并行工作合为一轮。归档后原文和会话 ID 都会保留。'),
+        h('nav', null, h('select', { className:'bridge-route', value: scope, 'aria-label':'归档状态', onChange: e => select(e.target.value) },
+          h('option', {value:''}, '全部状态'), h('option', {value:'open'}, '未归档'), h('option',{value:'archived'}, '已归档')),
+          h('input', { type:'search', value: query, placeholder:'搜索项目、系列、任务或版本', onChange:e=>search(e.target.value) }),
+          h('button', { disabled: !!busy || !!preview, onClick: () => review('scan') }, '识别旧会话'),
+          h('button', { disabled: !!busy || !candidates.length || !!preview, onClick: () => {
+            review(candidates); choose(candidates.map(r=>r.id));
+          } }, '预览归档 · ' + candidates.length)),
+        preview && h('div', { className:'preview' },
+          preview === 'scan' ? h('p', null, '在本机比对 AGY 派发记录、工作区和 DSH 消息，找回升级前的调用关系。只建立索引，不会立即归档。') :
+          h('div', null, ...preview.map(r=>h('label',{ key:r.id },h('input',{type:'checkbox', checked:chosen.includes(r.id),
+            onChange:e=>choose(e.target.checked?[...chosen,r.id]:chosen.filter(id=>id!==r.id))}), r.project + ' · ' + r.title))),
+          h('footer', null, h('button', { disabled: !!busy, onClick:()=>review(null) }, '取消'),
+            preview === 'scan' ? h('button', { disabled: !!busy, onClick:()=>request('scan') }, '开始识别') :
+              h('button', { disabled: !!busy || !chosen.length, onClick:()=>request('archive',{ ids:chosen }) }, '确认归档 ' + chosen.length + ' 条'))),
+        h('p', { role:'status' }, busy ? (busy==='scan'?'正在本机核对调用记录…':'正在处理…') : message),
+        !busy && !visible.length && h('p', null, rows?.length ? '没有匹配的调用记录。' : '暂无记录。升级前用过 Bridge，可以先点「识别旧会话」。'),
+        ...groupRows.map(project),
+        h('p', null, '自动归档会跳过运行中、待确认、置顶、保留和人工接手的会话。已完成的调用静置 24 小时后才会整理，空会话需静置 7 天。')));
+    }
+
+    function Panel(props) {
+      const [history, show] = useState(false);
+      return history ? h(History, { ...props, back: () => show(false) }) : h(Outbound, { ...props, history: () => show(true) });
+    }
+
+    function Outbound({ rpc, open, history }) {
       const [data, update] = useState(null);
       const [term, search] = useState('');
       const [app, filter] = useState('');
@@ -107,6 +235,7 @@ window.__ModuleLoader__.load({
         [row.title, names[row.provider], row.project, row.model, row.thread, row.session].join(' ').toLowerCase().includes(term.toLowerCase())) || [];
       return h('div', { className: 'bridge-sessions' }, h('section', null,
         h('header', null, h('h2', null, 'Bridge 会话'), h('button', { onClick: () => refresh(v => v + 1) }, '刷新')),
+        h('nav', { className:'modes' }, h('button', { 'aria-pressed':true }, '外派任务'), h('button', { onClick: history }, '调用历史')),
         h('p', null, '从 DSH 外派的工作。展开任务查看结果，或回到原会话继续。'),
         h('nav', null, ...Object.entries({ all: '全部', active: '进行中', done: '已结束' }).map(([key, label]) =>
           h('button', { key, 'aria-pressed': tab === key, onClick: () => select(key) }, label)),
