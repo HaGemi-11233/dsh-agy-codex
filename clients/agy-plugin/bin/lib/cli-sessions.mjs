@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
@@ -604,18 +604,32 @@ function taskHome(roots) {
   return (roots.find(root => root.sourceApp === 'cli') || roots[0]).path;
 }
 
-async function readTaskLabels(roots) {
-  const path = join(taskHome(roots), 'bridge-session-tasks.db');
-  if (!existsSync(path)) return new Map();
-  let db;
+// Task labels must be readable when the CLI and the panel run different
+// Node versions. Only the original preview index needs node:sqlite.
+async function loadTaskIndex(home) {
+  const file = join(home, 'bridge-session-tasks.json');
+  if (existsSync(file)) {
+    const rows = JSON.parse(readFileSync(file, 'utf8'));
+    if (!Array.isArray(rows) || !rows.every(row => Array.isArray(row) && row.length === 2
+      && isValidConversationId(row[0]) && typeof row[1] === 'string')) throw new Error('Invalid task index');
+    return new Map(rows);
+  }
+  const legacy = join(home, 'bridge-session-tasks.db');
+  if (!existsSync(legacy)) return new Map();
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(legacy, { readOnly: true });
   try {
-    const { DatabaseSync } = await import('node:sqlite');
-    db = new DatabaseSync(path, { readOnly: true });
     return new Map(db.prepare('SELECT id, label FROM tasks').all().map(row => [row.id, row.label]));
+  } finally {
+    db.close();
+  }
+}
+
+async function readTaskLabels(roots) {
+  try {
+    return await loadTaskIndex(taskHome(roots));
   } catch {
     return new Map(); // A busy or unavailable index must not block the session list.
-  } finally {
-    db?.close();
   }
 }
 
@@ -632,23 +646,43 @@ export async function withParentTasks(result, roots = discoverDefaultRoots()) {
 }
 
 async function saveTask(roots, ids, label, inherit = false) {
-  const { DatabaseSync } = await import('node:sqlite');
   const home = taskHome(roots);
   mkdirSync(home, { recursive: true });
-  const db = new DatabaseSync(join(home, 'bridge-session-tasks.db'));
-  try {
-    db.exec('PRAGMA busy_timeout=1500; BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, label TEXT NOT NULL)');
-    if (inherit) {
-      const get = db.prepare('SELECT label FROM tasks WHERE id = ?');
-      label = get.get(ids[0])?.label || label;
-      // A retried handoff must not undo a later manual assignment.
-      if (get.get(ids[1])) { db.exec('ROLLBACK'); return; }
+  const file = join(home, 'bridge-session-tasks.json');
+  // Serialize read-modify-write across CLI processes. A crash leaves the
+  // previous index intact. Reclaim only an abandoned staging file.
+  const temp = file + '.tmp';
+  let fd;
+  let committed = false;
+  for (let retry = 0; ; retry++) {
+    try {
+      fd = openSync(temp, 'wx', 0o600);
+      break;
+    } catch (err) {
+      if (err.code !== 'EEXIST' || retry >= 30) throw err;
+      const lock = statSync(temp, { throwIfNoEntry: false });
+      if (!lock) continue;
+      if (Date.now() - lock.mtimeMs >= 60_000) unlinkSync(temp);
+      else await new Promise(resolve => setTimeout(resolve, 50));
     }
-    const write = label ? db.prepare('INSERT OR REPLACE INTO tasks VALUES (?, ?)') : db.prepare('DELETE FROM tasks WHERE id = ?');
-    for (const id of ids) label ? write.run(id, label) : write.run(id);
-    db.exec('COMMIT');
+  }
+  try {
+    const tasks = await loadTaskIndex(home);
+    if (inherit) {
+      if (tasks.has(ids[1])) return; // Keep a later manual assignment.
+      label = tasks.get(ids[0]) || label;
+    }
+    for (const id of ids) label ? tasks.set(id, label) : tasks.delete(id);
+    writeFileSync(fd, JSON.stringify([...tasks]));
+    closeSync(fd);
+    fd = undefined;
+    renameSync(temp, file);
+    committed = true;
   } finally {
-    db.close();
+    if (fd !== undefined) closeSync(fd);
+    if (!committed) {
+      try { unlinkSync(temp); } catch {}
+    }
   }
 }
 
@@ -665,7 +699,7 @@ export async function assignCliTask({ sessionIds, taskName, roots = discoverDefa
     await saveTask(specs, ids, taskName.trim());
     return { ok: true, updated: ids.length, taskName: taskName.trim() };
   } catch {
-    return { ok: false, code: 'TASK_SAVE_FAILED', error: '无法保存分组，请检查本地目录是否可写，以及 Node 是否支持 SQLite。' };
+    return { ok: false, code: 'TASK_SAVE_FAILED', error: '无法保存分组，请重试，或检查本地分组文件和目录权限。' };
   }
 }
 

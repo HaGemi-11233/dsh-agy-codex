@@ -34,6 +34,7 @@ import {
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PEER = path.resolve(ROOT, '..', 'dsh-agy-bridge');
+const hasPeer = fs.existsSync(PEER);
 const UI_HTML = path.join(ROOT, 'clients', 'agy-plugin', 'ui', 'cli-sessions.html');
 const PEER_UI_HTML = path.join(PEER, 'agy-plugin', 'ui', 'cli-sessions.html');
 const MCP_JSON = path.join(ROOT, 'clients', 'codex-plugin', '.mcp.json');
@@ -107,7 +108,7 @@ const BRIDGE_BATCH_TESTS = [
 test('package.json 测试清单完整覆盖 Batch A/B/C/D 与 d-g（双仓）', () => {
   for (const [repoRoot, required, label] of [
     [ROOT, CODEX_BATCH_TESTS, 'dsh-agy-codex'],
-    [PEER, BRIDGE_BATCH_TESTS, 'dsh-agy-bridge'],
+    ...(hasPeer ? [[PEER, BRIDGE_BATCH_TESTS, 'dsh-agy-bridge']] : []),
   ]) {
     const listed = listTests(path.join(repoRoot, 'package.json'));
     assert.equal(new Set(listed).size, listed.length, `${label}: test list must not contain duplicates`);
@@ -123,11 +124,10 @@ test('package.json 测试清单完整覆盖 Batch A/B/C/D 与 d-g（双仓）', 
 
 test('会话页共享操作一致，试点按产品能力展示', () => {
   assert.ok(fs.existsSync(UI_HTML), 'clients/agy-plugin/ui/cli-sessions.html must exist');
-  assert.ok(fs.existsSync(PEER_UI_HTML), 'peer agy-plugin/ui/cli-sessions.html must exist');
   const source = normalizeLf(fs.readFileSync(UI_HTML, 'utf8'));
-  const peer = normalizeLf(fs.readFileSync(PEER_UI_HTML, 'utf8'));
+  const peer = hasPeer ? normalizeLf(fs.readFileSync(PEER_UI_HTML, 'utf8')) : null;
   assert.match(source, /codexLongWait/);
-  assert.doesNotMatch(peer, /codex|三端/i);
+  if (hasPeer) assert.doesNotMatch(peer, /codex|三端/i);
   // Check that the actual module is complete, regardless of SDK bundling or UTF-8 size.
   const script = source.match(/<script type="module">([\s\S]+?)<\/script>/)?.[1];
   assert.ok(script?.includes('ui/initialize'), 'MCP handshake must be bundled');
@@ -158,7 +158,7 @@ test('会话页共享操作一致，试点按产品能力展示', () => {
     'data-handoff-brief',
   ]) {
     assert.ok(source.includes(marker), `compiled cli-sessions.html missing Batch C/D marker: ${marker}`);
-    assert.ok(peer.includes(marker), `dual cli-sessions.html missing shared action: ${marker}`);
+    if (hasPeer) assert.ok(peer.includes(marker), `dual cli-sessions.html missing shared action: ${marker}`);
   }
   assert.equal(/codex_[A-Za-z0-9_]+/.test(source), false, 'compiled artifact must carry zero codex_ residue');
   assert.equal(
@@ -167,7 +167,9 @@ test('会话页共享操作一致，试点按产品能力展示', () => {
     'compiled artifact must not load external CDN assets',
   );
 
-  for (const dir of [path.join(ROOT, 'clients', 'agy-plugin', 'ui', 'src'), path.join(PEER, 'agy-plugin', 'ui', 'src')]) {
+  const dirs = [path.join(ROOT, 'clients', 'agy-plugin', 'ui', 'src')];
+  if (hasPeer) dirs.push(path.join(PEER, 'agy-plugin', 'ui', 'src'));
+  for (const dir of dirs) {
     for (const file of UI_SOURCE_FILES) {
       const text = fs.readFileSync(path.join(dir, file), 'utf8');
       assert.equal(
@@ -207,7 +209,7 @@ test('.mcp.json 与 tool-catalog 全量对齐，新工具默认 prompt', () => {
   }
 });
 
-test('bridge-sync-manifest 完整性：新增 exact / 契约 / UI 标记并全量 --check 通过', () => {
+test('bridge-sync-manifest 完整性：新增 exact / 契约 / UI 标记', () => {
   const manifest = loadManifest();
   assert.equal(validateManifest(manifest).ok, true);
   assert.deepEqual(validateCanonicalCoverage(manifest), { ok: true, errors: [] });
@@ -261,7 +263,11 @@ test('bridge-sync-manifest 完整性：新增 exact / 契约 / UI 标记并全�
     ui.options.forbidden.some((spec) => spec.id === 'codex-tool-string'),
     'ui-cli-sessions must ban codex_ residue',
   );
+});
 
+test('bridge-sync-manifest 对两仓执行全量 --check', {
+  skip: hasPeer ? false : 'No sibling checkout',
+}, () => {
   const result = checkBridgeSync({ repoRoot: ROOT, peerRepo: PEER });
   assert.equal(result.ok, true, JSON.stringify(result.failures, null, 2));
   assert.equal(result.counts.exact.failed, 0);

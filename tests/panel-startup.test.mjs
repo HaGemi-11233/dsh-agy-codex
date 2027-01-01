@@ -46,6 +46,48 @@ test('preserve an explicit task through a new handoff without merging lookalike 
   assert.deepEqual(fs.readFileSync(source), before);
 });
 
+test('task groups persist without SQLite and never overwrite a damaged index', async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-task-store-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const roots = [home];
+  const dir = path.join(home, 'brain', 'alpha', '.system_generated', 'logs');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'transcript.jsonl'), JSON.stringify({ type: 'USER_INPUT', content: 'hello' }));
+  const task = { roots, sessionIds: ['alpha'], taskName: '联调' };
+  assert.equal((await assignCliTask(task)).ok, true);
+  const file = path.join(home, 'bridge-session-tasks.json');
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), [['alpha', '联调']]);
+  fs.writeFileSync(file, '{');
+  assert.equal((await assignCliTask(task)).code, 'TASK_SAVE_FAILED');
+  assert.equal(fs.readFileSync(file, 'utf8'), '{');
+  assert.equal((await listCliSessions({ roots, quick: true })).sessions.length, 1);
+  fs.writeFileSync(file, '[]');
+  assert.equal((await assignCliTask(task)).ok, true);
+});
+
+test('keep earlier task labels when converting a preview SQLite index', async t => {
+  const sqlite = await import('node:sqlite').catch(() => null);
+  if (!sqlite) return t.skip('SQLite preview format unavailable on this Node version');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-task-upgrade-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const legacy = path.join(home, 'bridge-session-tasks.db');
+  const db = new sqlite.DatabaseSync(legacy);
+  try {
+    db.exec("CREATE TABLE tasks (id TEXT PRIMARY KEY, label TEXT); INSERT INTO tasks VALUES ('alpha', '已有任务')");
+  } finally {
+    db.close();
+  }
+  const dir = path.join(home, 'brain', 'alpha', '.system_generated', 'logs');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'transcript.jsonl'), JSON.stringify({ type: 'USER_INPUT', content: 'hello' }));
+  const roots = [home];
+  await Promise.all(['second', 'third'].map(id => linkCliHandoff('alpha', id, roots)));
+  const file = path.join(home, 'bridge-session-tasks.json');
+  const labels = Object.fromEntries(JSON.parse(fs.readFileSync(file, 'utf8')));
+  assert.deepEqual(labels, { alpha: '已有任务', second: '已有任务', third: '已有任务' });
+  assert.equal(fs.existsSync(legacy), true);
+});
+
 test('native task view groups real sources and batches within a workspace and respects manual overrides', () => {
   const row = { title: 'Agent Invoke', workspaceRoot: 'one', sourceConversationId: 'parent' };
   const rows = [row, { ...row, archived: true }, { ...row, workspaceRoot: 'two' },

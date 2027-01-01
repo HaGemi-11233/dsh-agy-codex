@@ -870,23 +870,9 @@ test('D-K 7: readback rejects running or metadata-divergent new sessions', async
  * 7. dual-repo byte identity + forbidden marker scan
  * -------------------------------------------------------------------------- */
 
-test('D-K 8: both repos ship byte-identical LF-only modules with no forbidden peer markers', async () => {
-  const codexText = fs.readFileSync(CODEX_PATH, 'utf8');
-  const bridgeText = fs.readFileSync(BRIDGE_PATH, 'utf8');
-  assert.equal(codexText.includes('\r'), false, 'codex module must use LF');
-  assert.equal(bridgeText.includes('\r'), false, 'bridge module must use LF');
-  assert.equal(
-    codexText.replace(/\r\n/g, '\n'),
-    bridgeText.replace(/\r\n/g, '\n'),
-    'LF-normalized conversation-service.mjs must be byte-identical',
-  );
-  assert.equal(
-    Buffer.compare(fs.readFileSync(CODEX_PATH), fs.readFileSync(BRIDGE_PATH)),
-    0,
-    'raw module bytes must match',
-  );
-
-  const source = codexText.replace(/\r\n/g, '\n');
+test('D-K 8: local module is LF-only and contains no forbidden peer markers', () => {
+  const source = fs.readFileSync(OWN_MODULE, 'utf8');
+  assert.equal(source.includes('\r'), false, 'local module must use LF');
   assert.equal(/codex/i.test(source), false, 'module must not mention codex tool/route/driver names');
   assert.equal(source.includes('/bridge/peer/codex'), false);
   assert.equal(/drivers\/codex/.test(source), false);
@@ -897,8 +883,6 @@ test('D-K 8: both repos ship byte-identical LF-only modules with no forbidden pe
     .sort();
   assert.deepEqual(imports, ['node:http', 'node:https', 'node:url']);
 
-  const codexApi = await import(pathToFileURL(CODEX_PATH).href);
-  const bridgeApi = await import(pathToFileURL(BRIDGE_PATH).href);
   const expectedExports = [
     'createConversationServiceClient',
     'buildSafeCreateConversationRequest',
@@ -909,9 +893,17 @@ test('D-K 8: both repos ship byte-identical LF-only modules with no forbidden pe
     'archiveConversation',
     'unarchiveConversation',
   ];
-  assert.deepEqual(Object.keys(codexApi).sort(), Object.keys(bridgeApi).sort());
   for (const name of expectedExports) {
-    assert.equal(typeof codexApi[name], 'function', `codex export ${name}`);
-    assert.equal(typeof bridgeApi[name], 'function', `bridge export ${name}`);
+    assert.equal(typeof moduleApi[name], 'function', `local export ${name}`);
   }
+});
+
+const peerName = OWN_MODULE === CODEX_MODULE ? 'dsh-agy-bridge' : 'dsh-agy-codex';
+test('D-K 8: paired checkouts ship identical conversation service bytes and exports', {
+  skip: fs.existsSync(path.resolve(REPO_ROOT, '..', peerName)) ? false : 'No sibling checkout',
+}, async () => {
+  assert.deepEqual(fs.readFileSync(CODEX_PATH), fs.readFileSync(BRIDGE_PATH));
+  const codexApi = await import(pathToFileURL(CODEX_PATH).href);
+  const bridgeApi = await import(pathToFileURL(BRIDGE_PATH).href);
+  assert.deepEqual(Object.keys(codexApi).sort(), Object.keys(bridgeApi).sort());
 });
