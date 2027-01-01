@@ -649,7 +649,7 @@ export function createSettingsPage(options = {}) {
     const type = key === 'progressRules' && !customProgress ? 'boolean' : fieldTypeOf(view, field);
     const copy = customProgress ? null : DAILY_COPY[key];
     const label = options.label || copy?.[0] || fieldLabelForPanel(view, field) || key;
-    if (isUsageMode(key)) return appPreference(field, value, esc(label));
+    if (isUsageMode(key) || key.endsWith('.ignoreQuota')) return appPreference(field, value, esc(label));
     const description = copy?.[1] || (typeof meta.description === 'string' ? meta.description : '');
     const source = typeof field.source === 'string' ? field.source : 'default';
     const appliesWhen = typeof field.appliesWhen === 'string'

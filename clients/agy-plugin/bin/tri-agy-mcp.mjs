@@ -20,7 +20,7 @@
 
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { EventEmitter } from 'node:events';
+import { connectComposerPage, startQuickHandoff, quickHandoff } from './lib/quick-handoff.mjs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -888,6 +888,7 @@ const TOOLS = [
           type: 'boolean',
           description: 'For autoFold/hostArchive/manualTakeover: false undoes the action (default true).',
         },
+        quickHandoff: { type: 'boolean', description: 'Only for a user-requested same-workspace empty handoff from an idle conversation.' },
         sourceConversationId: { type: 'string', description: 'Track A: AGY source conversation to hand off.' },
         conversationId: { type: 'string', description: 'Track A: AGY conversation id to archive/unarchive.' },
         projectId: { type: 'string', description: 'Track A reconcile: project id.' },
@@ -1526,59 +1527,6 @@ let waitContextSequence = 0;
  */
 const composerWaitRegistry = createComposerWaitRegistry();
 const pageWaitScopes = new Set();
-
-// Only a unique page on a port verified against the app's DevToolsActivePort
-// may receive CDP commands. Route through the same pinned loopback as discovery.
-async function connectComposerPage(discovery) {
-  if (!discovery?.matched || !discovery.verified || typeof WebSocket !== 'function') return null;
-  const url = new URL(discovery.target.webSocketDebuggerUrl);
-  url.hostname = '127.0.0.1';
-  const socket = new WebSocket(url);
-  const client = new EventEmitter();
-  client.targetId = discovery.target.id;
-  const pending = new Map();
-  let seq = 0;
-  const close = () => {
-    for (const request of pending.values()) request.reject(new Error('CDP_DISCONNECTED'));
-    pending.clear();
-    if (socket.readyState < WebSocket.CLOSING) socket.close();
-  };
-  client.close = close;
-  socket.addEventListener('close', close);
-  socket.addEventListener('error', close);
-  socket.addEventListener('message', ({ data }) => {
-    let packet;
-    try { packet = JSON.parse(data); } catch { return; }
-    if (!packet || typeof packet !== 'object') return;
-    if (typeof packet.method === 'string' && packet.method.startsWith('Runtime.')) {
-      client.emit(packet.method, packet.params);
-      return;
-    }
-    const request = pending.get(packet.id);
-    if (!request) return;
-    if (packet.error) request.reject(new Error('CDP_COMMAND_FAILED'));
-    else request.resolve(packet.result);
-  });
-  const invoke = async (id, start) => {
-    const timer = setTimeout(close, 800);
-    try {
-      return await new Promise((resolve, reject) => {
-        pending.set(id, { resolve, reject });
-        start(resolve);
-      });
-    } finally {
-      clearTimeout(timer);
-      pending.delete(id);
-    }
-  };
-  await invoke(0, (resolve) => socket.addEventListener('open', () => resolve(), { once: true }));
-  client.send = (method, params) => {
-    if (socket.readyState !== WebSocket.OPEN) return Promise.reject(new Error('CDP_DISCONNECTED'));
-    const id = ++seq;
-    return invoke(id, () => socket.send(JSON.stringify({ id, method, params })));
-  };
-  return client;
-}
 
 async function probeComposerPage(discovery) {
   const client = await connectComposerPage(discovery);
@@ -2257,7 +2205,7 @@ function buildCliAppUsagePayload(envelope, error) {
   const finite = [fiveHourPct, sevenDayPct].filter((value) => value !== null);
   const lowByFive = fiveHourPct !== null && fiveHourPct < CLI_APP_QUOTA_WARN_FIVE_PCT;
   const lowByWeek = sevenDayPct !== null && sevenDayPct < CLI_APP_QUOTA_WARN_WEEK_PCT;
-  const downgradeActive = available && (lowByFive || lowByWeek);
+  const downgradeActive = available && !envelope?.ignoreAgyQuota && (lowByFive || lowByWeek);
   const failure = error && typeof error === 'object' ? error : null;
   return {
     ok: true,
@@ -2269,6 +2217,7 @@ function buildCliAppUsagePayload(envelope, error) {
     sevenDayResetAt: cliQuotaBucketReset(weekBucket),
     lowestRemainingPct: finite.length > 0 ? Math.min(...finite) : null,
     downgradeActive,
+    ...(envelope?.ignoreAgyQuota ? { ignoreQuota: true } : {}),
     downgradeReason: downgradeActive ? (lowByFive ? 'five-hour' : 'weekly') : '',
     stale: !available,
     sampledAt: Date.now(),
@@ -3167,12 +3116,18 @@ async function dispatchToolImpl(toolName, args, context) {
             error: 'action="createEmpty" requires sourceConversationId',
           });
         }
-        const input = { sourceConversationId };
-        if (payload.expectedProjectId !== undefined) input.expectedProjectId = payload.expectedProjectId;
-        if (payload.title !== undefined) input.title = payload.title;
-        if (payload.tags !== undefined) input.tags = payload.tags;
-        result = await createEmptyHandoffConversation(input, serviceOptions);
-        if (result?.ok && result.verified) await linkCliHandoff(sourceConversationId, result.targetConversationId);
+        if (payload.quickHandoff === true) {
+          const reply = await quickHandoff(sourceConversationId);
+          result = reply.target ? { ok: true, verified: true, targetConversationId: reply.target }
+            : { ok: false, error: reply.error };
+        } else {
+          const input = { sourceConversationId };
+          if (payload.expectedProjectId !== undefined) input.expectedProjectId = payload.expectedProjectId;
+          if (payload.title !== undefined) input.title = payload.title;
+          if (payload.tags !== undefined) input.tags = payload.tags;
+          result = await createEmptyHandoffConversation(input, serviceOptions);
+          if (result?.ok && result.verified) await linkCliHandoff(sourceConversationId, result.targetConversationId);
+        }
       } else if (trackAAction === 'reconcile') {
         result = await reconcileUncertainConversation(
           {
@@ -3682,6 +3637,7 @@ function isEntryPoint() {
 }
 
 if (isEntryPoint()) {
+  void startQuickHandoff();
 startMcpStdioServer({
   name: 'dsh-bridge-tri-agy-mcp',
   version: CLIENT_VERSION,

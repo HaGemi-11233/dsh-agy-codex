@@ -1486,7 +1486,11 @@ export async function registerUnifiedDshTools(ctx, deps = {}) {
           }
 
           try {
-            const result = await invokeTurn();
+            const result = options.bridgePanel
+              ? await options.bridgePanel.track({
+                provider: entry.provider, session: callerSessionId, thread: conversationId, prompt, cwd: scoped.cwd, model,
+              }, invokeTurn)
+              : await invokeTurn();
             return {
               ...(result && typeof result === 'object' ? result : { ok: true, provider: entry.provider, result }),
               dshPeerCallMode: callMode,

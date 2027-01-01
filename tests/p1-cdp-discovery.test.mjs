@@ -518,6 +518,27 @@ test('selects the only page target and returns a sanitized candidate summary', a
   );
 });
 
+test('only ignores desktop utility pages beside a single verified Antigravity editor', async (t) => {
+  const root = tempDir(t, 'p1-cdp-desktop-');
+  const editor = { title: 'Antigravity', url: 'http://127.0.0.1:45321/' };
+  const pages = [editor, { url: 'data:text/html,helper' }, { url: 'data:text/html;base64,QQ==' }];
+  const mock = await startCdpServer(t, (req, res, port) => serveCdp(req, res, port, {
+    targets: (targetPort) => pages.map((page, i) => makePageTarget(targetPort, 'page-' + i, page)),
+  }));
+  writePortFile(path.join(root, 'Antigravity', 'DevToolsActivePort'), mock.port);
+  const resolved = await discoverCdpTarget(linuxOpts(root));
+  assert.equal(resolved.matched, true);
+  assert.equal(resolved.target.id, 'page-0');
+
+  pages.push({ ...editor, url: editor.url + 'c/abcd-0123' });
+  assert.equal((await discoverCdpTarget(linuxOpts(root))).status, 'ambiguous');
+  pages.pop();
+  pages[0] = { ...editor, title: 'Other application' };
+  assert.equal((await discoverCdpTarget(linuxOpts(root))).status, 'ambiguous');
+  pages[0] = { ...editor, url: 'https://example.invalid/' };
+  assert.equal((await discoverCdpTarget(linuxOpts(root))).status, 'ambiguous');
+});
+
 test('returns targetStatus ambiguous with sanitized candidates for multiple pages', async (t) => {
   const root = tempDir(t, 'p1-cdp-ambiguous-');
   const mock = await startCdpServer(t, (req, res, port) => serveCdp(req, res, port, {

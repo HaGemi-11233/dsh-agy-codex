@@ -702,7 +702,13 @@ export async function discoverCdpTarget(options = {}) {
       return finalizeResult(result, cacheKey, cacheTtlMs);
     }
 
-    const pages = collectPageTargets(listResponse.json);
+    const targets = collectPageTargets(listResponse.json);
+    // The desktop shell opens data: utility pages alongside its loopback editor.
+    // Never choose between different editors or drop a non-utility candidate.
+    const editors = targets.filter(p => !/^data:text\/html[;,]/i.test(p.url || ''));
+    const pages = result.wsPathVerified && editors.length === 1 &&
+      /^http:\/\/127\.0\.0\.1:\d+\/(?:c\/[a-f0-9-]+)?$/i.test(editors[0].url) &&
+      /Antigravity/i.test(editors[0].title || '') ? editors : targets;
     if (pages.length === 0) {
       result.status = 'no-page-target';
       result.targetStatus = 'none';

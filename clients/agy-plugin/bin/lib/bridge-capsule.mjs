@@ -1121,10 +1121,18 @@ export class BridgeCapsuleRuntime {
     style.textContent = SHADOW_CSS;
     if (typeof shadowRoot.appendChild === 'function') shadowRoot.appendChild(style);
 
-    root = doc.createElement('div');
+    const interactive = typeof this.options.onActivate === 'function';
+    root = doc.createElement(interactive ? 'button' : 'div');
+    if (interactive) {
+      root.type = 'button';
+      root.title = '在同一工作区开新会话，带入交接草稿，不自动发送';
+      root.className = 'capsule';
+      Object.assign(root.style, { color: 'inherit', font: 'inherit', border: 'none', cursor: 'pointer', gap: '4px' });
+      root.addEventListener('click', this.options.onActivate);
+    }
     root.setAttribute('data-dsh-capsule-root', '');
     root.setAttribute('part', 'capsule');
-    root.setAttribute('role', 'status');
+    if (!interactive) root.setAttribute('role', 'status');
     root.setAttribute('aria-live', 'polite');
     root.setAttribute('aria-label', `${this._sceneText}，${this._statusText}`);
     root.setAttribute('data-tier', this._tier);
@@ -1144,6 +1152,7 @@ export class BridgeCapsuleRuntime {
 
     const scene = doc.createElement('span');
     scene.setAttribute('data-capsule-scene', '');
+    if (interactive) scene.className = 'scene';
     scene.setAttribute('data-capsule-part', 'scene');
     if (scene.style) {
       scene.style.minWidth = '0';
@@ -1153,6 +1162,7 @@ export class BridgeCapsuleRuntime {
     scene.textContent = this._sceneText;
 
     const status = doc.createElement('span');
+    if (interactive) status.className = 'status';
     status.setAttribute('data-capsule-status', '');
     status.setAttribute('data-capsule-part', 'status');
     if (status.style) {
@@ -1368,7 +1378,12 @@ export class BridgeCapsuleRuntime {
       }
       relevant = true;
     }
-    if (relevant && !this._circuitOpen) this._scheduleRefresh();
+    if (!relevant) return;
+    // During startup and conversation changes the footer can arrive several
+    // frames late. Only recover when the missing element actually appears.
+    if (this._circuitOpen && this._lastMountFailureCode === 'ANCHOR_MISSING' && this._resolveAnchorNow()) {
+      this.resetCircuit();
+    } else if (!this._circuitOpen) this._scheduleRefresh();
   }
 
   _setupMutationObserver() {

@@ -1225,6 +1225,10 @@ export function createConversationServiceClient(options = {}) {
       });
     }
 
+    if (rawInput.requireIdleSource && !isIdleRunState(sourceView.runState)) {
+      return safe({ ok: false, status: 'source_busy', errorCode: 'SOURCE_NOT_IDLE', sourceConversationId });
+    }
+
     let safeRequest;
     try {
       safeRequest = buildSafeCreateConversationRequest({

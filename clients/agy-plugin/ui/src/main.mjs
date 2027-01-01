@@ -11,6 +11,7 @@ import {
 } from '@modelcontextprotocol/ext-apps';
 import { createHostAdapter, connectPanel, applySessionInput } from './host-adapter.mjs';
 import { openArchiveSettings, openTaskPicker, taskGroups } from './session-controls.mjs';
+import { handoffBrief } from '../../bin/lib/handoff-brief.mjs';
 
 // P0 Wave 0: 本面板只承载 Bridge 会话首屏。设置入口由侧栏按钮打开独立设置对话框，
 // 启动时不再把会话页包装成设置页。
@@ -1504,7 +1505,7 @@ function buildUnifiedSettingsPatch(view, meta) {
   const presetChanged = preset !== currentPreset;
   const usage = {};
   for (const [key, value] of Object.entries(unifiedMeta.usage || {})) {
-    if (!/^endpointQuota\.[a-z]+\.mode$/.test(key)) continue;
+    if (!/^endpointQuota\.[a-z]+\.(mode|ignoreQuota)$/.test(key)) continue;
     const field = findUnifiedField(view, key);
     if (field && field.source !== 'env' && field.savedValue !== value) usage[key] = value;
   }
@@ -2086,6 +2087,49 @@ async function continueHandoffDraft(view, dialog) {
     }
     if (localButton) localButton.disabled = false;
   }
+}
+
+// A Webview cannot navigate the desktop editor. Offer the identical local
+// draft and name the verified target, never claim to have filled its input.
+async function newAgyConversation() {
+  const source = state.selectedSession;
+  const id = source?.conversationId;
+  if (!id || state.handoffBusy) return;
+  state.handoffBusy = true;
+  const button = document.getElementById('btn-quick-handoff');
+  if (button) { button.disabled = true; button.textContent = '准备中…'; }
+  let result;
+  try {
+    const res = await app.callServerTool({ name: 'dsh_session_manage',
+      arguments: { action: 'createEmpty', sourceConversationId: id, quickHandoff: true } });
+    result = res?.structuredContent;
+  } catch { /* keep the copy path available offline */ }
+  finally {
+    state.handoffBusy = false;
+    if (button) { button.disabled = false; button.textContent = '换窗续接'; }
+  }
+  const ok = result?.ok && result.verified && result.targetConversationId && result.targetConversationId !== id;
+  const hint = ok ? '同一工作区的新会话已建好。请复制草稿，打开「续接 · ' + id.slice(0, 8) +
+    '」并粘贴。新会话 ID 为 ' + result.targetConversationId :
+    (result?.error || '无法确认新会话。请先查看 AGY 会话列表，避免重复创建。');
+  const dialog = document.createElement('dialog');
+  dialog.className = 'handoff-dialog';
+  dialog.onclose = () => dialog.remove();
+  dialog.innerHTML = `<h2>换窗续接</h2><p>${escHtml(hint)}</p>
+    <p>草稿未发送。原会话保留。</p>
+    <textarea class="handoff-copy-fallback-text" readonly rows="8"></textarea>
+    <footer><button class="btn btn-primary" type="button">复制草稿</button>
+    <button class="btn" type="button" data-close>关闭</button></footer>`;
+  const box = dialog.querySelector('textarea');
+  box.value = handoffBrief(id, source.quoteSummaryMarkdown || source.lastReplyPreview || source.preview);
+  const copy = dialog.querySelector('button');
+  copy.onclick = async () => {
+    try { await navigator.clipboard.writeText(box.value); copy.textContent = '已复制'; }
+    catch { box.select(); copy.textContent = '已选中，请手动复制'; }
+  };
+  dialog.querySelector('[data-close]').onclick = () => dialog.close();
+  document.body.append(dialog);
+  dialog.showModal();
 }
 
 async function openHandoffDraft() {
@@ -2791,13 +2835,14 @@ function renderDetail() {
             ${usageLine}
           </div>
         </div>
-        <div style="display:flex;gap:6px;">
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
           ${
             app.isVsCode
               ? `<button type="button" class="btn btn-sm" id="btn-ide-open-diff">打开 Diff</button>
                  <button type="button" class="btn btn-sm" id="btn-ide-export-ledger">导出 Token 账单</button>`
               : ''
           }
+          <button type="button" class="btn btn-sm" id="btn-quick-handoff" title="同工作区新建 AGY 会话并准备草稿，不自动发送">换窗续接</button>
           <button type="button" class="btn btn-sm" id="btn-handoff-draft" title="准备手动新会话续接草稿（本地零费用）">续接草稿</button>
           <button type="button" class="btn btn-sm btn-primary" id="btn-quote-summary">
             ${canQuoteContext() ? '@[Quote] 引用摘要' : '复制 @[Quote]'}
@@ -2835,6 +2880,7 @@ function bindDetailHeaderEvents() {
     state.narrowView = 'list';
     render();
   });
+  document.getElementById('btn-quick-handoff')?.addEventListener('click', () => void newAgyConversation());
   document.getElementById('btn-handoff-draft')?.addEventListener('click', () => {
     void openHandoffDraft();
   });
@@ -3150,8 +3196,7 @@ function renderTopbar() {
   const q = state.quota;
   const fiveWarn = q && Number.isFinite(q.fiveHourPct) && q.fiveHourPct < QUOTA_WARN_FIVE_PCT;
   const weekWarn = q && Number.isFinite(q.sevenDayPct) && q.sevenDayPct < QUOTA_WARN_WEEK_PCT;
-  // P-02：桥端 `buildQuotaView` 已给出同源判定；保留本地阈值兜底（旧版桥没有 downgradeActive 字段）。
-  const downgrade = Boolean(q && (q.downgradeActive || fiveWarn || weekWarn));
+  const low = Boolean(q && !q.ignoreQuota && !q.stale && (fiveWarn || weekWarn));
   const quotaBars = q
     ? `<span class="quota-pair">
         ${quotaBarHtml({
@@ -3169,8 +3214,8 @@ function renderTopbar() {
           title: '7 天周额度剩余',
         })}
       </span>${
-        downgrade
-          ? ' <span class="badge warn" title="5h < 35% 或 7d < 20% 时，Complex/Audit 自动降档至 Medium 保额度">⚠ 配额保护降档已启用</span>'
+        low
+          ? ' <span class="badge warn" title="剩余额度较低，显式选择的模型会保留">剩余额度偏低</span>'
           : ''
       }${
         q.stale

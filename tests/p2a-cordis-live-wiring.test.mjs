@@ -475,7 +475,7 @@ test('ctx.inject mounts the tool surface and the inbox system-prompt digest', as
     });
     await service.toolsReady;
 
-    assert.deepEqual(live.injected, [['commands'], ['tools'], ['systemPrompt']], 'mount the session command, tools and inbox in order');
+    assert.deepEqual(live.injected, [['commands'], ['connection'], ['systemPrompt'], ['tools'], ['systemPrompt']]);
     assert.equal(service.toolsMode, 'inject');
     assert.equal(service.systemPromptHook, 'inject:systemPrompt');
 
@@ -484,8 +484,8 @@ test('ctx.inject mounts the tool surface and the inbox system-prompt digest', as
       assert.ok(names.includes(required), `${required} must be mounted through ctx.inject(['tools'])`);
     }
 
-    assert.equal(live.promptContexts.length, 1, 'exactly one prompt context must be contributed');
-    const digest = live.promptContexts[0];
+    assert.deepEqual(live.promptContexts.map(x => x.name), ['bridge:dispatch-preference', 'dsh-agy-codex:inbox']);
+    const digest = live.promptContexts[1];
     assert.equal(digest.name, 'dsh-agy-codex:inbox');
     assert.equal(digest.order, 640);
     assert.equal(digest.interpolate, false, 'the digest must never be interpolated');

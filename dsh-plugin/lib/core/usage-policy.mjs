@@ -47,6 +47,8 @@ export function usageValues({ basePreset, overrides = {}, locked = {}, history =
     const key = `endpointQuota.${app}.historyPreviewChars`;
     const mode = usageMode(overrides[`endpointQuota.${app}.mode`], base);
     values[key] = locked[key] ?? previewChars(mode, fallback);
+    const quota = `endpointQuota.${app}.ignoreQuota`;
+    values[quota] = overrides[quota] === true;
   }
   for (const key of AGY_THRESHOLDS) {
     values[key] = locked[key] ?? overrides[key] ?? USAGE_TIERS[agy][key];

@@ -475,7 +475,7 @@ function renderUnifiedField(field, input, meta, states) {
   const endpoint = fieldEndpoint(field, input, meta);
   if (endpoint && !endpointVisible(states, endpoint)) return '';
   const label = DAILY_COPY[fieldKey]?.[0] || fieldLabel(field, input, meta);
-  if (isUsageMode(fieldKey)) return appPreference(field, field.savedValue, escapeHtml(label));
+  if (isUsageMode(fieldKey) || fieldKey.endsWith('.ignoreQuota')) return appPreference(field, field.savedValue, escapeHtml(label));
   const source = typeof field.source === 'string' ? field.source : 'default';
   const appliesWhen = typeof field.appliesWhen === 'string' ? field.appliesWhen : 'immediate';
   const pinned = field.pinned === true;
@@ -667,9 +667,11 @@ export function openBridgeSettings(doc, current, apply, options) {
       }
       const edits = {};
       const restore = new Set();
-      for (const select of Array.from(dialog.querySelectorAll?.('select[data-app-mode]') || [])) {
+      for (const select of Array.from(dialog.querySelectorAll?.('[data-app-mode]') || [])) {
         const key = select.dataset?.appMode;
-        if (key && select.value !== (input.overrides[key] ?? 'inherit')) edits[key] = select.value;
+        const isFlag = select.type === 'checkbox';
+        const value = isFlag ? select.checked : select.value;
+        if (key && value !== (input.overrides[key] ?? (isFlag ? false : 'inherit'))) edits[key] = value;
       }
       for (const {type, key} of pendingActions) {
         if (type === 'restore') { restore.add(key); delete edits[key]; }
@@ -684,7 +686,7 @@ export function openBridgeSettings(doc, current, apply, options) {
       previewHost.innerHTML = preview.html;
     }
     if (presetSelect) presetSelect.onchange = refreshPreview;
-    for (const select of Array.from(dialog.querySelectorAll?.('select[data-app-mode]') || [])) {
+    for (const select of Array.from(dialog.querySelectorAll?.('[data-app-mode]') || [])) {
       select.onchange = refreshPreview;
     }
     if (typeof dialog.querySelectorAll === 'function') {
@@ -737,9 +739,9 @@ export function openBridgeSettings(doc, current, apply, options) {
       unified: {
         preset,
         actions: pendingActions.slice(),
-        usage: Object.fromEntries(Array.from(dialog.querySelectorAll?.('select[data-app-mode]') || [])
+        usage: Object.fromEntries(Array.from(dialog.querySelectorAll?.('[data-app-mode]') || [])
           .filter((select) => select.dataset?.appMode)
-          .map((select) => [select.dataset.appMode, select.value])),
+          .map((select) => [select.dataset.appMode, select.type === 'checkbox' ? select.checked : select.value])),
         preview: previewForPreset(unified, preset),
         pinnedKeys: Array.isArray(unified.pinnedKeys) ? unified.pinnedKeys.slice() : undefined,
       },

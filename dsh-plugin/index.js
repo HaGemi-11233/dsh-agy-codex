@@ -17,6 +17,8 @@
  * Zero external dependencies; Node >= 22.
  */
 
+import { createBridgePanel, mountBridgePanel } from './lib/bridge-panel.mjs';
+import { ignoresQuota } from './lib/core/plugin-settings.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -625,6 +627,12 @@ async function bootPlugin(ctx, config) {
   });
 
   // Probes are computed once so the inject callback can mount synchronously.
+  const bridgePanel = createBridgePanel({
+    runtime: () => serverHandle.jobRuntime,
+    providers: ['agy', 'codex'],
+    ignoreQuota: app => ignoresQuota(readSharedSettings(), app),
+  });
+  mountBridgePanel(ctx, bridgePanel, sessionIdOf);
   const probes = config.peerTools ? await probeDrivers({ codexDriver, agyDriver }) : {};
 
   /** @type {{ handle: object|null }} */
@@ -632,6 +640,7 @@ async function bootPlugin(ctx, config) {
   const toolMount = mountTools(
     ctx,
     {
+      bridgePanel,
       serverHandle,
       store,
       ledger,

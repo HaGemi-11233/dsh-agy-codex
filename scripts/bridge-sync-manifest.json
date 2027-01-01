@@ -12,6 +12,21 @@
   },
   "exact": [
     {
+      "id": "bridge-capsule",
+      "source": "clients/agy-plugin/bin/lib/bridge-capsule.mjs",
+      "peer": "agy-plugin/bin/lib/bridge-capsule.mjs"
+    },
+    {
+      "id": "quick-handoff",
+      "source": "clients/agy-plugin/bin/lib/quick-handoff.mjs",
+      "peer": "agy-plugin/bin/lib/quick-handoff.mjs"
+    },
+    {
+      "id": "handoff-brief",
+      "source": "clients/agy-plugin/bin/lib/handoff-brief.mjs",
+      "peer": "agy-plugin/bin/lib/handoff-brief.mjs"
+    },
+    {
       "id": "usage-policy",
       "source": "dsh-plugin/lib/core/usage-policy.mjs",
       "peer": "dsh-plugin/lib/usage-policy.mjs"

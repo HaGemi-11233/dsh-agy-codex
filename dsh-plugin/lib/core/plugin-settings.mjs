@@ -1378,6 +1378,17 @@ const UNIFIED_FIELD_DEFINITIONS = Object.freeze([
     storage: 'shared',
   }),
   Object.freeze({
+    key: 'endpointQuota.agy.ignoreQuota',
+    group: 'mode_budget',
+    label: '外派时不考虑 AGY 剩余额度',
+    description: '向 DSH 表明无需因剩余额度调低模型或改派。保留历史预览和长会话提醒，服务本身的限额仍然有效。',
+    type: 'boolean',
+    default: false,
+    endpoint: 'agy',
+    appliesWhen: 'next_turn',
+    storage: 'shared',
+  }),
+  Object.freeze({
     key: 'endpointQuota.codex.mode',
     group: 'mode_budget',
     label: 'Codex 用量偏好',
@@ -1385,6 +1396,17 @@ const UNIFIED_FIELD_DEFINITIONS = Object.freeze([
     type: 'select',
     options: Object.freeze(['inherit', ...UNIFIED_PRESET_ORDER]),
     default: 'inherit',
+    endpoint: 'codex',
+    appliesWhen: 'next_turn',
+    storage: 'shared',
+  }),
+  Object.freeze({
+    key: 'endpointQuota.codex.ignoreQuota',
+    group: 'mode_budget',
+    label: '外派时不考虑 Codex 剩余额度',
+    description: '向 DSH 表明无需因剩余额度调低模型或改派。保留历史预览和长会话提醒，服务本身的限额仍然有效。',
+    type: 'boolean',
+    default: false,
     endpoint: 'codex',
     appliesWhen: 'next_turn',
     storage: 'shared',
@@ -1738,6 +1760,10 @@ const UNIFIED_FIELD_DEFINITIONS = Object.freeze([
 ]);
 
 export const UNIFIED_PRESET_CONTROLLED_KEYS = AGY_THRESHOLDS;
+
+export function ignoresQuota(document, endpoint) {
+  return unifiedLookupOverride(document || {}, `endpointQuota.${endpoint}.ignoreQuota`).value === true;
+}
 
 function endpointMode(document, endpoint) {
   return usageMode(unifiedLookupOverride(document, `endpointQuota.${endpoint}.mode`).value, 'inherit');
@@ -2470,6 +2496,7 @@ function usageInput(document, environment) {
   for (const endpoint of ['agy', 'codex']) {
     const mode = endpointMode(document, endpoint);
     if (mode !== 'inherit') overrides[`endpointQuota.${endpoint}.mode`] = mode;
+    if (ignoresQuota(document, endpoint)) overrides[`endpointQuota.${endpoint}.ignoreQuota`] = true;
   }
   const cap = String(environment.DSH_BRIDGE_CONTEXT_DEFAULT_MAX_CHARS ?? '').trim().toLowerCase();
   if (cap) {

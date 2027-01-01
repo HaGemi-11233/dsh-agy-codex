@@ -1,0 +1,154 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createBridgePanel, mountBridgePanel } from '../dsh-plugin/lib/bridge-panel.mjs';
+import { ignoresQuota, patchSharedSettings, readSharedSettings, resolveSettingsView } from '../dsh-plugin/lib/core/plugin-settings.mjs';
+import { usageChanges } from '../dsh-plugin/lib/core/usage-policy.mjs';
+import { quickHandoff, capsuleScript } from '../clients/agy-plugin/bin/lib/quick-handoff.mjs';
+import { BridgeCapsuleRuntime } from '../clients/agy-plugin/bin/lib/bridge-capsule.mjs';
+
+const providers = ['agy', 'codex'];
+const src = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+const target = '11111111-2222-3333-4444-555555555555';
+function temp(t) {
+  const path = mkdtempSync(join(tmpdir(), 'bridge-panel-'));
+  t.after(() => rmSync(path, { force: true, recursive: true }));
+  return path;
+}
+
+test('DSH owner routes use the shared API, apply only to the selected session and clear on auto', async () => {
+  const panel = createBridgePanel({ providers, runtime: () => null });
+  let prompt;
+  const handlers = new Map();
+  const ctx = {
+    inject: (_, cb) => cb(ctx), effect: cb => cb(),
+    systemPrompt: { context: def => { prompt = def.text; } },
+    connection: { fetch: { register: api => handlers.set(api.path, api) } },
+  };
+  mountBridgePanel(ctx, panel, c => c.agent.id);
+  const route = handlers.get('/api/bridge-panel/route');
+  assert.deepEqual(route.methods, ['POST']);
+  const post = body => route.fetch(new Request('http://localhost/api/bridge-panel/route',
+    { method: 'POST', body: JSON.stringify(body) }));
+  assert.equal((await post({ provider: 'agy' })).status, 400);
+  const choose = async provider => (await (await post({
+    type: 'client-request', method: 'bridge-panel/route', rpcId: '123', payload: { session: 'a', provider },
+  })).json()).result;
+  assert.equal((await choose('invalid')).ok, false);
+  for (const app of providers) {
+    assert.equal((await choose(app)).value.provider, app);
+    assert.ok(prompt({ agent: { id: 'a' } }).includes(app + '_run'));
+    assert.equal(prompt({ agent: { id: 'b' } }), '');
+  }
+  await choose('auto');
+  assert.equal(prompt({ agent: { id: 'a' } }), '');
+});
+
+test('quota preferences are independent of inherited history limits, persist and reach DSH guidance', t => {
+  const env = { DSH_BRIDGE_DSH_HOME: temp(t) };
+  const read = () => readSharedSettings({ env });
+  for (const app of providers) {
+    const key = 'endpointQuota.' + app + '.ignoreQuota';
+    const before = resolveSettingsView(read(), {}, {}).presets.usage;
+    assert.deepEqual(usageChanges(before, before.basePreset, { [key]: true }), [{ key, before: false, after: true }]);
+    assert.ok(patchSharedSettings({ overrides: { [key]: true } }, { env }).ok);
+    assert.ok(patchSharedSettings({ basePreset: 'economy' }, { env }).ok);
+    const panel = createBridgePanel({ providers, runtime: () => null, ignoreQuota: name => ignoresQuota(read(), name) });
+    assert.match(panel.guidance('a'), /不用考虑剩余额度/);
+    for (const name of providers) assert.equal(ignoresQuota(read(), name), name === app);
+    assert.deepEqual(usageChanges(resolveSettingsView(read(), {}, {}).presets.usage, 'economy'), []);
+    assert.ok(patchSharedSettings({ overrides: { [key]: false } }, { env }).ok);
+    assert.equal(panel.guidance('a'), '');
+  }
+});
+
+test('DSH shows active jobs and synchronous runs, and opens results only by a known DSH job id', async t => {
+  const jobsRoot = temp(t);
+  const rows = [
+    { jobId: 'a1', provider: 'agy', metadata: { sessionId: 'parent', stage: 'agy_run' },
+      promptPreview: 'first task', status: 'waiting_input', pids: [13], resultPath: 'private' },
+    { jobId: 'b2', provider: 'agy', status: 'completed', metadata: { source: 'other' } },
+  ];
+  const runtime = { jobsRoot, listJobs: () => rows, getJob: id => ({ job: rows.find(row => row.jobId === id) }) };
+  const panel = createBridgePanel({ providers, runtime: () => runtime });
+  const list = async () => (await panel.handle('list')).value.rows;
+  const [one] = await list();
+  assert.equal((await list()).length, 1);
+  assert.ok(one.active);
+  assert.equal(one.session, 'parent');
+  assert.equal(one.resultPath, undefined);
+  assert.equal(one.pids, undefined);
+  assert.equal((await panel.handle('detail', { id: 'b2' })).ok, false);
+  rows[0].status = 'completed';
+  mkdirSync(join(jobsRoot, 'a1'));
+  writeFileSync(join(jobsRoot, 'a1', 'result.md'), 'verified result');
+  assert.equal((await panel.handle('detail', { id: 'a1' })).value.text, 'verified result');
+  const result = await panel.track({ session: 'p', provider: 'agy', prompt: 'review' }, async () => {
+    assert.equal((await list())[0].status, 'running');
+    return { ok: false, error: 'failed', model: 'local-model' };
+  });
+  assert.equal(result.ok, false);
+  const sync = (await list()).find(row => row.session === 'p');
+  assert.equal(sync.status, 'failed');
+  assert.equal(sync.model, 'local-model');
+  assert.equal((await panel.handle('detail', { id: sync.id })).value.text, 'failed');
+});
+
+test('the AGY capsule recovers when the composer arrives after initial page loading', t => {
+  let anchor = null, changed;
+  class Observer {
+    constructor(handler) { changed = handler; }
+    observe() {}
+    disconnect() {}
+  }
+  const runtime = new BridgeCapsuleRuntime({
+    window: {}, document: {}, MutationObserver: Observer,
+    getAnchor: () => anchor, mountFailureLimit: 1,
+  });
+  t.after(() => runtime.stop());
+  runtime.start();
+  assert.equal(runtime.isCircuitOpen(), true);
+  changed([{ type: 'childList', target: {} }]);
+  assert.equal(runtime.isCircuitOpen(), true);
+  anchor = {};
+  changed([{ type: 'childList', target: {} }]);
+  assert.equal(runtime.isCircuitOpen(), false);
+});
+
+
+test('empty handoff never sends a prompt, coalesces clicks, links once and preserves the complete source ID', async () => {
+  let calls = 0, links = 0;
+  const deps = {
+    detail: async () => ({ conversationId: src, quoteSummaryMarkdown: '文'.repeat(5000) }),
+    create: async input => {
+      calls++;
+      assert.equal(input.requireIdleSource, true);
+      assert.equal(Object.hasOwn(input, 'prompt'), false);
+      return { ok: true, verified: true, targetConversationId: target };
+    },
+    link: async (from, to) => { links++; assert.equal(from, src); assert.equal(to, target); },
+  };
+  const [first, second] = await Promise.all([quickHandoff(src, deps), quickHandoff(src, deps)]);
+  assert.deepEqual(first, second);
+  assert.equal(calls, 1);
+  assert.equal(links, 1);
+  assert.equal(first.target, target);
+  assert.ok(first.draft.includes(src) && first.draft.endsWith('（已截短）'));
+  assert.ok(Buffer.byteLength(first.draft) <= 4096);
+  assert.doesNotThrow(() => new Function(capsuleScript()));
+});
+
+test('busy, unverified and uncertain creates do not switch the active conversation', async () => {
+  let linked = false, reconciled = 0;
+  const run = result => quickHandoff(target, {
+    detail: async () => null, create: async () => result, link: async () => { linked = true; },
+    reconcile: async () => { reconciled++; return { ok: false }; },
+  });
+  assert.match((await run({ ok: false, errorCode: 'SOURCE_NOT_IDLE' })).error, /空闲/);
+  assert.equal((await run({ ok: true, verified: false })).target, undefined);
+  assert.equal((await run({ status: 'create_uncertain' })).uncertain, true);
+  assert.equal(reconciled, 1);
+  assert.equal(linked, false);
+});

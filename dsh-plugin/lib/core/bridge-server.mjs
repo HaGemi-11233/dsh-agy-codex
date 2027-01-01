@@ -69,6 +69,7 @@ import {
   pinSettingValue,
   previewPresetSwitch,
   readSharedSettings,
+  ignoresQuota,
   resolveSettingsPaths,
   historyPreviewLimit,
   resolveSettingsView,
@@ -3641,6 +3642,7 @@ export async function startUnifiedBridgeServer(options = {}) {
         hostSessions: replay && Array.isArray(replay.hostSessions) ? replay.hostSessions : null,
         hostSessionsSummary,
         quotas: readQuotaSnapshot(),
+        ignoreAgyQuota: ignoresQuota(readSharedSettings(settingsRequestOptions()), 'agy'),
         drivers: { agy, codex },
       },
     };

@@ -89,11 +89,14 @@ const EFFECT_LABELS = {
 
 export function renderUsageDiff(changes) {
   const rows = changes.map(({ key, before, after }) => {
-    const app = /^endpointQuota\.([a-z]+)\.historyPreviewChars$/.exec(key)?.[1];
+    const match = /^endpointQuota\.([a-z]+)\.(historyPreviewChars|ignoreQuota)$/.exec(key);
+    const app = match?.[1];
     if (!app && !Object.hasOwn(EFFECT_LABELS, key)) return '';
     const name = app && (app === 'agy' ? 'AGY' : app[0].toUpperCase() + app.slice(1));
-    const [label, unit] = app ? [name + ' 历史预览', '字符'] : EFFECT_LABELS[key];
-    const format = value => value === 0 && unit === '字符' ? '不额外截短'
+    const [label, unit] = match?.[2] === 'ignoreQuota' ? [name + ' 外派额度', 'quota']
+      : app ? [name + ' 历史预览', '字符'] : EFFECT_LABELS[key];
+    const format = value => unit === 'quota' ? (value ? '不考虑' : '参考剩余额度')
+      : value === 0 && unit === '字符' ? '不额外截短'
       : Number.isFinite(value) ? Number(value).toLocaleString('zh-CN') + ' ' + unit : '—';
     return `<div class="usage-change" data-usage-change="${key}"><span>${label}</span><span>${format(before)} → ${format(after)}</span></div>`;
   }).join('');
@@ -105,7 +108,7 @@ export function renderUsageDiff(changes) {
 
 export function usageDraft(input, next, edits, restore = []) {
   const changed = next !== input.basePreset || [...Object.keys(edits), ...restore].some(key =>
-    AGY_THRESHOLDS.includes(key) || isUsageMode(key));
+    AGY_THRESHOLDS.includes(key) || isUsageMode(key) || key.endsWith('.ignoreQuota'));
   return {
     hidden: !changed,
     html: changed ? renderUsageDiff(usageChanges(input, next, edits, restore)) : '',
@@ -117,6 +120,11 @@ export function isUsageMode(key) {
 }
 
 export function appPreference(field, value, label) {
+  if (/^endpointQuota\.[a-z]+\.ignoreQuota$/.test(field.key)) {
+    return `<label class="settings-usage-row">${label}
+      <input type="checkbox" data-settings-field data-field-key="${field.key}" data-field-type="boolean"
+        data-app-mode="${field.key}"${value === true ? ' checked' : ''}></label>`;
+  }
   // The caller supplies an escaped label and only server-defined mode fields.
   return `<label class="settings-usage-row">${label}
     <select class="settings-select" data-settings-field data-field-key="${field.key}" data-field-type="select"
@@ -127,8 +135,8 @@ export function appPreference(field, value, label) {
 export function usageExceptions(rows) {
   if (!rows) return '';
   return `<section class="settings-usage-apps">
-    <strong>只想让某个应用省一点？</strong>
-    <p>单独选择后，它就不受上方默认选项影响。选「跟随默认」可恢复。</p>
+    <strong>按应用单独设置</strong>
+    <p>单独选择后，切换默认偏好不会改变该应用。选「跟随默认」可恢复。忽略额度只影响外派时的取舍，仍保留预览、交接提醒和服务本身的限制。</p>
     ${rows}
   </section>`;
 }
@@ -152,7 +160,7 @@ export function splitSettingsFields(id, fields, render) {
   for (const field of fields) {
     const key = field?.key;
     if (!key || /^endpointQuota\..+\.(tokenBudget|requestSoftLimit)$/.test(key)) continue;
-    if (isUsageMode(key)) perApp += render(field);
+    if (isUsageMode(key) || key.endsWith('.ignoreQuota')) perApp += render(field);
     else if (key === 'ledgerEnabled' || key.startsWith('collabWait.') ||
       (key.startsWith('modeBudget.') && key !== 'modeBudget.readDedupe' && !AGY_THRESHOLDS.includes(key))) {
       legacy += render(field);
