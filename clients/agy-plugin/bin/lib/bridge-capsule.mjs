@@ -728,6 +728,7 @@ export class BridgeCapsuleRuntime {
     this._widthFallbackNotified = false;
     this._rafPending = false;
     this._rafHandle = null;
+    this._repairTimer = null;
     this._mutationObserver = null;
     this._resizeObserver = null;
     this._resizeTargets = new Set();
@@ -802,6 +803,8 @@ export class BridgeCapsuleRuntime {
 
   refreshNow() {
     if (this._stopped) return this;
+    clearTimeout(this._repairTimer);
+    this._repairTimer = null;
     this._syncCascadeId(true);
     if (this._circuitOpen) {
       this._applyTier('hidden', { cause: 'circuit_open' });
@@ -1348,7 +1351,9 @@ export class BridgeCapsuleRuntime {
           ? records
           : Array.from(records)
         : [];
-    let relevant = false;
+    // Removing our host is not a self-generated update, even when it is
+    // the only node the desktop detached.
+    let relevant = this._mountedHost?.isConnected === false;
     for (const record of list) {
       if (shouldIgnoreCapsuleMutation(record, { host: this._mountedHost })) continue;
       if (
@@ -1384,6 +1389,18 @@ export class BridgeCapsuleRuntime {
     if (this._circuitOpen && this._lastMountFailureCode === 'ANCHOR_MISSING' && this._resolveAnchorNow()) {
       this.resetCircuit();
     } else if (!this._circuitOpen) this._scheduleRefresh();
+
+    // A background desktop can suspend a frame already queued for the old
+    // footer. Coalesce replacements and repair only a missing mount.
+    if (!this._circuitOpen && this._repairTimer === null &&
+        (!this._mountedHost || this._mountedHost.isConnected === false)) {
+      this._repairTimer = setTimeout(() => {
+        this._repairTimer = null;
+        if (this._stopped || this._circuitOpen || this._mountedHost?.isConnected || !this._resolveAnchorNow()) return;
+        this._cancelScheduledRefresh();
+        this.refreshNow();
+      }, 120);
+    }
   }
 
   _setupMutationObserver() {
@@ -1514,6 +1531,8 @@ export class BridgeCapsuleRuntime {
   }
 
   _cancelScheduledRefresh() {
+    clearTimeout(this._repairTimer);
+    this._repairTimer = null;
     if (this._rafHandle !== null && this._caf) {
       try {
         this._caf(this._rafHandle);

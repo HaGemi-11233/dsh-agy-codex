@@ -211,6 +211,44 @@ test('the AGY capsule recovers when the composer arrives after initial page load
 });
 
 
+test('AGY remounts after a footer replacement while a previous frame is suspended', async t => {
+  let change, mounts = 0;
+  const cancelled = [];
+  class Observer {
+    constructor(handler) { change = handler; }
+    observe() {}
+    disconnect() {}
+  }
+  const anchor = {};
+  const runtime = new BridgeCapsuleRuntime({
+    window: {}, document: {}, MutationObserver: Observer, getAnchor: () => anchor,
+    requestAnimationFrame: () => 42, cancelAnimationFrame: handle => cancelled.push(handle),
+    measureAvailablePx: () => 300,
+  });
+  runtime._ensureMounted = () => {
+    mounts++;
+    runtime._mountedHost = { isConnected:true };
+    return { ok:true, host:runtime._mountedHost };
+  };
+  t.after(() => runtime.stop());
+  runtime.start();
+  runtime.refresh();
+  const host = runtime.getHost();
+  host.isConnected = false;
+  const removal = [{ type:'childList', target:anchor, removedNodes:[host] }];
+  change(removal);
+  change(removal);
+  await new Promise(resolve => setTimeout(resolve, 190));
+  assert.equal(mounts, 2);
+  assert.deepEqual(cancelled, [42]);
+  change([{ type:'childList', target:anchor, addedNodes:[runtime.getHost()] }]);
+  assert.equal(runtime._repairTimer, null);
+  runtime._mountedHost.isConnected = false;
+  change(removal);
+  runtime.stop();
+  assert.equal(runtime._repairTimer, null);
+});
+
 test('empty handoff never sends a prompt, coalesces clicks, links once and preserves the complete source ID', async () => {
   let calls = 0, links = 0;
   const deps = {
