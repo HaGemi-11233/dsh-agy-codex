@@ -20,7 +20,7 @@
 
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { connectComposerPage, startQuickHandoff, quickHandoff } from './lib/quick-handoff.mjs';
+import { connectComposerPage, quickHandoff } from './lib/quick-handoff.mjs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -3637,7 +3637,6 @@ function isEntryPoint() {
 }
 
 if (isEntryPoint()) {
-  void startQuickHandoff();
 startMcpStdioServer({
   name: 'dsh-bridge-tri-agy-mcp',
   version: CLIENT_VERSION,

@@ -256,15 +256,14 @@ async function attachHandoff(discover, connect, onLost) {
   }
 }
 
-// The MCP child can start before the desktop exposes its main frame. Do not
-// keep stdio alive during shutdown or poll the page once a binding is active.
+// The desktop can expose its main frame after the sidecar starts.
 export function createHandoffMonitor({
   discover = discoverCdpTarget, connect = connectComposerPage, schedule = setTimeout,
 } = {}) {
-  let active, pending, timer, retry = 0;
+  let active, pending, timer, retry = 0, stopped = false;
   const delays = [400, 800, 1500, 3000, 5000, 8000, 12000];
   function retryLater() {
-    if (timer || retry >= delays.length) return;
+    if (stopped || timer || retry >= delays.length) return;
     timer = schedule(() => { timer = null; return start(); }, delays[retry++]);
     timer.unref?.();
   }
@@ -274,9 +273,10 @@ export function createHandoffMonitor({
     retryLater();
   }
   function start() {
-    if (pending || active || timer) return pending;
+    if (stopped || pending || active || timer) return pending;
     pending = attachHandoff(discover, connect, disconnected).catch(() => null).then(result => {
       pending = null;
+      if (stopped) return detach(result);
       if (!result || result.stale) return retryLater();
       active = result;
       retry = 0;
@@ -287,14 +287,33 @@ export function createHandoffMonitor({
     const proof = await active?.evaluate('!!document.querySelector("[data-dsh-bridge-capsule]")').catch(() => null);
     return proof?.result?.value === true;
   }
-  return { start, mounted };
+  async function detach(target) {
+    if (!target || target.stale) return;
+    try {
+      await target.evaluate('window.__dshBridgeCapsuleRuntime?.stop(); delete window.__bridgeHandoffResult; true');
+    } catch { /* the editor may be gone */ }
+    target.page.close();
+  }
+  async function stop() {
+    stopped = true;
+    clearTimeout(timer);
+    await pending;
+    const target = active;
+    active = null;
+    await detach(target);
+  }
+  return { start, mounted, stop };
 }
 
-const monitor = createHandoffMonitor();
-export async function startQuickHandoff() {
-  if (process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN) await monitor.start();
-}
-
+// The MCP and the desktop sidecar run in separate processes.
 export async function quickHandoffMounted() {
-  return monitor.mounted();
+  let page;
+  try {
+    page = await connectComposerPage(await discoverCdpTarget());
+    const proof = await page?.send('Runtime.evaluate', {
+      expression: '!!document.querySelector(".agy-composer-footer [data-dsh-bridge-capsule]")?.getClientRects().length',
+      returnByValue: true,
+    });
+    return proof?.result?.value === true;
+  } catch { return false; } finally { page?.close(); }
 }

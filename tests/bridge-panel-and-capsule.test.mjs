@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createBridgePanel, mountBridgePanel } from '../dsh-plugin/lib/bridge-panel.mjs';
@@ -97,6 +97,36 @@ test('DSH shows active jobs and synchronous runs, and opens results only by a kn
   assert.equal((await panel.handle('detail', { id: sync.id })).value.text, 'failed');
 });
 
+test('the Agent switch survives each personal filter and a round trip through Agent only', () => {
+  const source = readFileSync(new URL('../dsh-plugin/lib/bridge-client.mjs', import.meta.url), 'utf8');
+  const logic = source.slice(source.indexOf('function sidebarView('), source.indexOf('function sidebarFilter('));
+  const [restore, pick] = new Function(logic + '\nreturn [sidebarView, sidebarChoice]')();
+  for (const base of ['default', 'show', 'only']) {
+    const hidden = restore(base);
+    assert.deepEqual(hidden, { base, include:false, solo:false });
+    const included = pick(hidden, 'include');
+    assert.equal(included.include, true);
+    for (const before of [hidden, included]) {
+      for (const choice of ['default','show','only']) assert.deepEqual(pick(before, choice), { ...before, base:choice });
+      const solo = pick(before, 'solo');
+      assert.equal(solo.solo,true);
+      assert.deepEqual(pick(restore('show', JSON.parse(JSON.stringify(solo))), 'solo'), before);
+    }
+    assert.deepEqual(pick(restore('show', included),'include'),hidden);
+  }
+});
+
+test('the AGY desktop owns the handoff sidecar independently of MCP stdio', () => {
+  const root = new URL('../clients/agy-plugin/sidecars/bridge_handoff/', import.meta.url);
+  const manifest = JSON.parse(readFileSync(new URL('sidecar.json',root)));
+  assert.equal(manifest.has_web_ui, false);
+  assert.equal(manifest.command,'node');
+  assert.equal(manifest.args.length,1);
+  const code = readFileSync(new URL(manifest.args[0],root),'utf8');
+  assert.match(code, /createHandoffMonitor\(\)/);
+  assert.match(code, /monitor\.stop\(\)/);
+});
+
 test('AGY waits for a verified editor and reattaches once after navigation or disconnection', async () => {
   const tasks = [], pages = [];
   let attempts = 0;
@@ -136,6 +166,11 @@ test('AGY waits for a verified editor and reattaches once after navigation or di
   assert.equal(attempts, 5);
   assert.equal(tasks.length, 0);
   assert.equal(await monitor.mounted(), true);
+  await monitor.stop();
+  assert.equal(await monitor.mounted(), false);
+  await monitor.start();
+  assert.equal(tasks.length, 0);
+  assert.equal(attempts, 5);
 });
 
 test('AGY stops retrying when no unique verified editor becomes available', async () => {

@@ -17,6 +17,16 @@
       "peer": "agy-plugin/bin/lib/bridge-capsule.mjs"
     },
     {
+      "id": "handoff-sidecar-entry",
+      "source": "clients/agy-plugin/sidecars/bridge_handoff/start.mjs",
+      "peer": "agy-plugin/sidecars/bridge_handoff/start.mjs"
+    },
+    {
+      "id": "handoff-sidecar-manifest",
+      "source": "clients/agy-plugin/sidecars/bridge_handoff/sidecar.json",
+      "peer": "agy-plugin/sidecars/bridge_handoff/sidecar.json"
+    },
+    {
       "id": "quick-handoff",
       "source": "clients/agy-plugin/bin/lib/quick-handoff.mjs",
       "peer": "agy-plugin/bin/lib/quick-handoff.mjs"

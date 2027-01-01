@@ -10,9 +10,15 @@ window.__ModuleLoader__.load({
       cancelled: '已取消', timed_out: '超时', stalled: '已停滞', failed: '失败', orphaned: '已中断',
     };
     const styles = `
-      .bridge-agent-filter{display:flex;align-items:center;gap:6px;width:100%;background:transparent;color:inherit;font:inherit;font-size:13px;padding:6px 11px;cursor:pointer;border:none;border-radius:7px;text-align:left}
+      .bridge-agent-options{border-top:1px solid color-mix(in srgb,currentColor 14%,transparent);margin:4px 0 0;padding-top:4px}
+      .bridge-agent-options>div{font-size:12px;opacity:.72;padding:4px 9px}
+      .bridge-agent-filter{display:flex;align-items:center;gap:10px;width:100%;background:transparent;color:inherit;font:inherit;font-size:13px;padding:6px 10px;cursor:pointer;border:none;border-radius:7px;text-align:left}
       .bridge-agent-filter:hover,.bridge-agent-filter:focus-visible{background:color-mix(in srgb,currentColor 9%,transparent)}
-      .bridge-agent-filter[aria-checked=true]::after{content:'✓';margin-left:auto}
+      .bridge-agent-filter[role=switch]::after{content:'';margin-left:auto;flex:none;width:26px;height:15px;border-radius:10px;background:radial-gradient(circle at 7.5px 50%,white 5px,transparent 5.5px),color-mix(in srgb,currentColor 35%,transparent)}
+      .bridge-agent-filter[role=switch][aria-checked=true]::after{background:radial-gradient(circle at 18.5px 50%,white 5px,transparent 5.5px),#387ae0}
+      .bridge-agent-filter[role=menuitemcheckbox][aria-checked=true]::after{content:'✓';margin-left:auto}
+      .bridge-manual-checked{position:relative}
+      .bridge-manual-checked::after{content:'✓';position:absolute;right:10px}
       .bridge-sessions{box-sizing:border-box;height:100%;overflow:auto;color:inherit;padding:clamp(16px,4vw,46px);font:inherit}
       .bridge-sessions section{max-width:880px;margin:0 auto}
       .bridge-sessions header,.bridge-sessions nav,.bridge-sessions summary,.bridge-sessions footer{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
@@ -255,32 +261,44 @@ window.__ModuleLoader__.load({
         ...list.map(item => h(Row, { key: item.id, item, open, rpc })),
         data && h('small', null, '显示 ' + list.length + ' 条 · 同步任务仅保留本次启动以来的最近 100 条，后台任务读取本地记录。')));
     }
-    // DSH currently provides no menu-item slot in the view options portal.
-    // Keep all three native choices and use "show" for the additional subset.
-    // Never write the host's view store, archive flags, or session list.
+    // Only the view changes. When combining archived and open rows, ask DSH
+    // for its full list and apply the two independent filters to that list.
+    function sidebarView(native, saved) {
+      const modes = ['default', 'show', 'only'];
+      const restore = native === 'show' && (saved?.include || saved?.solo);
+      const base = restore && modes.includes(saved.base) ? saved.base : modes.includes(native) ? native : 'default';
+      return { base, include: !!restore && saved.include === true, solo: !!restore && saved.solo === true };
+    }
+    function sidebarChoice(view, choice) {
+      if (choice === 'include') return { ...view, include: !view.include, solo: false };
+      if (choice === 'solo') return { ...view, solo: !view.solo };
+      return { ...view, base: choice, solo: false };
+    }
     function sidebarFilter(rpc) {
-      const key = 'dsh.bridge.agentArchiveOnly';
+      const key = 'dsh.bridge.sessionView.v2';
       const menuSelector = '[role="menu"][class*="viewOptionsMenu"]';
       const rows = '[data-row-key^="session:"]';
       const sheet = document.createElement('style');
       document.head.append(sheet);
-      let mode = 'default', ids, timer, generation = 0;
+      let view = sidebarView(), ids, timer, generation = 0;
       try {
         const native = JSON.parse(localStorage.getItem('dsh.workspace.view.v5') || '{}').archivedFilter;
-        if (native === 'only' || native === 'show') mode = native;
-        if (mode === 'show' && localStorage.getItem(key) === '1') mode = 'agent';
-      } catch { /* older host or session-only view */ }
+        const saved = JSON.parse(localStorage.getItem(key) || 'null');
+        view = sidebarView(native, saved ?? { solo: localStorage.getItem('dsh.bridge.agentArchiveOnly') === '1' });
+      } catch { /* session only */ }
       function draw() {
-        if (!ids || mode === 'show') { sheet.textContent = ''; return; }
-        // Use the real session key, never a title or a prompt prefix.
-        const markers = ids.map(id => '[data-row-key="session:' + CSS.escape(id) + '"]');
-        const target = mode === 'agent'
-          ? rows + (markers.length ? ':not(' + markers.join(',') + ')' : '')
-          : markers.length ? ':is(' + markers.join(',') + ')[aria-selected="false"]' : '';
+        if (!ids) { sheet.textContent = ''; return; }
+        const markers = ids.map(id => '[data-row-key="session:' + CSS.escape(id) + '"]').join(',');
+        const personal = rows + (markers ? ':not(' + markers + ')' : '');
+        let target = '';
+        if (view.solo) target = personal;
+        else if (!view.include) target = markers ? ':is(' + markers + ')[aria-selected="false"]' : '';
+        else if (view.base === 'default') target = personal + '[aria-description]';
+        else if (view.base === 'only') target = personal + ':not([aria-description])';
         sheet.textContent = target ? target + '{display:none!important}' : '';
       }
       function queue() {
-        if (timer || mode === 'show') return;
+        if (timer) return;
         timer = setTimeout(async () => {
           timer = null;
           const id = ++generation;
@@ -292,43 +310,65 @@ window.__ModuleLoader__.load({
           }
         }, 200);
       }
-      function select(next) {
-        mode = next;
-        try { localStorage.setItem(key, mode === 'agent' ? '1' : '0'); } catch { /* session only */ }
-        draw();
-        queue();
-      }
       function addOption(menu) {
         const buttons = [...menu.querySelectorAll('button[role="menuitem"]')];
-        if (buttons.length !== 8 || menu.querySelector('.bridge-agent-filter')) return;
+        if (buttons.length !== 8 || menu.querySelector('.bridge-agent-options')) return;
         const [normal, all, manual] = buttons.slice(-3);
         const label = manual.querySelector('span[class*="itemLabel"]');
         if (!label || !manual.parentElement || !all.parentElement) return;
         const zh = label.textContent === '仅显示已归档';
-        if (zh) label.textContent = '仅看手动归档';
-        const item = document.createElement('button');
-        item.type = 'button';
-        item.className = 'bridge-agent-filter';
-        item.setAttribute('role', 'menuitemradio');
-        item.setAttribute('aria-checked', String(mode === 'agent'));
-        item.title = zh ? '已结束的纯 Agent 调用会自动归入这里。人工接手、待处理和置顶的会话仍留在侧栏。' : 'Finished agent calls without personal follow-ups';
-        item.innerHTML = '<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="4" y="7" width="16" height="13" rx="3"/><path d="M12 3v4m-4 5v3m8-3v3M1 12v4m22-4v4"/></svg>';
-        item.append(zh ? '仅看 Agent 归档' : 'Agent archive only');
-        let opening = false;
-        normal.addEventListener('click', () => select('default'));
-        manual.addEventListener('click', () => select('only'));
-        all.addEventListener('click', () => select(opening ? 'agent' : 'show'));
-        if (mode === 'agent') {
-          // The host marks its backing "show" choice. Show one check only.
-          const tick = all.querySelector(':scope > svg');
-          if (tick) tick.style.visibility = 'hidden';
+        if (zh) {
+          label.textContent = '仅看手动归档';
+          const title = all.querySelector('span[class*="itemLabel"]');
+          if (title) title.textContent = '全部普通会话';
+          const header = [...menu.querySelectorAll('*')].find(el => !el.children.length && el.textContent === '筛选会话');
+          if (header) header.textContent = '普通会话';
         }
-        item.onclick = () => {
-          opening = true;
-          all.click();
-          opening = false;
-        };
-        manual.parentElement.after(item);
+        const choices = { default: normal, show: all, only: manual };
+        let forwarding = false;
+        function pick(choice, event) {
+          if (forwarding) return;
+          view = sidebarChoice(view, choice);
+          try { localStorage.setItem(key, JSON.stringify(view)); } catch { /* session only */ }
+          const target = view.include || view.solo ? all : choices[view.base];
+          if (event.currentTarget !== target) {
+            event.preventDefault();
+            event.stopPropagation();
+            forwarding = true;
+            try { target.click(); } finally { forwarding = false; }
+          }
+          draw();
+          queue();
+        }
+        for (const [mode, button] of Object.entries(choices)) {
+          button.addEventListener('click', event => pick(mode, event));
+          if (view.include || view.solo) {
+            const tick = button.querySelector(':scope > svg');
+            if (tick) tick.style.visibility = 'hidden';
+            if (view.base === mode) button.classList.add('bridge-manual-checked');
+          }
+        }
+        const section = document.createElement('div');
+        section.className = 'bridge-agent-options';
+        const title = document.createElement('div');
+        title.textContent = zh ? 'Agent 会话' : 'Agent sessions';
+        section.append(title);
+        function add(choice, role, text, checked, tip) {
+          const item = document.createElement('button');
+          item.type = 'button';
+          item.className = 'bridge-agent-filter';
+          item.setAttribute('role', role);
+          item.setAttribute('aria-checked', String(checked));
+          item.title = tip;
+          item.textContent = text;
+          item.addEventListener('click', e => pick(choice, e));
+          section.append(item);
+        }
+        add('include', 'switch', zh ? '显示 Agent 会话' : 'Show agent sessions', view.include,
+          zh ? '独立于普通会话的归档筛选。只收起已结束的纯 Agent 调用。' : 'Independent of the archive filter for personal sessions.');
+        add('solo', 'menuitemcheckbox', zh ? '只看 Agent 会话' : 'Only agent sessions', view.solo,
+          zh ? '再点一次，返回之前的列表。' : 'Select again to return to your previous view.');
+        manual.parentElement.after(section);
         queue();
       }
       const observer = new MutationObserver(changes => {
@@ -337,7 +377,7 @@ window.__ModuleLoader__.load({
           for (const node of change.addedNodes) {
             if (node.nodeType !== 1) continue;
             if (node.matches(menuSelector)) addOption(node);
-            else if (!timer && mode !== 'show' && (node.matches(rows) || node.querySelector(rows))) queue();
+            else if (!timer && (node.matches(rows) || node.querySelector(rows))) queue();
           }
         }
       });
@@ -353,7 +393,7 @@ window.__ModuleLoader__.load({
         sheet.remove();
         window.removeEventListener('focus', queue);
         window.removeEventListener('bridge-history-changed', queue);
-        document.querySelectorAll('.bridge-agent-filter').forEach(el => el.remove());
+        document.querySelectorAll('.bridge-agent-options').forEach(el => el.remove());
       };
     }
 
