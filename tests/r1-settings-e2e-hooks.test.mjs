@@ -50,6 +50,25 @@ test('a panel change sends only edited settings and the host reads the saved pro
   assert.deepEqual(doc.overrides, { ...previous, progressRules: false, 'endpointQuota.agy.mode': 'economy' });
 });
 
+test('soft reminders fire once per conversation until context drops, without muting a handoff', (t) => {
+  const { env } = isolate(t);
+  assert.equal(patchSharedSettings({ overrides: { 'endpointQuota.agy.mode': 'economy' } }, { env }).ok, true);
+  const run = (contextTokens, conversationId = 'one', name = 'dsh-bridge_dsh__tri_status') =>
+    handlePreToolUse({ conversationId, contextTokens, toolCall: { name, args: {} } }, env);
+  // Fast write approvals cannot show advice, so they must not consume a warning.
+  assert.deepEqual(run(50000, 'one', 'dsh-bridge_fast__apply_edits'), { decision: 'ask' });
+  assert.match(run(50000).reason, /软预警/);
+  run(undefined);
+  assert.doesNotMatch(run(51000).reason, /软预警/);
+  assert.match(run(51000, 'two').reason, /软预警/);
+  assert.match(run(81000).reason, /context_hard/);
+  assert.doesNotMatch(run(35000).reason, /软预警/);
+  assert.match(run(42000).reason, /软预警/);
+  assert.doesNotMatch(run(51000, 'two').reason, /软预警/);
+  assert.equal(patchSharedSettings({ overrides: { 'endpointQuota.agy.mode': 'balanced' } }, { env }).ok, true);
+  assert.match(run(70000).reason, /软预警.*soft>=65000/);
+});
+
 test('UI patch reaches all three live hooks and remains below environment overrides', (t) => {
   const { env, file, root, read, snapshot, ui } = isolate(t);
   const values = {

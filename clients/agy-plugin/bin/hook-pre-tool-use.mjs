@@ -1116,14 +1116,14 @@ function mirrorConversationToTopLevel(state, bucket, conversation) {
 }
 
 /** 计数 → 判阈值 → 必要时生成交接。任何异常都吞掉，绝不影响安全判定。 */
-function observeBudget(conversationId, env = process.env, input = {}) {
+function observeBudget(conversationId, env = process.env, input = {}, canShowAdvice = true) {
   try {
     const config = readConfig(env);
     if (!config.enabled) {
       return { handoff: null, context: evaluateContextWatermark(null, env) };
     }
 
-    const conversation = String(conversationId || process.env.ANTIGRAVITY_CONVERSATION_ID || '').trim() || null;
+    const conversation = String(conversationId || env.ANTIGRAVITY_CONVERSATION_ID || '').trim() || null;
     const statePath = resolveStatePath(config, conversation);
     const { state, bucket } = normalizeConversationState(loadState(statePath), conversation);
     const contextTokens = resolveContextTokens(input, env);
@@ -1131,6 +1131,17 @@ function observeBudget(conversationId, env = process.env, input = {}) {
 
     const rounds = config.roundsExternal !== null ? config.roundsExternal : toInt(bucket.toolRounds, 0) + 1;
     const handoff = buildHandoff(config, bucket, rounds, context);
+
+    // Only consume the first soft warning on a response that can display it.
+    // An omitted reading is not evidence that the conversation got shorter.
+    if (conversation && context.contextTokens !== null) {
+      if (context.level === 'none') delete bucket.softWarningAt;
+      if (context.level === 'soft' && canShowAdvice) {
+        const threshold = `${context.softWarnTokens}/${context.hardStopTokens}`;
+        if (bucket.softWarningAt === threshold) context.prompt = '';
+        else bucket.softWarningAt = threshold;
+      }
+    }
 
     if (handoff && handoff.slimHandoff) {
       const persisted = writeTextAtomic(handoff.slimHandoff.path, handoff.slimHandoff.markdown);
@@ -1178,7 +1189,9 @@ function joinReasonParts(parts) {
 export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
   const safeInput = input && typeof input === 'object' ? input : {};
   // 计数与水位判定在放行判定之前：非 DSH 工具同样占用 AGY 的工具轮次。
-  const budgetObservation = observeBudget(safeInput.conversationId, env, safeInput);
+  const fastMatched = matchFastTool(safeInput.toolCall);
+  const conversationId = resolveTicketConversationId(safeInput, env);
+  const budgetObservation = observeBudget(conversationId, env, safeInput, fastMatched?.readOnly !== false);
   const handoff = budgetObservation && budgetObservation.handoff ? budgetObservation.handoff : null;
   const context = budgetObservation && budgetObservation.context ? budgetObservation.context : null;
   const contextNotice = context && context.level === 'soft' ? context.prompt : '';
@@ -1197,7 +1210,6 @@ export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
   const circuitForwardDeny = Boolean(circuit && circuit.action === 'deny' && circuit.direction === 'forward');
 
   // 内置 fast：仅 3 个纯只读工具自动 allow；写盘/命令工具显式 ask（严格回包无额外字段）。
-  const fastMatched = matchFastTool(safeInput.toolCall);
   if (fastMatched) {
     if (!fastMatched.readOnly) return { decision: 'ask' };
     if (circuitForwardDeny) {
@@ -1220,7 +1232,6 @@ export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
   const safeNowMs = Number.isFinite(nowMs) && nowMs > 0 ? Math.floor(nowMs) : Date.now();
   // B4/F5: the real AGY conversation id is forwarded to waiting tools so
   // PostToolUse can apply session-scoped Steer without guessing.
-  const conversationId = resolveTicketConversationId(safeInput, env);
 
   if (!matched) {
     // 非本桥允许列表工具：dsh_create_session 仍属敏感工具，安全判定保持 ask；

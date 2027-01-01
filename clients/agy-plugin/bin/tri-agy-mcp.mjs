@@ -131,7 +131,7 @@ const TOOLS = [
         maxTextChars: { type: 'number', description: 'Max chars per message (def 4000).' },
         maxMessageChars: {
           type: 'number',
-          description: 'Explicit positive cap on one assistant body (adds truncated/originalChars). Omit for full text.',
+          description: 'Explicit assistant preview length, overriding the usage preference. Check truncated/originalChars. To expand, use full:true without a length cap.',
         },
         full: { type: 'boolean', description: 'Bypass the incremental cursor dedupe and return the full payload.' },
         compact: { type: 'boolean', description: 'Compact discovery payload (def true without sessionId).' },
