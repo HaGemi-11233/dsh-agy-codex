@@ -331,6 +331,32 @@ test('D-K 2: empty handoff inherits project/environment and verifies an idle rea
   }
 });
 
+test('desktop project-only handoff accepts verified idle peers without loosening direct Create', async t => {
+  let state = 'RUN_STATE_IDLE', project = 'workspace', targetId = 'new';
+  const mock = await startMock(t, (req, res) => {
+    if (req.method === 'CreateConversation') return sendJson(res, { id: 'new' });
+    const source = req.body.conversationId === 'old';
+    sendJson(res, { id:source?'old':targetId, metadata:{projectId:source?'workspace':project},
+      state:{runState:source?state:'RUN_STATE_IDLE'} });
+  });
+  const client = createConversationServiceClient({ env:mock.env });
+  const handoff = () => client.createEmptyHandoffConversation({
+    sourceConversationId:'old', requireIdleSource:true, title:'续接',
+  });
+  await assert.rejects(client.createConversation({projectId:'workspace'}), /environmentId/);
+  await assert.rejects(client.createConversation({projectId:'workspace',prompt:'do not send'}));
+  assert.equal(mock.requests.length,0);
+  assert.equal((await handoff()).verified,true);
+  assert.deepEqual(mock.requests.find(x=>x.method==='CreateConversation').body,{projectId:'workspace',title:'续接'});
+  project='elsewhere';
+  assert.equal((await handoff()).errorCode,'TARGET_METADATA_MISMATCH');
+  project='workspace';targetId='different';
+  assert.equal((await handoff()).errorCode,'TARGET_METADATA_MISMATCH');
+  state='RUN_STATE_RUNNING';
+  assert.equal((await handoff()).ok,false);
+  assert.equal(mock.requests.filter(x=>x.method==='CreateConversation').length,3);
+});
+
 test('D-K 3: flat metadata fallback plus project mismatch / missing metadata guards', async (t) => {
   const mock = await startMock(t, (record, res) => {
     if (record.method === 'GetConversation') {

@@ -232,6 +232,69 @@ test('empty handoff never sends a prompt, coalesces clicks, links once and prese
   assert.doesNotThrow(() => new Function(capsuleScript()));
 });
 
+test('handoff supplies the clipboard draft before creating and preserves it on failure', async () => {
+  const id='cccccccc-1111-2222-3333-444444444444';
+  const order=[];
+  const reply=await quickHandoff(id,{
+    detail:async () => ({ conversationId:id,quoteSummaryMarkdown:'summary' }),
+    onDraft:async x=>order.push(x.draft),
+    create:async input=>{order.push('create');return {ok:false,errorCode:'SOURCE_METADATA_MISSING'};},
+  });
+  assert.deepEqual(order,[reply.draft,'create']);
+  assert.ok(reply.draft.includes('summary') && reply.draft.includes(id));
+  assert.match(reply.error,/工作区/);
+  assert.doesNotMatch(reply.error,/Bridge/);
+  const fallback=await quickHandoff(id,{
+    detail:async()=>{throw Error('no history');},
+    create:async()=>{throw Error('unknown');},
+  });
+  assert.equal(fallback.referenceOnly,true);
+  assert.ok(fallback.draft.includes(id));
+  assert.equal(fallback.uncertain,true);
+  assert.doesNotMatch(capsuleScript(),/showModal\(/);
+});
+
+test('a reload carries the explicitly included draft to the verified destination only', async t => {
+  const from = 'aaaacccc-1111-2222-3333-444444444444';
+  const prepared = await quickHandoff(from, {
+    detail: async () => null,
+    create: async () => ({ ok:true, verified:true, targetConversationId:target }),
+    link: async () => {},
+  });
+  const carried = prepared.draft + '\n\n未发送的草稿：\n刚才的输入';
+  const tasks = [], resumed = [];
+  let page, route = from;
+  const monitor = createHandoffMonitor({
+    discover: async () => ({ matched:true, verified:true }),
+    schedule(fn) { tasks.push(fn); return { unref() {} }; },
+    connect: async () => {
+      page = new EventEmitter();
+      page.close = () => {};
+      page.send = async (method, options) => {
+        if (method === 'Page.getFrameTree') return { frameTree:{ frame:{ id:'main', url:'http://127.0.0.1:9999/c/' + route } } };
+        if (method === 'Page.createIsolatedWorld') return { executionContextId: 12 };
+        if (method !== 'Runtime.evaluate') return;
+        const code = options.expression;
+        if (code.startsWith('window.__bridgeHandoffDraft(')) return { result:{ value:carried } };
+        if (code.startsWith('void window.__bridgeHandoffResume(')) resumed.push(code);
+        return { result:{value:true} };
+      };
+      return page;
+    },
+  });
+  t.after(() => monitor.stop());
+  await monitor.start();
+  await page.listeners('Runtime.bindingCalled')[0]({ name:'__bridgeQuickHandoff', executionContextId:12, payload:from });
+  for (route of [src, target, target]) {
+    page.emit('Runtime.executionContextsCleared');
+    await tasks.shift()();
+    if (route !== target) assert.equal(resumed.length,0);
+  }
+  assert.equal(resumed.length,1);
+  assert.ok(resumed[0].includes(JSON.stringify(carried)));
+  assert.equal(prepared.draft.includes('刚才的输入'),false);
+});
+
 test('busy, unverified and uncertain creates do not switch the active conversation', async () => {
   let linked = false, reconciled = 0;
   const run = result => quickHandoff(target, {

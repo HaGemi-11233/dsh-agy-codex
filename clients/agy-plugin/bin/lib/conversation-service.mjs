@@ -394,6 +394,13 @@ function assertNoBillingFields(value) {
  * `code === 'BILLING_GUARD_VIOLATION'` before any network call can happen.
  */
 export function buildSafeCreateConversationRequest(rawInput) {
+  return checkedCreateRequest(rawInput, false);
+}
+
+// Only the inherited-project path can mark an exact object after reading
+// the source from AGY. Direct RPC calls still require both identifiers.
+const inheritedProjects = new WeakSet();
+function checkedCreateRequest(rawInput, projectOnly) {
   if (!isPlainObject(rawInput)) {
     throw createCodedError('INVALID_CREATE_REQUEST', 'CreateConversation input must be an object');
   }
@@ -412,7 +419,7 @@ export function buildSafeCreateConversationRequest(rawInput) {
     }
     request.environmentId = rawInput.environmentId;
   }
-  if (request.projectId === undefined || request.environmentId === undefined) {
+  if (request.projectId === undefined || (!projectOnly && request.environmentId === undefined)) {
     throw createCodedError(
       'INVALID_CREATE_REQUEST',
       'projectId and environmentId are required for a project-inherited handoff',
@@ -998,7 +1005,7 @@ export function createConversationServiceClient(options = {}) {
     let payload = body === undefined || body === null ? {} : body;
     if (methodName === 'CreateConversation') {
       try {
-        payload = buildSafeCreateConversationRequest(payload);
+        payload = checkedCreateRequest(payload, inheritedProjects.has(payload));
       } catch (error) {
         throw sanitizeError(error, methodName, secrets);
       }
@@ -1205,7 +1212,12 @@ export function createConversationServiceClient(options = {}) {
     }
 
     const sourceView = extractConversationView(sourcePayload);
-    if (!sourceView.projectId || !sourceView.environmentId) {
+    // Current local AGY conversations can have projectId as the sole
+    // workspace identity. Never fabricate an environment or drop one.
+    const projectOnly = rawInput.requireIdleSource === true && !sourceView.environmentId &&
+      sourceView.conversationId === sourceConversationId;
+    if (!sourceView.projectId || (!sourceView.environmentId && !projectOnly) ||
+        (sourceView.conversationId && sourceView.conversationId !== sourceConversationId)) {
       return safe({
         ok: false,
         status: 'source_metadata_missing',
@@ -1231,12 +1243,13 @@ export function createConversationServiceClient(options = {}) {
 
     let safeRequest;
     try {
-      safeRequest = buildSafeCreateConversationRequest({
+      safeRequest = checkedCreateRequest({
         projectId: sourceView.projectId,
-        environmentId: sourceView.environmentId,
+        environmentId: sourceView.environmentId || undefined,
         title: rawInput.title,
         tags: rawInput.tags,
-      });
+      }, projectOnly);
+      if (projectOnly) inheritedProjects.add(safeRequest);
     } catch (error) {
       if (error?.code === 'BILLING_GUARD_VIOLATION') {
         throw sanitizeError(error, 'CreateConversation', secrets);
@@ -1319,6 +1332,9 @@ export function createConversationServiceClient(options = {}) {
 
     const targetView = extractConversationView(targetPayload);
     if (
+      targetConversationId === sourceConversationId ||
+      (targetView.conversationId && targetView.conversationId !== targetConversationId) ||
+      (projectOnly && !targetView.conversationId) ||
       targetView.projectId !== sourceView.projectId ||
       targetView.environmentId !== sourceView.environmentId
     ) {
