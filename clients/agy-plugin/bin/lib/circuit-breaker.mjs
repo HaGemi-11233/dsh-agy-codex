@@ -88,7 +88,7 @@ function maxLevel(left, right) {
  * 读取熔断器配置（环境变量可覆盖阈值）。
  * @param {Record<string, string | undefined>} [env]
  */
-export function readCircuitBreakerConfig(env = process.env) {
+export function readCircuitBreakerConfig(env = process.env, settings = {}) {
   const source = env && typeof env === 'object' ? env : {};
   const statePathRaw = source.DSH_BRIDGE_CIRCUIT_BREAKER_STATE_PATH;
   const statePath =
@@ -99,7 +99,7 @@ export function readCircuitBreakerConfig(env = process.env) {
     mode: readMode(source),
     statePath,
     staleMs: readIntEnv(source, 'DSH_BRIDGE_CIRCUIT_STALE_MS', DEFAULT_STALE_MS, 1),
-    advisoryHeavyIoStreak: readIntEnv(source, 'DSH_BRIDGE_CIRCUIT_ADVISORY_STREAK', 4, 1),
+    advisoryHeavyIoStreak: readIntEnv(source, 'DSH_BRIDGE_CIRCUIT_ADVISORY_STREAK', settings.advisoryHeavyIoStreak ?? 4, 1),
     throttleHeavyIoStreak: readIntEnv(source, 'DSH_BRIDGE_CIRCUIT_THROTTLE_STREAK', 6, 1),
     recommendDelegateStreak: readIntEnv(source, 'DSH_BRIDGE_CIRCUIT_RECOMMEND_STREAK', 8, 1),
     tripHeavyIoStreak: readIntEnv(source, 'DSH_BRIDGE_CIRCUIT_TRIP_STREAK', 12, 1),
@@ -1359,7 +1359,7 @@ export function observeCircuitBreaker(context = {}, env = process.env, deps = {}
   };
   const safeContext = context && typeof context === 'object' ? context : {};
   try {
-    const cfg = readCircuitBreakerConfig(env);
+    const cfg = readCircuitBreakerConfig(env, deps.usageSettings);
     if (cfg.mode === 'off') return { ...baseResult, mode: 'off' };
 
     const health = resolveCircuitBreakerHealth(env, deps, safeContext);

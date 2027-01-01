@@ -34,6 +34,7 @@ import {
   resolvePilotsState,
 } from './pilot-policy.mjs';
 
+import { AGY_THRESHOLDS, USAGE_TIERS, usageMode, contextLocks, usageValues, usageChanges, previewChars } from './usage-policy.mjs';
 export * from './pilot-policy.mjs';
 
 export const SETTINGS_FILENAME = 'dsh-bridge-settings.json';
@@ -685,10 +686,13 @@ function reapDeadWriter(lock) {
 function resolveHookValues(document) {
   const preset = unifiedReadBasePreset(document);
   const saved = (key) => unifiedResolveSavedValue(document, key, preset).value;
+  const values = usageValues(usageInput(document, {}));
   return {
     tokenUsageMode: normalizeTokenUsageMode(saved('tokenUsageMode')),
-    softWarnTokens: saved('modeBudget.softWarnTokens'),
-    hardStopTokens: saved('modeBudget.maxContextTokens'),
+    softWarnTokens: values['modeBudget.softWarnTokens'],
+    hardStopTokens: values['modeBudget.maxContextTokens'],
+    roundLimit: values['modeBudget.maxRounds'],
+    advisoryHeavyIoStreak: values['modeBudget.rateLimitNudgeAfterCalls'],
     readGuardDedup: saved('modeBudget.readDedupe') !== false,
   };
 }
@@ -1211,94 +1215,10 @@ const UNIFIED_APPLIES_WHEN = Object.freeze(['immediate', 'next_turn', 'restart']
 const UNIFIED_TOKEN_USAGE_MODES = Object.freeze(['both', 'turn', 'step', 'off']);
 const UNIFIED_SOURCE_VALUES = Object.freeze(['env', 'override', 'preset', 'default']);
 
-const UNIFIED_PRESET_VALUES = Object.freeze({
-  economy: Object.freeze({
-    'modeBudget.maxRounds': 3,
-    'modeBudget.maxToolCallsPerTurn': 8,
-    'modeBudget.maxContextTokens': 80000,
-    'modeBudget.softWarnTokens': 40000,
-    'modeBudget.readDedupe': true,
-    'modeBudget.toolPacking': true,
-    'modeBudget.reduceThinkingRounds': true,
-    'modeBudget.rateLimitNudgeAfterCalls': 4,
-    'modeBudget.repoSwitchNudgeAfterTokens': 30000,
-    'collabWait.maxWaitMs': 60000,
-    'collabWait.pollIntervalMs': 1500,
-    'collabWait.autoContinue': false,
-    'collabWait.peerReviewTimeoutMs': 30000,
-    'modelScene.defaultModel': 'auto',
-    'modelScene.agyModel': 'auto',
-    'modelScene.codexModel': 'auto',
-    'modelScene.sceneRouting': 'economy',
-    'modelScene.fallbackToOtherEndpoint': false,
-    'securityPerms.approvalPolicy': 'never',
-    'securityPerms.sandboxMode': 'read-only',
-    'securityPerms.allowWriteOutsideWorkspace': false,
-    'securityPerms.requireExplicitGrant': true,
-    'securityPerms.allowedWorkspacesMode': 'registered_only',
-    'securityPerms.readOnlyRootsMode': 'strict',
-  }),
-  balanced: Object.freeze({
-    'modeBudget.maxRounds': 6,
-    'modeBudget.maxToolCallsPerTurn': 16,
-    'modeBudget.maxContextTokens': 120000,
-    'modeBudget.softWarnTokens': 65000,
-    'modeBudget.readDedupe': true,
-    'modeBudget.toolPacking': true,
-    'modeBudget.reduceThinkingRounds': true,
-    'modeBudget.rateLimitNudgeAfterCalls': 8,
-    'modeBudget.repoSwitchNudgeAfterTokens': 65000,
-    'collabWait.maxWaitMs': 120000,
-    'collabWait.pollIntervalMs': 2000,
-    'collabWait.autoContinue': false,
-    'collabWait.peerReviewTimeoutMs': 60000,
-    'modelScene.defaultModel': 'auto',
-    'modelScene.agyModel': 'auto',
-    'modelScene.codexModel': 'auto',
-    'modelScene.sceneRouting': 'balanced',
-    'modelScene.fallbackToOtherEndpoint': false,
-    'securityPerms.approvalPolicy': 'never',
-    'securityPerms.sandboxMode': 'read-only',
-    'securityPerms.allowWriteOutsideWorkspace': false,
-    'securityPerms.requireExplicitGrant': true,
-    'securityPerms.allowedWorkspacesMode': 'registered_only',
-    'securityPerms.readOnlyRootsMode': 'strict',
-  }),
-  turbo: Object.freeze({
-    'modeBudget.maxRounds': 10,
-    'modeBudget.maxToolCallsPerTurn': 24,
-    'modeBudget.maxContextTokens': 150000,
-    'modeBudget.softWarnTokens': 80000,
-    'modeBudget.readDedupe': true,
-    'modeBudget.toolPacking': true,
-    'modeBudget.reduceThinkingRounds': true,
-    'modeBudget.rateLimitNudgeAfterCalls': 16,
-    'modeBudget.repoSwitchNudgeAfterTokens': 120000,
-    'collabWait.maxWaitMs': 300000,
-    'collabWait.pollIntervalMs': 3000,
-    'collabWait.autoContinue': false,
-    'collabWait.peerReviewTimeoutMs': 120000,
-    'modelScene.defaultModel': 'auto',
-    'modelScene.agyModel': 'auto',
-    'modelScene.codexModel': 'auto',
-    'modelScene.sceneRouting': 'turbo',
-    'modelScene.fallbackToOtherEndpoint': true,
-    'securityPerms.approvalPolicy': 'never',
-    'securityPerms.sandboxMode': 'read-only',
-    'securityPerms.allowWriteOutsideWorkspace': false,
-    'securityPerms.requireExplicitGrant': true,
-    'securityPerms.allowedWorkspacesMode': 'registered_only',
-    'securityPerms.readOnlyRootsMode': 'strict',
-  }),
-});
+// Only values consumed by the usage hooks belong to these presets.
+// Other fields keep their own defaults and never change on a preset switch.
+const UNIFIED_PRESET_VALUES = USAGE_TIERS;
 
-/**
- * Behavior presets. The high-speed preset relaxes rate-limit / repo-switch
- * nudges only; the cost-reduction basics (`readDedupe`, `toolPacking`,
- * `reduceThinkingRounds`) stay forced-on in every preset.
- *
- * @type {Record<'economy'|'balanced'|'turbo', { id: string, label: string, name: string, description: string, values: Readonly<Record<string, unknown>> }>}
- */
 export const SETTINGS_PRESETS = Object.freeze({
   economy: Object.freeze({
     id: 'economy',
@@ -1333,7 +1253,7 @@ const UNIFIED_FIELD_DEFINITIONS = Object.freeze([
     key: 'basePreset',
     group: 'mode_budget',
     label: '默认用量偏好',
-    description: '调整读取 DSH 长回复时的篇幅和长会话交接提醒。保留单独设置的应用、模型和权限。',
+    description: '调整历史预览、AGY 连续读写、工具轮次和长会话交接提醒。保留单独设置的应用、模型和权限。',
     type: 'select',
     default: 'balanced',
     options: UNIFIED_PRESET_ORDER,
@@ -1345,10 +1265,11 @@ const UNIFIED_FIELD_DEFINITIONS = Object.freeze([
   Object.freeze({
     key: 'modeBudget.maxRounds',
     group: 'mode_budget',
-    label: '最大思考轮次',
-    description: '单轮任务允许的最大推理轮次。',
+    label: 'AGY 工具轮次交接提醒',
+    description: '会话累计调用工具达到此轮数时提示交接，通常会在八成时预警。不会强制中断任务。',
     type: 'number',
-    default: 6,
+    default: 20,
+    env: Object.freeze(['DSH_BRIDGE_ROUND_LIMIT']),
     appliesWhen: 'next_turn',
     storage: 'shared',
   }),
@@ -1365,8 +1286,8 @@ const UNIFIED_FIELD_DEFINITIONS = Object.freeze([
   Object.freeze({
     key: 'modeBudget.maxContextTokens',
     group: 'mode_budget',
-    label: '上下文硬上限 (tokens)',
-    description: '上下文硬停止阈值。',
+    label: '上下文交接提醒 (Token)',
+    description: '达到此用量时，AGY 会提示交接当前会话。不会强制中断任务。',
     type: 'number',
     default: 120000,
     env: Object.freeze([
@@ -1380,8 +1301,8 @@ const UNIFIED_FIELD_DEFINITIONS = Object.freeze([
   Object.freeze({
     key: 'modeBudget.softWarnTokens',
     group: 'mode_budget',
-    label: '上下文预警阈值 (tokens)',
-    description: '上下文软预警阈值。',
+    label: '长会话预警 (Token)',
+    description: '达到此用量时，AGY 会提醒你准备收尾。',
     type: 'number',
     default: 65000,
     env: Object.freeze([
@@ -1426,10 +1347,11 @@ const UNIFIED_FIELD_DEFINITIONS = Object.freeze([
   Object.freeze({
     key: 'modeBudget.rateLimitNudgeAfterCalls',
     group: 'mode_budget',
-    label: '限流提醒触发（调用次数）',
-    description: '达到该调用次数后才提示限流；数值越大提醒越宽松。',
+    label: 'AGY 连续大量读写提醒',
+    description: '连续进行多少次大量读写后建议精简操作。更高等级的保护独立生效。',
     type: 'number',
-    default: 8,
+    default: 4,
+    env: Object.freeze(['DSH_BRIDGE_CIRCUIT_ADVISORY_STREAK']),
     appliesWhen: 'next_turn',
     storage: 'shared',
   }),
@@ -1815,38 +1737,18 @@ const UNIFIED_FIELD_DEFINITIONS = Object.freeze([
   ),
 ]);
 
-export const UNIFIED_PRESET_CONTROLLED_KEYS = Object.freeze([
-  ...new Set(
-    UNIFIED_PRESET_ORDER.flatMap((presetId) => Object.keys(UNIFIED_PRESET_VALUES[presetId])),
-  ),
-]);
-const UNIFIED_PRESET_CONTROLLED_SET = new Set(UNIFIED_PRESET_CONTROLLED_KEYS);
-
-// Changing a usage preference must not erase model selections or access policy.
-function keepOnPresetSwitch(document, key) {
-  if (key.startsWith('modelScene.') || key.startsWith('securityPerms.')) return true;
-  return isAgyThreshold(key) && endpointMode(document, 'agy') !== 'inherit';
-}
-
-function isAgyThreshold(key) {
-  return key === 'modeBudget.softWarnTokens' || key === 'modeBudget.maxContextTokens';
-}
+export const UNIFIED_PRESET_CONTROLLED_KEYS = AGY_THRESHOLDS;
 
 function endpointMode(document, endpoint) {
-  const value = unifiedLookupOverride(document, `endpointQuota.${endpoint}.mode`).value;
-  return UNIFIED_PRESET_ORDER.includes(value) ? value : 'inherit';
+  return usageMode(unifiedLookupOverride(document, `endpointQuota.${endpoint}.mode`).value, 'inherit');
 }
 
-// A preview shortens only the returned assistant message. It never edits history.
-export function historyPreviewLimit(document, endpoint, fallback = 0) {
-  const mode = endpointMode(document, endpoint);
-  const active = mode === 'inherit' ? unifiedReadBasePreset(document).value : mode;
-  if (active === 'economy') return 1200;
-  if (active === 'turbo') return 0;
-  return fallback;
+export function historyPreviewLimit(document, endpoint, fallback = 0, env = process.env) {
+  const base = unifiedReadEnvHit(env, unifiedFindFieldDefinition('basePreset')).value
+    ?? unifiedReadBasePreset(document).value;
+  return previewChars(usageMode(endpointMode(document, endpoint), base), fallback);
 }
 
-/** @param {unknown} value */
 function unifiedIsPlainObject(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const prototype = Object.getPrototypeOf(value);
@@ -1875,23 +1777,6 @@ function unifiedClone(value) {
     return copy;
   }
   return value;
-}
-
-/** @param {unknown} a @param {unknown} b */
-function unifiedDeepEqual(a, b) {
-  if (Object.is(a, b)) return true;
-  if (Array.isArray(a) && Array.isArray(b)) {
-    return a.length === b.length && a.every((item, index) => unifiedDeepEqual(item, b[index]));
-  }
-  if (unifiedIsPlainObject(a) && unifiedIsPlainObject(b)) {
-    const keysA = Object.keys(a);
-    const keysB = Object.keys(b);
-    if (keysA.length !== keysB.length) return false;
-    return keysA.every(
-      (key) => unifiedHasOwn(b, key) && unifiedDeepEqual(a[key], b[key]),
-    );
-  }
-  return false;
 }
 
 /**
@@ -2057,8 +1942,8 @@ export function resolveSharedProgressRules(document) {
 /** @param {unknown} document @param {string} key */
 function unifiedLookupOverride(document, key) {
   const doc = unifiedAsObject(document);
-  const overrides = unifiedReadOverrides(doc);
-  if (overrides) {
+  for (const overrides of [doc.overrides, doc.presetOverrides]) {
+    if (!unifiedIsPlainObject(overrides)) continue;
     const found = unifiedReadNested(overrides, key);
     if (found.found) return found;
   }
@@ -2124,7 +2009,7 @@ function unifiedResolveSavedValue(document, key, baseInfo) {
   }
   const override = unifiedLookupOverride(document, key);
   if (override.found) return { value: override.value, source: 'override' };
-  const appMode = isAgyThreshold(key) ? endpointMode(document, 'agy') : 'inherit';
+  const appMode = AGY_THRESHOLDS.includes(key) ? endpointMode(document, 'agy') : 'inherit';
   const presetValues = SETTINGS_PRESETS[appMode === 'inherit' ? baseInfo.value : appMode].values;
   if (unifiedHasOwn(presetValues, key)) {
     return { value: presetValues[key], source: 'preset' };
@@ -2510,6 +2395,17 @@ export function resolveSettingsView(doc, env, endpointStates, panelSettings = nu
       fields: fieldsByGroup.get(groupId) || [],
     };
   });
+  const usage = usageInput(document, environment);
+  const effective = usageValues(usage);
+  const savedUsage = usageValues({ ...usage, locked: {} });
+  for (const field of allFields) {
+    if (!AGY_THRESHOLDS.includes(field.key)) continue;
+    if (usage.overrides[field.key] === undefined) field.savedValue = savedUsage[field.key];
+    field.effectiveValue = effective[field.key];
+    if (field.source === 'preset' && usage.locked.basePreset && !usage.overrides['endpointQuota.agy.mode']) {
+      field.source = 'env';
+    }
+  }
   const previews = {};
   for (const presetId of UNIFIED_PRESET_ORDER) {
     previews[presetId] = previewPresetSwitch(document, presetId, environment);
@@ -2549,102 +2445,71 @@ export function resolveSettingsView(doc, env, endpointStates, panelSettings = nu
         description: SETTINGS_PRESETS[id].description,
         current: id === baseInfo.value,
       })),
-      previews,
+      usage, previews,
     },
   };
 }
 
-/**
- * Preview a preset switch without mutating or writing anything.
- *
- * - `willChange`: field keys whose effective value changes when the switch is
- *   applied (unpinned preset-controlled overrides are dropped during a switch).
- * - `envControlled`: field keys currently governed by a process env override
- *   (these keep the env value and are never overwritten by the preset).
- * - `pinnedKept`: field keys pinned in `pinnedKeys` (preserved by the switch).
- *
- * @param {Record<string, any>} doc
- * @param {'economy'|'balanced'|'turbo'} nextPreset
- * @param {Record<string, string|undefined>} [env]
- * @returns {{ fromPreset: string, toPreset: string, willChange: string[], envControlled: string[], pinnedKept: string[] }}
- */
-export function previewPresetSwitch(doc, nextPreset, env = process.env) {
-  const document = unifiedAsObject(doc);
-  const environment = env && typeof env === 'object' ? env : {};
-  const baseInfo = unifiedReadBasePreset(document);
-  const fromPreset = baseInfo.value;
-  const toPreset = unifiedNormalizePresetId(nextPreset, fromPreset);
-  const pinnedKeys = unifiedReadPinnedKeys(document);
-  const pinnedSet = new Set(pinnedKeys);
-  const willChange = [];
-  const envControlled = [];
-  const pinnedKept = [];
-  const fromValues = SETTINGS_PRESETS[fromPreset].values;
-  const toValues = SETTINGS_PRESETS[toPreset].values;
-  for (const definition of UNIFIED_FIELD_DEFINITIONS) {
-    if (definition.runtime) continue;
-    if (unifiedReadEnvHit(environment, definition).active) {
-      envControlled.push(definition.key);
-      continue;
+// Expose only usage inputs to the panel. This lets it preview combined edits
+// (mode + per-app exception + manual values) without saving or another RPC.
+function usageInput(document, environment) {
+  const base = unifiedReadBasePreset(document);
+  const overrides = {};
+  const locked = contextLocks(environment);
+  const pins = new Set(unifiedReadPinnedKeys(document));
+  for (const key of AGY_THRESHOLDS) {
+    const saved = unifiedResolveSavedValue(document, key, base);
+    if (saved.source === 'override' || pins.has(key)) overrides[key] = saved.value;
+    if (key !== 'modeBudget.softWarnTokens' && key !== 'modeBudget.maxContextTokens') {
+      const hit = unifiedReadEnvHit(environment, unifiedFindFieldDefinition(key));
+      if (hit.active) locked[key] = hit.value;
     }
-    if (definition.key === 'basePreset') continue;
-    if (pinnedSet.has(definition.key)) {
-      pinnedKept.push(definition.key);
-      continue;
-    }
-    if (definition.key === 'metrics' || keepOnPresetSwitch(document, definition.key)) continue;
-    if (fromPreset === toPreset) continue;
-    const fromControlled = unifiedHasOwn(fromValues, definition.key);
-    const toControlled = unifiedHasOwn(toValues, definition.key);
-    if (!fromControlled && !toControlled) continue;
-    const override = unifiedLookupOverride(document, definition.key);
-    let currentValue;
-    if (override.found) currentValue = override.value;
-    else if (fromControlled) currentValue = fromValues[definition.key];
-    else currentValue = definition.default;
-    let nextValue;
-    if (toControlled) nextValue = toValues[definition.key];
-    else nextValue = definition.default;
-    if (!unifiedDeepEqual(currentValue, nextValue)) willChange.push(definition.key);
   }
-  return { fromPreset, toPreset, willChange, envControlled, pinnedKept };
+  const global = unifiedReadEnvHit(environment, unifiedFindFieldDefinition('basePreset'));
+  if (global.active) locked.basePreset = global.value;
+  for (const endpoint of ['agy', 'codex']) {
+    const mode = endpointMode(document, endpoint);
+    if (mode !== 'inherit') overrides[`endpointQuota.${endpoint}.mode`] = mode;
+  }
+  const cap = String(environment.DSH_BRIDGE_CONTEXT_DEFAULT_MAX_CHARS ?? '').trim().toLowerCase();
+  if (cap) {
+    locked['endpointQuota.codex.historyPreviewChars'] = ['off', 'false', '0', 'none'].includes(cap)
+      ? 0 : /^[1-9]\d*$/.test(cap) && Number.isSafeInteger(Number(cap)) ? Number(cap) : 3000;
+  }
+  return { basePreset: base.value, history: { agy: 0, codex: 3000 }, overrides, locked };
 }
 
-/**
- * Pure preset switch: update `basePreset`, drop unpinned overrides for
- * preset-controlled keys, keep pinned overrides and every non-preset field
- * (including unknown end fields and the object shape of `progressRules`).
- * The input document is never mutated and metadata (revision, updatedAt) is
- * left to the single-writer patch layer.
- *
- * @param {Record<string, any>} doc
- * @param {'economy'|'balanced'|'turbo'} nextPreset
- * @returns {Record<string, any>}
- */
+export function previewPresetSwitch(doc, nextPreset, env = process.env) {
+  const document = unifiedAsObject(doc);
+  const environment = unifiedAsObject(env);
+  const input = usageInput(document, environment);
+  const fromPreset = input.basePreset;
+  const toPreset = unifiedNormalizePresetId(nextPreset, fromPreset);
+  const changes = usageChanges(input, toPreset);
+  const envControlled = UNIFIED_FIELD_DEFINITIONS
+    .filter(definition => unifiedReadEnvHit(environment, definition).active)
+    .map(definition => definition.key);
+  const pinnedKept = unifiedReadPinnedKeys(document).filter(key =>
+    unifiedFindFieldDefinition(key) && !envControlled.includes(key) && !changes.some(change => change.key === key));
+  return { fromPreset, toPreset, willChange: changes.map(change => change.key), changes, envControlled, pinnedKept };
+}
+
+// Sparse overrides are explicit choices. Only restore/inherit may remove one.
 export function applyPresetSwitch(doc, nextPreset) {
   const document = unifiedClone(unifiedAsObject(doc));
-  const baseInfo = unifiedReadBasePreset(document);
-  const toPreset = unifiedNormalizePresetId(nextPreset, baseInfo.value);
-  document.basePreset = toPreset;
-  const pinnedSet = new Set(unifiedReadPinnedKeys(document));
-  for (const key of UNIFIED_PRESET_CONTROLLED_KEYS) {
-    if (pinnedSet.has(key) || keepOnPresetSwitch(document, key)) continue;
-    unifiedDeleteOverride(document, key);
-    unifiedDeleteDocumentPath(document, key);
+  const base = unifiedReadBasePreset(document);
+  const target = unifiedNormalizePresetId(nextPreset, base.value);
+  if (target !== base.value) {
+    for (const key of unifiedReadPinnedKeys(document)) {
+      if (AGY_THRESHOLDS.includes(key) && !unifiedLookupOverride(document, key).found) {
+        unifiedSetOverrideValue(document, key, unifiedResolveSavedValue(document, key, base).value);
+      }
+    }
   }
+  document.basePreset = target;
   return document;
 }
 
-/**
- * Pin the current saved value of a field: always writes it to `overrides` and
- * `pinnedKeys`, even when it already equals the current preset value, so a
- * later preset switch keeps it. Environment overrides are not persisted.
- *
- * @param {Record<string, any>} doc
- * @param {string} key
- * @param {unknown} [value] explicit value (defaults to the saved value)
- * @returns {Record<string, any>}
- */
 export function pinSettingValue(doc, key, value) {
   const source = unifiedAsObject(doc);
   const document = unifiedClone(source);

@@ -1487,10 +1487,6 @@ function buildUnifiedSettingsPatch(view, meta) {
   const currentPinned = safeArray(view.pinnedKeys).map(String);
   let pinnedKeys = currentPinned.slice();
   const fieldActions = [];
-  const hasOverrides = Boolean(
-    view.overrides && typeof view.overrides === 'object' && !Array.isArray(view.overrides),
-  );
-  const overrides = hasOverrides ? { ...view.overrides } : null;
   for (const action of actions) {
     const type = action?.type === 'pin' || action?.type === 'restore' ? action.type : '';
     const key = String(action?.key || '').trim();
@@ -1500,11 +1496,9 @@ function buildUnifiedSettingsPatch(view, meta) {
       const value = field && field.savedValue !== undefined ? field.savedValue : field?.effectiveValue;
       fieldActions.push(value === undefined ? { type, key } : { type, key, value });
       if (!pinnedKeys.includes(key)) pinnedKeys.push(key);
-      if (overrides && value !== undefined) overrides[key] = value;
     } else {
       fieldActions.push({ type, key });
       pinnedKeys = pinnedKeys.filter((item) => item !== key);
-      if (overrides) delete overrides[key];
     }
   }
   const presetChanged = preset !== currentPreset;
@@ -1519,10 +1513,9 @@ function buildUnifiedSettingsPatch(view, meta) {
   if (presetChanged) payload.basePreset = preset;
   if (fieldActions.length > 0) {
     payload.pinnedKeys = pinnedKeys;
-    if (overrides) payload.overrides = overrides;
     payload.fieldActions = fieldActions;
   }
-  if (Object.keys(usage).length) payload.overrides = { ...payload.overrides, ...usage };
+  if (Object.keys(usage).length) payload.overrides = usage;
   if (Number.isInteger(view.revision)) payload.expectedRevision = view.revision;
   return payload;
 }
@@ -1540,6 +1533,7 @@ async function saveUnifiedSettings(payload) {
 }
 
 function attachUnifiedSettingsPreview(dialog, view) {
+  if (view?.presets?.usage) return; // The dialog previews combined edits locally.
   if (!dialog || typeof dialog.querySelector !== 'function') return;
   const select = dialog.querySelector('[data-preset-select]');
   const host = dialog.querySelector('[data-preset-preview-host]');

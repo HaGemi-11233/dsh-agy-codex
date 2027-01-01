@@ -1,4 +1,4 @@
-import { DAILY_COPY, USAGE_LABELS as UNIFIED_PRESET_LABELS, usageChoices, usageHelp, isUsageMode, appPreference, SETTINGS_GROUPS, VALUE_LABELS, followsDefault, settingsAdvanced, splitSettingsFields } from './settings-groups.mjs';
+import { DAILY_COPY, USAGE_LABELS as UNIFIED_PRESET_LABELS, usageDraft, renderUsageDiff, usageChoices, usageHelp, isUsageMode, appPreference, SETTINGS_GROUPS, VALUE_LABELS, followsDefault, settingsAdvanced, splitSettingsFields } from './settings-groups.mjs';
 const key = 'dsh-agy-bridge.panel.v1';
 
 
@@ -227,6 +227,7 @@ function renderPreviewList(items, attribute) {
  */
 export function renderPresetSwitchPreview(preview) {
   if (!preview || typeof preview !== 'object') return '';
+  if (Array.isArray(preview.changes)) return renderUsageDiff(preview.changes);
   const fromPreset = typeof preview.fromPreset === 'string' ? preview.fromPreset : '';
   const toPreset = typeof preview.toPreset === 'string' ? preview.toPreset : '';
   const fromLabel = UNIFIED_PRESET_LABELS[fromPreset] || fromPreset || '—';
@@ -541,7 +542,7 @@ export function renderUnifiedSettingsView(view) {
   const initialPreview = source.preview || source.presetPreview || previewForPreset(source, current);
   const presetHtml = `<div class="settings-preset" data-preset-selector>
     <label>默认用量偏好
-      <select name="preset" data-preset-select>${usageChoices(current)}</select>
+      <select name="preset" data-preset-select${source.presets?.usage?.locked?.basePreset ? ' disabled' : ''}>${usageChoices(current)}</select>
     </label>
     ${usageHelp()}
     <div class="settings-preset-preview" data-preset-preview-host hidden>${renderPresetSwitchPreview(initialPreview)}</div>
@@ -655,13 +656,36 @@ export function openBridgeSettings(doc, current, apply, options) {
     const previewHost = typeof dialog.querySelector === 'function'
       ? dialog.querySelector('[data-preset-preview-host]')
       : null;
-    if (presetSelect) {
-      presetSelect.onchange = () => {
-        if (!previewHost) return;
-        previewHost.hidden = presetSelect.value === presetDataFromInput(unified).current;
-        const nextPreview = previewForPreset(unified, presetSelect.value);
-        previewHost.innerHTML = renderPresetSwitchPreview(nextPreview);
-      };
+    function refreshPreview() {
+      if (!previewHost || !presetSelect) return;
+      const input = unified?.presets?.usage;
+      const next = presetSelect.value;
+      if (!input) {
+        previewHost.hidden = next === presetDataFromInput(unified).current;
+        previewHost.innerHTML = renderPresetSwitchPreview(previewForPreset(unified, next));
+        return;
+      }
+      const edits = {};
+      const restore = new Set();
+      for (const select of Array.from(dialog.querySelectorAll?.('select[data-app-mode]') || [])) {
+        const key = select.dataset?.appMode;
+        if (key && select.value !== (input.overrides[key] ?? 'inherit')) edits[key] = select.value;
+      }
+      for (const {type, key} of pendingActions) {
+        if (type === 'restore') { restore.add(key); delete edits[key]; }
+        if (type === 'pin') {
+          restore.delete(key);
+          const field = unified.fields?.find(f => f.key === key);
+          if (field) edits[key] = field.savedValue;
+        }
+      }
+      const preview = usageDraft(input, next, edits, [...restore]);
+      previewHost.hidden = preview.hidden;
+      previewHost.innerHTML = preview.html;
+    }
+    if (presetSelect) presetSelect.onchange = refreshPreview;
+    for (const select of Array.from(dialog.querySelectorAll?.('select[data-app-mode]') || [])) {
+      select.onchange = refreshPreview;
     }
     if (typeof dialog.querySelectorAll === 'function') {
       const buttons = dialog.querySelectorAll('[data-field-action]');
@@ -677,6 +701,7 @@ export function openBridgeSettings(doc, current, apply, options) {
             '';
           if (action === '' || fieldKey === '') return;
           pendingActions.push({ type: action, key: fieldKey });
+          refreshPreview();
           button.disabled = true;
           if (typeof unified.onFieldAction === 'function') {
             unified.onFieldAction({ type: action, key: fieldKey });

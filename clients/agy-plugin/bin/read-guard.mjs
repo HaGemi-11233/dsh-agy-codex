@@ -24,6 +24,7 @@ import {
 import { createHash } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, extname, join } from 'node:path';
+import { AGY_THRESHOLDS, usageMode, contextLocks, usageValues } from './lib/usage-policy.mjs';
 import { pathToFileURL } from 'node:url';
 
 const DISABLED_VALUES = new Set(['off', '0', 'false', 'no', 'disabled']);
@@ -141,24 +142,34 @@ export function readHookSettings(env = process.env) {
   const dir = dirname(file);
   const source = readSettingsObject(file) || readSettingsObject(join(dir, 'dsh-agy-bridge-settings.json'));
   const snapshot = readSettingsObject(join(dir, 'dsh-bridge-settings.snapshot.json'));
-  if (snapshot?.scope === SETTINGS_SCOPE && snapshot.schemaVersion === 1
+  const envPreset = usageMode(String(env.DSH_BRIDGE_PRESET || env.DSH_BRIDGE_BASE_PRESET || '').trim().toLowerCase(), null);
+  const locked = contextLocks(env);
+  if (!envPreset && !Object.keys(locked).length && snapshot?.scope === SETTINGS_SCOPE && snapshot.schemaVersion === 1
     && Number.isInteger(snapshot.revision) && snapshot.revision >= 0
     && (!source || (source.revision === snapshot.revision
       && (source.presetVersion ?? 1) === snapshot.presetVersion))
     && typeof snapshot.values?.readGuardDedup === 'boolean'
-    && Number.isFinite(snapshot.values.softWarnTokens) && Number.isFinite(snapshot.values.hardStopTokens)) {
+    && ['softWarnTokens', 'hardStopTokens', 'roundLimit', 'advisoryHeavyIoStreak']
+      .every(key => Number.isFinite(snapshot.values[key]))) {
     return snapshot.values;
   }
-  const saved = source?.overrides || source?.presetOverrides;
-  const budget = (key) => saved?.['modeBudget.' + key] ?? saved?.modeBudget?.[key]
-    ?? source?.['modeBudget.' + key] ?? source?.modeBudget?.[key];
-  const mode = saved?.['endpointQuota.agy.mode'] ?? saved?.endpointQuota?.agy?.mode
-    ?? source?.['endpointQuota.agy.mode'] ?? source?.endpointQuota?.agy?.mode;
+  // Older snapshots lack the two tool thresholds. Resolve them from the
+  // authoritative document without writing to the user's settings.
+  const overrides = {};
+  for (const bag of [source, source?.presetOverrides, source?.overrides]) {
+    for (const key of [...AGY_THRESHOLDS, 'endpointQuota.agy.mode', 'modeBudget.readDedupe']) {
+      const value = bag?.[key] ?? key.split('.').reduce((obj, part) => obj?.[part], bag);
+      if (value !== undefined) overrides[key] = value;
+    }
+  }
+  const basePreset = envPreset ?? source?.basePreset ?? source?.preset ?? source?.presets?.basePreset;
+  const values = usageValues({ basePreset, overrides, locked });
   return {
-    basePreset: ['economy', 'balanced', 'turbo'].includes(mode) ? mode : source?.basePreset ?? source?.preset,
-    softWarnTokens: budget('softWarnTokens'),
-    hardStopTokens: budget('maxContextTokens'),
-    readGuardDedup: budget('readDedupe') !== false,
+    softWarnTokens: values['modeBudget.softWarnTokens'],
+    hardStopTokens: values['modeBudget.maxContextTokens'],
+    roundLimit: values['modeBudget.maxRounds'],
+    advisoryHeavyIoStreak: values['modeBudget.rateLimitNudgeAfterCalls'],
+    readGuardDedup: overrides['modeBudget.readDedupe'] !== false,
   };
 }
 

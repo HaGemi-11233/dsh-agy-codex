@@ -237,7 +237,7 @@ test('Batch C Wave 1: settings, sessions, handoff draft and bridge_sessions_mana
     assert.equal(switched.json.view.currentPreset, 'turbo');
     assert.equal(findField(switched.json.view, 'modeBudget.maxRounds').savedValue, 5);
     assert.equal(findField(switched.json.view, 'modeBudget.maxRounds').pinned, true);
-    assert.equal(findField(switched.json.view, 'collabWait.maxWaitMs').effectiveValue, 300000);
+    assert.equal(findField(switched.json.view, 'collabWait.maxWaitMs').effectiveValue, 120000);
 
     const previewFromTurbo = await requestJson(`${base}/bridge/settings/preview`, {
       method: 'POST',
@@ -256,7 +256,7 @@ test('Batch C Wave 1: settings, sessions, handoff draft and bridge_sessions_mana
     assert.equal(restored.json.revision, 4);
     const restoredField = findField(restored.json.view, 'modeBudget.maxRounds');
     assert.equal(restoredField.pinned, false);
-    assert.equal(restoredField.savedValue, 10);
+    assert.equal(restoredField.savedValue, 32);
     assert.equal(restoredField.source, 'preset');
 
     const noop = await requestJson(`${base}/bridge/settings`, {

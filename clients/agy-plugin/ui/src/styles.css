@@ -1160,6 +1160,11 @@ details.process-fold > .process-body {
 .settings-mode-copy {
   margin: 0 0 8px;
 }
+
+.usage-diff { font-size: 13px; line-height: 1.55; padding: 8px 0; }
+.usage-change { display: flex; align-items: baseline; flex-wrap: wrap; justify-content: space-between; gap: 2px 10px; padding: 5px 0; }
+.usage-change span:last-child { font-variant-numeric: tabular-nums; font-weight: 500; }
+
 .settings-usage-row {
   display: flex;
   align-items: center;

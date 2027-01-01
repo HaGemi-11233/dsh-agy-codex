@@ -595,7 +595,7 @@ test('P0 gates 3 & 4: edits, explicit pin, inherit restoration, 409 conflict, an
   assert.equal(pinned.json.revision, 2);
   const pinnedField = findField(pinned.json.view, 'modeBudget.maxRounds');
   assert.equal(pinnedField.pinned, true);
-  assert.equal(pinnedField.savedValue, 6);
+  assert.equal(pinnedField.savedValue, 20);
 
   const restored = await requestJson(base, '/bridge/settings', {
     method: 'POST',
@@ -606,7 +606,7 @@ test('P0 gates 3 & 4: edits, explicit pin, inherit restoration, 409 conflict, an
   assert.equal(restored.json.revision, 3);
   const restoredField = findField(restored.json.view, 'modeBudget.maxRounds');
   assert.equal(restoredField.pinned, false);
-  assert.equal(restoredField.savedValue, 6);
+  assert.equal(restoredField.savedValue, 20);
   assert.equal(restoredField.source, 'preset');
 
   const stale = await requestJson(base, '/bridge/settings', {

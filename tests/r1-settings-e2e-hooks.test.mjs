@@ -5,11 +5,14 @@ import fs, { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { patchSharedSettings, resolveSettingsView, resolveSharedProgressRules } from '../dsh-plugin/lib/core/plugin-settings.mjs';
+import { patchSharedSettings, resolveSettingsView, resolveSharedProgressRules, previewPresetSwitch, applyPresetSwitch, historyPreviewLimit } from '../dsh-plugin/lib/core/plugin-settings.mjs';
 import { buildSettingsPatch, createSettingsClient, normalizeSettingsSnapshot } from '../clients/agy-plugin/ui/src/settings-client.mjs';
 import { processPostInvocation } from '../clients/agy-plugin/bin/hook-post-invocation.mjs';
 import { handlePreToolUse } from '../clients/agy-plugin/bin/hook-pre-tool-use.mjs';
 import { handleReadGuardCli } from '../clients/agy-plugin/bin/read-guard.mjs';
+import { usageChanges } from '../clients/agy-plugin/bin/lib/usage-policy.mjs';
+import { usageDraft } from '../clients/agy-plugin/ui/src/settings-groups.mjs';
+import { readGlobalPreset } from '../clients/agy-plugin/bin/lib/scene-intent.mjs';
 
 function isolate(t) {
   const root = mkdtempSync(join(tmpdir(), 'settings-hooks-'));
@@ -29,6 +32,130 @@ function isolate(t) {
   });
   return { env, file, root, read, snapshot, ui };
 }
+
+test('preview enumerates exactly the changed runtime defaults and preserves explicit choices', (t) => {
+  const { env, read, file, snapshot } = isolate(t);
+  assert.equal(readFileSync(new URL('../dsh-plugin/lib/core/usage-policy.mjs', import.meta.url), 'utf8'),
+    readFileSync(new URL('../clients/agy-plugin/bin/lib/usage-policy.mjs', import.meta.url), 'utf8'));
+  const manual = {
+    'modeBudget.readDedupe': false, 'collabWait.maxWaitMs': 180000, 'modeBudget.softWarnTokens': 71000,
+    'modeBudget.maxToolCallsPerTurn': 23, 'modelScene.defaultModel': 'chosen', 'securityPerms.sandboxMode': 'workspace-write',
+    'modeBudget.maxRounds': 20, 'modeBudget.rateLimitNudgeAfterCalls': 4, 'tokenUsageMode': 'off',
+  };
+  const save = patch => assert.equal(patchSharedSettings(patch, { env }).ok, true);
+  save({ basePreset: 'balanced', overrides: manual });
+  const before = read(file);
+  const preview = previewPresetSwitch(before, 'economy', env);
+  assert.deepEqual(preview.willChange, ['endpointQuota.agy.historyPreviewChars', 'endpointQuota.codex.historyPreviewChars', 'modeBudget.maxContextTokens']);
+  save({ basePreset: 'economy' });
+  assert.deepEqual(read(file).overrides, manual);
+  assert.equal(snapshot().values.softWarnTokens, 71000);
+  assert.equal(snapshot().values.roundLimit, 20);
+  assert.equal(snapshot().values.readGuardDedup, false);
+  save({ overrides: { 'endpointQuota.agy.mode': 'balanced', 'endpointQuota.codex.mode': 'economy' } });
+  const after = read(file);
+  assert.deepEqual(previewPresetSwitch(after, 'turbo', env).changes, []);
+  assert.equal(historyPreviewLimit(applyPresetSwitch(after, 'turbo'), 'agy', 0, env), 0);
+  assert.deepEqual(previewPresetSwitch(after, 'economy', env).willChange, []);
+  save({ basePreset: 'turbo', overrides: { 'endpointQuota.agy.mode': 'inherit' }, unsetKeys: ['modeBudget.maxRounds'] });
+  assert.equal(snapshot().values.roundLimit, 32);
+  assert.equal(snapshot().values.advisoryHeavyIoStreak, 4);
+  assert.equal(historyPreviewLimit(read(file), 'codex', 3000, env), 1200);
+  assert.equal(readGlobalPreset({}, env), null);
+  save({ overrides: { 'modelScene.sceneRouting': 'balanced' } });
+  assert.equal(readGlobalPreset({}, env), 'balanced');
+});
+
+test('manual handoff and warning thresholds survive conflicting inherited defaults in the preview and hook', (t) => {
+  const { env, read, file, snapshot } = isolate(t);
+  const hard = 'modeBudget.maxContextTokens';
+  const soft = 'modeBudget.softWarnTokens';
+  for (const pinnedKeys of [[], [hard]]) {
+    const doc = { basePreset: 'balanced', modeBudget: { maxContextTokens: 70000 }, pinnedKeys };
+    const preview = previewPresetSwitch(doc, 'turbo', env);
+    assert.ok(!preview.willChange.includes(hard));
+    assert.deepEqual(preview.changes.find(item => item.key === soft), { key: soft, before: 65000, after: 69999 });
+    assert.ok(preview.pinnedKept.every(key => !preview.willChange.includes(key)));
+  }
+  const save = patch => assert.equal(patchSharedSettings(patch, { env }).ok, true);
+  save({ basePreset: 'balanced', overrides: { [hard]: 70000 } });
+  save({ basePreset: 'turbo' });
+  assert.equal(snapshot().values.hardStopTokens, 70000);
+  assert.equal(snapshot().values.softWarnTokens, 69999);
+  const check = (limit, extra = {}) => {
+    const config = { ...env, ...extra };
+    const view = resolveSettingsView(read(file), config, {});
+    const field = key => view.fields.find(item => item.key === key);
+    assert.equal(field(hard).effectiveValue, limit);
+    assert.equal(field(soft).effectiveValue, limit - 1);
+    assert.equal(field(soft).savedValue, 69999);
+    const out = handlePreToolUse({
+      conversationId: 'threshold-' + limit, contextTokens: limit,
+      toolCall: { name: 'mcp__dsh-bridge_dsh__dsh_context', args: {} },
+    }, config, { bridgeHealth: { reachable: true, readonlyAvailable: true, bootId: 'test' } });
+    assert.match(out.reason, /context_hard/);
+    assert.equal(out.decision, 'allow');
+  };
+  check(70000);
+  check(60000, { DSH_BRIDGE_CONTEXT_HARD_STOP_TOKENS: '60000' });
+  save({ overrides: { [soft]: 90000 }, unsetKeys: [hard] });
+  save({ basePreset: 'economy' });
+  assert.equal(snapshot().values.softWarnTokens, 90000);
+  assert.equal(snapshot().values.hardStopTokens, 90001);
+});
+
+test('combined draft, explicit app preferences, env and actual saved runtime values agree', (t) => {
+  const { env } = isolate(t);
+  const settings = { basePreset: 'balanced', overrides: { 'modeBudget.softWarnTokens': 72000 } };
+  const locked = { ...env, DSH_BRIDGE_ROUND_LIMIT: '16' };
+  const fields = doc => Object.fromEntries(resolveSettingsView(doc, locked, {}).fields.map(f => [f.key, f.effectiveValue]));
+  const input = resolveSettingsView(settings, locked, {}).presets.usage;
+  const edits = { 'endpointQuota.agy.mode': 'economy' };
+  const restore = ['modeBudget.softWarnTokens'];
+  const changes = usageChanges(input, 'turbo', edits, restore);
+  const preview = usageDraft(input, 'turbo', edits, restore);
+  const actual = fields({ basePreset: 'turbo', overrides: edits });
+  assert.equal(preview.hidden, false);
+  for (const {key, before, after} of changes) {
+    assert.ok(preview.html.includes(key));
+    if (key.startsWith('modeBudget.')) {
+      assert.equal(before, fields(settings)[key]);
+      assert.equal(after, actual[key]);
+    }
+  }
+  assert.equal(actual['modeBudget.maxRounds'], 16);
+  assert.equal(actual['modeBudget.softWarnTokens'], 40000);
+  assert.ok(!preview.html.includes('modeBudget.maxRounds'));
+  assert.match(preview.html, /72,000 Token → 40,000 Token/);
+  assert.deepEqual(previewPresetSwitch(settings, 'economy', { ...env, DSH_BRIDGE_PRESET: 'turbo' }).changes, []);
+});
+
+test('AGY hook uses the selected tool handoff and read advisory thresholds, with no new denial', (t) => {
+  const { env, root, file } = isolate(t);
+  const run = (id, name, extra = {}) => handlePreToolUse(
+    { conversationId: id, toolCall: { name, args: {} } },
+    { ...env, DSH_BRIDGE_CIRCUIT_BREAKER_MODE: 'observe',
+      DSH_BRIDGE_CIRCUIT_BREAKER_STATE_PATH: join(root, 'io.json'), ...extra },
+    { bridgeHealth: { reachable: true, readonlyAvailable: true, bootId: 'test' } });
+  for (const [mode, rounds, advisory] of [['economy', 12, 2], ['balanced', 20, 4], ['turbo', 32, 5]]) {
+    assert.equal(patchSharedSettings({ basePreset: mode }, { env }).ok, true);
+    for (let i = 1; i <= advisory; i++) {
+      const out = run('io-' + mode, 'read_file');
+      assert.notEqual(out.decision, 'deny');
+      assert.equal(/level=advisory/.test(out.reason || ''), i === advisory, mode + ' at ' + i);
+    }
+    const tool = 'mcp__dsh-bridge_dsh__dsh_context';
+    const out = run('round-' + mode, tool, { DSH_BRIDGE_TOOL_ROUNDS: String(rounds) });
+    assert.match(out.reason, /rounds_hard/);
+    assert.equal(out.decision, 'allow');
+    assert.doesNotMatch(run('manual-' + mode, tool, {
+      DSH_BRIDGE_ROUND_LIMIT: '100', DSH_BRIDGE_TOOL_ROUNDS: String(rounds),
+    }).reason, /rounds_hard/);
+  }
+  writeFileSync(file, JSON.stringify({ revision: 100, basePreset: 'turbo',
+    overrides: { 'endpointQuota.agy.mode': 'economy', 'modeBudget.maxRounds': 7 } }));
+  assert.match(run('stale', 'mcp__dsh-bridge_dsh__dsh_context', { DSH_BRIDGE_TOOL_ROUNDS: '7' }).reason, /rounds_hard/);
+});
 
 test('a panel change sends only edited settings and the host reads the saved progress switch', (t) => {
   const { env, file, read, ui } = isolate(t);
@@ -82,6 +209,7 @@ test('UI patch reaches all three live hooks and remains below environment overri
   assert.equal(saved.ok, true, JSON.stringify(saved));
   assert.deepEqual(snapshot().values, {
     tokenUsageMode: 'off', softWarnTokens: 71000, hardStopTokens: 98000, readGuardDedup: false,
+    roundLimit: 20, advisoryHeavyIoStreak: 4,
   });
   const transcriptPath = join(root, 'transcript.jsonl');
   writeFileSync(transcriptPath, [
@@ -114,7 +242,8 @@ test('UI patch reaches all three live hooks and remains below environment overri
   assert.deepEqual(change.overrides, { tokenUsageMode: 'turn' });
   assert.equal(patchSharedSettings(change, { env }).ok, true);
   assert.deepEqual(snapshot().values, {
-    tokenUsageMode: 'turn', softWarnTokens: 40000, hardStopTokens: 80000, readGuardDedup: true,
+    tokenUsageMode: 'turn', softWarnTokens: 71000, hardStopTokens: 98000, readGuardDedup: false,
+    roundLimit: 12, advisoryHeavyIoStreak: 2,
   });
 });
 

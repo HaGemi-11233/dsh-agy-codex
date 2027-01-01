@@ -728,14 +728,17 @@ function pickGlobalPresetFromDocument(document) {
   ].filter(isPlainRecord);
   for (const container of containers) {
     const modelScene = container.modelScene;
-    if (isPlainRecord(modelScene) && modelScene.sceneRouting !== undefined) {
-      const value = normalizeSceneValue(modelScene.sceneRouting);
+    const routing = container['modelScene.sceneRouting'] ?? modelScene?.sceneRouting;
+    if (routing !== undefined) {
+      const value = normalizeSceneValue(routing);
       if (value !== null) return value;
     }
   }
   for (const container of containers) {
-    for (const key of ['globalPreset', 'globalScene', 'sceneRouting', 'preset', 'basePreset']) {
+    // The base usage preset is independent of the requested model scene.
+    for (const key of ['globalPreset', 'globalScene', 'sceneRouting', 'preset']) {
       if (container[key] === undefined) continue;
+      if (key === 'preset' && ['economy', 'balanced', 'turbo'].includes(container[key])) continue;
       const value = normalizeSceneValue(container[key]);
       if (value !== null) return value;
     }

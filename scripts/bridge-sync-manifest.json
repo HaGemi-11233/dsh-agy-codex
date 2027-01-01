@@ -12,6 +12,11 @@
   },
   "exact": [
     {
+      "id": "usage-policy",
+      "source": "dsh-plugin/lib/core/usage-policy.mjs",
+      "peer": "dsh-plugin/lib/usage-policy.mjs"
+    },
+    {
       "id": "economy-core",
       "source": "dsh-plugin/lib/core/economy-core.mjs",
       "peer": "agy-plugin/bin/lib/economy-core.mjs"

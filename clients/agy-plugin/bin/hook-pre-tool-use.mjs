@@ -676,8 +676,8 @@ function renderContextSoftPrompt(info) {
  * - [softWarnTokens, hardStopTokens)：soft（仅温和提示，非 handoff-required）；
  * - >= hardStopTokens：hard（触发 handoff-required）。
  */
-export function evaluateContextWatermark(contextTokens, env = process.env) {
-  const config = readContextWatermarkConfig(env);
+export function evaluateContextWatermark(contextTokens, env = process.env, settings = readHookSettings(env)) {
+  const config = resolveWatermarks(env, { settings });
   const tokens = readNonNegativeInt(contextTokens);
   const base = {
     contextTokens: tokens,
@@ -961,7 +961,7 @@ function renderHandoffPrompt(record) {
 }
 
 function buildHandoff(config, state, rounds, context = null) {
-  const roundLimit = config.roundLimit ?? toInt(state.roundLimit, DEFAULT_ROUND_LIMIT);
+  const roundLimit = config.roundLimit ?? toInt(state.roundLimit, config.presetRoundLimit ?? DEFAULT_ROUND_LIMIT);
   const warnRatio = config.warnRatio ?? toFloat(state.warnRatio, DEFAULT_WARN_RATIO);
   const budgetLimitUsd = config.budgetLimitUsd ?? toFloat(state.budgetLimitUsd, 0);
   const budgetUsedUsd = config.budgetUsedUsd ?? toFloat(state.budgetUsedUsd, 0);
@@ -1116,18 +1116,19 @@ function mirrorConversationToTopLevel(state, bucket, conversation) {
 }
 
 /** 计数 → 判阈值 → 必要时生成交接。任何异常都吞掉，绝不影响安全判定。 */
-function observeBudget(conversationId, env = process.env, input = {}, canShowAdvice = true) {
+function observeBudget(conversationId, env = process.env, input = {}, canShowAdvice, settings) {
   try {
     const config = readConfig(env);
+    config.presetRoundLimit = settings.roundLimit;
     if (!config.enabled) {
-      return { handoff: null, context: evaluateContextWatermark(null, env) };
+      return { handoff: null, context: evaluateContextWatermark(null, env, settings) };
     }
 
     const conversation = String(conversationId || env.ANTIGRAVITY_CONVERSATION_ID || '').trim() || null;
     const statePath = resolveStatePath(config, conversation);
     const { state, bucket } = normalizeConversationState(loadState(statePath), conversation);
     const contextTokens = resolveContextTokens(input, env);
-    const context = evaluateContextWatermark(contextTokens, env);
+    const context = evaluateContextWatermark(contextTokens, env, settings);
 
     const rounds = config.roundsExternal !== null ? config.roundsExternal : toInt(bucket.toolRounds, 0) + 1;
     const handoff = buildHandoff(config, bucket, rounds, context);
@@ -1189,9 +1190,10 @@ function joinReasonParts(parts) {
 export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
   const safeInput = input && typeof input === 'object' ? input : {};
   // 计数与水位判定在放行判定之前：非 DSH 工具同样占用 AGY 的工具轮次。
+  const usageSettings = readHookSettings(env);
   const fastMatched = matchFastTool(safeInput.toolCall);
   const conversationId = resolveTicketConversationId(safeInput, env);
-  const budgetObservation = observeBudget(conversationId, env, safeInput, fastMatched?.readOnly !== false);
+  const budgetObservation = observeBudget(conversationId, env, safeInput, fastMatched?.readOnly !== false, usageSettings);
   const handoff = budgetObservation && budgetObservation.handoff ? budgetObservation.handoff : null;
   const context = budgetObservation && budgetObservation.context ? budgetObservation.context : null;
   const contextNotice = context && context.level === 'soft' ? context.prompt : '';
@@ -1204,7 +1206,7 @@ export function handlePreToolUse(input = {}, env = process.env, deps = {}) {
       toolCall: safeInput.toolCall,
     },
     env,
-    deps,
+    { ...deps, usageSettings },
   );
   const circuitTriggered = Boolean(circuit && circuit.triggered && circuit.reason);
   const circuitForwardDeny = Boolean(circuit && circuit.action === 'deny' && circuit.direction === 'forward');

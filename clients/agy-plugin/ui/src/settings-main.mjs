@@ -8,7 +8,7 @@
  * `dsh_settings(get)` / `dsh_pilots(status)`.
  */
 
-import { DAILY_COPY, USAGE_LABELS as PRESET_LABELS, usageChoices, usageHelp, isUsageMode, appPreference, SETTINGS_GROUPS, VALUE_LABELS, followsDefault, isTargetModel, settingsAdvanced, splitSettingsFields } from './settings-groups.mjs';
+import { DAILY_COPY, USAGE_LABELS as PRESET_LABELS, usageDraft, usageChoices, usageHelp, isUsageMode, appPreference, SETTINGS_GROUPS, VALUE_LABELS, followsDefault, isTargetModel, settingsAdvanced, splitSettingsFields } from './settings-groups.mjs';
 import { openArchiveSettings } from './session-controls.mjs';
 import { createHostAdapter, connectPanel } from './host-adapter.mjs';
 import {
@@ -305,7 +305,7 @@ function renderPresetPreview(preview, view) {
   };
   return `<div class="settings-preset-preview" data-preset-preview data-from-preset="${esc(from)}" data-to-preset="${esc(to)}">
     <p class="settings-preview-summary" data-preview-summary>${esc(PRESET_LABELS[from] || from || '—')} → ${esc(PRESET_LABELS[to] || to || '—')}</p>
-    <p>单独设置的应用、模型和权限会保留。未固定的等待和预算设置可能随之调整。</p>
+    <p>单独设置的应用和手动设置的值都会保留。</p>
     <details><summary>查看具体变化</summary>
       <div class="settings-preview-row"><span>将变化</span><div data-preview-will-change>${listHtml(preview.willChange)}</div></div>
       <div class="settings-preview-row"><span>环境覆盖</span><div data-preview-env-controlled>${listHtml(preview.envControlled)}</div></div>
@@ -714,16 +714,14 @@ export function createSettingsPage(options = {}) {
       : currentPresetOf(view);
     const envLocked = basePresetField && basePresetField.source === 'env';
     const optionsHtml = usageChoices(current);
-    const preview = view.presets && view.presets.previews && view.presets.previews[current]
-      ? view.presets.previews[current]
-      : null;
+    const preview = previewDraft(view, current);
     return `<section class="settings-section settings-preset-section" data-settings-section="preset">
       <label class="settings-usage-row" for="settings-preset-select"><strong>默认用量偏好</strong>
         <select id="settings-preset-select" class="settings-select" data-preset-select data-field-key="basePreset"${envLocked ? ' disabled' : ''}>${optionsHtml}</select>
       </label>
       ${usageHelp()}
       ${envLocked ? '<p class="settings-hint" data-preset-env-note>基础预设由环境变量控制，页面内不可修改。</p>' : ''}
-      <div data-preset-preview-host${current === currentPresetOf(view) ? ' hidden' : ''}>${renderPresetPreview(preview, view)}</div>
+      <div data-preset-preview-host${preview.hidden ? ' hidden' : ''}>${preview.html}</div>
     </section>`;
   }
 
@@ -876,7 +874,7 @@ export function createSettingsPage(options = {}) {
     if (!isRecord(states)) return '';
     const ids = ['dsh', 'agy'];
     for (const id of Object.keys(states)) {
-      if (id === 'endpoints' || id === 'states' || id === 'labels' || id === 'visible' || id === 'mode') continue;
+      if (id === 'endpoints' || id === 'states' || id === 'labels' || id === 'visible' || id === 'mode' || id === 'dualModeCopy') continue;
       if (!ids.includes(id)) ids.push(id);
     }
     const rows = [];
@@ -1748,21 +1746,32 @@ export function createSettingsPage(options = {}) {
         : null;
       if (switchState) switchState.textContent = target.checked ? '开' : '关';
     }
+    refreshUsagePreview();
     syncChrome();
+  }
+
+  function previewDraft(view, next) {
+    const input = view.presets?.usage;
+    if (!input) {
+      return { hidden: next === currentPresetOf(view), html: renderPresetPreview(view.presets?.previews?.[next], view) };
+    }
+    const { values, pinKeys, restoreKeys } = buildChanges(view);
+    for (const pin of pinKeys) values[pin.key] = pin.value;
+    return usageDraft(input, next, values, restoreKeys);
+  }
+
+  function refreshUsagePreview() {
+    const host = q('[data-preset-preview-host]');
+    if (!host) return;
+    const preview = previewDraft(state.snapshot.view, state.draft.basePreset);
+    host.hidden = preview.hidden;
+    host.innerHTML = preview.html;
   }
 
   function handlePresetControl(target) {
     const value = PRESET_IDS.includes(target.value) ? target.value : currentPresetOf(state.snapshot.view);
     state.draft.basePreset = value;
-    const view = state.snapshot.view;
-    const previewHost = q('[data-preset-preview-host]');
-    if (previewHost && isRecord(view)) {
-      const preview = view.presets && view.presets.previews && view.presets.previews[value]
-        ? view.presets.previews[value]
-        : null;
-      previewHost.hidden = value === currentPresetOf(view);
-      previewHost.innerHTML = renderPresetPreview(preview, view);
-    }
+    refreshUsagePreview();
     syncChrome();
   }
 

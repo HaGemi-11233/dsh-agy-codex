@@ -240,8 +240,8 @@ test('D-F 2: presets never contain pilots and preset switches preserve pilot ove
     }
     if (target !== 'economy') {
       assert.ok(
-        preview.willChange.includes('modeBudget.maxRounds'),
-        'unpinned preset override still previews as changing',
+        !preview.willChange.includes('modeBudget.maxRounds'),
+        'explicit tool limits stay in place even without pinning',
       );
     }
 
@@ -255,11 +255,7 @@ test('D-F 2: presets never contain pilots and preset switches preserve pilot ove
       );
       assert.equal(switched.overrides[key], doc.overrides[key]);
     }
-    assert.equal(
-      Object.prototype.hasOwnProperty.call(switched.overrides, 'modeBudget.maxRounds'),
-      false,
-      `${target}: unpinned preset override is dropped`,
-    );
+    assert.equal(switched.overrides['modeBudget.maxRounds'], 4);
   }
 
   const turbo = applyPresetSwitch(doc, 'turbo');

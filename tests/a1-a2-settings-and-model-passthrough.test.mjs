@@ -213,7 +213,7 @@ test('A1: legacy settings are read-only migrated only while the new file is miss
   const snapshot = readJson(paths.snapshotPath);
   assert.deepEqual(snapshot.values, {
     tokenUsageMode: 'turn',
-    softWarnTokens: 65000, hardStopTokens: 120000, readGuardDedup: true,
+    softWarnTokens: 65000, hardStopTokens: 120000, roundLimit: 20, advisoryHeavyIoStreak: 4, readGuardDedup: true,
     progressRules: { legacy: true },
   });
 
@@ -324,7 +324,7 @@ test('A1: effective snapshot is derived synchronously, validated and rebuilt fro
     presetVersion: 4,
     scope: SETTINGS_SCOPE,
     updatedAt: '2026-12-30T01:02:03.000Z',
-    values: { tokenUsageMode: 'step', progressRules: { a: { b: 1 } }, softWarnTokens: 65000, hardStopTokens: 120000, readGuardDedup: true },
+    values: { tokenUsageMode: 'step', progressRules: { a: { b: 1 } }, softWarnTokens: 65000, hardStopTokens: 120000, roundLimit: 20, advisoryHeavyIoStreak: 4, readGuardDedup: true },
   });
 
   const current = ensureSharedSettingsSnapshot({ env });

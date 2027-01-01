@@ -1,3 +1,5 @@
+import { AGY_THRESHOLDS, usageChanges } from '../../bin/lib/usage-policy.mjs';
+
 // Common navigation for the full editor and the smaller session dialog.
 // Keep the server's group IDs, including groups whose controls use custom renderers.
 export const SETTINGS_GROUPS = {
@@ -71,11 +73,43 @@ export function usageChoices(current, perApp = false) {
 
 export function usageHelp() {
   return `<div class="settings-usage-guide">
-    <p><strong>尽量省</strong> 先读较短的历史回复，AGY 更早提醒你开新会话。</p>
+    <p><strong>尽量省</strong> 先读较短的历史回复，AGY 更早提醒你精简读写或交接任务。</p>
     <p><strong>正常用</strong> 保持常规阅读篇幅和提醒时间。拿不准就选这个。</p>
-    <p><strong>少做限制</strong> 读历史时少截短长回复，AGY 更晚提醒，可能多用一些额度。</p>
-    <p>只影响 Bridge 读取 DSH 历史和交接提醒。不会改变订阅、限制新回答长度或提升模型速度。</p>
+    <p><strong>少做限制</strong> 少截短长回复，AGY 更晚提醒，可能多用一些额度。</p>
+    <p>保留单独设置的应用和手动调整的数值。不会改变订阅、模型、等待时间或权限，也不会中断任务。</p>
   </div>`;
+}
+
+const EFFECT_LABELS = {
+  'modeBudget.softWarnTokens': ['AGY 长会话预警', 'Token'],
+  'modeBudget.maxContextTokens': ['AGY 上下文交接提醒', 'Token'],
+  'modeBudget.maxRounds': ['AGY 工具调用交接提醒', '轮'],
+  'modeBudget.rateLimitNudgeAfterCalls': ['AGY 连续大量读写提醒', '次'],
+};
+
+export function renderUsageDiff(changes) {
+  const rows = changes.map(({ key, before, after }) => {
+    const app = /^endpointQuota\.([a-z]+)\.historyPreviewChars$/.exec(key)?.[1];
+    if (!app && !Object.hasOwn(EFFECT_LABELS, key)) return '';
+    const name = app && (app === 'agy' ? 'AGY' : app[0].toUpperCase() + app.slice(1));
+    const [label, unit] = app ? [name + ' 历史预览', '字符'] : EFFECT_LABELS[key];
+    const format = value => value === 0 && unit === '字符' ? '不额外截短'
+      : Number.isFinite(value) ? Number(value).toLocaleString('zh-CN') + ' ' + unit : '—';
+    return `<div class="usage-change" data-usage-change="${key}"><span>${label}</span><span>${format(before)} → ${format(after)}</span></div>`;
+  }).join('');
+  return `<div class="usage-diff" data-preset-preview aria-live="polite">
+    <strong data-preview-summary>保存后会改变什么</strong>
+    <div data-preview-will-change>${rows || '<p>只更新偏好，当前实际用量规则不变。</p>'}</div>
+  </div>`;
+}
+
+export function usageDraft(input, next, edits, restore = []) {
+  const changed = next !== input.basePreset || [...Object.keys(edits), ...restore].some(key =>
+    AGY_THRESHOLDS.includes(key) || isUsageMode(key));
+  return {
+    hidden: !changed,
+    html: changed ? renderUsageDiff(usageChanges(input, next, edits, restore)) : '',
+  };
 }
 
 export function isUsageMode(key) {
@@ -120,7 +154,7 @@ export function splitSettingsFields(id, fields, render) {
     if (!key || /^endpointQuota\..+\.(tokenBudget|requestSoftLimit)$/.test(key)) continue;
     if (isUsageMode(key)) perApp += render(field);
     else if (key === 'ledgerEnabled' || key.startsWith('collabWait.') ||
-      (key.startsWith('modeBudget.') && !['modeBudget.readDedupe', 'modeBudget.softWarnTokens', 'modeBudget.maxContextTokens'].includes(key))) {
+      (key.startsWith('modeBudget.') && key !== 'modeBudget.readDedupe' && !AGY_THRESHOLDS.includes(key))) {
       legacy += render(field);
     } else if (common.includes(key) && (key !== 'progressRules' || typeof field.savedValue === 'boolean')) basic += render(field);
     else advanced += render(field);

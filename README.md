@@ -27,18 +27,24 @@
 
 日常开发选「正常用」。经常翻长记录、通常只看开头时，选「尽量省」。经常需要补读后半段时，可选「少做限制」。这些偏好不会改变订阅、模型速度、新回答长度或任务完成时返回的结果。关闭「用量提示」只改变提示。
 
+AGY 和 Codex 默认跟随全局偏好。单独选过的应用，即使选的和当前默认一样，也会保留自己的选择。手动填过的提醒数值同样保留，无需额外固定。要重新跟随，应用选「跟随默认」，单项数值点「恢复继承」。保存前的预览只列出实际会变的用量规则和前后数值。
+
 <details>
 <summary>每档实际读多少，什么时候提醒交接？</summary>
 
 下面用一条 6,000 字符的 DSH 历史回复举例。数字是默认回看时取到的原文字符数。
 
-| 偏好 | AGY 回看 | Codex 回看 | AGY 首次提醒 | AGY 提示需要交接 |
-| --- | ---: | ---: | ---: | ---: |
-| 尽量省 | 1,200 | 1,200 | 40,000 Token | 80,000 Token |
-| 正常用 | 6,000 | 3,000 | 65,000 Token | 120,000 Token |
-| 少做限制 | 6,000 | 6,000 | 80,000 Token | 150,000 Token |
+| 偏好 | AGY 回看 | Codex 回看 | AGY 首次提醒 | AGY 提示需要交接 | AGY 工具调用交接提醒 | AGY 连续大量读写提醒 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 尽量省 | 1,200 | 1,200 | 40,000 Token | 80,000 Token | 12 轮 | 2 次 |
+| 正常用 | 6,000 | 3,000 | 65,000 Token | 120,000 Token | 20 轮 | 4 次 |
+| 少做限制 | 6,000 | 6,000 | 80,000 Token | 150,000 Token | 32 轮 | 5 次 |
 
-只有助手未指定读取长度时才使用默认预览。原文保留，需要时可读全文。先读预览再取全文，有时反而会多读一次。交接提醒取决于 AGY 能否提供当前会话的上下文用量，手动指定的阈值优先。同一会话连续超过提醒线时只做一次普通提醒。回落后再超过会重新提醒。达到交接线时仍会单独提示。
+只有助手未指定读取长度时才使用默认预览。原文保留，需要时可读全文。先读预览再取全文，有时反而会多读一次。
+
+AGY 能读到当前上下文用量时，会在首次超过预警线时提醒收尾。回落后再超过会重新提醒。达到交接线时仍会单独提示。累计工具调用达到表中轮数也会提示交接，通常在八成时先预警。连续大量读写达到表中次数时，AGY 会建议减少重复操作。
+
+切档不会自动中断或转交任务，也不会改变等待时间、读取去重、模型或权限。
 
 </details>
 
@@ -49,7 +55,7 @@
 
 1. 在有 `dsh_settings` 的客户端调用 `{"action":"get"}`，记下 `revision`，在 `view.fields` 确认目标字段以及 `savedValue`、`effectiveValue`、`source`。缺字段先检查安装和版本。没有工具时给出以上点击路径。
 2. 只改指定项。例如读取到修订号 12，调用 `{"action":"patch","expectedRevision":12,"overrides":{"endpointQuota.agy.mode":"economy"}}`。实际使用刚读到的修订号。Codex 对应 `endpointQuota.codex.mode`。可选 `economy`、`balanced`、`turbo`、`inherit`，依次对应「尽量省」「正常用」「少做限制」「跟随默认」。旧数字字段 `tokenBudget` 和 `requestSoftLimit` 仅兼容保存，不能用来设置硬限额。
-3. 只有要求改整体偏好才用 `basePreset`，先用 `{"action":"preview","nextPreset":"economy"}` 查看未固定的等待与预算设置会怎样变化。改默认模型用 `modelScene.defaultModel`，单独选模型用 `modelScene.agyModel` 或 `modelScene.codexModel`。取消单独模型选择用 `unsetKeys` 移除该键，指定 `auto` 仍属单独选择。
+3. 只有要求改整体偏好才用 `basePreset`，先用 `{"action":"preview","nextPreset":"economy"}` 查看 `changes` 里的生效前后值。保留用户手调的数值，只有用户要求恢复继承时才用 `unsetKeys` 移除对应键，如 `modeBudget.maxRounds` 或 `modeBudget.rateLimitNudgeAfterCalls`。改默认模型用 `modelScene.defaultModel`，单独选模型用 `modelScene.agyModel` 或 `modelScene.codexModel`。取消单独模型选择用 `unsetKeys` 移除该键，指定 `auto` 仍属单独选择。
 4. 重新 `get` 核对修改和未改项，遇版本冲突先重读。默认分组、刷新和面板用量查询只保存在面板本地，不写入共享设置。
 
 </details>
