@@ -331,6 +331,7 @@ test('AGY MCP to DSH host: scoped list, read versus exec, native archive, wake b
   const cwd = path.join(root, 'project');
   fs.mkdirSync(cwd);
   const config = { port: 0, allowedWorkspaces: [cwd], jobsRoot: path.join(root, 'jobs'),
+    dialogueArchiveRoot: path.join(root, 'archives'),
     stateDir: path.join(root, 'state'), discoveryDir: root, discoveryFile: path.join(root, 'bridge.json') };
   const sessionId = '019ff1aa-1a2b-7c3d-8e4f-000000000001';
   const dshHome = path.join(root, 'dsh');
