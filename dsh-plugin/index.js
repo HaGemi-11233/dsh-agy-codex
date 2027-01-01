@@ -77,6 +77,8 @@ try {
  */
 export const Config = Schema
   ? Schema.object({
+      autoArchiveBridgeSessions: Schema.boolean().default(false)
+        .description('自动归档已完成且闲置 24 小时或空置 7 天的 Bridge 会话。默认关闭，工作区单独设置优先。'),
       tokenUsageMode: Schema.union([...TOKEN_USAGE_MODES])
         .default(DEFAULT_TOKEN_USAGE_MODE)
         .description('Token usage display mode in the AGY native session UI (both / turn / step / off).'),
@@ -219,6 +221,7 @@ function normalizeConfig(rawConfig, ctx = null) {
   return {
     port,
     discoveryDir,
+    autoArchiveBridgeSessions: cfg.autoArchiveBridgeSessions === true,
     requireServerTicket: cfg.requireServerTicket === true,
     allowedWorkspaces: workspaces,
     ledgerPath: asText(cfg.ledgerPath).trim() || undefined,
@@ -606,6 +609,7 @@ async function bootPlugin(ctx, config) {
   const serverHandle = await startUnifiedBridgeServer({
     pluginRoot: PLUGIN_ROOT,
     port: config.port,
+    autoArchiveBridgeSessions: config.autoArchiveBridgeSessions,
     discoveryDir: config.discoveryDir,
     requireServerTicket: config.requireServerTicket,
     allowedWorkspaces: config.allowedWorkspaces,

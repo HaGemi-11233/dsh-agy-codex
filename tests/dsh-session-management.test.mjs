@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { registerUnifiedDshTools } from '../dsh-plugin/lib/tools/dsh-tools.mjs';
 import { DshSessionManager } from '../dsh-plugin/lib/core/dsh-session-management.mjs';
 import { startUnifiedBridgeServer } from '../dsh-plugin/lib/core/bridge-server.mjs';
 import { createHostAdapter } from '../dsh-plugin/lib/core/dsh-host-adapter.mjs';
@@ -47,9 +48,9 @@ function fixture(t) {
     assert.deepEqual(keys, ['commands']);
     fn({ commands: { register(def) { command = def; return () => removed++; } } });
   } };
-  function makeManager() {
+  function makeManager(defaultAuto = false) {
     const manager = new DshSessionManager({
-      getService: key => services[key], stateDir, now: () => now.time,
+      defaultAuto, getService: key => services[key], stateDir, now: () => now.time,
       busy: id => busy.has(id), preference: id => ({ pinned: pinned.has(id) }),
       store: { listPendingAsks: ({ sessionId }) => pending.has(sessionId) ? [{}] : [] },
     });
@@ -77,6 +78,101 @@ function fixture(t) {
   return { manager, makeManager, local, now, add, workspaceRoot, other, pending, busy, pinned, history, registry,
     operations, services, notify: () => notify(), removed: () => removed, allowed: root => root === workspaceRoot };
 }
+
+test('one dispatched batch retains its common origin even when workers use separate thread bindings', async t => {
+  const f = fixture(t);
+  for (const sessionId of ['first', 'second', 'standalone']) {
+    f.add(sessionId, 'completed', f.workspaceRoot, false);
+    f.manager.remember({ sessionId, workspaceRoot: f.workspaceRoot, clientId: 'agy',
+      ...(sessionId === 'standalone' ? { sourceConversationId: 'mcp-agy-123-random' } :
+        { threadOrConvId: sessionId, batchId: 'batch', sourceConversationId: 'parent' }) });
+  }
+  const sessions = await f.manager.list(f.allowed);
+  assert.equal(sessions.filter(row => row.sourceConversationId === 'parent').length, 2);
+  assert.equal(sessions.find(row => row.sessionId === 'standalone').sourceConversationId, '');
+});
+
+test('host default, per-client switches, task labels and manual overrides survive a restart', async t => {
+  const f = fixture(t);
+  f.add('a'); f.add('b'); f.add('other', 'completed', f.other);
+  const root = f.workspaceRoot;
+  const request = (action, input = {}) => f.manager.request({ action, clientId: 'agy', roots: [root],
+    allowed: f.allowed, input: { workspaceRoot: root, ...input } });
+  assert.equal((await request('dshSettings')).workspaces[0].automatic, false);
+  assert.equal((await request('dshSetAuto', { value: true, workspaceRoot: f.other })).ok, false);
+  assert.equal((await request('dshSetAuto', { value: 'yes' })).ok, false);
+  assert.equal((await request('dshSetAuto', { value: true })).automatic, true);
+  assert.equal(f.manager.automatic(root, 'codex'), false);
+  assert.equal((await request('dshAssignTask', { sessionIds: ['a', 'other'], taskName: 'wrong' })).ok, false);
+  assert.equal((await request('dshList')).sessions.find(r => r.sessionId === 'a').taskName, '');
+  assert.equal((await request('dshAssignTask', { sessionIds: ['a', 'b'], taskName: ' 联调 ' })).count, 2);
+  f.manager.dispose();
+  const next = f.makeManager();
+  assert.equal(next.automatic(root, 'agy'), true);
+  assert.deepEqual((await next.list(f.allowed)).map(row => row.taskName), ['联调', '联调']);
+  assert.equal((await next.assignTask(['a'], '', f.allowed)).ok, true);
+  assert.equal((await next.list(f.allowed)).find(row => row.sessionId === 'a').taskDetached, true);
+  assert.equal(next.setAuto(root, false).ok, true);
+  next.dispose();
+  const enabled = f.makeManager(true);
+  assert.equal(enabled.automatic(root, 'agy'), false);
+  assert.equal(enabled.automatic(f.other, 'agy'), true);
+  assert.equal(enabled.setAuto(f.other, false, 'agy').ok, true);
+  assert.equal(enabled.automatic(f.other, 'agy'), false);
+  assert.equal(enabled.automatic(f.other, 'codex'), true);
+});
+
+test('a preview is scoped, expires, and never archives new, unchecked or newly protected sessions', async t => {
+  const f = fixture(t);
+  for (const id of ['first', 'pinned', 'unchecked']) f.add(id);
+  for (const id of ['legacy', 'personal', 'unknown-client']) f.add(id, 'completed', f.workspaceRoot, false);
+  f.history.get('personal').events[1].data.source.rpcId = 'native-ui';
+  f.history.get('unknown-client').events[1].data.source.rpcId = bridgeRpc.replace('agy-', 'tri-');
+  f.now.time += 8 * DAY;
+  const request = (action, args = {}, owner = 'parent') => f.manager.request({ action,
+    input: { workspaceRoot: f.workspaceRoot, ...args }, allowed: f.allowed, owner, clientId: 'agy' });
+  const expired = await request('dshPreview');
+  f.now.time += 600_001;
+  assert.equal((await request('dshTidy', { previewId: expired.previewId })).code, 'PREVIEW_REQUIRED');
+  const view = await request('dshPreview');
+  assert.deepEqual(view.sessions.map(s => s.sessionId).sort(), ['first', 'legacy', 'pinned', 'unchecked']);
+  assert.deepEqual(f.operations, []);
+  const previewId = view.previewId;
+  f.add('new');
+  assert.equal((await request('dshTidy', { previewId })).code, 'INVALID_SELECTION');
+  assert.equal((await request('dshTidy', { previewId }, 'other')).code, 'PREVIEW_REQUIRED');
+  assert.equal((await request('dshTidy', { previewId, sessionIds: ['new'] })).code, 'INVALID_SELECTION');
+  f.registry.pinnedSessionIds.push('pinned');
+  const result = await request('dshTidy', { previewId, sessionIds: ['first', 'pinned', 'legacy'] });
+  assert.equal(result.archived, 2);
+  assert.equal(result.skipped, 1);
+  assert.deepEqual(f.operations, [['archive', 'first'], ['archive', 'legacy']]);
+  assert.equal((await request('dshTidy', { previewId })).code, 'PREVIEW_REQUIRED');
+  assert.equal((await request('dshList')).sessions.find(s => s.sessionId === 'legacy').canRestore, true);
+});
+
+test('native assistant manages its own workspace and protects the caller without slash commands', async t => {
+  const f = fixture(t);
+  f.add('done'); f.add('foreign', 'completed', f.other);
+  f.now.time += 8 * DAY;
+  const tools = new Map();
+  const ctx = { tools: { register(def) { tools.set(def.name, def); return () => {}; } } };
+  await registerUnifiedDshTools(ctx, { serverHandle: { dshSessions: f.manager }, peerTools: false });
+  const tool = tools.get('bridge_sessions_manage');
+  assert.ok(tool.parameters.properties.action.enum.includes('dshPreview'));
+  const call = async (action, args = {}, id = 'local') =>
+    (await tool.execute({ action, ...args }, { agent: { id: 'different', session: { id } } })).data;
+  const settings = await call('dshSettings');
+  assert.equal(settings.workspaces.length, 1);
+  assert.equal(settings.workspaces[0].workspaceRoot, f.workspaceRoot);
+  assert.equal((await call('dshSetAuto', { value: true })).automatic, true);
+  assert.equal(f.manager.automatic(f.other, 'agy'), false);
+  assert.equal((await call('dshArchive', { sessionId: 'done' }, 'done')).ok, false);
+  const preview = await call('dshPreview');
+  assert.deepEqual(preview.sessions.map(r => r.sessionId), ['done']);
+  assert.equal((await call('dshTidy', { previewId: preview.previewId, sessionIds: ['done'] })).archived, 1);
+  assert.deepEqual(f.operations, [['archive', 'done']]);
+});
 
 test('native command classifies historical sessions, previews without changes, and persists workspace opt-in', async t => {
   const f = fixture(t);
@@ -258,6 +354,7 @@ test('AGY MCP to DSH host: scoped list, read versus exec, native archive, wake b
   };
   const agents = new Map();
   const services = {
+    sessionQuery: { readSession: async id => ({ header: { id, cwd }, events: [] }) },
     agents, workspaceRegistry: registry,
     permissionPresets: { names: ['workspace-write'], set: () => true, current: () => 'workspace-write' },
     approval: { setPolicy: () => true, getPolicy: () => 'ask' },
@@ -325,6 +422,15 @@ test('AGY MCP to DSH host: scoped list, read versus exec, native archive, wake b
   const list = await manage('dshList');
   assert.equal(list.available, true);
   assert.deepEqual(list.sessions.map(s => s.sessionId), [sessionId]);
+  const panel = (action, args = {}) => tool('dsh_session_manage', { action, ...args });
+  const settings = await panel('dshSettings');
+  assert.ok(settings.workspaces.some(row => path.relative(row.workspaceRoot, cwd) === '' && row.automatic === false));
+  assert.equal((await panel('dshSetAuto', { workspaceRoot: cwd, value: true })).automatic, true);
+  assert.equal((await manage('dshList')).sessions[0].automatic, true);
+  assert.equal((await panel('dshSetAuto', { workspaceRoot: cwd, value: false })).automatic, false);
+  assert.equal((await panel('dshPreview', { workspaceRoot: cwd })).count, 0);
+  assert.equal((await panel('dshAssignTask', { sessionIds: [sessionId], taskName: '登录页改版' })).taskName, '登录页改版');
+  assert.equal((await manage('dshList')).sessions[0].taskName, '登录页改版');
   const read = JSON.parse(fs.readFileSync(server.discoveryFiles.agy)).readSecret;
   const visible = await fetch('http://127.0.0.1:' + server.port + '/bridge/sessions/manage?action=dshList', {
     headers: { authorization: 'Bearer ' + read },
@@ -373,4 +479,28 @@ test('AGY MCP to DSH host: scoped list, read versus exec, native archive, wake b
   assert.deepEqual(actions, ['create', 'send', 'archive', 'restore', 'send', 'archive']);
   await send();
   assert.deepEqual(actions, ['create', 'send', 'archive', 'restore', 'send', 'archive', 'restore', 'send']);
+
+  // A legacy invocation has no record in this installation. Confirm that
+  // the actual MCP route can recover it and still omits other conversations.
+  const old = '019ff1aa-1a2b-7c3d-8e4f-000000000002';
+  const time = Date.now() - 8 * DAY;
+  items.push({ sessionId: old, cwd, running: false, title: 'Agent Invoke', updatedAt: time });
+  services.sessionQuery.readSession = async id => ({ header: { id, cwd }, events: id === old ? [
+    { type: 'turn/start', time },
+    { type: 'user/message', time, data: { source: { kind: 'user', rpcId: bridgeRpc } } },
+    { type: 'turn/end', time, data: { reason: { kind: 'completed' } } },
+  ] : [] });
+  const preview = await panel('dshPreview', { workspaceRoot: cwd });
+  assert.deepEqual(preview.sessions.map(row => row.sessionId), [old]);
+  const result = await panel('dshTidy', { workspaceRoot: cwd, sessionIds: [old], previewId: preview.previewId });
+  assert.equal(result.archived, 1);
+  assert.equal(result.skipped, 0);
+  assert.deepEqual(registry.archivedSessionIds, [old]);
+  const history = await manage('dshList');
+  assert.equal(history.sessions.find(row => row.sessionId === old).canRestore, true);
+  assert.ok(!history.sessions.some(row => row.sessionId === 'personal'));
+  await panel('dshRestore', { sessionId: old });
+  assert.deepEqual(registry.archivedSessionIds, []);
+  assert.equal((await manage('dshList')).sessions.find(row => row.sessionId === old).keep, true);
+
 });

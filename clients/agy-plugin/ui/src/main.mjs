@@ -10,6 +10,7 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 import { createHostAdapter, connectPanel, applySessionInput } from './host-adapter.mjs';
+import { openArchiveSettings, openTaskPicker, taskGroups } from './session-controls.mjs';
 
 // P0 Wave 0: 本面板只承载 Bridge 会话首屏。设置入口由侧栏按钮打开独立设置对话框，
 // 启动时不再把会话页包装成设置页。
@@ -60,7 +61,8 @@ const state = {
   radar: null,
   // 侧边栏视图偏好：只影响渲染，不影响取数。
   sourceFilter: 'all', // 'all' | 'desktop' | 'cli' | 'ide'
-  groupBy: settings.groupBy, // 'time' | 'workspace'
+  groupBy: settings.groupBy, // 'time' | 'workspace' | 'task'
+  taskNames: [],
   collapsedGroups: new Set(), // 用户手动切换过的分组键（与 groupToggleState 同步维护）
   // groupKey -> boolean（true=展开）；只记录用户真正点过的分组，未记录的走默认规则。
   groupToggleState: new Map(),
@@ -619,7 +621,12 @@ function refreshList(opts = {}) {
     }
     return Promise.resolve();
   }
-  const args = { query: String(state.query || '').trim(), limit: 40, ...(!state.listLoaded ? { quick: true } : {}) };
+  if (opts.invalidate) listInFlight.clear();
+  const args = {
+    query: String(state.query || '').trim(),
+    ...(state.groupBy === 'task' ? { limit: 100, byTask: true } : { limit: 40 }),
+    ...(!state.listLoaded || opts.quick ? { quick: true } : {}),
+  };
   const key = JSON.stringify(args);
   const existing = listInFlight.get(key);
   if (existing) {
@@ -642,6 +649,7 @@ function refreshList(opts = {}) {
       const sc = res?.structuredContent;
       if (pending.request === listRequest && sc) {
         state.sessions = sc.sessions || [];
+        state.taskNames = sc.taskNames || [];
         if (sc.warmPending) {
           // The visible list is ready. Rejoin the in-flight warm lookup silently.
           queueMicrotask(() => {
@@ -666,7 +674,9 @@ function refreshList(opts = {}) {
       }
     }
   };
-  pending.promise = Promise.resolve().then(run).finally(() => listInFlight.delete(key));
+  pending.promise = Promise.resolve().then(run).finally(() => {
+    if (listInFlight.get(key) === pending) listInFlight.delete(key);
+  });
   listInFlight.set(key, pending);
   return pending.promise;
 }
@@ -1222,16 +1232,15 @@ function openDshSessions() {
   dialog.id = 'dsh-session-dialog';
   dialog.setAttribute('aria-labelledby', 'dsh-session-title');
   dialog.innerHTML = `<header><h2 id="dsh-session-title">DSH 会话</h2>
+      <button class="btn btn-sm" data-archive-settings>整理设置</button>
       <button class="btn btn-sm" data-refresh>刷新</button><button class="btn btn-sm" data-close>关闭</button></header>
     <div class="dsh-tools">
-      <input type="search" class="search-input" aria-label="查找 DSH 会话" placeholder="搜索标题、工作区或会话 ID" />
+      <input type="search" class="search-input" aria-label="查找 DSH 会话" placeholder="搜索任务、标题、工作区或会话 ID" />
       <div class="dsh-tabs" role="group" aria-label="会话分类"></div>
     </div>
     <div class="dsh-notice" role="status" aria-live="polite"></div>
     <div class="dsh-results"></div>
-    <footer>只显示本桥创建的 DSH 会话。归档会隐藏会话，历史仍可按 ID 引用。<br>
-      在 DSH 用 <code>/bridge preview-old</code> 预览历史桥调用，<code>/bridge tidy-old</code> 整理。
-      用 <code>/bridge auto on</code> 开启当前工作区自动归档。</footer>`;
+    <footer>归档只收起会话，仍可按 ID 查阅。切到“按任务”可以一起查看已归档的接续记录。</footer>`;
   document.body.append(dialog);
   const query = dialog.querySelector('input');
   const notice = dialog.querySelector('.dsh-notice');
@@ -1242,22 +1251,26 @@ function openDshSessions() {
   let available = false;
   let active = 'current';
   let pending = false;
+  const collapsed = new Set();
   const groups = [
     ['current', '当前', row => !row.archived && row.status !== 'kept'],
     ['kept', '已保留', row => !row.archived && row.status === 'kept'],
     ['archived', '已归档', row => row.archived],
+    ['task', '按任务', () => true],
   ];
 
   function draw() {
     const needle = query.value.trim().toLowerCase();
-    const filtered = rows.filter(row => [row.title, row.workspaceRoot, row.sessionId, row.label]
-      .some(value => String(value || '').toLowerCase().includes(needle)));
+    const series = taskGroups(rows, { native: true, parents: state.sessions });
+    const filtered = series.flatMap(group => group.sessions.filter(row =>
+      [row.title, row.workspaceRoot, row.sessionId, row.label, group.label]
+        .some(value => String(value || '').toLowerCase().includes(needle))));
     tabs.innerHTML = groups.map(([id, label, matches]) =>
       `<button data-tab="${id}" aria-pressed="${id === active}">${label} <span>${filtered.filter(matches).length}</span></button>`
     ).join('');
     const matches = groups.find(([id]) => id === active)[2];
-    const visible = filtered.filter(matches);
-    const items = visible.map(row => {
+    const visible = new Set(filtered.filter(matches));
+    const card = row => {
       const id = escHtml(row.sessionId);
       const at = row.updatedAt ? new Date(row.updatedAt).toLocaleDateString() : '';
       const button = (action, title) => `<button class="btn btn-sm" data-action="${action}"${pending ? ' disabled' : ''}>${title}</button>`;
@@ -1266,6 +1279,7 @@ function openDshSessions() {
           <span class="dsh-state" data-state="${escHtml(row.status)}">${escHtml(row.label)}</span></div>
         <div class="dsh-path" title="${escHtml(row.workspaceRoot)}">${escHtml(row.workspaceRoot)}</div>
         <div class="dsh-row-bottom"><span>${escHtml(at)} · 自动归档${row.automatic ? '开' : '关'}</span>
+          ${row.historical ? '' : button('task', '归组')}
           ${button('copy', '复制 ID')}
           ${!available || row.archived || row.pinned ? '' : row.keep ? button('dshRelease', '取消保留') :
             row.status === 'kept' ? '' : button('dshKeep', '保留')}
@@ -1273,6 +1287,17 @@ function openDshSessions() {
           ${available && row.canRestore ? button('dshRestore', '恢复') : ''}
         </div>
       </article>`;
+    };
+    const items = series.map(group => {
+      const shown = group.sessions.filter(row => visible.has(row));
+      if (!shown.length) return '';
+      const cards = shown.map(card).join('');
+      if (group.key === 'task:other' && active !== 'task') return cards;
+      const running = shown.filter(row => row.status === 'running').length;
+      const waiting = shown.filter(row => row.status === 'waiting').length;
+      const status = [running && running + ' 进行中', waiting && waiting + ' 待回复'].filter(Boolean).join(' · ');
+      return `<details class="dsh-task" data-key="${escHtml(group.key)}"${collapsed.has(group.key) && !needle ? '' : ' open'}>
+        <summary>${escHtml(group.label)} <small>${shown.length} 条${status ? ' · ' + status : ''}</small></summary>${cards}</details>`;
     }).join('');
     results.innerHTML = items || (pending ? '' :
       `<p class="empty-state">${needle ? '没有匹配的会话' : '此分类暂无会话'}</p>`);
@@ -1315,11 +1340,24 @@ function openDshSessions() {
   }
 
   query.addEventListener('input', draw);
+  results.addEventListener('toggle', event => {
+    const key = event.target.dataset.key;
+    if (!key || query.value.trim() || !results.contains(event.target)) return;
+    if (event.target.open) collapsed.delete(key);
+    else collapsed.add(key);
+  }, true);
   dialog.addEventListener('click', async event => {
     const button = event.target.closest('button');
     if (!button) return;
     if (button.hasAttribute('data-close')) return dialog.close();
     if (button.hasAttribute('data-refresh')) return load();
+    if (button.hasAttribute('data-archive-settings')) {
+      const roots = new Set(rows.map(row => row.workspaceRoot));
+      return openArchiveSettings(document, app, {
+        preferred: roots.size === 1 ? rows[0].workspaceRoot : '',
+        onChange: () => { if (dialog.open) void load(); },
+      });
+    }
     if (button.dataset.tab) {
       active = button.dataset.tab;
       results.scrollTop = 0;
@@ -1327,6 +1365,14 @@ function openDshSessions() {
     }
     const id = button.closest('article')?.dataset.id;
     if (!id) return;
+    if (button.dataset.action === 'task') {
+      const item = rows.find(row => row.sessionId === id);
+      return openTaskPicker(document, app, {
+        native: true, item,
+        rows: rows.filter(row => !row.historical && row.workspaceRoot === item?.workspaceRoot),
+        onChange: () => { if (dialog.open) { active = 'task'; void load(); } },
+      });
+    }
     if (button.dataset.action === 'copy') {
       try { await navigator.clipboard.writeText(id); notice.textContent = '已复制会话 ID。'; }
       catch { notice.textContent = id; }
@@ -1527,27 +1573,19 @@ async function attachPilotsToSettingsView(view) {
 }
 
 async function openSettingsDialog() {
-  if (state.settingsLoading) return;
+  if (state.settingsLoading && document.querySelector?.('dialog.bridge-settings[open]')) return;
   state.settingsLoading = true;
   let view = null;
-  try {
-    const sc = await callSettingsTool({ action: 'get' });
-    view = settingsViewFromPayload(sc);
-    if (view) view = await attachPilotsToSettingsView(view);
-  } catch {
-    view = null;
-  }
-  state.settingsLoading = false;
-  state.settingsView = view;
-  state.settingsUnifiedSupported = Boolean(view);
   const apply = (next, meta) => {
     const enableMetrics = !settings.metrics && next.metrics;
+    const changeTaskView = (settings.groupBy === 'task') !== (next.groupBy === 'task');
     if (settings.groupBy !== next.groupBy) state.groupBy = next.groupBy;
     settings = next;
     if (!settings.metrics) clearMetrics();
     const saved = saveSettings(window, settings);
     updatePolling();
     render();
+    if (changeTaskView) void refreshList({ silent: true, quick: true });
     if (enableMetrics) void refreshQuota();
     if (view && meta && meta.unified) {
       const payload = buildUnifiedSettingsPatch(view, meta);
@@ -1555,15 +1593,24 @@ async function openSettingsDialog() {
     }
     showToast(saved ? '插件设置已保存' : '宿主限制存储，仅本次面板生效');
   };
-  if (view) {
-    openBridgeSettings(document, settings, apply, { unified: view });
-    const dialog = typeof document.querySelector === 'function'
-      ? document.querySelector('dialog.bridge-settings')
-      : null;
-    if (dialog) attachUnifiedSettingsPreview(dialog, view);
-  } else {
-    openBridgeSettings(document, settings, apply);
+  // Paint the local controls before either remote request, and only hydrate
+  // the shared section. Edits and focus survive a slow or unavailable bridge.
+  const panel = openBridgeSettings(document, settings, apply, {
+    loading: true, onArchive: () => openArchiveSettings(document, app),
+  });
+  try {
+    const sc = await callSettingsTool({ action: 'get' });
+    view = settingsViewFromPayload(sc);
+    if (view) view = await attachPilotsToSettingsView(view);
+  } catch {
+    view = null;
+  } finally {
+    state.settingsLoading = false;
   }
+  state.settingsView = view;
+  state.settingsUnifiedSupported = Boolean(view);
+  const dialog = panel?.showShared(view);
+  if (view && dialog) attachUnifiedSettingsPreview(dialog, view);
 }
 
 /* ------------------------- 手动新会话续接草稿 ------------------------- */
@@ -2266,6 +2313,7 @@ function sessionCardHtml(s) {
             <button type="button" class="btn btn-sm btn-quote" data-quote-card="${escHtml(s.conversationId)}" title="引用此 CLI 会话">@Quote</button>
           </div>
           <div class="session-card-meta">
+            <button type="button" class="task-label" data-task-edit="${escHtml(s.conversationId)}" title="归入任务">${escHtml(s.taskName && state.groupBy !== 'task' ? s.taskName : '归组')}</button>
             ${showSource ? sourceBadgeHtml(s) : ''}
             ${showWorkspace ? `<span class="badge">${escHtml(s.workspaceName)}</span>` : ''}
             ${channelBadgeHtml(s)}
@@ -2380,9 +2428,11 @@ function buildSessionGroups() {
     if (state.managerSupported === true && display.folded) folded.push(s);
     else active.push(s);
   }
-  const groups = state.groupBy === 'workspace'
-    ? buildWorkspaceGroups(active, searching)
-    : buildTimeGroups(active, searching, nowMs);
+  const groups = state.groupBy === 'task'
+    ? taskGroups(active).map((group, i) => finalizeGroup(group, searching || i < 3))
+    : state.groupBy === 'workspace'
+      ? buildWorkspaceGroups(active, searching)
+      : buildTimeGroups(active, searching, nowMs);
   if (folded.length > 0) {
     const sorted = folded.slice().sort((a, b) => sessionTimeMs(b) - sessionTimeMs(a));
     groups.push(finalizeGroup(
@@ -2470,6 +2520,7 @@ function renderSidebar() {
         <div class="group-switch">
           <button type="button" class="group-btn" data-group-by="time" title="按本机日历日分组">按时间</button>
           <button type="button" class="group-btn" data-group-by="workspace" title="按项目目录分组">按项目</button>
+          <button type="button" class="group-btn" data-group-by="task" title="把接续会话和同一任务放在一起">按任务</button>
         </div>
       </div>
       <div id="session-manager-slot"></div>
@@ -2577,10 +2628,12 @@ function bindSidebarEvents() {
       }
       const groupBtn = e.target.closest('[data-group-by]');
       if (groupBtn) {
-        const next = groupBtn.getAttribute('data-group-by') === 'workspace' ? 'workspace' : 'time';
+        const next = groupBtn.getAttribute('data-group-by');
         if (next !== state.groupBy) {
+          const changeTaskView = (state.groupBy === 'task') !== (next === 'task');
           state.groupBy = next;
           renderSidebar();
+          if (changeTaskView) void refreshList({ silent: true, quick: true });
         }
       }
     });
@@ -2590,6 +2643,22 @@ function bindSidebarEvents() {
   if (!list) return;
   // Delegated once on the stable list container; cards are rebuilt freely.
   list.addEventListener('click', (e) => {
+    const task = e.target.closest('[data-task-edit]');
+    if (task) {
+      e.stopPropagation();
+      return openTaskPicker(document, app, {
+        rows: state.sessions, item: state.sessions.find(row => row.conversationId === task.dataset.taskEdit),
+        names: state.taskNames,
+        onChange: name => {
+          if (name) {
+            state.groupBy = 'task';
+            state.groupToggleState.clear();
+          }
+          showToast(name ? '已归入“' + name + '”' : '已取消归组');
+          void refreshList({ invalidate: true, quick: true });
+        },
+      });
+    }
     // 分组折叠：折叠态不渲染子卡片，DOM 因此更轻。
     const groupHeader = e.target.closest('[data-toggle-group]');
     if (groupHeader) {
@@ -3267,6 +3336,7 @@ app.ontoolresult = (result) => {
   if (!sc || sc.pending || !Array.isArray(sc.sessions) || !Array.isArray(sc.modelOptions)) return;
   if (state.listLoaded || listRequest || detailRequest || state.creatingNew) return;
   state.sessions = sc.sessions;
+  state.taskNames = sc.taskNames || [];
   state.listLoaded = true;
   state.bridgeOnline = Boolean(sc.bridgeOnline);
   if (Array.isArray(sc.warmSessionIds)) state.warmSessionIds = sc.warmSessionIds;
@@ -3311,5 +3381,8 @@ if (hostCtx?.styles?.variables) applyHostStyleVariables(hostCtx.styles.variables
 render();
 updatePolling();
 loadFirstDetail();
-if (state.listLoaded) scheduleDeferredBoot();
+if (state.listLoaded) {
+  if (state.groupBy === 'task') void refreshList({ silent: true, quick: true });
+  scheduleDeferredBoot();
+}
 else void refreshList();

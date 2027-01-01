@@ -4,6 +4,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 
+export const DSH_MANAGE_ACTIONS = Object.freeze([
+  'dshList', 'dshSettings', 'dshSetAuto', 'dshPreview', 'dshTidy', 'dshAssignTask',
+  'dshArchive', 'dshRestore', 'dshKeep', 'dshRelease',
+]);
+export const DSH_MANAGE_HELP = '整理当前工作区的 Bridge 会话。dshList 查看，dshSettings 查看归档设置，dshSetAuto 用 value 开关自动归档。dshPreview 只预览，用户明确要整理时才用 dshTidy + previewId + 选中的 sessionIds。dshAssignTask 用 sessionIds 和 taskName 归组，空名取消分组。dshArchive/dshRestore/dshKeep/dshRelease 用 sessionId 归档、恢复、保留或解除保留。';
+export const DSH_MANAGE_FIELDS = Object.freeze({
+  sessionIds: { type: 'array', items: { type: 'string' }, maxItems: 100 },
+  taskName: { type: 'string', maxLength: 80 },
+  previewId: { type: 'string' },
+});
+
 const DAY = 86_400_000;
 const BRIDGE_RPC = /^(?:agy|tri)-bridge-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const labels = {
@@ -30,14 +41,14 @@ function archiveState(registry) {
   return { archived: new Set(archived), pinned: new Set(pinned) };
 }
 
-function inspectHistory(snapshot) {
+function inspectHistory(snapshot, historicalClient = '') {
   let lastTurn = '', firstRpc = '', manual = false, touched = 0, prompts = 0;
   for (const event of snapshot.events) {
     const source = event.data?.source;
     if (event.type === 'user/message') {
       const rpc = source?.kind === 'user' ? text(source.rpcId) : '';
       if (!prompts++) firstRpc = rpc;
-      if (!BRIDGE_RPC.test(rpc)) manual = true;
+      if (!BRIDGE_RPC.test(rpc) || (historicalClient && !(historicalClient === 'agy' && /^agy-bridge-/i.test(rpc)))) manual = true;
       lastTurn = 'pending';
     } else if (event.type === 'command/run') {
       manual = true;
@@ -53,7 +64,7 @@ function inspectHistory(snapshot) {
 
 /** Single-host manager. All host operations use real ids, never titles. */
 export class DshSessionManager {
-  constructor({ stateDir, getService, store, preference, busy, now = Date.now }) {
+  constructor({ stateDir, getService, store, preference, busy, defaultAuto = false, now = Date.now }) {
     this.file = path.join(stateDir, 'dsh-sessions.json');
     this.service = getService;
     this.store = store;
@@ -61,7 +72,11 @@ export class DshSessionManager {
     this.busy = busy;
     this.now = now;
     this.records = new Map();
+    this.defaultAuto = defaultAuto === true;
+    this.disabled = new Set();
     this.enabled = new Set();
+    this.clientRules = new Map();
+    this.previews = new Map();
     this.changing = new Set();
     this.sending = new Map();
     this.disposers = [];
@@ -73,6 +88,11 @@ export class DshSessionManager {
         if (text(row?.sessionId) && rootKey(row.workspaceRoot)) this.records.set(row.sessionId, row);
       }
       this.enabled = new Set(data.enabled.map(rootKey).filter(Boolean));
+      this.disabled = new Set((data.disabled || []).map(rootKey).filter(Boolean));
+      for (const [root, entries] of data.clientRules || []) {
+        if (rootKey(root)) this.clientRules.set(rootKey(root), new Map(entries.filter(([client, value]) =>
+          text(client) && typeof value === 'boolean')));
+      }
     } catch (error) {
       // A corrupt ledger cannot prove ownership. Do not overwrite it.
       this.unreadable = error?.code !== 'ENOENT';
@@ -85,7 +105,8 @@ export class DshSessionManager {
     const tmp = this.file + '.' + randomUUID() + '.tmp';
     try {
       fs.mkdirSync(path.dirname(this.file), { recursive: true });
-      const data = { version: 1, enabled: [...this.enabled], sessions: [...this.records.values()] };
+      const data = { version: 1, enabled: [...this.enabled], disabled: [...this.disabled], sessions: [...this.records.values()],
+        clientRules: [...this.clientRules].map(([key, rules]) => [key, [...rules]]) };
       fs.writeFileSync(tmp, JSON.stringify(data), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
       fs.renameSync(tmp, this.file);
       return true;
@@ -96,10 +117,13 @@ export class DshSessionManager {
   }
 
   // Only called for confirmed native creates, never arbitrary ids passed to send.
-  remember({ sessionId, workspaceRoot, clientId, permissionMode, approvalPolicy, threadOrConvId }) {
+  remember({ sessionId, workspaceRoot, clientId, permissionMode, approvalPolicy, threadOrConvId, sourceConversationId, batchId, taskTitle }) {
     if (this.stopped || !text(sessionId) || !rootKey(workspaceRoot) || this.records.has(sessionId)) return;
+    const origin = text(batchId) ? text(sourceConversationId) : text(threadOrConvId) || text(sourceConversationId);
     this.records.set(sessionId, {
       sessionId, workspaceRoot, clientId, permissionMode, approvalPolicy, threadOrConvId,
+      sourceConversationId: /^mcp-(agy|codex)-/.test(origin) ? '' : origin,
+      batchId: text(batchId), taskTitle: text(taskTitle).slice(0, 80),
       updatedAt: this.now(), createdByBridge: true,
     });
     this.persist();
@@ -205,7 +229,11 @@ export class DshSessionManager {
       title: (text(item.projections?.values?.title) || text(item.title) || '未命名会话').replace(/[\r\n\t]/g, ' ').slice(0, 120),
       updatedAt, status, label: labels[status], pinned, keep, archived, canArchive,
       canRestore: archived && !running && !waiting,
-      automatic: this.enabled.has(rootKey(cwd)),
+      automatic: this.automatic(cwd, record?.clientId),
+      taskName: text(record?.taskName), taskTitle: text(record?.taskTitle),
+      sourceConversationId: text(record?.sourceConversationId ?? record?.threadOrConvId),
+      taskDetached: record?.taskDetached === true,
+      batchId: text(record?.batchId), historical: !record?.createdByBridge,
       candidate: canArchive && !!record?.createdByBridge &&
         ((status === 'completed' && age >= DAY) || (status === 'idle' && !record.end)),
     };
@@ -216,7 +244,7 @@ export class DshSessionManager {
     const rows = [];
     for (const item of items || await this.hostItems()) {
       const record = this.records.get(item.sessionId);
-      if ((!local && !record?.createdByBridge) || !allowed(item.cwd, record)) continue;
+      if ((!local && !record?.createdByBridge && !record?.managedLegacy) || !allowed(item.cwd, record)) continue;
       const row = this.row(item, native, current);
       if (row) {
         if (!local && !record?.archivedByBridge) row.canRestore = false;
@@ -233,14 +261,14 @@ export class DshSessionManager {
     return row.status === 'history' && !!row.updatedAt && this.now() - row.updatedAt >= 7 * DAY;
   }
 
-  async eligible(row, historical = false) {
+  async eligible(row, historical = false, clientId = '') {
     if (!this.candidate(row, historical)) return false;
     try {
       const snapshot = await this.service('sessionQuery').readSession(row.sessionId);
       const h = snapshot?.header;
       if (h?.id !== row.sessionId || rootKey(h.cwd) !== rootKey(row.workspaceRoot) ||
           h.origin === 'subagent' || h.parentSession || !Array.isArray(snapshot.events)) return false;
-      const info = inspectHistory(snapshot);
+      const info = inspectHistory(snapshot, historical ? clientId : '');
       if (info.manual) return false;
       const age = this.now() - Math.max(row.updatedAt, info.touched);
       if (historical) return BRIDGE_RPC.test(info.firstRpc) && info.lastTurn === 'completed' && age >= 7 * DAY;
@@ -251,10 +279,10 @@ export class DshSessionManager {
     }
   }
 
-  async change(action, id, { allowed, current = '', local = false, automatic = false, historical = false, item, scheduled = false, signal }) {
+  async change(action, id, { allowed, current = '', clientId = '', local = false, automatic = false, historical = false, item, scheduled = false, signal }) {
     if (this.stopped || !text(id)) return unknown();
     const record = this.records.get(id);
-    if (!local && !record?.createdByBridge) return unknown();
+    if (!local && !record?.createdByBridge && !record?.managedLegacy) return unknown();
     const target = item || (await this.hostItems()).find(entry => entry.sessionId === id);
     if (!target || target.sessionId !== id || !allowed(target.cwd, record)) return unknown();
     const registry = this.service('workspaceRegistry');
@@ -263,9 +291,9 @@ export class DshSessionManager {
     let row = latest();
     if (!row) return unknown();
     if (automatic) {
-      if (!await this.eligible(row, historical)) return fail('DSH_NOT_ELIGIBLE', '该会话暂不满足自动归档条件。');
+      if (!await this.eligible(row, historical, clientId)) return fail('DSH_NOT_ELIGIBLE', '该会话暂不满足自动归档条件。');
       row = latest();
-      if (!this.candidate(row, historical) || (scheduled && !this.enabled.has(rootKey(target.cwd)))) {
+      if (!this.candidate(row, historical) || (scheduled && !this.automatic(target.cwd, record?.clientId))) {
         return fail('DSH_NOT_ELIGIBLE', '会话或归档策略已更新。');
       }
     }
@@ -301,6 +329,10 @@ export class DshSessionManager {
         return fail('DSH_ARCHIVE_UNCONFIRMED', '宿主没有确认归档状态。');
       }
       saved.archivedByBridge = archive;
+      if (historical && clientId) {
+        saved.clientId = clientId;
+        saved.managedLegacy = true;
+      }
       if (!archive) {
         saved.keep = true;
         saved.updatedAt = this.now();
@@ -366,10 +398,10 @@ export class DshSessionManager {
 
   async sweep({ workspaceRoot = '', current = '', preview = false, historical = false, items, signal } = {}) {
     const root = rootKey(workspaceRoot);
-    const allowed = cwd => root ? rootKey(cwd) === root : this.enabled.has(rootKey(cwd));
+    const allowed = (cwd, record) => root ? rootKey(cwd) === root : this.automatic(cwd, record?.clientId);
     const completed = [];
     let skipped = 0;
-    if (this.stopped || this.unreadable || (!root && (historical || !this.enabled.size))) return { completed, skipped };
+    if (this.stopped || this.unreadable || (!root && (historical || !this.hasSchedule()))) return { completed, skipped };
     items ||= await this.hostItems();
     const rows = await this.list(allowed, current, items, historical);
     const byId = new Map(items.map(item => [item.sessionId, item]));
@@ -392,7 +424,7 @@ export class DshSessionManager {
 
   schedule(delay = 60_000) {
     clearTimeout(this.timer);
-    if (this.stopped || !this.enabled.size) return;
+    if (this.stopped || !this.hasSchedule()) return;
     this.timer = setTimeout(async () => {
       try { await this.sweep(); } catch { /* a missing host never implies idle */ }
       this.schedule(3_600_000);
@@ -432,6 +464,7 @@ export class DshSessionManager {
 
   dispose() {
     this.stopped = true;
+    this.previews.clear();
     clearTimeout(this.timer);
     for (const off of this.disposers.splice(0)) {
       try { off(); } catch { /* already detached by the host */ }
@@ -457,20 +490,15 @@ export class DshSessionManager {
       const root = rootKey(cwd);
       if (!root || signal?.aborted) return answer('无法确定当前 DSH 工作区，未进行任何修改。', true);
       const allowed = dir => rootKey(dir) === root;
-      const active = this.enabled.has(root);
+      const active = this.automatic(root);
+      const custom = [...(this.clientRules.get(root) || [])]
+        .filter(([, value]) => value !== active)
+        .map(([client, value]) => client.toUpperCase() + (value ? ' 开' : ' 关'));
       if (verb === 'auto') {
         if (!['on', 'off'].includes(arg)) return answer(usage, true);
         const enable = arg === 'on';
-        if (enable && (!archiveState(this.service('workspaceRegistry')) ||
-            typeof this.service('sessionQuery')?.readSession !== 'function')) return answer(unavailable().error, true);
-        if (enable) this.enabled.add(root);
-        else this.enabled.delete(root);
-        if (!this.persist()) {
-          if (active) this.enabled.add(root);
-          else this.enabled.delete(root);
-          return answer('无法保存自动归档设置，原设置不变。', true);
-        }
-        this.schedule();
+        const saved = this.setAuto(cwd, enable);
+        if (!saved.ok) return answer(saved.error, true);
         return answer('本工作区自动归档已' + (enable ? '开启。约 1 分钟后首次检查，之后每小时检查。' : '关闭。') + '\n' + usage);
       }
       const actions = new Map([['archive', 'dshArchive'], ['restore', 'dshRestore'], ['keep', 'dshKeep'], ['release', 'dshRelease']]);
@@ -508,7 +536,7 @@ export class DshSessionManager {
       }
       const page = Number(arg) || 1;
       const selected = rows.slice((page - 1) * 10, page * 10);
-      const lines = ['Bridge 会话 · ' + path.basename(root) + ' · 自动归档' + (active ? '开' : '关') +
+      const lines = ['Bridge 会话 · ' + path.basename(root) + ' · 自动归档' + (active ? '开' : '关') + (custom.length ? '（' + custom.join('，') + '）' : '') +
         ' · 共 ' + rows.length + ' 个 · 第 ' + page + ' 页'];
       if (verb === 'old') lines.push('历史会话不参与定时整理。用 /bridge preview-old 查看能批量归档的会话，其余按完整 ID 单独操作。');
       if (preview) lines.push('以下会话满足条件，尚未更改。');
@@ -531,13 +559,164 @@ export class DshSessionManager {
     }
   }
 
-  async request({ action, sessionId, allowed }) {
+  automatic(root, clientId) {
+    const key = rootKey(root);
+    const overrides = this.clientRules.get(key);
+    if (clientId && overrides?.has(clientId)) return overrides.get(clientId);
+    return this.enabled.has(key) || (this.defaultAuto && !this.disabled.has(key));
+  }
+
+  hasSchedule() {
+    return this.defaultAuto || this.enabled.size > 0 || [...this.clientRules.values()].some(m => [...m.values()].includes(true));
+  }
+
+  canTidy() {
+    return !this.unreadable && !!archiveState(this.service('workspaceRegistry')) &&
+      typeof this.service('sessionQuery')?.readSession === 'function';
+  }
+
+  // The native command sets the default for the entire workspace. A remote
+  // client can change only its own sessions, including scheduled sweeps.
+  setAuto(cwd, value, clientId = '') {
+    const root = rootKey(cwd);
+    if (!root || typeof value !== 'boolean') return fail('INVALID_AUTO', '请选择工作区并明确开启或关闭。', 400);
+    if (value && !this.canTidy()) return unavailable();
+    const previous = this.enabled.has(root);
+    const previousOff = this.disabled.has(root);
+    const prior = this.clientRules.get(root);
+    if (clientId) {
+      const next = new Map(prior);
+      next.set(clientId, value);
+      this.clientRules.set(root, next);
+    } else {
+      this.clientRules.delete(root);
+      if (value) { this.enabled.add(root); this.disabled.delete(root); }
+      else { this.enabled.delete(root); this.disabled.add(root); }
+    }
+    if (!this.persist()) {
+      if (previous) this.enabled.add(root);
+      else this.enabled.delete(root);
+      if (previousOff) this.disabled.add(root);
+      else this.disabled.delete(root);
+      if (prior) this.clientRules.set(root, prior);
+      else this.clientRules.delete(root);
+      return fail('DSH_SESSION_STATE_ERROR', '设置未能保存，原设置不变。', 500);
+    }
+    this.schedule();
+    return { ok: true, workspaceRoot: cwd, automatic: value };
+  }
+
+  async assignTask(ids, name, allowed) {
+    if (!Array.isArray(ids) || !ids.length || ids.length > 100 ||
+        typeof name !== 'string' || name.trim().length > 80 || /[\r\n\0]/.test(name)) {
+      return fail('INVALID_TASK', '请选择会话并输入 80 字以内的任务名称。', 400);
+    }
+    const items = new Map((await this.hostItems()).map(item => [item.sessionId, item]));
+    const records = [...new Set(ids)].map(id => this.records.get(id));
+    const root = rootKey(records[0]?.workspaceRoot);
+    for (const r of records) {
+      if (!root || !r?.createdByBridge || rootKey(r.workspaceRoot) !== root ||
+          rootKey(items.get(r.sessionId)?.cwd) !== root || !allowed(r.workspaceRoot, r)) return unknown();
+    }
+    const before = records.map(r => ({ taskName: r.taskName, taskDetached: r.taskDetached }));
+    for (const r of records) {
+      r.taskName = name.trim();
+      r.taskDetached = !r.taskName;
+    }
+    if (!this.persist()) {
+      records.forEach((r, i) => Object.assign(r, before[i]));
+      return fail('DSH_SESSION_STATE_ERROR', '任务分组未能保存。', 500);
+    }
+    return { ok: true, taskName: name.trim(), count: records.length };
+  }
+
+  // The preview is a bounded, short-lived selection, never an authorization.
+  // Recheck eligibility and access on every write, never include later arrivals.
+  async reviewCleanup(input, scope) {
+    if (!this.canTidy()) return unavailable();
+    const { workspaceRoot, current, clientId, owner, allowed, signal } = scope;
+    const key = JSON.stringify([clientId, owner, rootKey(workspaceRoot)]);
+    const matches = (cwd, record) => rootKey(cwd) === rootKey(workspaceRoot) && allowed(cwd, record);
+    const items = await this.hostItems();
+    if (input.action === 'dshPreview') {
+      const rows = await this.list(matches, current, items, true);
+      const sessions = [];
+      for (const row of rows) {
+        if (signal?.aborted || this.stopped) return fail('CANCELLED', '已停止预览。');
+        const historical = !this.records.get(row.sessionId)?.createdByBridge;
+        if (!await this.eligible(row, historical, clientId)) continue;
+        sessions.push({ sessionId: row.sessionId, title: row.title, updatedAt: row.updatedAt,
+          taskName: row.taskName, historical, label: historical ? '历史桥调用' : row.label });
+      }
+      const previewId = randomUUID();
+      if (this.previews.size >= 32) this.previews.delete(this.previews.keys().next().value);
+      this.previews.set(previewId, { key, expires: this.now() + 600_000,
+        selected: new Map(sessions.map(row => [row.sessionId, row.historical])) });
+      return { ok: true, workspaceRoot, previewId, sessions, count: sessions.length };
+    }
+    const preview = this.previews.get(input.previewId);
+    if (!preview || preview.key !== key || preview.expires <= this.now()) {
+      return fail('PREVIEW_REQUIRED', '请重新预览，再确认要归档的会话。');
+    }
+    const ids = input.sessionIds;
+    if (!Array.isArray(ids) || !ids.length || ids.length > 100 || ids.some(id => !preview.selected.has(id))) {
+      return fail('INVALID_SELECTION', '只能选择本次预览中的会话。', 400);
+    }
+    this.previews.delete(input.previewId);
+    const byId = new Map(items.map(item => [item.sessionId, item]));
+    let archived = 0, skipped = 0;
+    for (const id of new Set(ids)) {
+      const historical = preview.selected.get(id);
+      const item = byId.get(id);
+      if (!item || this.stopped || signal?.aborted) { skipped++; continue; }
+      const result = await this.change('dshArchive', id, { allowed: matches, current, item,
+        automatic: true, historical, local: historical, clientId, signal });
+      if (result.ok && !result.unchanged) archived++;
+      else skipped++;
+    }
+    return { ok: true, archived, skipped, workspaceRoot };
+  }
+
+  async fromHost(input, current, signal) {
+    if (!text(current) || this.stopped) return unknown();
+    try {
+      const items = await this.hostItems();
+      const cwd = items.find(item => item.sessionId === current)?.cwd;
+      if (!rootKey(cwd)) return unknown();
+      return this.request({
+        action: input.action, sessionId: input.sessionId, input: { ...input, workspaceRoot: cwd },
+        current, owner: current, signal, roots: [cwd], allowed: dir => rootKey(dir) === rootKey(cwd),
+      });
+    } catch { return unavailable(); }
+  }
+
+  async request({ action, sessionId, input = {}, allowed, current = '', clientId = '', owner = '', roots = [], signal }) {
+    if (this.stopped || signal?.aborted) return unavailable();
     try {
       if (action === 'dshList') {
-        const sessions = await this.list(allowed);
+        const sessions = await this.list(allowed, current);
         return { ok: true, sessions, available: !!archiveState(this.service('workspaceRegistry')) };
       }
-      return await this.change(action, text(sessionId), { allowed });
+      if (action === 'dshAssignTask') return await this.assignTask(input.sessionIds, input.taskName, allowed);
+      if (['dshSettings', 'dshSetAuto', 'dshPreview', 'dshTidy'].includes(action)) {
+        const all = new Map();
+        const add = (dir, record) => {
+          const id = rootKey(dir);
+          if (id && !all.has(id) && allowed(dir, record)) all.set(id, dir);
+        };
+        for (const root of roots) add(root);
+        for (const record of this.records.values()) if (record.createdByBridge) add(record.workspaceRoot, record);
+        if (action === 'dshSettings') {
+          return { ok: true, available: this.canTidy(), workspaces: [...all.values()].map(workspaceRoot =>
+            ({ workspaceRoot, automatic: this.automatic(workspaceRoot, clientId),
+              ...(!clientId ? { clients: Object.fromEntries(this.clientRules.get(rootKey(workspaceRoot)) || []) } : {}) })) };
+        }
+        const workspaceRoot = all.get(rootKey(input.workspaceRoot));
+        if (!workspaceRoot) return fail('WORKSPACE_NOT_ALLOWED', '请从已授权工作区中选择。', 403);
+        if (action === 'dshSetAuto') return this.setAuto(workspaceRoot, input.value, clientId);
+        return await this.reviewCleanup({ ...input, action }, { workspaceRoot, allowed, clientId, owner, current, signal });
+      }
+      return await this.change(action, text(sessionId), { allowed, current, signal });
     } catch {
       return unavailable();
     }

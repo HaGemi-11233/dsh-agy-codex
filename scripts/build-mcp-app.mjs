@@ -92,6 +92,9 @@ async function bundle(entryFile, label) {
     platform: 'browser',
     target: ['es2022'],
     minify: true,
+    // The published browser bundle avoids pulling in the full MCP client graph.
+    alias: { '@modelcontextprotocol/ext-apps': '@modelcontextprotocol/ext-apps/app-with-deps' },
+    charset: 'utf8',
     write: false,
     metafile: true,
     nodePaths,
@@ -150,7 +153,8 @@ function renderHtml({ app, title, rootId, css, js }) {
 }
 
 const session = await bundle(join(srcDir, 'main.mjs'), 'cli-sessions');
-const sessionCss = readFileSync(join(srcDir, 'styles.css'), 'utf8');
+const controlsCss = readFileSync(join(srcDir, 'session-controls.css'), 'utf8');
+const sessionCss = readFileSync(join(srcDir, 'styles.css'), 'utf8') + '\n' + controlsCss;
 const sessionHtml = renderHtml({
   app: 'cli-sessions',
   title: 'CLI 会话 (DSH)',
@@ -161,7 +165,7 @@ const sessionHtml = renderHtml({
 
 const settings = await bundle(join(srcDir, 'settings-main.mjs'), 'settings');
 assertSettingsIsolation(settings);
-const settingsCss = readFileSync(join(srcDir, 'settings.css'), 'utf8');
+const settingsCss = readFileSync(join(srcDir, 'settings.css'), 'utf8') + '\n' + controlsCss;
 const settingsHtml = renderHtml({
   app: 'settings',
   title: 'Bridge 设置 (DSH)',

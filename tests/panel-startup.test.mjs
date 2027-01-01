@@ -3,8 +3,57 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { listCliSessions, panelEntry, openPanel } from '../clients/agy-plugin/bin/lib/cli-sessions.mjs';
+import { listCliSessions, assignCliTask, linkCliHandoff, withParentTasks, panelEntry, openPanel } from '../clients/agy-plugin/bin/lib/cli-sessions.mjs';
 import { applySessionInput } from '../clients/agy-plugin/ui/src/host-adapter.mjs';
+import { taskGroups } from '../clients/agy-plugin/ui/src/session-controls.mjs';
+
+test('preserve an explicit task through a new handoff without merging lookalike titles or editing transcripts', async t => {
+  const cliHome = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-task-'));
+  t.after(() => fs.rmSync(cliHome, { recursive: true, force: true }));
+  const roots = [cliHome];
+  const write = id => {
+    const dir = path.join(cliHome, 'brain', id, '.system_generated', 'logs');
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, 'transcript.jsonl');
+    fs.writeFileSync(file, JSON.stringify({ type: 'USER_INPUT', content: '同一个标题' }));
+    return file;
+  };
+  const source = write('original');
+  const before = fs.readFileSync(source);
+  write('unrelated');
+  await linkCliHandoff('original', 'next-session', roots);
+  write('next-session');
+  const list = opts => listCliSessions({ roots, quick: true, byTask: true, ...opts });
+  assert.deepEqual(taskGroups((await list()).sessions).map(g => g.sessions.length), [2, 1]);
+  assert.equal((await assignCliTask({ roots, sessionIds: ['original', '../absent'], taskName: 'skip' })).ok, false);
+  const values = { roots, sessionIds: ['original', 'next-session'], taskName: '登录页改版' };
+  assert.equal((await assignCliTask(values)).updated, 2);
+  await linkCliHandoff('next-session', 'final-session', roots);
+  write('final-session');
+  const found = await list({ query: '登录页改版' });
+  assert.equal(found.totalCount, 3);
+  assert.deepEqual(found.taskNames, ['登录页改版']);
+  assert.equal(taskGroups(found.sessions)[0].sessions.length, 3);
+  const remote = await withParentTasks({ sessions: [
+    { workspaceRoot: 'w', sourceConversationId: 'original' },
+    { workspaceRoot: 'w', sourceConversationId: 'final-session' },
+    { workspaceRoot: 'w', sourceConversationId: 'original', taskDetached: true },
+  ] }, roots);
+  assert.deepEqual(taskGroups(remote.sessions, { native: true }).map(g => [g.label, g.sessions.length]),
+    [['登录页改版', 2], ['未归组', 1]]);
+  assert.equal((await assignCliTask({ ...values, taskName: '' })).ok, true);
+  assert.equal((await list({ query: '登录页改版' })).totalCount, 1);
+  assert.deepEqual(fs.readFileSync(source), before);
+});
+
+test('native task view groups real sources and batches within a workspace and respects manual overrides', () => {
+  const row = { title: 'Agent Invoke', workspaceRoot: 'one', sourceConversationId: 'parent' };
+  const rows = [row, { ...row, archived: true }, { ...row, workspaceRoot: 'two' },
+    { ...row, taskName: '文档' }, { ...row, sourceConversationId: '', batchId: 'b' },
+    { ...row, sourceConversationId: '', batchId: 'b' }, { title: row.title }];
+  const groups = taskGroups(rows, { native: true, parents: [{ conversationId: 'parent', title: '开发联调' }] });
+  assert.deepEqual(groups.map(g => [g.label, g.sessions.length]), [['开发联调', 2], ['文档', 1], ['Agent Invoke', 2], ['未归组', 2]]);
+});
 
 test('late session launch arguments refresh the active list without overwriting a user action', () => {
   const args = { conversationId: 'target', query: 'focused' };
@@ -72,4 +121,8 @@ test('quick first page is independent of warm status, retains the full count and
   assert.equal(next.sessions[1].usage.inputTokens, 2);
   assert.equal(next.sessions[1].warm, true);
   assert.equal(next.bridgeOnline, true);
+  const task = { roots: [cliHome], sessionIds: ['test50', 'test1', 'test0'], taskName: 'older group' };
+  assert.equal((await assignCliTask(task)).ok, true);
+  const grouped = await listCliSessions({ cliHome, limit: 4, byTask: true, warmProvider });
+  assert.deepEqual(grouped.sessions.map(s => s.conversationId), ['test51', 'test50', 'test1', 'test0']);
 });

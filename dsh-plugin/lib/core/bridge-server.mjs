@@ -1064,6 +1064,7 @@ export async function startUnifiedBridgeServer(options = {}) {
           customSettingsRoot ? { statePath: path.join(stateDir, 'bridge-session-manager.json') } : {},
         );
   const dshSessions = new DshSessionManager({
+    defaultAuto: opts.autoArchiveBridgeSessions,
     stateDir: !customSettingsRoot && asText(opts.discoveryDir).trim() && discoveryDir
       ? path.join(discoveryDir, 'bridge-state') : stateDir,
     store,
@@ -3409,6 +3410,7 @@ export async function startUnifiedBridgeServer(options = {}) {
       };
     }
 
+    const batchId = crypto.randomUUID();
     const dispatched = await Promise.all(
       wave0.map(async (chunkId) => {
         const rawChunk = rawById.get(chunkId) || {};
@@ -3417,6 +3419,8 @@ export async function startUnifiedBridgeServer(options = {}) {
           workspaceRoot: rawChunk.workspaceRoot ?? body.workspaceRoot,
           clientId: ctx.clientId,
           threadOrConvId: rawChunk.threadOrConvId ?? body.threadOrConvId,
+          sourceConversationId: body.threadOrConvId || identity.caller.callerSessionId,
+          batchId, taskTitle: body.titlePrefix,
           bindThread: rawChunk.threadOrConvId != null,
           sessionId: rawChunk.sessionId,
           title: rawChunk.title || (body.titlePrefix ? `${body.titlePrefix}:${chunkId}` : chunkId),
@@ -5255,6 +5259,7 @@ export async function startUnifiedBridgeServer(options = {}) {
       workspaceRoot: body.workspaceRoot,
       clientId: ctx.clientId,
       threadOrConvId: body.threadOrConvId,
+      sourceConversationId: identity.caller.callerSessionId,
       sessionId: body.sessionId,
       title: body.title,
       prompt: body.prompt,
@@ -5875,12 +5880,14 @@ export async function startUnifiedBridgeServer(options = {}) {
     return roots;
   }
 
-  async function manageDsh(ctx, action, sessionId = '') {
+  async function manageDsh(ctx, action, input = {}) {
     const caller = callerFromRequest(ctx);
-    const scope = action === 'dshList' ? 'read' : 'exec';
+    const clientId = ctx.clientId;
+    const scope = ['dshList', 'dshSettings'].includes(action) ? 'read' : 'exec';
     const result = await dshSessions.request({
-      action, sessionId,
-      allowed: (root, record) => !!root && record?.clientId === ctx.clientId &&
+      action, sessionId: input.sessionId, input, clientId, owner: caller.callerSessionId,
+      roots: sessionAuthorizedRoots(ctx, '') || [],
+      allowed: (root, record) => !!root && (!record || record.clientId === clientId) &&
         authorizeWorkspacePolicy(scope, { targetPath: root, workspaceRoot: root, caller }).ok === true,
     });
     return { status: result.status || 200, body: result };
@@ -5888,7 +5895,7 @@ export async function startUnifiedBridgeServer(options = {}) {
 
   async function handleSessionsManageGet(ctx) {
     const source = requestSource(ctx);
-    if (source.action === 'dshList') return manageDsh(ctx, 'dshList');
+    if (['dshList', 'dshSettings'].includes(source.action)) return manageDsh(ctx, source.action);
     const workspaceRoot = asText(source.workspaceRoot).trim() || asText(source.cwd).trim();
     const status = asText(source.status).trim().toLowerCase();
     const provider = asText(source.provider).trim().toLowerCase();
@@ -5948,13 +5955,14 @@ export async function startUnifiedBridgeServer(options = {}) {
     const body = ctx.body && typeof ctx.body === 'object' && !Array.isArray(ctx.body) ? ctx.body : {};
     const sessionId = asText(body.sessionId).trim();
     const action = asText(body.action).trim();
+    if (['dshSetAuto', 'dshPreview', 'dshTidy', 'dshAssignTask'].includes(action)) return manageDsh(ctx, action, body);
     if (sessionId === '') {
       return {
         status: 400,
         body: { ok: false, code: 'SESSION_ID_REQUIRED', error: 'sessionId is required' },
       };
     }
-    if (['dshArchive', 'dshRestore', 'dshKeep', 'dshRelease'].includes(action)) return manageDsh(ctx, action, sessionId);
+    if (['dshArchive', 'dshRestore', 'dshKeep', 'dshRelease'].includes(action)) return manageDsh(ctx, action, body);
     if (!['pin', 'unpin', 'autoFold', 'hostArchive', 'manualTakeover'].includes(action)) {
       return {
         status: 400,

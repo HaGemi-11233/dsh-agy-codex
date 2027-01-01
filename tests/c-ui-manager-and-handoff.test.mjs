@@ -549,13 +549,15 @@ test('settings: get failure silently falls back to the legacy local panel dialog
     openBridgeSettings: function (doc, current, apply, options) {
       opened = { doc, current, apply, options, argc: arguments.length };
       apply({ automatic: false, metrics: false, groupBy: 'workspace' });
+      return { showShared: view => { opened.shared = view; } };
     },
   });
 
   await setup.api.openSettingsDialog();
   assert.ok(opened);
-  assert.equal(opened.options, undefined);
-  assert.equal(opened.argc, 3);
+  assert.equal(opened.options.loading, true);
+  assert.equal(typeof opened.options.onArchive, 'function');
+  assert.equal(opened.shared, null);
   assert.equal(setup.ctx.state.settingsUnifiedSupported, false);
   assert.equal(setup.ctx.state.settingsLoading, false);
   assert.equal(setup.requests.length, 1);
@@ -613,6 +615,7 @@ test('settings: unified view, preview call and shared patch keep three local swi
     openBridgeSettings: function (doc, current, nextApply, options) {
       dialogOptions = options;
       apply = nextApply;
+      return { showShared(view) { dialogOptions.unified = view; return dialog; } };
     },
   });
   currentSelect = { value: 'balanced', onchange: null };

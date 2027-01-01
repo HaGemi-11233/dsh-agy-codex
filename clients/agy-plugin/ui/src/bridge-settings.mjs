@@ -59,7 +59,7 @@ export function normalizeSettings(value) {
   return {
     automatic: value?.automatic !== false,
     metrics: value?.metrics !== false,
-    groupBy: value?.groupBy === 'workspace' ? 'workspace' : 'time',
+    groupBy: ['workspace', 'task'].includes(value?.groupBy) ? value.groupBy : 'time',
   };
 }
 
@@ -604,7 +604,8 @@ export function openBridgeSettings(doc, current, apply, options) {
     }
   }
   if (!unified && panel.unified && typeof panel.unified === 'object') unified = panel.unified;
-  const unifiedMarkup = unified ? renderUnifiedSettingsView(unified) : '';
+  const unifiedMarkup = unified ? renderUnifiedSettingsView(unified) :
+    options?.loading ? '<p role="status">正在读取共享设置…</p>' : '';
   const dialog = doc.createElement('dialog');
   dialog.className = 'bridge-settings';
   dialog.setAttribute('aria-labelledby', 'bridge-settings-title');
@@ -612,10 +613,12 @@ export function openBridgeSettings(doc, current, apply, options) {
     <form>
       <small>DSH-AGY-Bridge</small>
       <h2 id="bridge-settings-title">插件设置</h2>
+      <button type="button" class="btn" data-archive-settings>DSH 会话整理与自动归档</button>
       <label>默认分组
         <select name="groupBy">
           <option value="time">按时间</option>
           <option value="workspace">按项目</option>
+          <option value="task">按任务</option>
         </select>
       </label>
       <label>自动刷新会话<input type="checkbox" name="automatic"></label>
@@ -627,7 +630,7 @@ export function openBridgeSettings(doc, current, apply, options) {
         <p>桥默认放行会话列表、进度和等待。派发任务、执行脚本、引用历史等由 AGY 根据已有授权决定。DSH 会话另有审批规则。</p>
         <p>这里只改面板偏好，不修改全局权限。要查看已有放行项，请到 AGY 的 Settings → General → Global Permissions。</p>
       </details>
-      ${unifiedMarkup}
+      <div data-shared-panel>${unifiedMarkup}</div>
       <footer>
         <button type="button" class="btn" data-defaults>恢复默认</button>
         <button type="button" class="btn" data-cancel>取消</button>
@@ -643,12 +646,17 @@ export function openBridgeSettings(doc, current, apply, options) {
     groupBy.value = nextValue.groupBy;
   }
   populate(panel);
+  const archive = dialog.querySelector('[data-archive-settings]');
+  if (archive) {
+    archive.hidden = typeof options?.onArchive !== 'function';
+    archive.onclick = options?.onArchive;
+  }
   dialog.querySelector('[data-defaults]').onclick = () => populate(normalizeSettings());
   dialog.querySelector('[data-cancel]').onclick = () => dialog.close();
   dialog.onclose = () => dialog.remove();
   const pendingActions = [];
   let presetSelect = null;
-  if (unified) {
+  function bindSharedControls() {
     presetSelect = typeof dialog.querySelector === 'function'
       ? dialog.querySelector('[data-preset-select]')
       : null;
@@ -689,6 +697,7 @@ export function openBridgeSettings(doc, current, apply, options) {
       }
     }
   }
+  if (unified) bindSharedControls();
   form.onsubmit = (event) => {
     event.preventDefault();
     const next = normalizeSettings({
@@ -717,4 +726,15 @@ export function openBridgeSettings(doc, current, apply, options) {
   };
   doc.body.append(dialog);
   dialog.showModal();
+  return {
+    showShared(view) {
+      if (!dialog.open) return null;
+      const slot = dialog.querySelector('[data-shared-panel]');
+      unified = view;
+      slot.innerHTML = view ? renderUnifiedSettingsView(view) :
+        '<p role="status">共享设置暂不可用，仍可以保存面板偏好。</p>';
+      if (unified) bindSharedControls();
+      return dialog;
+    },
+  };
 }

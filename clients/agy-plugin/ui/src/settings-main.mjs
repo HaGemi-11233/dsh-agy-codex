@@ -8,6 +8,7 @@
  * `dsh_settings(get)` / `dsh_pilots(status)`.
  */
 
+import { openArchiveSettings } from './session-controls.mjs';
 import { createHostAdapter, connectPanel } from './host-adapter.mjs';
 import {
   DEFAULT_DISPATCH_MODEL_TARGET,
@@ -556,6 +557,11 @@ export function createSettingsPage(options = {}) {
         ${renderPilotsSection(view, fieldByKey)}
       </div>
       <aside class="settings-side-column">
+        <section class="settings-section" data-settings-section="session-archive">
+          <header class="settings-section-head"><h2>DSH 会话整理</h2></header>
+          <p class="settings-section-desc">按工作区自动收起已完成的会话，或先预览，再选择要归档的旧会话。</p>
+          <button type="button" class="settings-button" data-settings-action="archive-settings">设置自动归档与整理</button>
+        </section>
         ${renderPanelPreferences(view, fieldByKey.get('metrics'))}
         <div data-cdp-card-host>${renderCdpCard()}</div>
         ${renderEndpointCard(view, fieldByKey)}
@@ -796,7 +802,7 @@ export function createSettingsPage(options = {}) {
       : '';
     return `<section class="settings-section settings-repo-section" data-settings-section="repo-switch">
       <header class="settings-section-head"><h2>换仓与归档</h2><span class="settings-section-count">3</span></header>
-      <p class="settings-section-desc">日常只保留预警阈值、交接阈值与旧会话自动归档；其他兼容换仓/模型字段不在此页展示，保存不会清除其历史覆盖与固定项。</p>
+      <p class="settings-section-desc">这里设置 AGY 会话的接续提醒和交接后的归档方式。要整理 DSH 中的任务，请使用“DSH 会话整理”。</p>
       <div class="settings-repo-grid">
         ${fieldHtml || '<p class="settings-hint">当前快照未提供换仓阈值字段。</p>'}
         ${autoHtml}
@@ -905,7 +911,7 @@ export function createSettingsPage(options = {}) {
     const prefs = state.draft.preferences;
     return `<section class="settings-section settings-panel-prefs" data-settings-section="panel-preferences">
       <header class="settings-section-head"><h2>面板本地偏好</h2></header>
-      <p class="settings-section-desc">仅保存在本机 localStorage，不进入共享设置，也不会触发额外工具请求。</p>
+      <p class="settings-section-desc">这些偏好只保存在当前面板，不影响其他客户端。</p>
       <label class="settings-pref-row" for="settings-pref-automatic">
         <span><strong>自动刷新</strong><small>关闭后打开面板仍加载一次；需要更新时手动刷新。</small></span>
         <input id="settings-pref-automatic" type="checkbox" data-panel-pref="automatic"${prefs.automatic ? ' checked' : ''}>
@@ -915,10 +921,11 @@ export function createSettingsPage(options = {}) {
         <input id="settings-pref-metrics" type="checkbox" data-panel-pref="metrics"${prefs.metrics ? ' checked' : ''}>
       </label>
       <label class="settings-pref-row" for="settings-pref-group">
-        <span><strong>默认分组</strong><small>按时间或按项目展示面板分组。</small></span>
+        <span><strong>默认分组</strong><small>按时间、项目或任务展示会话。</small></span>
         <select id="settings-pref-group" class="settings-select" data-panel-pref="groupBy">
           <option value="time"${prefs.groupBy === 'time' ? ' selected' : ''}>按时间</option>
           <option value="workspace"${prefs.groupBy === 'workspace' ? ' selected' : ''}>按项目</option>
+          <option value="task"${prefs.groupBy === 'task' ? ' selected' : ''}>按任务</option>
         </select>
       </label>
     </section>`;
@@ -1815,7 +1822,7 @@ export function createSettingsPage(options = {}) {
     if (pref === '') return;
     const next = { ...state.draft.preferences };
     if (pref === 'automatic' || pref === 'metrics') next[pref] = target.checked === true;
-    else if (pref === 'groupBy') next.groupBy = target.value === 'workspace' ? 'workspace' : 'time';
+    else if (pref === 'groupBy') next.groupBy = ['workspace', 'task'].includes(target.value) ? target.value : 'time';
     state.draft.preferences = normalizePreferences(next);
     syncChrome();
   }
@@ -1865,6 +1872,7 @@ export function createSettingsPage(options = {}) {
 
   function handleAction(action) {
     if (action === 'save') void saveSettings();
+    else if (action === 'archive-settings') openArchiveSettings(doc, state.app);
     else if (action === 'reload') void reloadSettings();
     else if (action === 'retry') void retryInitial();
     else if (action === 'cdp-refresh') void refreshCdpStatus({ force: true });

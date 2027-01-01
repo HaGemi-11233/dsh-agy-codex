@@ -7,7 +7,16 @@
 }
 
 @media (prefers-color-scheme: light) {
-  :root {
+  :root:not([data-theme='dark']) {
+    --color-background-primary: #f6f8fb;
+    --color-background-secondary: #ffffff;
+    --color-background-tertiary: #eef1f6;
+    --color-text-primary: #182235;
+    --color-text-secondary: #4c5d75;
+    --color-text-tertiary: #617089;
+    --color-text-info: #215cb9;
+    --color-accent-primary: #2363c4;
+    --color-text-danger: #ab2727;
     --quota-ok: #16a34a;
     --quota-warn: #d97706;
     --quota-crit: #dc2626;
@@ -16,12 +25,23 @@
 
 /* 宿主显式下发的主题优先于系统偏好（applyDocumentTheme 写在 <html data-theme> 上）。 */
 [data-theme='light'] {
+  color-scheme: light;
+  --color-background-primary: #f6f8fb;
+  --color-background-secondary: #ffffff;
+  --color-background-tertiary: #eef1f6;
+  --color-text-primary: #182235;
+  --color-text-secondary: #4c5d75;
+  --color-text-tertiary: #617089;
+  --color-text-info: #215cb9;
+  --color-accent-primary: #2363c4;
+  --color-text-danger: #ab2727;
   --quota-ok: #16a34a;
   --quota-warn: #d97706;
   --quota-crit: #dc2626;
 }
 
 [data-theme='dark'] {
+  color-scheme: dark;
   --quota-ok: #22c55e;
   --quota-warn: #f59e0b;
   --quota-crit: #ef4444;
@@ -1474,7 +1494,17 @@ details.process-fold > .process-body {
 .dsh-row-bottom span { margin-right: auto; opacity: .72; font-size: 11px; }
 .dsh-notice:not(:empty) { padding: 10px 16px; background: #689df324; overflow-wrap: anywhere; user-select: text; }
 .dsh-sessions footer { border-top: 1px solid #80869640; padding: 12px 16px; font-size: 12px; line-height: 1.65; opacity: .8; }
-.dsh-sessions code { color: var(--color-text-info, #98beff); user-select: text; }
+.dsh-sessions header, .dsh-tabs, .sidebar-controls { flex-wrap: wrap; }
+.dsh-task { margin: 8px 10px; border-radius: 9px; border: 1px solid #80869645; }
+.dsh-task summary { cursor: pointer; font-weight: 600; padding: 10px 12px; overflow-wrap: anywhere; background: #80869612; }
+.dsh-task summary small { font-size: 12px; margin-left: 6px; font-weight: 400; opacity: .8; }
+.dsh-task article { padding: 12px; }
+.task-label {
+  font: inherit; cursor: pointer; color: inherit; background: transparent; max-width: 130px;
+  text-overflow: ellipsis; white-space: nowrap; overflow: hidden; padding: 1px 6px;
+  border-radius: 6px; border: 1px solid #80869652;
+}
+.task-label:hover, .task-label:focus-visible { color: var(--color-text-info, #6d9de6); border-color: currentColor; }
 @media (max-width: 440px) {
   .dsh-row-bottom span { flex-basis: 100%; }
   .dsh-tabs { gap: 12px; }

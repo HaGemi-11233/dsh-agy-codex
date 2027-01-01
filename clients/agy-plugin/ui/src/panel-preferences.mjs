@@ -88,7 +88,7 @@ export function normalizePanelPreferences(value) {
   return {
     automatic: source.automatic !== false,
     metrics: source.metrics !== false,
-    groupBy: source.groupBy === 'workspace' ? 'workspace' : 'time',
+    groupBy: ['workspace', 'task'].includes(source.groupBy) ? source.groupBy : 'time',
   };
 }
 

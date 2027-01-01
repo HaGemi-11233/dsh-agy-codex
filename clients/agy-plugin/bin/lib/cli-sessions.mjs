@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
@@ -562,7 +562,7 @@ export function panelEntry(name, args) {
 
 // The host can wait for tools/call before mounting the HTML. Only panel entry
 // points may yield a loading packet. Reads with explicit targets always finish.
-export async function openPanel(initialView, load, budgetMs = 120) {
+export async function openPanel(initialView, load, budgetMs = 45) {
   const controller = new AbortController();
   let timer;
   try {
@@ -590,7 +590,7 @@ async function warmForList(fetchWarm, quick) {
     return await Promise.race([
       fetchWarm(),
       new Promise(resolve => {
-        timer = setTimeout(() => resolve({ pending: true, warmIds: new Set() }), 70);
+        timer = setTimeout(() => resolve({ pending: true, warmIds: new Set() }), 32);
       }),
     ]);
   } finally {
@@ -598,16 +598,101 @@ async function warmForList(fetchWarm, quick) {
   }
 }
 
-export async function listCliSessions({ query = '', limit = 40, cliHome, roots, warmProvider, quick = false } = {}) {
+// Display metadata lives outside the host's databases and transcripts. Only
+// identities visible in the current roots can contribute to a list or a search.
+function taskHome(roots) {
+  return (roots.find(root => root.sourceApp === 'cli') || roots[0]).path;
+}
+
+async function readTaskLabels(roots) {
+  const path = join(taskHome(roots), 'bridge-session-tasks.db');
+  if (!existsSync(path)) return new Map();
+  let db;
+  try {
+    const { DatabaseSync } = await import('node:sqlite');
+    db = new DatabaseSync(path, { readOnly: true });
+    return new Map(db.prepare('SELECT id, label FROM tasks').all().map(row => [row.id, row.label]));
+  } catch {
+    return new Map(); // A busy or unavailable index must not block the session list.
+  } finally {
+    db?.close();
+  }
+}
+
+// Look up only the returned parents, even when a parent is off the visible
+// page or filtered out of the AGY sidebar. Avoid another transcript scan.
+export async function withParentTasks(result, roots = discoverDefaultRoots()) {
+  if (!result?.sessions?.some(row => !row.taskDetached && row.sourceConversationId)) return result;
+  const labels = await readTaskLabels(normalizeRootSpecs(roots, resolveCliHome()));
+  if (!labels.size) return result;
+  return { ...result, sessions: result.sessions.map(row => {
+    const sourceTaskName = !row.taskDetached && labels.get(row.sourceConversationId);
+    return sourceTaskName ? { ...row, sourceTaskName } : row;
+  }) };
+}
+
+async function saveTask(roots, ids, label, inherit = false) {
+  const { DatabaseSync } = await import('node:sqlite');
+  const home = taskHome(roots);
+  mkdirSync(home, { recursive: true });
+  const db = new DatabaseSync(join(home, 'bridge-session-tasks.db'));
+  try {
+    db.exec('PRAGMA busy_timeout=1500; BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, label TEXT NOT NULL)');
+    if (inherit) {
+      const get = db.prepare('SELECT label FROM tasks WHERE id = ?');
+      label = get.get(ids[0])?.label || label;
+      // A retried handoff must not undo a later manual assignment.
+      if (get.get(ids[1])) { db.exec('ROLLBACK'); return; }
+    }
+    const write = label ? db.prepare('INSERT OR REPLACE INTO tasks VALUES (?, ?)') : db.prepare('DELETE FROM tasks WHERE id = ?');
+    for (const id of ids) label ? write.run(id, label) : write.run(id);
+    db.exec('COMMIT');
+  } finally {
+    db.close();
+  }
+}
+
+export async function assignCliTask({ sessionIds, taskName, roots = discoverDefaultRoots() } = {}) {
+  if (!Array.isArray(sessionIds) || !sessionIds.length || sessionIds.length > 100 || !sessionIds.every(isValidConversationId)
+    || typeof taskName !== 'string' || taskName.trim().length > 80 || /[\x00-\x1f]/.test(taskName)) {
+    return { ok: false, code: 'INVALID_TASK', error: '请选择 1 至 100 条会话，任务名最多 80 个字。' };
+  }
+  const specs = normalizeRootSpecs(roots, resolveCliHome());
+  const ids = [...new Set(sessionIds.map(id => id.trim()))];
+  const available = new Set((await Promise.all(specs.map(scanRoot))).flat().map(row => row.cid));
+  if (!ids.every(id => available.has(id))) return { ok: false, code: 'SESSION_NOT_FOUND', error: '有会话已不可用，请刷新后重试。' };
+  try {
+    await saveTask(specs, ids, taskName.trim());
+    return { ok: true, updated: ids.length, taskName: taskName.trim() };
+  } catch {
+    return { ok: false, code: 'TASK_SAVE_FAILED', error: '无法保存分组，请检查本地目录是否可写，以及 Node 是否支持 SQLite。' };
+  }
+}
+
+// A verified handoff can precede the first transcript of its new target.
+export async function linkCliHandoff(source, target, roots = discoverDefaultRoots()) {
+  if (!isValidConversationId(source) || !isValidConversationId(target) || source === target) return;
+  try {
+    const specs = normalizeRootSpecs(roots, resolveCliHome());
+    const row = (await Promise.all(specs.map(scanRoot))).flat().find(item => item.cid === source);
+    if (!row) return;
+    const card = await sessionCard(row, await readSummariesMap(row.spec.path));
+    const label = card.title.replace(/\s+/g, ' ').trim().slice(0, 60) || '接续任务';
+    await saveTask(specs, [source, target], label + ' · ' + source.slice(0, 8), true);
+  } catch { /* Metadata failure does not invalidate a successful handoff. */ }
+}
+
+export async function listCliSessions({ query = '', limit = 40, cliHome, roots, warmProvider, quick = false, byTask = false } = {}) {
   const rootSpecs = normalizeRootSpecs(roots, resolveCliHome(cliHome));
   const q = String(query || '').trim().toLowerCase();
   const cap = Math.max(1, Math.min(100, Math.floor(Number(limit) || 40)));
   const fetchWarm = typeof warmProvider === 'function' ? warmProvider : fetchWarmStatusSafe;
-  const [listed, warm] = await Promise.all([listLocalCards(rootSpecs, q, cap), warmForList(fetchWarm, quick)]);
+  const [listed, warm] = await Promise.all([listLocalCards(rootSpecs, q, cap, byTask), warmForList(fetchWarm, quick)]);
   return {
     ok: true,
     cliHome: rootSpecs[0]?.path || resolveCliHome(cliHome),
     ...(warm.pending ? { warmPending: true } : { bridgeOnline: warm.bridgeOnline, warmSessionIds: [...warm.warmIds] }),
+    ...(listed.taskNames.length ? { taskNames: listed.taskNames } : {}),
     totalCount: listed.count,
     sessions: listed.cards.map(card => ({
       ...card,
@@ -618,10 +703,11 @@ export async function listCliSessions({ query = '', limit = 40, cliHome, roots, 
   };
 }
 
-async function listLocalCards(roots, query, limit) {
-  const [candidates, maps] = await Promise.all([
+async function listLocalCards(roots, query, limit, byTask) {
+  const [candidates, maps, tasks] = await Promise.all([
     Promise.all(roots.map(scanRoot)),
     Promise.all(roots.map(spec => readSummariesMap(spec.path))),
+    readTaskLabels(roots),
   ]);
   const summaries = new Map(roots.map((root, i) => [root, maps[i]]));
   const merged = new Map();
@@ -630,26 +716,42 @@ async function listLocalCards(roots, query, limit) {
     if (!prior || row.info.mtimeMs > prior.info.mtimeMs) merged.set(row.cid, row);
   }
   const sorted = [...merged.values()].sort((a, b) => b.info.mtimeMs - a.info.mtimeMs);
+  const taskNames = new Set();
+  const groups = new Map();
+  for (const row of sorted) {
+    const label = tasks.get(row.cid);
+    if (label && taskNames.size < 100) taskNames.add(label);
+    if (!byTask || !label) continue;
+    if (!groups.has(label)) groups.set(label, []);
+    groups.get(label).push(row);
+  }
+  // Keep recent conversations in view, even if a large backlog is already
+  // grouped. Use the rest of the page for older members of the newest tasks.
+  const ordered = byTask && groups.size
+    ? [...new Set([...sorted.slice(0, Math.min(40, Math.ceil(limit / 2))),
+        ...[...groups.values()].flat(), ...sorted])]
+    : sorted;
   // Without a filter only the visible page needs parsing. Search still checks
   // every candidate, in small batches so a long history cannot flood the heap.
   const cards = [];
   let count = 0;
   let unreadable = 0;
-  for (let i = 0; i < sorted.length;) {
+  for (let i = 0; i < ordered.length;) {
     const size = query ? 12 : Math.min(12, limit - cards.length);
     if (!size) break;
-    const chunk = sorted.slice(i, i + size);
+    const chunk = ordered.slice(i, i + size);
     i += size;
     const batch = await Promise.all(chunk.map(row => sessionCard(row, summaries.get(row.spec)).catch(() => null)));
     for (const card of batch) {
       if (!card) { unreadable++; continue; }
-      if (query && ![card.conversationId, card.title, card.preview, card.lastReplyPreview, card.workspace, card.model]
+      if (tasks.has(card.conversationId)) card.taskName = tasks.get(card.conversationId);
+      if (query && ![card.conversationId, card.title, card.taskName, card.preview, card.lastReplyPreview, card.workspace, card.model]
         .some(value => String(value || '').toLowerCase().includes(query))) continue;
       count++;
       if (cards.length < limit) cards.push(card);
     }
   }
-  return { cards, count: query ? count : sorted.length - unreadable };
+  return { cards, taskNames: [...taskNames], count: query ? count : sorted.length - unreadable };
 }
 
 export async function getCliSessionDetail({

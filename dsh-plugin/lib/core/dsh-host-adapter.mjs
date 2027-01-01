@@ -1105,7 +1105,8 @@ export class DshHostAdapter {
       }
       if (!requestedId && !created.reused) {
         this.dshSessions?.remember({ sessionId, workspaceRoot: created.workspaceRoot, clientId: created.clientId,
-          threadOrConvId, permissionMode, approvalPolicy });
+          threadOrConvId, permissionMode, approvalPolicy, sourceConversationId: opts.sourceConversationId,
+          batchId: opts.batchId, taskTitle: opts.taskTitle });
       }
     }
 

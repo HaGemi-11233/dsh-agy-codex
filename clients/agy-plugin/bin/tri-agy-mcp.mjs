@@ -53,6 +53,9 @@ import {
   continueCliSession,
   discoverDefaultRoots,
   getCliSessionDetail,
+  assignCliTask,
+  linkCliHandoff,
+  withParentTasks,
   listCliSessions,
   openPanel,
   panelEntry,
@@ -381,6 +384,7 @@ const TOOLS = [
         query: { type: 'string' },
         limit: { type: 'number' },
         quick: { type: 'boolean' },
+        byTask: { type: 'boolean', description: 'Keep related conversations together.' },
       },
       additionalProperties: false,
     },
@@ -853,7 +857,7 @@ const TOOLS = [
   {
     name: 'dsh_session_manage',
     description:
-      'List bridge workspace groups, sessions and DSH -> AGY/Codex dispatch history, or set a session display preference (pin/unpin/autoFold/hostArchive/manualTakeover). Use dshList/dshArchive/dshRestore/dshKeep/dshRelease for native DSH sessions.',
+      'List bridge workspace groups, sessions and DSH -> AGY/Codex dispatch history, or set a session display preference (pin/unpin/autoFold/hostArchive/manualTakeover). Use dshList/dshArchive/dshRestore/dshKeep/dshRelease for native DSH sessions. dshSettings lists workspaces. dshSetAuto needs workspaceRoot + boolean value. dshPreview checks a workspaceRoot without archiving. Use dshTidy with its previewId and selected sessionIds only when asked. dshAssignTask/agyAssignTask: sessionIds + taskName (empty to ungroup).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -867,6 +871,7 @@ const TOOLS = [
             'hostArchive',
             'manualTakeover',
             'dshList', 'dshArchive', 'dshRestore', 'dshKeep', 'dshRelease',
+            'dshSettings', 'dshSetAuto', 'dshPreview', 'dshTidy', 'dshAssignTask', 'agyAssignTask',
             'createEmpty',
             'reconcile',
             'archive',
@@ -874,6 +879,10 @@ const TOOLS = [
             'undo',
           ],
         },
+        sessionIds: { type: 'array', items: { type: 'string' }, maxItems: 100 },
+        taskName: { type: 'string', maxLength: 80 },
+        previewId: { type: 'string' },
+        workspaceRoot: { type: 'string', description: 'Choose a workspace returned by dshSettings.' },
         sessionId: { type: 'string', description: 'Bridge-derived session id for preference actions.' },
         value: {
           type: 'boolean',
@@ -3130,7 +3139,7 @@ async function dispatchToolImpl(toolName, args, context) {
     const trackAAction = TRACK_A_ACTIONS[action] || TRACK_A_ACTIONS[action.toLowerCase()] || '';
     if (
       trackAAction === '' &&
-      !['list', 'pin', 'unpin', 'autoFold', 'hostArchive', 'manualTakeover', 'dshList', 'dshArchive', 'dshRestore', 'dshKeep', 'dshRelease'].includes(action)
+      !['list', 'pin', 'unpin', 'autoFold', 'hostArchive', 'manualTakeover', 'dshList', 'dshArchive', 'dshRestore', 'dshKeep', 'dshRelease', 'dshSettings', 'dshSetAuto', 'dshPreview', 'dshTidy', 'dshAssignTask', 'agyAssignTask'].includes(action)
     ) {
       return failResult({
         tool: toolName,
@@ -3163,6 +3172,7 @@ async function dispatchToolImpl(toolName, args, context) {
         if (payload.title !== undefined) input.title = payload.title;
         if (payload.tags !== undefined) input.tags = payload.tags;
         result = await createEmptyHandoffConversation(input, serviceOptions);
+        if (result?.ok && result.verified) await linkCliHandoff(sourceConversationId, result.targetConversationId);
       } else if (trackAAction === 'reconcile') {
         result = await reconcileUncertainConversation(
           {
@@ -3217,15 +3227,28 @@ async function dispatchToolImpl(toolName, args, context) {
       if (payloadOut.ok === false) out.isError = true;
       return out;
     }
-    if (action === 'list' || action === 'dshList') {
-      const path = action === 'dshList' ? '/bridge/sessions/manage?action=dshList' : '/bridge/sessions/manage';
+    if (action === 'agyAssignTask') {
+      const result = await assignCliTask({ sessionIds: payload.sessionIds, taskName: payload.taskName });
+      return result.ok ? okResult(result) : failResult({ tool: toolName, ...result });
+    }
+    if (['dshSetAuto', 'dshPreview', 'dshTidy', 'dshAssignTask'].includes(action)) {
+      const { workspaceRoot, value, sessionIds, taskName, previewId } = payload;
+      const body = { action, workspaceRoot, value, sessionIds, taskName, previewId };
+      const result = await callToolBridge('/bridge/sessions/manage', {
+        scope: 'exec', method: 'POST', body, timeoutMs: 60_000,
+        ...(callerTicket !== '' ? { callerTicket } : {}),
+      });
+      return okResult(result);
+    }
+    if (['list', 'dshList', 'dshSettings'].includes(action)) {
+      const path = action === 'list' ? '/bridge/sessions/manage' : '/bridge/sessions/manage?action=' + action;
       const result = await callToolBridge(path, {
         scope: 'read',
         method: 'GET',
         timeoutMs: 30_000,
         ...(callerTicket !== '' ? { callerTicket } : {}),
       });
-      const sparse = compactResponse(result, { verbose });
+      const sparse = compactResponse(action === 'dshList' ? await withParentTasks(result) : result, { verbose });
       return okResult({ ...sparse, _route: path, _scope: 'read' });
     }
     const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId.trim() : '';
@@ -3279,6 +3302,7 @@ async function dispatchToolImpl(toolName, args, context) {
       timeoutMs: 30_000,
       ...(callerTicket !== '' ? { callerTicket } : {}),
     });
+    if (action === 'continue' && result?.ok) await linkCliHandoff(sourceSessionId, result.targetSessionId);
     const sparse = compactResponse(result, { verbose });
     return okResult({ ...sparse, _route: '/bridge/handoff/draft', _scope: 'exec' });
   }
@@ -3356,6 +3380,7 @@ async function dispatchToolImpl(toolName, args, context) {
       query: typeof payload.query === 'string' ? payload.query : '',
       limit: payload.limit ?? 40,
       quick: payload.quick === true,
+      byTask: payload.byTask === true,
       roots: discoverDefaultRoots(),
     });
     return {

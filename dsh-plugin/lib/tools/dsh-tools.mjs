@@ -18,6 +18,7 @@
  */
 
 import { planChunks } from '../orchestration/chunk-planner.mjs';
+import { DSH_MANAGE_ACTIONS, DSH_MANAGE_FIELDS, DSH_MANAGE_HELP } from '../core/dsh-session-management.mjs';
 import { assertWorkspaceScopedPath } from '../core/security-policy.mjs';
 import { JobRuntime, TERMINAL_JOB_STATUSES } from '../core/job-runtime.mjs';
 import { compactResponse, isVerboseResponse } from '../core/sparse-response.mjs';
@@ -763,6 +764,7 @@ function jobWaitView(waited, provider) {
 }
 
 const SESSION_MANAGE_ACTIONS = Object.freeze([
+  ...DSH_MANAGE_ACTIONS,
   'list',
   'history',
   'pin',
@@ -778,11 +780,12 @@ function sessionManageToolSchema() {
     additionalProperties: false,
     required: ['action'],
     properties: {
+      ...DSH_MANAGE_FIELDS,
       action: {
         type: 'string',
         enum: [...SESSION_MANAGE_ACTIONS],
         description:
-          'list/history overview, or pin/unpin/autoFold/hostArchive/manualTakeover a bridge-derived session preference.',
+          'list/history overview, or pin/unpin/autoFold/hostArchive/manualTakeover a bridge-derived session preference. ' + DSH_MANAGE_HELP,
       },
       sessionId: { type: 'string', description: 'Bridge-derived session id for preference actions.' },
       workspaceRoot: { type: 'string', description: 'Optional workspace filter for list/history.' },
@@ -1119,14 +1122,20 @@ export async function registerUnifiedDshTools(ctx, deps = {}) {
   mount({
     name: TOOL_NAMES.sessionsManage,
     description:
-      'Inspect bridge workspace groups, sessions and DSH -> AGY/Codex dispatch history (progress, result refs, caller session), or control a bridge-derived session: pin/unpin, autoFold, hostArchive (hide/show in host) and manualTakeover.',
+      'Inspect bridge workspace groups, sessions and DSH -> AGY/Codex dispatch history (progress, result refs, caller session), or control a bridge-derived session: pin/unpin, autoFold, hostArchive (hide/show in host) and manualTakeover. ' + DSH_MANAGE_HELP,
     parameters: sessionManageToolSchema(),
     inputSchema: sessionManageToolSchema(),
-    async handler(input) {
+    async handler(input, exec) {
       const args = asObject(input);
       const action = asText(args.action).trim() || 'list';
       if (!SESSION_MANAGE_ACTIONS.includes(action)) {
         return { ok: false, code: 'INVALID_ACTION', error: `unsupported session action: ${action}` };
+      }
+      if (DSH_MANAGE_ACTIONS.includes(action)) {
+        const manager = serverHandle?.dshSessions;
+        if (!manager) return { ok: false, code: 'SESSION_MANAGER_UNAVAILABLE', error: '会话管理尚未启动。' };
+        const current = asText(exec?.agent?.session?.id).trim() || trustedCallerSessionId(exec);
+        return manager.fromHost({ ...args, action }, current, exec?.signal);
       }
       const sessionManager = resolveSessionManager(options, serverHandle);
       if (!sessionManager) {
