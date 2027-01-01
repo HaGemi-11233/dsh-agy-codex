@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { injectedContext, normalizeSessionSnapshot, matchAgentSession, readAgentReceipts, verifiedInputs } from './agent-history.mjs';
+import { readCodexReceipts } from './codex-history.mjs';
 
 export const DSH_MANAGE_ACTIONS = Object.freeze([
   'dshList', 'dshSettings', 'dshSetAuto', 'dshPreview', 'dshTidy', 'dshAssignTask',
@@ -80,6 +81,7 @@ export class DshSessionManager {
     this.clientRules = new Map();
     this.previews = new Map();
     this.changing = new Set();
+    this.archiveProof = new Map();
     this.sending = new Map();
     this.disposers = [];
     this.stopped = false;
@@ -151,6 +153,7 @@ export class DshSessionManager {
   onEvent(sessionId, event) {
     const record = this.records.get(sessionId);
     if (!record || this.stopped || injectedContext(event)) return;
+    this.archiveProof.delete(sessionId);
     if (event?.type === 'turn/start') record.end = 'running';
     else if (event?.type === 'turn/end') record.end = event.data?.reason?.kind || 'unknown';
     else if (event?.type === 'user/message' || event?.type === 'command/run') {
@@ -265,6 +268,7 @@ export class DshSessionManager {
     try {
       const items = await this.hostItems();
       const index = receipts || await readAgentReceipts(undefined, () => this.stopped);
+      if (!receipts && !this.stopped) await readCodexReceipts(index, undefined, () => this.stopped);
       const matches = [];
       let unreadable = 0;
       for (const item of items) {
@@ -291,14 +295,49 @@ export class DshSessionManager {
     } finally { this.indexing = false; }
   }
 
+  // A separate view of Agent calls. Native manual archives always win.
+  async agentArchiveIds(rows) {
+    if (this.unreadable) return [];
+    const ids = [];
+    for (const row of rows || await this.list(() => true, '', null, true)) {
+      const r = this.records.get(row.sessionId);
+      if (!r || row.keep || row.pinned || this.preference?.(row.sessionId)?.manualTakeover) continue;
+      if (row.archived) {
+        if (r.archivedByBridge && row.canRestore) ids.push(row.sessionId);
+        continue;
+      }
+      if (!row.canArchive || !['completed', 'failed'].includes(row.status) ||
+          (!r.createdByBridge && !(r.agentInvoked && r.fingerprint))) continue;
+      // A human can take over while the plugin is unloaded. Check the host
+      // once per revision. A changed or unreadable session stays visible.
+      const revision = this.store?.getSessionActivity?.(row.sessionId)?.lastEventAt;
+      const key = revision ? revision + '/' + row.updatedAt : '';
+      if (!key || this.archiveProof.get(row.sessionId) !== key) {
+        try {
+          const snapshot = normalizeSessionSnapshot(await this.service('sessionQuery').readSession(row.sessionId));
+          if (!snapshot || snapshot.header.id !== row.sessionId ||
+              rootKey(snapshot.header.cwd) !== rootKey(row.workspaceRoot)) continue;
+          const info = inspectHistory(snapshot);
+          if (!info.prompts || info.lastTurn !== r.end ||
+              (r.agentInvoked ? verifiedInputs(snapshot) !== r.fingerprint : info.manual)) continue;
+          if (key) this.archiveProof.set(row.sessionId, key);
+        } catch { continue; }
+      }
+      ids.push(row.sessionId);
+    }
+    return ids;
+  }
+
   async agentHistory() {
     const rows = await this.list(() => true, '', null, true);
+    const agents = new Set(await this.agentArchiveIds(rows));
     return rows.flatMap(row => {
       const r = this.records.get(row.sessionId);
       if (!r?.agentInvoked && !r?.createdByBridge && !r?.managedLegacy) return [];
       const title = row.taskTitle || row.title;
       const series = row.taskName || r.seriesTitle || '';
-      const label = !row.archived && r.needsReview ? '待核实' : row.label;
+      const agentArchive = agents.has(row.sessionId);
+      const label = agentArchive ? 'Agent 归档' : row.archived ? '手动归档' : r.needsReview ? '待核实' : row.label;
       return [{
         id: row.sessionId, project: path.basename(row.workspaceRoot) || row.workspaceRoot, projectKey: rootKey(row.workspaceRoot), root: row.workspaceRoot,
         title, series: series || title, source: row.sourceConversationId,
@@ -306,7 +345,7 @@ export class DshSessionManager {
         batch: row.batchId || row.sessionId, created: r.createdAt || row.updatedAt,
         version: (title + ' ' + series).match(/\bv\d+\.\d+(?:\.\d+)?\b/i)?.[0] || '',
         app: r.sourceApp || (r.clientId === 'agy' ? 'AGY' : r.clientId === 'codex' ? 'Codex' : 'Bridge'),
-        label, archived: row.archived, canRestore: row.canRestore && !!r.archivedByBridge,
+        label, agentArchive, archived: row.archived, canRestore: row.canRestore && !!r.archivedByBridge,
         candidate: row.candidate, automatic: this.automatic(row.workspaceRoot),
       }];
     });

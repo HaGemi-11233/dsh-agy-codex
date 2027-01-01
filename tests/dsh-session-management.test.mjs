@@ -126,6 +126,34 @@ test('desktop session headers and injected context do not prevent verified clean
   assert.equal((await f.manager.agentHistory())[0].canRestore, true);
 });
 
+test('Agent archive is separate from manual archives and keeps human or uncertain sessions visible', async t => {
+  const f = fixture(t);
+  const ids = ['done','mixed','pinned','busy','attention','unknown','manual','agent-archived','offline','unverified'];
+  for (const id of ids) f.add(id);
+  f.add('personal', 'completed', f.workspaceRoot, false);
+  f.pinned.add('pinned');
+  f.busy.add('busy');
+  f.pending.add('attention');
+  f.history.delete('unknown');
+  f.manager.onEvent('mixed',{type:'user/message',data:{source:{kind:'user',rpcId:'from-desktop'}}});
+  f.manager.onEvent('mixed',{type:'turn/end',data:{reason:{kind:'completed'}}});
+  f.history.get('offline').events.splice(2,0,{type:'user/message',data:{source:{kind:'user',rpcId:'user-input'}}});
+  f.history.get('unverified').events.splice(2,0,{type:'user/message',data:{source:{kind:'third-party'}}});
+  f.registry.archivedSessionIds = ['manual','agent-archived'];
+  f.manager.records.get('agent-archived').archivedByBridge = true;
+  assert.deepEqual(await f.manager.agentArchiveIds(), ['done','agent-archived']);
+  const rows = await f.manager.agentHistory();
+  assert.equal(rows.find(x=>x.id==='manual').label,'手动归档');
+  assert.equal(rows.find(x=>x.id==='agent-archived').canRestore,true);
+  assert.equal(rows.find(x=>x.id==='done').archived,false);
+  assert.equal(rows.find(x=>x.id==='done').agentArchive,true);
+  assert.equal(rows.find(x=>x.id==='mixed').agentArchive,false);
+  await f.manager.change('dshKeep','done',{local:true,allowed:f.allowed});
+  assert.deepEqual(await f.manager.agentArchiveIds(),['agent-archived']);
+  assert.deepEqual(f.registry.archivedSessionIds,['manual','agent-archived']);
+  assert.deepEqual(f.operations, []);
+});
+
 test('legacy Agent Invoke proof ties the project, initiating session and wave together without granting remote access', async t => {
   const f = fixture(t);
   const id = 'f5738cc5-8fed-4441-81aa-22ce99954cf0';
@@ -158,6 +186,7 @@ test('legacy Agent Invoke proof ties the project, initiating session and wave to
   for (const r of f.manager.records.values()) r.cleanupUntil = f.now.time + (r.sessionId === 'expiry' ? -1 : DAY);
   f.pinned.add('right');
   f.history.get('later').events[1].data.content[0].text = 'Edited after preview';
+  assert.deepEqual(await f.manager.agentArchiveIds(), ['left', 'aborted','expiry']);
   await f.manager.resumeCleanup();
   await f.manager.resumeCleanup();
   assert.deepEqual(f.operations, [['archive', 'left']]);

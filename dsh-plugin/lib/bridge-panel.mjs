@@ -89,15 +89,20 @@ export function createBridgePanel({ runtime, sessions, providers, ignoreQuota = 
       const manager = sessions?.();
       if (!manager) return invalid('DSH 会话服务尚未就绪，请稍后刷新。');
       const action = input?.action || 'list';
+      if (action === 'sidebar') return success({ ids: await manager.agentArchiveIds() });
       let result;
       if (action === 'scan') {
         result = await manager.indexAgents();
       } else if (action === 'archive') {
         result = await manager.tidyAgents(input.ids);
-      } else if (action === 'restore' || action === 'auto') {
+      } else if (action === 'restore' || action === 'auto' || action === 'keep') {
         const row = (await manager.agentHistory()).find(r => r.id === input.id);
         if (!row) return invalid('找不到这条调用记录，请刷新。');
         if (action === 'auto') result = manager.setAuto(row.root, input.value);
+        else if (action === 'keep') {
+          if (!row.agentArchive || row.archived) return invalid('会话状态已变化，请刷新。');
+          result = await manager.change('dshKeep', row.id, { local: true, allowed: (_cwd, r) => r?.sessionId === row.id });
+        }
         else if (row.canRestore) result = await manager.change('dshRestore', row.id, {
           local: true, allowed: (_cwd, record) => record?.sessionId === row.id && record.archivedByBridge,
         });

@@ -153,7 +153,7 @@ export function matchAgentSession(value, receipts) {
   const created = timestamp(h.createdAt) || timestamp(first.time);
   const marked = dispatch.exec(first.data.source.rpcId || '');
   const possible = (receipts.get(promptHash(promptOf(first))) || []).filter(c =>
-    !c.target && c.cwd === root(h.cwd) && Math.abs(c.at - created) <= 600_000);
+    !c.target && (!c.createdId || c.createdId === h.id) && c.cwd === root(h.cwd) && Math.abs(c.at - created) <= 600_000);
   const unique = new Set(possible.map(c => c.origin)).size === 1;
   const receipt = unique && possible.sort((a,b) => Math.abs(a.at - created) - Math.abs(b.at - created))[0];
   if (!marked && !receipt) return null;
@@ -167,7 +167,7 @@ export function matchAgentSession(value, receipts) {
     sessionId: h.id, workspaceRoot: h.cwd, createdAt: created, updatedAt: timestamp(last?.time) || created,
     createdByBridge: false, agentInvoked: true, sourceConversationId: receipt?.origin || '',
     seriesTitle: receipt?.series || '', taskTitle: title, batchId: receipt?.batch || '',
-    sourceApp: receipt || marked?.[1] === 'agy' ? 'AGY' : 'Bridge',
+    sourceApp: receipt?.app || (receipt || marked?.[1] === 'agy' ? 'AGY' : 'Bridge'),
     end: last?.type === 'turn/end' ? last.data?.reason?.kind || 'unknown' : 'pending',
     fingerprint, keep: !fingerprint, needsReview: !fingerprint,
   };

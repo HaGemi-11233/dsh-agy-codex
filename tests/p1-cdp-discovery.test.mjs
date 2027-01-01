@@ -530,6 +530,14 @@ test('only ignores desktop utility pages beside a single verified Antigravity ed
   assert.equal(resolved.matched, true);
   assert.equal(resolved.target.id, 'page-0');
 
+  // Desktop restores a conversation with URL state even after a cold launch.
+  for (const route of ['?panel=1', 'c/abcd-0123?tab=chat', 'c/abcd-0123/#chat']) {
+    pages[0] = { ...editor, url: editor.url + route };
+    assert.equal((await discoverCdpTarget(linuxOpts(root))).target?.id, 'page-0');
+  }
+  pages[0] = { ...editor, url: editor.url + 'customizations?path=/c/abcd-0123' };
+  assert.equal((await discoverCdpTarget(linuxOpts(root))).status, 'ambiguous');
+  pages[0] = editor;
   pages.push({ ...editor, url: editor.url + 'c/abcd-0123' });
   assert.equal((await discoverCdpTarget(linuxOpts(root))).status, 'ambiguous');
   pages.pop();
