@@ -70,6 +70,7 @@ import {
   previewPresetSwitch,
   readSharedSettings,
   resolveSettingsPaths,
+  historyPreviewLimit,
   resolveSettingsView,
   restoreSettingsInheritance,
 } from './plugin-settings.mjs';
@@ -2224,6 +2225,15 @@ export async function startUnifiedBridgeServer(options = {}) {
 
   function handleContext(ctx) {
     const payload = withCallerClient(ctx.method === 'GET' ? ctx.query : ctx.body, ctx.clientId);
+    // A client's implicit cap is replaceable. Explicit limits, full reads and paging always win.
+    if (payload.sessionId && payload.full !== true && payload.compact !== false &&
+        payload.messageSeq == null && payload.messageOffset == null && payload.offset == null &&
+        payload.maxTextChars == null && (payload.maxMessageChars == null || payload.clientDefaultPreview === true) &&
+        (ctx.clientId === 'agy' || (ctx.clientId === 'codex' && payload.clientDefaultPreview === true))) {
+      const limit = historyPreviewLimit(readSharedSettings(settingsRequestOptions()), ctx.clientId, payload.maxMessageChars);
+      if (limit > 0) payload.maxMessageChars = limit;
+      else delete payload.maxMessageChars;
+    }
     const result = store.getContext(payload);
     const denied =
       result && result.ok === false && asText(result.code) === 'SESSION_CLIENT_MISMATCH';

@@ -1508,7 +1508,13 @@ function buildUnifiedSettingsPatch(view, meta) {
     }
   }
   const presetChanged = preset !== currentPreset;
-  if (!presetChanged && fieldActions.length === 0) return null;
+  const usage = {};
+  for (const [key, value] of Object.entries(unifiedMeta.usage || {})) {
+    if (!/^endpointQuota\.[a-z]+\.mode$/.test(key)) continue;
+    const field = findUnifiedField(view, key);
+    if (field && field.source !== 'env' && field.savedValue !== value) usage[key] = value;
+  }
+  if (!presetChanged && fieldActions.length === 0 && !Object.keys(usage).length) return null;
   const payload = { action: 'patch' };
   if (presetChanged) payload.basePreset = preset;
   if (fieldActions.length > 0) {
@@ -1516,6 +1522,7 @@ function buildUnifiedSettingsPatch(view, meta) {
     if (overrides) payload.overrides = overrides;
     payload.fieldActions = fieldActions;
   }
+  if (Object.keys(usage).length) payload.overrides = { ...payload.overrides, ...usage };
   if (Number.isInteger(view.revision)) payload.expectedRevision = view.revision;
   return payload;
 }

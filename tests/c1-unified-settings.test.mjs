@@ -73,9 +73,9 @@ function isolate(t) {
 
 test('C1 presets: economy/balanced/turbo, forced cost basics, relaxed high preset', () => {
   assert.deepEqual(Object.keys(SETTINGS_PRESETS), ['economy', 'balanced', 'turbo']);
-  assert.equal(SETTINGS_PRESETS.economy.label, '省流');
-  assert.equal(SETTINGS_PRESETS.balanced.label, '均衡');
-  assert.equal(SETTINGS_PRESETS.turbo.label, '全速');
+  assert.equal(SETTINGS_PRESETS.economy.label, '尽量省');
+  assert.equal(SETTINGS_PRESETS.balanced.label, '正常用');
+  assert.equal(SETTINGS_PRESETS.turbo.label, '少做限制');
 
   for (const presetId of ['economy', 'balanced', 'turbo']) {
     const values = SETTINGS_PRESETS[presetId].values;
@@ -578,12 +578,15 @@ test('C1 UI: four daily groups + collapsible diagnostics, field metadata, endpoi
   assert.ok(html.includes('data-field-action="pin"'));
   assert.ok(html.includes('恢复继承'));
   assert.ok(html.includes('固定当前值'));
-  assert.ok(html.includes('data-field-key="endpointQuota.codex.tokenBudget"'));
+  assert.ok(html.includes('data-app-mode="endpointQuota.codex.mode"'));
+  assert.doesNotMatch(html, /data-field-key="endpointQuota\.[^.]+\.(tokenBudget|requestSoftLimit)"/);
+  assert.ok(html.includes('data-app-mode="endpointQuota.agy.mode"'));
+  assert.match(html, /尽量省[\s\S]*正常用[\s\S]*少做限制/);
 
   const hiddenView = renderFixtureView(env, { dsh: true, agy: false, codex: true });
   const hiddenHtml = renderUnifiedSettingsView(hiddenView);
-  assert.equal(hiddenHtml.includes('data-field-key="endpointQuota.agy.tokenBudget"'), false);
-  assert.ok(hiddenHtml.includes('data-field-key="endpointQuota.codex.tokenBudget"'));
+  assert.equal(hiddenHtml.includes('data-app-mode="endpointQuota.agy.mode"'), false);
+  assert.ok(hiddenHtml.includes('data-app-mode="endpointQuota.codex.mode"'));
   assert.ok(hiddenHtml.includes('data-dual-mode-copy="false"'));
   assert.ok(hiddenHtml.includes('三端完整文案'));
 

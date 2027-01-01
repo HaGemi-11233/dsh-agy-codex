@@ -5,7 +5,7 @@ import fs, { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { patchSharedSettings, resolveSettingsView } from '../dsh-plugin/lib/core/plugin-settings.mjs';
+import { patchSharedSettings, resolveSettingsView, resolveSharedProgressRules } from '../dsh-plugin/lib/core/plugin-settings.mjs';
 import { buildSettingsPatch, createSettingsClient, normalizeSettingsSnapshot } from '../clients/agy-plugin/ui/src/settings-client.mjs';
 import { processPostInvocation } from '../clients/agy-plugin/bin/hook-post-invocation.mjs';
 import { handlePreToolUse } from '../clients/agy-plugin/bin/hook-pre-tool-use.mjs';
@@ -29,6 +29,26 @@ function isolate(t) {
   });
   return { env, file, root, read, snapshot, ui };
 }
+
+test('a panel change sends only edited settings and the host reads the saved progress switch', (t) => {
+  const { env, file, read, ui } = isolate(t);
+  assert.equal(resolveSharedProgressRules({}), undefined);
+  assert.equal(resolveSharedProgressRules({ progressRules: null }), null);
+  const previous = { 'modelScene.defaultModel': 'auto', 'endpointQuota.agy.tokenBudget': 1 };
+  assert.equal(patchSharedSettings({ progressRules: true, overrides: previous }, { env }).ok, true);
+  const apply = (values) => {
+    const { action, ...patch } = buildSettingsPatch(ui(read(file)), { values });
+    assert.equal(action, 'patch');
+    assert.deepEqual(patch.overrides, values);
+    assert.equal(patch.pinnedKeys, undefined);
+    assert.equal(patchSharedSettings(patch, { env }).ok, true);
+  };
+  apply({ progressRules: false });
+  apply({ 'endpointQuota.agy.mode': 'economy' });
+  const doc = read(file);
+  assert.equal(resolveSharedProgressRules(doc), false);
+  assert.deepEqual(doc.overrides, { ...previous, progressRules: false, 'endpointQuota.agy.mode': 'economy' });
+});
 
 test('UI patch reaches all three live hooks and remains below environment overrides', (t) => {
   const { env, file, root, read, snapshot, ui } = isolate(t);

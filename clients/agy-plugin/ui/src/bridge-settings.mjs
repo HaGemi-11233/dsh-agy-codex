@@ -1,16 +1,11 @@
-import { DAILY_COPY, SETTINGS_GROUPS, VALUE_LABELS, followsDefault, settingsAdvanced, splitSettingsFields } from './settings-groups.mjs';
+import { DAILY_COPY, USAGE_LABELS as UNIFIED_PRESET_LABELS, usageChoices, usageHelp, isUsageMode, appPreference, SETTINGS_GROUPS, VALUE_LABELS, followsDefault, settingsAdvanced, splitSettingsFields } from './settings-groups.mjs';
 const key = 'dsh-agy-bridge.panel.v1';
 
-const UNIFIED_PRESET_LABELS = Object.freeze({
-  economy: '省流',
-  balanced: '均衡',
-  turbo: '全速',
-});
 
 const UNIFIED_DEFAULT_PRESET_OPTIONS = Object.freeze([
-  Object.freeze({ id: 'economy', label: '省流', description: '更小上下文与更少轮次，优先降低成本。' }),
-  Object.freeze({ id: 'balanced', label: '均衡', description: '默认平衡档：过程提醒与成本控制并重。' }),
-  Object.freeze({ id: 'turbo', label: '全速', description: '放宽限流/换仓催促，但保留读去重、工具打包与减少思考轮次。' }),
+  Object.freeze({ id: 'economy', label: '尽量省', description: '先读较短的历史回复，AGY 更早提醒交接。' }),
+  Object.freeze({ id: 'balanced', label: '正常用', description: '保持常规阅读篇幅和提醒时间。' }),
+  Object.freeze({ id: 'turbo', label: '少做限制', description: '少截短历史回复，AGY 更晚提醒交接，可能多用一些额度。' }),
 ]);
 
 const UNIFIED_GROUP_ORDER = Object.keys(SETTINGS_GROUPS);
@@ -35,7 +30,7 @@ const UNIFIED_ENDPOINT_LABELS = Object.freeze({
 });
 
 const UNIFIED_STATUS_LABELS = Object.freeze({
-  installed: '已安装可用',
+  installed: '已安装',
   not_installed: '未安装',
   offline: '离线',
   unauthorized: '未授权',
@@ -242,6 +237,7 @@ export function renderPresetSwitchPreview(preview) {
   const empty = willChange.length === 0 && envControlled.length === 0 && pinnedKept.length === 0;
   return `<div class="preset-switch-preview" data-preset-preview data-from-preset="${escapeHtml(fromPreset)}" data-to-preset="${escapeHtml(toPreset)}">
     <p data-preview-summary>预设切换预览：${escapeHtml(fromLabel)} → ${escapeHtml(toLabel)}</p>
+    <details><summary>查看具体变化</summary>
     <div class="preset-preview-section" data-preview-category="will-change">
       <strong>将变化（${willChange.length}）</strong>
       ${renderPreviewList(willChange, 'will-change')}
@@ -255,6 +251,7 @@ export function renderPresetSwitchPreview(preview) {
       ${renderPreviewList(pinnedKept, 'pinned-kept')}
     </div>
     ${empty ? '<p data-preview-empty>切换预设不会改变当前有效值。</p>' : ''}
+    </details>
   </div>`;
 }
 
@@ -447,8 +444,8 @@ function renderPilotRow(view, definition) {
     </div>
     <div class="pilot-meta">
       <span data-pilot-enabled-label>开关：${enabled ? '开' : '关'}（有效：${effectiveEnabled ? '开' : '关'}）</span>
-      <span data-pilot-effective-label>生效状态：${effectiveActive ? '已生效' : '未生效'}（effectiveActive=${effectiveActive ? 'true' : 'false'}）</span>
-      <span data-pilot-state-label>能力状态：${escapeHtml(capabilityState)}</span>
+      <span data-pilot-effective-label>生效状态：${effectiveActive ? '已生效' : '未生效'}</span>
+      <span data-pilot-state-label>能力状态：${escapeHtml(stateLabel)}</span>
       ${reason ? `<span data-pilot-reason>原因：${escapeHtml(reason)}</span>` : ''}
     </div>
   </li>`;
@@ -465,8 +462,8 @@ export function renderExperimentalAutomationSection(view) {
   const rows = PILOT_SWITCH_DEFINITIONS.map((definition) => renderPilotRow(source, definition)).join('');
   return `<section class="settings-pilot-section" data-experimental-automation data-pilots-section>
     <h4>实验性自动化</h4>
-    <p class="settings-pilot-intro">4 个独立实验开关默认关闭，需能力证据为 verified 且无熔断时才会实际生效（effectiveActive）。</p>
-    <p class="settings-pilot-preset-note" data-pilot-preset-isolation><strong>Preset 强隔离</strong>：pilots.* 不受省流 / 均衡 / 全速预设控制，切换预设不会启用、禁用或覆盖这些实验开关。</p>
+    <p class="settings-pilot-intro">4 个独立实验开关默认关闭。只有标为「已生效」的功能才会运行。</p>
+    <p class="settings-pilot-preset-note" data-pilot-preset-isolation>切换用量偏好不会改变这些开关。</p>
     <ul class="pilot-list" data-pilot-list>${rows}</ul>
   </section>`;
 }
@@ -477,6 +474,7 @@ function renderUnifiedField(field, input, meta, states) {
   const endpoint = fieldEndpoint(field, input, meta);
   if (endpoint && !endpointVisible(states, endpoint)) return '';
   const label = DAILY_COPY[fieldKey]?.[0] || fieldLabel(field, input, meta);
+  if (isUsageMode(fieldKey)) return appPreference(field, field.savedValue, escapeHtml(label));
   const source = typeof field.source === 'string' ? field.source : 'default';
   const appliesWhen = typeof field.appliesWhen === 'string' ? field.appliesWhen : 'immediate';
   const pinned = field.pinned === true;
@@ -539,18 +537,13 @@ export function renderUnifiedSettingsView(view) {
   const copyText = dualModeCopy
     ? '未检测到 DSH，已切换为双端自适应文案（AGY / Codex）。'
     : '已检测到 DSH，显示三端完整文案（DSH / AGY / Codex）。';
-  const { options, current } = presetDataFromInput(source);
+  const { current } = presetDataFromInput(source);
   const initialPreview = source.preview || source.presetPreview || previewForPreset(source, current);
-  const optionsHtml = options
-    .map(
-      (option) =>
-        `<option value="${escapeHtml(option.id)}"${option.id === current ? ' selected' : ''}>${escapeHtml(option.label)}</option>`,
-    )
-    .join('');
   const presetHtml = `<div class="settings-preset" data-preset-selector>
-    <label>行为预设
-      <select name="preset" data-preset-select>${optionsHtml}</select>
+    <label>默认用量偏好
+      <select name="preset" data-preset-select>${usageChoices(current)}</select>
     </label>
+    ${usageHelp()}
     <div class="settings-preset-preview" data-preset-preview-host hidden>${renderPresetSwitchPreview(initialPreview)}</div>
   </div>`;
   const groupHtml = groups
@@ -719,6 +712,9 @@ export function openBridgeSettings(doc, current, apply, options) {
       unified: {
         preset,
         actions: pendingActions.slice(),
+        usage: Object.fromEntries(Array.from(dialog.querySelectorAll?.('select[data-app-mode]') || [])
+          .filter((select) => select.dataset?.appMode)
+          .map((select) => [select.dataset.appMode, select.value])),
         preview: previewForPreset(unified, preset),
         pinnedKeys: Array.isArray(unified.pinnedKeys) ? unified.pinnedKeys.slice() : undefined,
       },

@@ -7,7 +7,7 @@
  *   - 轨道 A 面板计费/零费用提示、复制（剪贴板失败回退只读文本框全选，draft_copied）；
  *   - 一键归档 / 一键取消归档并返回；
  *   - 设置页 diagnostics 下「实验性自动化」子区、4 个 pilots.* 开关与能力徽章、
- *     codexLongWait 固定 unsupported、Preset 强隔离、5 分组与七字段契约；
+ *     codexLongWait 固定 unsupported、切换用量偏好不会改变这些开关、5 分组与七字段契约；
  *   - host-adapter 对 dsh_pilots / dsh_handoff_draft / dsh_session_manage 的动作与状态解析；
  *   - build-mcp-app.mjs 对双端零对端前缀的构建守卫（仅读源码，不执行 esbuild）。
  *
@@ -339,7 +339,7 @@ test('Chunk U static contract: mirror, zero peer tool prefix, Track A hooks and 
     'data-pilot-capability',
     'data-pilot-effective-active',
     'data-pilot-preset-isolation',
-    'Preset 强隔离',
+    '切换用量偏好不会改变这些开关',
     'effectiveActive',
     'unsupported',
   ]) {
@@ -694,8 +694,8 @@ test('settings: 5 groups and seven-field contract stay intact; experimental sect
   assert.ok(html.includes('data-experimental-automation'));
   assert.ok(html.includes('实验性自动化'));
   assert.ok(html.includes('data-pilot-preset-isolation'));
-  assert.ok(html.includes('Preset 强隔离'));
-  assert.ok(html.includes('effectiveActive'));
+  assert.ok(html.includes('切换用量偏好不会改变这些开关'));
+  assert.ok(html.includes('data-pilot-effective-active'));
 
   const rowOf = (id) => {
     const match = html.match(new RegExp(`<li class="pilot-row" data-pilot-key="pilots\\.${id}"[\\s\\S]*?<\\/li>`));

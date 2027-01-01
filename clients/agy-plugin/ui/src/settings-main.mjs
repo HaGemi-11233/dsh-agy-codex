@@ -8,7 +8,7 @@
  * `dsh_settings(get)` / `dsh_pilots(status)`.
  */
 
-import { DAILY_COPY, SETTINGS_GROUPS, VALUE_LABELS, followsDefault, isTargetModel, settingsAdvanced, splitSettingsFields } from './settings-groups.mjs';
+import { DAILY_COPY, USAGE_LABELS as PRESET_LABELS, usageChoices, usageHelp, isUsageMode, appPreference, SETTINGS_GROUPS, VALUE_LABELS, followsDefault, isTargetModel, settingsAdvanced, splitSettingsFields } from './settings-groups.mjs';
 import { openArchiveSettings } from './session-controls.mjs';
 import { createHostAdapter, connectPanel } from './host-adapter.mjs';
 import {
@@ -52,7 +52,6 @@ import {
 
 const PAGE_VERSION = '0.3.0';
 const PRESET_IDS = Object.freeze(['economy', 'balanced', 'turbo']);
-const PRESET_LABELS = Object.freeze({ economy: '省流', balanced: '均衡', turbo: '全速' });
 const SOURCE_LABELS = Object.freeze({
   env: '环境变量',
   override: '用户覆盖',
@@ -123,7 +122,7 @@ const FALLBACK_MODEL_OPTIONS = Object.freeze([
   Object.freeze({ id: MODEL_AUTO_ID, label: MODEL_AUTO_LABEL, source: 'builtin' }),
 ]);
 const ENDPOINT_STATUS_LABELS = Object.freeze({
-  installed: '已安装可用',
+  installed: '已安装',
   not_installed: '未安装',
   offline: '离线',
   unauthorized: '未授权',
@@ -306,9 +305,12 @@ function renderPresetPreview(preview, view) {
   };
   return `<div class="settings-preset-preview" data-preset-preview data-from-preset="${esc(from)}" data-to-preset="${esc(to)}">
     <p class="settings-preview-summary" data-preview-summary>${esc(PRESET_LABELS[from] || from || '—')} → ${esc(PRESET_LABELS[to] || to || '—')}</p>
-    <div class="settings-preview-row"><span>将变化</span><div data-preview-will-change>${listHtml(preview.willChange)}</div></div>
-    <div class="settings-preview-row"><span>环境覆盖</span><div data-preview-env-controlled>${listHtml(preview.envControlled)}</div></div>
-    <div class="settings-preview-row"><span>固定保留</span><div data-preview-pinned-kept>${listHtml(preview.pinnedKept)}</div></div>
+    <p>单独设置的应用、模型和权限会保留。未固定的等待和预算设置可能随之调整。</p>
+    <details><summary>查看具体变化</summary>
+      <div class="settings-preview-row"><span>将变化</span><div data-preview-will-change>${listHtml(preview.willChange)}</div></div>
+      <div class="settings-preview-row"><span>环境覆盖</span><div data-preview-env-controlled>${listHtml(preview.envControlled)}</div></div>
+      <div class="settings-preview-row"><span>固定保留</span><div data-preview-pinned-kept>${listHtml(preview.pinnedKept)}</div></div>
+    </details>
   </div>`;
 }
 
@@ -529,7 +531,7 @@ export function createSettingsPage(options = {}) {
           <button type="button" class="settings-button" data-settings-action="archive-settings">设置自动归档与整理</button>
         </section>`;
         content += `<details class="settings-list-options" data-fold="session-list">
-          <summary>会话列表的分组、刷新与用量</summary>
+          <summary>按项目或任务分组、刷新与用量</summary>
           ${renderPanelPreferences(view, fieldByKey.get('metrics'))}
         </details>`;
         more += renderRepoSection(view, fieldByKey);
@@ -538,7 +540,7 @@ export function createSettingsPage(options = {}) {
         content += models.basic;
         more = models.advanced + more;
       } else if (id === 'diagnostics') {
-        content = renderEndpointCard(view) + `<div data-cdp-card-host>${renderCdpCard()}</div>`;
+        content += renderEndpointCard(view) + `<div data-cdp-card-host>${renderCdpCard()}</div>`;
         if (!state.snapshot.hasPilots) {
           more += '<p class="settings-hint" data-settings-pilots-warning>暂时无法查看实验功能的状态。</p>';
         }
@@ -647,6 +649,7 @@ export function createSettingsPage(options = {}) {
     const type = key === 'progressRules' && !customProgress ? 'boolean' : fieldTypeOf(view, field);
     const copy = customProgress ? null : DAILY_COPY[key];
     const label = options.label || copy?.[0] || fieldLabelForPanel(view, field) || key;
+    if (isUsageMode(key)) return appPreference(field, value, esc(label));
     const description = copy?.[1] || (typeof meta.description === 'string' ? meta.description : '');
     const source = typeof field.source === 'string' ? field.source : 'default';
     const appliesWhen = typeof field.appliesWhen === 'string'
@@ -706,45 +709,19 @@ export function createSettingsPage(options = {}) {
   }
 
   function renderPresetSection(view, basePresetField) {
-    const meta = fieldMetaFor(view, 'basePreset') || {};
-    const rawOptions = Array.isArray(view.presets && view.presets.options)
-      ? view.presets.options
-      : Array.isArray(meta.options)
-        ? meta.options
-        : PRESET_IDS;
-    const options = [];
-    for (const option of rawOptions) {
-      const value = optionValue(option);
-      if (value === '') continue;
-      if (!options.some((item) => item.value === value)) {
-        options.push({ value, label: optionLabel('basePreset', option) });
-      }
-    }
-    if (options.length === 0) {
-      for (const value of PRESET_IDS) options.push({ value, label: PRESET_LABELS[value] });
-    }
     const current = PRESET_IDS.includes(state.draft.basePreset)
       ? state.draft.basePreset
       : currentPresetOf(view);
     const envLocked = basePresetField && basePresetField.source === 'env';
-    const optionsHtml = options
-      .map((option) => `<option value="${esc(option.value)}"${option.value === current ? ' selected' : ''}>${esc(option.label)}</option>`)
-      .join('');
+    const optionsHtml = usageChoices(current);
     const preview = view.presets && view.presets.previews && view.presets.previews[current]
       ? view.presets.previews[current]
       : null;
-    const label = typeof meta.label === 'string' && meta.label.trim() !== '' ? meta.label.trim() : '行为预设';
-    const description = '切换预设时，已固定的选择会保留。保存前可以预览变化。';
     return `<section class="settings-section settings-preset-section" data-settings-section="preset">
-      <header class="settings-section-head">
-        <h2>${esc(label)}</h2>
-        <span class="settings-badge settings-badge-accent" data-preset-current>${esc(PRESET_LABELS[current] || current)}</span>
-      </header>
-      <p class="settings-section-desc">${esc(description)}</p>
-      <div class="settings-preset-control">
-        <label class="settings-control-label" for="settings-preset-select">预设档位</label>
+      <label class="settings-usage-row" for="settings-preset-select"><strong>默认用量偏好</strong>
         <select id="settings-preset-select" class="settings-select" data-preset-select data-field-key="basePreset"${envLocked ? ' disabled' : ''}>${optionsHtml}</select>
-      </div>
+      </label>
+      ${usageHelp()}
       ${envLocked ? '<p class="settings-hint" data-preset-env-note>基础预设由环境变量控制，页面内不可修改。</p>' : ''}
       <div data-preset-preview-host${current === currentPresetOf(view) ? ' hidden' : ''}>${renderPresetPreview(preview, view)}</div>
     </section>`;
@@ -823,11 +800,9 @@ export function createSettingsPage(options = {}) {
     const description = typeof meta.description === 'string' && meta.description.trim() !== ''
       ? meta.description.trim()
       : '';
-    const note = enabled
-      ? effectiveActive
-        ? '配置已开且能力已验证，当前实际生效。'
-        : '配置已开，但尚未实际生效（需能力已验证、证据有效且未熔断）。'
-      : '配置关闭，不会实际生效。';
+    const note = pilotId === 'autoArchiveOldSession' && !effectiveActive
+      ? '交接后，旧 AGY 会话仍会留在列表里，需要时可手动归档。DSH 会话请到上方「DSH 会话整理」设置。'
+      : effectiveActive ? '已生效。' : enabled ? '已开启，当前环境暂时无法使用。' : '已关闭。';
     return `<div class="settings-pilot${options.compact ? ' settings-pilot-compact' : ''}" data-pilot-row data-pilot-id="${esc(pilotId)}" data-pilot-key="${esc(key)}" data-pilot-enabled="${enabled ? 'true' : 'false'}" data-pilot-capability="${esc(capabilityState)}" data-pilot-effective-active="${effectiveActive ? 'true' : 'false'}">
       <div class="settings-pilot-head">
         <label class="settings-pilot-title" for="settings-pilot-${safeId(pilotId)}">
@@ -922,7 +897,7 @@ export function createSettingsPage(options = {}) {
     }
     if (rows.length === 0) return '';
     return `<section class="settings-section settings-endpoints-card" data-settings-section="endpoints">
-      <header class="settings-section-head"><h2>端点状态</h2></header>
+      <header class="settings-section-head"><h2>应用安装状态</h2></header>
       <ul class="settings-endpoint-list">${rows.join('')}</ul>
     </section>`;
   }
@@ -1054,10 +1029,10 @@ export function createSettingsPage(options = {}) {
     const guide = normalizeCdpLaunchGuide(guideSource);
     return `<section class="settings-section settings-cdp-card" data-cdp-card data-settings-section="cdp-status">
       <header class="settings-section-head">
-        <h2>CDP 连接状态</h2>
+        <h2>可选功能的连接状态（CDP）</h2>
         <span class="settings-badge settings-cdp-overall" data-cdp-overall="${esc(overallStatus)}" data-cdp-tone="${overallTone}"${overallMessage ? ` title="${esc(overallMessage)}"` : ''}>${esc(overallLabel)}</span>
       </header>
-      <p class="settings-section-desc">四项状态相互独立；探测只读，不阻塞页面其他操作。</p>
+      <p class="settings-section-desc">这里只检查输入框检测和快捷按钮等附加功能。未连接时仍可使用 Bridge 会话和设置。</p>
       <div class="settings-cdp-actions">
         <button type="button" class="settings-button settings-button-small" data-settings-action="cdp-refresh"${loading ? ' disabled' : ''}>${loading ? '检测中…' : '重新检测'}</button>
         <button type="button" class="settings-button settings-button-small settings-button-ghost" data-settings-action="cdp-guide" aria-expanded="${guideOpen ? 'true' : 'false'}">${guideOpen ? '收起开启说明' : '查看开启说明'}</button>
@@ -1780,8 +1755,6 @@ export function createSettingsPage(options = {}) {
     const value = PRESET_IDS.includes(target.value) ? target.value : currentPresetOf(state.snapshot.view);
     state.draft.basePreset = value;
     const view = state.snapshot.view;
-    const current = q('[data-preset-current]');
-    if (current) current.textContent = PRESET_LABELS[value] || value;
     const previewHost = q('[data-preset-preview-host]');
     if (previewHost && isRecord(view)) {
       const preview = view.presets && view.presets.previews && view.presets.previews[value]

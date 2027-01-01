@@ -1160,6 +1160,33 @@ details.process-fold > .process-body {
 .settings-mode-copy {
   margin: 0 0 8px;
 }
+.settings-usage-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 0;
+}
+.settings-usage-row .settings-select { width: min(200px, 100%); }
+.settings-usage-guide, .settings-usage-apps {
+  line-height: 1.6;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.settings-usage-guide p, .settings-usage-apps p { margin: 5px 0; }
+.settings-usage-guide p:last-child, .settings-usage-apps p {
+  font-size: 12px;
+  color: var(--settings-muted, var(--color-text-secondary, inherit));
+}
+.settings-usage-guide strong { margin-right: 6px; }
+.settings-usage-apps {
+  padding: 12px 0;
+  border-top: 1px solid var(--settings-border, #8884);
+}
+.settings-legacy > summary { cursor: pointer; padding: 10px 0; }
+.settings-legacy .settings-field { margin-top: 8px; }
+
 .settings-preset {
   display: flex;
   flex-direction: column;

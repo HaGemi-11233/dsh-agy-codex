@@ -907,6 +907,11 @@ test('MCP dsh_wait auto-continues active still_running and advances cursor only 
         assert.equal(contextResult.isError, false);
         const contextRequest = requests.find((entry) => entry.url === '/bridge/context');
         assert.equal(contextRequest.body.maxMessageChars, 3000);
+        assert.equal(contextRequest.body.clientDefaultPreview, true);
+        await client.callTool('dsh_context', { sessionId: 'sess-auto', maxMessageChars: 3000 });
+        const explicit = requests.filter((entry) => entry.url === '/bridge/context').at(-1);
+        assert.equal(explicit.body.maxMessageChars, 3000);
+        assert.equal(explicit.body.clientDefaultPreview, undefined);
         assert.equal(contextRequest.body.sinceSeq, 8, 'completed nextSeq/max delivered cursor persists');
       } finally {
         await client.close();

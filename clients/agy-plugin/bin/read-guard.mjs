@@ -152,8 +152,10 @@ export function readHookSettings(env = process.env) {
   const saved = source?.overrides || source?.presetOverrides;
   const budget = (key) => saved?.['modeBudget.' + key] ?? saved?.modeBudget?.[key]
     ?? source?.['modeBudget.' + key] ?? source?.modeBudget?.[key];
+  const mode = saved?.['endpointQuota.agy.mode'] ?? saved?.endpointQuota?.agy?.mode
+    ?? source?.['endpointQuota.agy.mode'] ?? source?.endpointQuota?.agy?.mode;
   return {
-    basePreset: source?.basePreset ?? source?.preset,
+    basePreset: ['economy', 'balanced', 'turbo'].includes(mode) ? mode : source?.basePreset ?? source?.preset,
     softWarnTokens: budget('softWarnTokens'),
     hardStopTokens: budget('maxContextTokens'),
     readGuardDedup: budget('readDedupe') !== false,

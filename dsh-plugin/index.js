@@ -46,6 +46,7 @@ import {
   normalizeTokenUsageMode,
   patchSharedSettings,
   readSharedSettings,
+  resolveSharedProgressRules,
   resolvePilotsState,
 } from './lib/core/plugin-settings.mjs';
 
@@ -560,9 +561,7 @@ async function bootPlugin(ctx, config) {
       return false;
     }
   };
-  const sharedProgressRules = Object.prototype.hasOwnProperty.call(sharedDocument, 'progressRules')
-    ? sharedDocument.progressRules
-    : undefined;
+  const sharedProgressRules = resolveSharedProgressRules(sharedDocument);
 
   const store = new BridgeStore({ allowedWorkspaces: config.allowedWorkspaces });
   const ledger = new UnifiedLedger(config.ledgerPath ? { ledgerPath: config.ledgerPath } : {});

@@ -262,6 +262,7 @@ async function startTestServer(t) {
   const root = mkTemp('dsh-p0-codex-server-');
   const settingsPath = path.join(root, 'settings', 'dsh-bridge-settings.json');
   const pilotRuntimeDir = path.join(root, 'pilot-runtime');
+  const store = new BridgeStore();
   let server;
   try {
     server = await startUnifiedBridgeServer({
@@ -275,7 +276,7 @@ async function startTestServer(t) {
       stateDir: path.join(root, 'state'),
       pilotRuntimeDir,
       allowedWorkspaces: [root],
-      store: new BridgeStore(),
+      store,
       dialogueArchiveRoot: path.join(root, 'archive'),
       agyBrainRoot: path.join(root, 'agy-brain'),
       codexSessionsRoot: path.join(root, 'codex-sessions'),
@@ -300,6 +301,7 @@ async function startTestServer(t) {
   const agy = server.clients.agy;
   return {
     root,
+    store,
     server,
     settingsPath,
     pilotRuntimeDir,
@@ -451,6 +453,8 @@ test('P0 gate 6: daily settings hides six compatibility fields and keeps repo-sw
   }));
   assert.deepEqual([...groups.keys()], ['mode_budget', 'collab_wait', 'model_scene', 'security_perms', 'diagnostics']);
   assert.match(groups.get('mode_budget')[0], /data-preset-select/);
+  assert.match(groups.get('mode_budget')[0], /data-app-mode="endpointQuota\.agy\.mode"/);
+  assert.doesNotMatch(content, /data-field-key="endpointQuota\.[^.]+\.(tokenBudget|requestSoftLimit)"/);
   assert.match(groups.get('mode_budget')[1], /modeBudget\.maxRounds/);
   assert.match(groups.get('collab_wait')[0], /data-settings-action="archive-settings"/);
   assert.match(groups.get('collab_wait')[1], /data-settings-section="repo-switch"/);
@@ -495,6 +499,59 @@ test('target models can follow the shared default, explicitly select auto, and r
     assert.equal(patch.overrides?.['modelScene.defaultModel'], undefined);
     page.dispose();
   }
+});
+
+test('usage preferences change history previews and handoff thresholds, never subscription limits or the stored reply', async (t) => {
+  const answer = 'R'.repeat(3800);
+  const { root, base, store, server, readHeaders, execHeaders } = await startTestServer(t);
+  const history = (clientId) => {
+    const session = store.createSession({ workspaceRoot: root, clientId, threadOrConvId: 'mode-' + clientId });
+    store.appendMessage(session.sessionId, { role: 'assistant', text: answer });
+    return async (options = {}) => {
+      const res = await requestJson(base, '/bridge/context', {
+        method: 'POST', headers: { authorization: `Bearer ${server.clients[clientId].readSecret}` },
+        body: { sessionId: session.sessionId, ...options },
+      });
+      assert.equal(res.status, 200, res.text);
+      return res.json.messages.find((message) => message.role === 'assistant');
+    };
+  };
+  const read = history('agy');
+  const codex = history('codex');
+  const patch = async (expectedRevision, changes) => requestJson(base, '/bridge/settings', {
+    method: 'POST', headers: execHeaders, body: { action: 'patch', expectedRevision, patch: changes },
+  });
+  const key = 'endpointQuota.agy.mode';
+  const invalid = await patch(0, { overrides: { [key]: 'unknown' } });
+  assert.equal(invalid.status, 400);
+  const saved = await patch(0, { overrides: {
+    [key]: 'economy', 'endpointQuota.agy.tokenBudget': 1,
+    'modelScene.agyModel': 'inherit', 'securityPerms.approvalPolicy': 'on-request',
+  } });
+  assert.equal(saved.status, 200, saved.text);
+  const view = (await requestJson(base, '/bridge/settings', { headers: readHeaders })).json.view;
+  assert.equal(findField(view, key).effectiveValue, 'economy');
+  assert.equal(findField(view, 'modeBudget.softWarnTokens').effectiveValue, 40000);
+  assert.equal(findField(view, 'modeBudget.maxContextTokens').effectiveValue, 80000);
+  const preview = await read();
+  assert.equal(preview.truncated, true);
+  assert.equal(preview.originalChars, answer.length);
+  assert.equal(preview.text.match(/^R+/)[0].length, 1200);
+  assert.equal((await read({ full: true })).text, answer);
+  assert.equal((await read({ maxMessageChars: 2100 })).text.match(/^R+/)[0].length, 2100);
+  const automatic = { maxMessageChars: 3000, clientDefaultPreview: true };
+  assert.equal((await codex(automatic)).text.match(/^R+/)[0].length, 3000);
+  const switched = await patch(1, { basePreset: 'turbo' });
+  assert.equal(switched.status, 200, switched.text);
+  assert.equal(findField(switched.json.view, key).savedValue, 'economy');
+  assert.equal(findField(switched.json.view, 'modelScene.agyModel').savedValue, 'inherit');
+  assert.equal(findField(switched.json.view, 'securityPerms.approvalPolicy').savedValue, 'on-request');
+  assert.equal(findField(switched.json.view, 'endpointQuota.agy.tokenBudget').savedValue, 1);
+  assert.equal((await codex(automatic)).text, answer);
+  assert.equal((await codex({ maxMessageChars: 1700 })).text.match(/^R+/)[0].length, 1700);
+  const reset = await patch(2, { overrides: { [key]: 'inherit' } });
+  assert.equal(findField(reset.json.view, 'modeBudget.softWarnTokens').effectiveValue, 80000);
+  assert.equal((await read()).text, answer);
 });
 
 test('P0 gates 3 & 4: edits, explicit pin, inherit restoration, 409 conflict, and draft retention', async (t) => {

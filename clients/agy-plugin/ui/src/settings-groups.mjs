@@ -3,15 +3,15 @@
 export const SETTINGS_GROUPS = {
   mode_budget: {
     title: '工作模式与预算',
-    hint: '行为预设、用量显示与预算上限',
+    hint: '省着用、按应用调整、查看用量提示',
     icon: 'M4 7h5m4 0h7M4 17h9m4 0h3M9 4v6h4V4zM13 14v6h4v-6z',
-    common: ['tokenUsageMode', 'ledgerEnabled'],
+    common: ['tokenUsageMode'],
   },
   collab_wait: {
     title: '协作与等待',
-    hint: '会话整理、自动归档与任务等待',
+    hint: '自动归档、会话分组、刷新与进度提醒',
     icon: 'M20 11a8 8 0 0 1-8 8H9l-5 2 1.5-5A8 8 0 1 1 20 11ZM12 7v4l3 2',
-    common: ['collabWait.autoContinue', 'progressRules'],
+    common: ['progressRules'],
   },
   model_scene: {
     title: '模型与场景',
@@ -21,13 +21,13 @@ export const SETTINGS_GROUPS = {
   },
   security_perms: {
     title: '安全与权限',
-    hint: '操作审批、沙箱与工作区访问',
+    hint: '文件写入、操作审批与历史访问授权',
     icon: 'M12 3 4 6v6c0 4 4 7 8 9 4-2 8-5 8-9V6l-8-3ZM9 12l2 2 4-4',
     common: ['securityPerms.approvalPolicy', 'securityPerms.sandboxMode'],
   },
   diagnostics: {
     title: '连接与诊断',
-    hint: '检查连接、排查问题与试用新功能',
+    hint: '查看安装状态、排查连接与试用新功能',
     icon: 'M3 12h4l3-8 4 16 3-8h4',
     common: [],
   },
@@ -48,7 +48,7 @@ export const DAILY_COPY = {
   tokenUsageMode: ['对话中的用量提示', '选择在对话里提示 Token 用量的频率。'],
   ledgerEnabled: ['记录用量', '在本机记录用量，方便日后查看。'],
   'collabWait.autoContinue': ['等待超时后自动续等', '子任务仍在运行时，继续等待它的结果。'],
-  progressRules: ['通报任务进度', '在对话中报告任务进展。'],
+  progressRules: ['通报任务进度', '重启 DSH 后生效。如果 DSH 单独指定了通报规则，以它为准。'],
   'securityPerms.approvalPolicy': ['操作审批', '选择执行操作时需要向你请求确认的情况。'],
   'securityPerms.sandboxMode': ['沙箱模式', '限制任务可以读取和修改的范围。'],
 };
@@ -61,17 +61,76 @@ export function followsDefault(field) {
   return isTargetModel(field.key) && !field.pinned && ['preset', 'default'].includes(field.source);
 }
 
-// Unknown fields stay accessible under Advanced without crowding everyday tasks.
+export const USAGE_LABELS = Object.freeze({ economy: '尽量省', balanced: '正常用', turbo: '少做限制' });
+const PER_APP = { inherit: '跟随默认', ...USAGE_LABELS };
+
+export function usageChoices(current, perApp = false) {
+  return Object.entries(perApp ? PER_APP : USAGE_LABELS).map(([id, label]) =>
+    `<option value="${id}"${current === id ? ' selected' : ''}>${label}</option>`).join('');
+}
+
+export function usageHelp() {
+  return `<div class="settings-usage-guide">
+    <p><strong>尽量省</strong> 先读较短的历史回复，AGY 更早提醒你开新会话。</p>
+    <p><strong>正常用</strong> 保持常规阅读篇幅和提醒时间。拿不准就选这个。</p>
+    <p><strong>少做限制</strong> 读历史时少截短长回复，AGY 更晚提醒，可能多用一些额度。</p>
+    <p>只影响 Bridge 读取 DSH 历史和交接提醒。不会改变订阅、限制新回答长度或提升模型速度。</p>
+  </div>`;
+}
+
+export function isUsageMode(key) {
+  return /^endpointQuota\.[a-z]+\.mode$/.test(key);
+}
+
+export function appPreference(field, value, label) {
+  // The caller supplies an escaped label and only server-defined mode fields.
+  return `<label class="settings-usage-row">${label}
+    <select class="settings-select" data-settings-field data-field-key="${field.key}" data-field-type="select"
+      data-app-mode="${field.key}"${field.source === 'env' ? ' disabled' : ''}>${usageChoices(value, true)}</select>
+  </label>`;
+}
+
+export function usageExceptions(rows) {
+  if (!rows) return '';
+  return `<section class="settings-usage-apps">
+    <strong>只想让某个应用省一点？</strong>
+    <p>单独选择后，它就不受上方默认选项影响。选「跟随默认」可恢复。</p>
+    ${rows}
+  </section>`;
+}
+
+export function groupHelp(id) {
+  if (id === 'security_perms') return `<div class="settings-usage-guide">
+    <p><strong>希望改文件前先问你？</strong> 创建 DSH 会话时告诉助手「只在当前项目工作，需要写文件时先问我」。需要强制限制写入时，在宿主中设置只读并核对实际授权。</p>
+    <p>访问历史会话的授权与执行操作的审批分开管理。这里保存的偏好不能替代宿主授权，也不会改变已有会话的权限。</p>
+  </div>`;
+  if (id === 'diagnostics') return '<p class="settings-section-desc">安装状态只说明 Bridge 找到了对应应用。账号和剩余额度请到应用内查看。</p>';
+  return '';
+}
+
+// Older versions accepted numeric quotas without enforcing them. Keep them on disk only.
 export function splitSettingsFields(id, fields, render) {
   const common = SETTINGS_GROUPS[id]?.common || [];
   let basic = '';
   let advanced = '';
+  let perApp = '';
+  let legacy = '';
   for (const field of fields) {
-    const customProgress = field?.key === 'progressRules' && typeof field.savedValue !== 'boolean';
-    if (common.includes(field?.key) && !customProgress) basic += render(field);
+    const key = field?.key;
+    if (!key || /^endpointQuota\..+\.(tokenBudget|requestSoftLimit)$/.test(key)) continue;
+    if (isUsageMode(key)) perApp += render(field);
+    else if (key === 'ledgerEnabled' || key.startsWith('collabWait.') ||
+      (key.startsWith('modeBudget.') && !['modeBudget.readDedupe', 'modeBudget.softWarnTokens', 'modeBudget.maxContextTokens'].includes(key))) {
+      legacy += render(field);
+    } else if (common.includes(key) && (key !== 'progressRules' || typeof field.savedValue === 'boolean')) basic += render(field);
     else advanced += render(field);
   }
-  return { basic, advanced };
+  if (legacy) advanced += `<details class="settings-legacy" data-fold="legacy-${id}">
+    <summary>旧版偏好（仅保存）</summary>
+    <p>这些值供旧版配置兼容，当前 Bridge 不会按它们限制或执行任务。</p>
+    ${legacy}
+  </details>`;
+  return { basic: groupHelp(id) + usageExceptions(perApp) + basic, advanced };
 }
 
 export function settingsAdvanced(id, body) {

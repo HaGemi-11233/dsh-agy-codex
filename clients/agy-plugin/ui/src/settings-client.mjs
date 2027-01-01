@@ -1048,14 +1048,8 @@ export function buildSettingsPatch(snapshotOrView, changes = {}, options = {}) {
   for (const field of fieldList) {
     if (!fieldByKey.has(field.key)) fieldByKey.set(field.key, field);
   }
-  const settingsDoc = isRecord(normalized.settings) ? normalized.settings : null;
-  const baseOverrides = firstRecord(
-    normalized.overrides,
-    settingsDoc && settingsDoc.overrides,
-    view.overrides,
-  );
-  const baseOverridesKnown = isRecord(baseOverrides);
-  const overrides = baseOverridesKnown ? cloneRecord(baseOverrides) : {};
+  // The server merges patches. Replaying untouched settings can undo a preset change.
+  const overrides = {};
   const pinned = new Set(
     normalized.pinnedKeys.length > 0
       ? normalized.pinnedKeys
@@ -1127,14 +1121,8 @@ export function buildSettingsPatch(snapshotOrView, changes = {}, options = {}) {
   const payload = { action: 'patch' };
   if (presetChanged) payload.basePreset = requestedPreset;
   if (touch.size > 0) {
-    if (baseOverridesKnown || Object.keys(overrides).length > 0) {
-      // A preset switch clears old, unpinned preset values on the server.
-      // Sending the old override map here would immediately restore them.
-      payload.overrides = presetChanged
-        ? Object.fromEntries(Object.entries(overrides).filter(([key]) => touch.has(key)))
-        : overrides;
-    }
-    payload.pinnedKeys = [...pinned];
+    if (Object.keys(overrides).length) payload.overrides = overrides;
+    if (pinOrRestoreActions.size) payload.pinnedKeys = [...pinned];
     if (unsetKeys.length > 0) payload.unsetKeys = unsetKeys;
     if (pinOrRestoreActions.size > 0) {
       payload.fieldActions = [...pinOrRestoreActions.values()];

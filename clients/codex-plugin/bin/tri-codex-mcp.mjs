@@ -2805,7 +2805,12 @@ async function callTool(name, args, options = {}) {
   }
 
   // P0-1 省流护栏：请求前注入默认上限/默认等待模式/安全游标。
-  if (name === 'dsh_context') callArgs = prepareContextArgs(callArgs, economyState);
+  if (name === 'dsh_context') {
+    const useDefault = callArgs.maxMessageChars === undefined &&
+      !process.env.DSH_BRIDGE_CONTEXT_DEFAULT_MAX_CHARS?.trim();
+    callArgs = prepareContextArgs(callArgs, economyState);
+    if (useDefault && callArgs.maxMessageChars !== undefined) callArgs.clientDefaultPreview = true;
+  }
   if (name === 'dsh_wait') callArgs = prepareWaitArgs(callArgs, economyState);
 
   // P0 [201] 单条超限消息的 offset 续读：显式带 messageSeq / messageOffset
@@ -2816,7 +2821,10 @@ async function callTool(name, args, options = {}) {
   const pagingActive =
     pagingMessageSeq !== undefined ||
     (Number.isFinite(Number(pagingOffsetRaw)) && Number(pagingOffsetRaw) > 0);
-  if (name === 'dsh_context' && pagingActive) delete callArgs.maxMessageChars;
+  if (name === 'dsh_context' && pagingActive) {
+    delete callArgs.maxMessageChars;
+    delete callArgs.clientDefaultPreview;
+  }
 
   let routePath = typeof spec.route === 'function' ? spec.route(callArgs, { verbose }) : spec.route;
   let method = typeof spec.method === 'function' ? spec.method(callArgs) : spec.method;
