@@ -619,6 +619,7 @@ function withSettingsLock(settingsPath, commit) {
   const lock = settingsPath + '.lock';
   const owner = { pid: process.pid, bootId: randomUUID() };
   const deadline = Date.now() + 5000;
+  let openRetries = 0;
   try {
     fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
     while (true) {
@@ -626,7 +627,15 @@ function withSettingsLock(settingsPath, commit) {
         fs.writeFileSync(lock, JSON.stringify(owner), { flag: 'wx', mode: 0o600 });
         break;
       } catch (error) {
-        if (error.code !== 'EEXIST') throw error;
+        // On Windows an exclusive open can report EPERM while the previous
+        // owner releases its file. Only retry before acquiring the lock.
+        if (error.code !== 'EEXIST') {
+          if (error.syscall !== 'open' || !['EPERM', 'EACCES', 'EBUSY'].includes(error.code) ||
+              openRetries >= 4 || Date.now() >= deadline) throw error;
+          sleepSync(5 * 2 ** openRetries++);
+          continue;
+        }
+        openRetries = 0;
         if (reapDeadWriter(lock)) continue;
         if (Date.now() >= deadline) {
           return { ok: false, code: 'LOCK_TIMEOUT', error: 'settings writer is busy' };

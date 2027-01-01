@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { patchSharedSettings, resolveSettingsView } from '../dsh-plugin/lib/core/plugin-settings.mjs';
@@ -103,11 +104,42 @@ test('a damaged, unreadable or incompatible settings file is never replaced', (t
   assert.equal(write().code, 'UNREADABLE');
 });
 
+test('transient lock-open denial retries before committing, permanent denial preserves the document', t => {
+  const { env, file, read, snapshot } = isolate(t);
+  const actualWrite = fs.writeFileSync;
+  let attempts = 0;
+  let denied = 2;
+  const writer = t.mock.method(fs, 'writeFileSync', (target, ...args) => {
+    if (target === file + '.lock') {
+      attempts++;
+      if (denied-- > 0) throw Object.assign(new Error('lock open denied'), { code: 'EPERM', syscall: 'open' });
+    }
+    return actualWrite(target, ...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const saved = patchSharedSettings({ tokenUsageMode: 'turn' }, { env });
+    assert.equal(saved.ok, true, saved.error);
+    assert.equal(attempts, 3);
+    assert.equal(read(file).revision, 1);
+    assert.equal(snapshot().revision, 1);
+    denied = Infinity;
+    const failed = patchSharedSettings({ tokenUsageMode: 'off' }, { env });
+    assert.equal(failed.code, 'WRITE_FAILED');
+    assert.equal(failed.preserved, true);
+    assert.equal(read(file).tokenUsageMode, 'turn');
+    assert.equal(snapshot().revision, 1);
+  } finally {
+    writer.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
 function childPatch(env, patch) {
   const module = new URL('../dsh-plugin/lib/core/plugin-settings.mjs', import.meta.url).href;
   const source = `import { patchSharedSettings } from ${JSON.stringify(module)};
     const result = patchSharedSettings(${JSON.stringify(patch)});
-    console.log(JSON.stringify({ ok: result.ok, code: result.code }));`;
+    console.log(JSON.stringify({ ok: result.ok, code: result.code, error: result.error?.message ?? result.error }));`;
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, ['--input-type=module', '-e', source], {
       env: { ...process.env, ...env }, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
