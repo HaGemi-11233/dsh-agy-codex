@@ -1907,6 +1907,10 @@ export async function startUnifiedBridgeServer(options = {}) {
     const lookup = () => hostAdapter.ensureWorkspace(root, { autoRegister: false, awaitRegistry: true });
     try {
       let hit = await lookup();
+      // Do not suggest registering an already ambiguous or unreadable DSH workspace.
+      if (hit?.ok === false && ['WORKSPACE_AMBIGUOUS', 'WORKSPACE_LOOKUP_FAILED'].includes(hit.code)) {
+        return { ok: false, code: hit.code, error: hit.error };
+      }
       if (hit?.source !== 'host' && hit?.needsHostCreate === true && trustedRegistrationClient(ctx)) {
         const owner = JSON.stringify([ctx.clientId, input.caller.callerSessionId]);
         if (preview) return { offer: opts.workspaceRegistration.offer(root, owner) };
@@ -5264,6 +5268,9 @@ export async function startUnifiedBridgeServer(options = {}) {
         caller: identity.caller,
       }, ctx);
       if (verdict.ok !== true) {
+        if (verdict.code === 'WORKSPACE_AMBIGUOUS' || verdict.code === 'WORKSPACE_LOOKUP_FAILED') {
+          return { status: 403, body: { ...verdict, recoverable: true, httpStatus: 403 } };
+        }
         return {
           status: 403,
           body: {

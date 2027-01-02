@@ -5,6 +5,40 @@ import { join, relative } from 'node:path';
 const clip = (value, n) => typeof value === 'string' ? value.trim().slice(0, n) : '';
 const invalid = message => ({ ok: false, error: { code: 'bridge/panel', message, details: {} } });
 const success = value => ({ ok: true, value });
+// Older desktop updaters wait up to 10s for all /api requests to drain.
+// Bound read-only history work, including hosts that ignore AbortSignal.
+// Never abandon a write, archive, restore or indexing operation.
+const historyReads = new WeakMap();
+async function readHistory(manager, action) {
+  let pending = historyReads.get(manager);
+  if (!pending) {
+    pending = readView(manager).finally(() => historyReads.delete(manager));
+    historyReads.set(manager, pending);
+  }
+  const reply = await pending;
+  if (!reply.ok) return reply;
+  const view = reply.value;
+  const data = action === 'sidebar' ? { ids: view.ids } : { rows: view.rows };
+  if (view.pending) data.pending = view.pending;
+  return success(data);
+}
+
+async function readView(manager) {
+  const controller = new AbortController();
+  let timer;
+  const deadline = new Promise(resolve => {
+    timer = setTimeout(() => {
+      resolve(invalid('读取会话历史超时，请稍后刷新。'));
+      controller.abort();
+    }, 6000);
+  });
+  try {
+    const read = manager.readAgentView(controller.signal).then(success);
+    return await Promise.race([read, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 const active = new Set(['queued', 'running', 'waiting_input', 'starting', 'finalizing']);
 function summary(job) {
   return {
@@ -89,7 +123,7 @@ export function createBridgePanel({ runtime, sessions, providers, ignoreQuota = 
       const manager = sessions?.();
       if (!manager) return invalid('DSH 会话服务尚未就绪，请稍后刷新。');
       const action = input?.action || 'list';
-      if (action === 'sidebar') return success({ ids: await manager.agentArchiveIds() });
+      if (action === 'sidebar' || action === 'list') return readHistory(manager, action);
       let result;
       if (action === 'scan') {
         result = await manager.indexAgents();
@@ -107,7 +141,7 @@ export function createBridgePanel({ runtime, sessions, providers, ignoreQuota = 
           local: true, allowed: (_cwd, record) => record?.sessionId === row.id && record.archivedByBridge,
         });
         else return invalid('请在 DSH 中恢复手动归档的会话。');
-      } else if (action !== 'list') return invalid('未知的历史操作。');
+      } else return invalid('未知的历史操作。');
       if (result && !result.ok) return invalid(result.error);
       return success({ rows: await manager.agentHistory(), count: result?.count, unreadable: result?.unreadable,
         archived: result?.archived, skipped: result?.skipped });

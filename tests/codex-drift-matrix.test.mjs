@@ -26,6 +26,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { cleanupInstallerFixture } from './helpers/cleanup-installer-fixture.mjs';
 
 import {
   checkCodexEconomyPreToolGuard,
@@ -82,7 +83,7 @@ const ORIGINAL_ENV = captureEnv();
 after(() => {
   for (const root of activeRoots) {
     try {
-      fs.rmSync(root, { recursive: true, force: true });
+      cleanupInstallerFixture(root);
     } catch {
       /* best-effort cleanup of an already removed temp root */
     }
@@ -126,7 +127,7 @@ async function withSandbox(fn) {
   } finally {
     restoreEnv(snapshot);
     activeRoots.delete(root);
-    fs.rmSync(root, { recursive: true, force: true });
+    cleanupInstallerFixture(root);
   }
 }
 
@@ -302,7 +303,7 @@ test('scenario 1: installed client drift catches tampered cache + residue, upgra
     const cache = codexClientCacheDir();
     assert.equal(
       cache,
-      path.join(sandbox.codexHome, 'plugins', 'cache', 'dsh-agy-codex-local', 'dsh-agy-codex', '0.101.1'),
+      path.join(sandbox.codexHome, 'plugins', 'cache', 'dsh-agy-codex-local', 'dsh-agy-codex', '0.101.2'),
     );
     const keyFile = path.join(cache, 'bin', 'tri-codex-mcp.mjs');
     assert.equal(fs.existsSync(keyFile), true, 'baseline must install the key client file');

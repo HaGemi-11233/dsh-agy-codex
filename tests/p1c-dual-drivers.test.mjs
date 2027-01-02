@@ -1060,6 +1060,38 @@ test('CodexDriver cold read-only consult is decided by WorkspacePolicy Read doma
   assert.equal(spawns.length, 2, 'a repo outside the Read domain must not spawn');
 });
 
+test('completed Codex turns stay successful despite quota events or rate-limit text in the answer', async () => {
+  for (const [text, rawStdout] of [
+    ['probe-713', '{"method":"account/rateLimits/updated","params":{"rateLimits":{}}}'],
+    ['HTTP 429: Too Many Requests', '{"type":"turn.completed","rate_limits":{}}'],
+  ]) {
+    const driver = makeCodexDriver();
+    driver._spawnOnce = async () => ({ state: { text }, rawStdout, exitCode: 0 });
+    const result = await driver.consult({ cwd: nonGitRoot, prompt: 'probe' });
+    assert.equal(result.code, 'OK');
+    assert.equal(result.ok, true);
+    assert.equal(result.text, text);
+  }
+});
+
+test('real Codex quota failures remain non-retryable in both transports', async () => {
+  for (const failure of [
+    { exitCode: 1, stderr: 'HTTP 429: Too Many Requests' },
+    { spawnError: new Error('usage limit reached'), errorMessage: 'usage limit reached' },
+  ]) {
+    const driver = makeCodexDriver();
+    let calls = 0;
+    driver._spawnOnce = async () => {
+      calls++;
+      return { state: { text: '' }, ...failure };
+    };
+    const result = await driver.consult({ cwd: nonGitRoot, prompt: 'probe' });
+    assert.equal(result.ok, false);
+    assert.equal(result.code, 'RATE_LIMITED');
+    assert.equal(calls, 1);
+  }
+});
+
 test('registered read-only consult resumes a timed-out thread with bounded file context', async () => {
   const driver = makeCodexDriver();
   const files = Array.from({length:13}, (_,i) => 'spec-' + i);

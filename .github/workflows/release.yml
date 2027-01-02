@@ -65,8 +65,17 @@ jobs:
       - name: Pack release archives
         run: node scripts/pack-release.mjs
 
+      - name: Select release notes when available
+        shell: bash
+        run: |
+          notes="docs/releases/${GITHUB_REF_NAME}.md"
+          if [[ -s "$notes" ]]; then
+            echo "BRIDGE_RELEASE_NOTES=$notes" >> "$GITHUB_ENV"
+          fi
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: build/release/${{ github.ref_name }}/*
-          generate_release_notes: true
+          body_path: ${{ env.BRIDGE_RELEASE_NOTES }}
+          generate_release_notes: ${{ !env.BRIDGE_RELEASE_NOTES }}

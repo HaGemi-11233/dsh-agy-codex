@@ -125,16 +125,19 @@ window.__ModuleLoader__.load({
       const [scope, select] = useState('');
       const [busy, setBusy] = useState('');
       const [message, notify] = useState('');
+      const [pending, setPending] = useState(0);
       const [preview, review] = useState(null);
       const [chosen, choose] = useState([]);
       async function request(action, args = {}) {
         if (busy) return;
         setBusy(action);
+        setPending(0);
         notify('');
         try {
           const result = await rpc('history', { action, ...args });
           if (action !== 'list') window.dispatchEvent(new Event('bridge-history-changed'));
           setRows(result.rows);
+          setPending(result.pending || 0);
           if (action === 'scan') notify('新增 ' + result.count + ' 条已核实的调用记录。' +
             (result.unreadable ? '另有 ' + result.unreadable + ' 条无法核实结构或来源，已跳过。' : ''));
           if (action === 'archive') notify('已归档 ' + result.archived + ' 条，跳过 ' + result.skipped + ' 条。');
@@ -144,6 +147,11 @@ window.__ModuleLoader__.load({
         finally { setBusy(''); }
       }
       useEffect(() => { request('list'); }, []);
+      useEffect(() => {
+        if (!pending || busy || preview) return;
+        const timer = setTimeout(() => request('list'), 600);
+        return () => clearTimeout(timer);
+      }, [rows, pending, busy, preview]);
       const date = t => new Date(t).toLocaleDateString('zh-CN');
       const groupRows = grouped((rows || []).slice().sort((a,b) => b.created - a.created), 'projectKey');
       const q = query.trim().toLowerCase();
@@ -210,8 +218,9 @@ window.__ModuleLoader__.load({
           h('footer', null, h('button', { disabled: !!busy, onClick:()=>review(null) }, '取消'),
             preview === 'scan' ? h('button', { disabled: !!busy, onClick:()=>request('scan') }, '开始识别') :
               h('button', { disabled: !!busy || !chosen.length, onClick:()=>request('archive',{ ids:chosen }) }, '确认归档 ' + chosen.length + ' 条'))),
-        h('p', { role:'status' }, busy ? (busy==='scan'?'正在本机核对调用记录…':'正在处理…') : message),
-        !busy && !visible.length && h('p', null, rows?.length ? '没有匹配的调用记录。' : '暂无记录。升级前用过 Bridge，可以先点「识别旧会话」。'),
+        h('p', { role:'status' }, busy ? (busy==='scan'?'正在本机核对调用记录…':'正在处理…') :
+          pending ? '正在核对剩余 ' + pending + ' 条会话的归档状态…' : message),
+        rows && !busy && !message && !pending && !visible.length && h('p', null, rows.length ? '没有匹配的调用记录。' : '暂无记录。升级前用过 Bridge，可以先点「识别旧会话」。'),
         ...groupRows.map(project),
         h('p', null, 'Agent 归档只整理视图。项目的自动归档开关会让 DSH 在已完成任务静置 24 小时后执行归档。它会跳过待处理、置顶和人工接手的会话。')));
     }
@@ -297,18 +306,22 @@ window.__ModuleLoader__.load({
         else if (view.base === 'only') target = personal + ':not([aria-description])';
         sheet.textContent = target ? target + '{display:none!important}' : '';
       }
-      function queue() {
+      function queue(event) {
         if (timer) return;
         timer = setTimeout(async () => {
           timer = null;
           const id = ++generation;
           try {
             const data = await rpc('history', { action: 'sidebar' });
-            if (id === generation) { ids = data.ids; draw(); }
+            if (id === generation) {
+              ids = data.ids;
+              draw();
+              if (data.pending) queue('more');
+            }
           } catch {
             if (id === generation) { ids = undefined; draw(); }
           }
-        }, 200);
+        }, event === 'more' ? 600 : 200);
       }
       function addOption(menu) {
         const buttons = [...menu.querySelectorAll('button[role="menuitem"]')];

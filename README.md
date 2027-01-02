@@ -98,8 +98,14 @@ AGY 能读到当前上下文用量时，会在首次超过预警线时提醒收�
 ## 环境要求
 
 - Node.js `>= 22.0.0`（零外部 npm 依赖）
-- DeepSeek Harness 桌面端（已适配 DSH 44.7.0 Cordis 宿主签名）
+- DeepSeek Harness 桌面端。排障时记录「关于」中的 Harness 版本，另记桥插件版本。Electron 版本是桌面运行时版本。
 - 可选对端 CLI：`agy` / `codex`
+
+### 升级 DeepSeek Harness
+
+1. 首次启动 0.4 前，如需保留回退条件，先按[官方工作区迁移说明](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.0-rc.2/docs/upgrade-guide/v0.4.0-alpha.1/workspace-environment/guide.zh.md)备份工作区、定时任务和需保留的会话。新版写入的会话事件也可能影响回退。
+2. 先只升级 Harness。重开后检查「Bridge 会话」和输入框旁的「外派」，再从客户端检查桥连接、工作区子目录和新建会话归属。若异常，先运行 `node scripts/upgrade.mjs --profile=desktop --dry-run --skip-permissions` 查看挂载或客户端是否需要修复，保留输出再决定是否重装。
+3. 桥按宿主提供的接口读取旧版工作区路径或 0.4 默认环境的主目录。路径相同时无法唯一确定工作区，桥会返回 `WORKSPACE_AMBIGUOUS`。请为目标工作区选用唯一的主目录。遇到 `WORKSPACE_LOOKUP_FAILED`，先检查默认环境和目录是否可用。
 
 ---
 

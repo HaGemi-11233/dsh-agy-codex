@@ -22,7 +22,7 @@
  */
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -146,6 +146,21 @@ function walkText(dirAbs, out) {
   return out;
 }
 
+// Only these try/catch imports are supplied by the host or a build tool.
+// Static imports, other files and other packages still require zero dependencies.
+const OPTIONAL_IMPORTS = new Map([
+  ['dsh-plugin/index.js', '@deepseek-ai/schemastery'],
+  ['clients/agy-plugin/ui/src/settings-main.mjs', '@modelcontextprotocol/ext-apps'],
+  ['scripts/build-mcp-app.mjs', 'esbuild'],
+]);
+
+export function isOptionalImport(file, spec, text, index) {
+  return OPTIONAL_IMPORTS.get(file) === spec &&
+    /\btry\s*\{\s*const\s+\w+\s*=\s*await\s*$/.test(text.slice(0, index)) &&
+    /^import\s*\(/.test(text.slice(index)) &&
+    /\}\s*catch\b/.test(text.slice(index, index + 600));
+}
+
 function scanStatic() {
   const violations = [];
   const files = [];
@@ -182,7 +197,11 @@ function scanStatic() {
     if (!/\.(mjs|js|cjs)$/i.test(file)) continue;
     const specifiers = [];
     for (const match of text.matchAll(IMPORT_FROM_RE)) specifiers.push({ spec: match[1], index: match.index || 0 });
-    for (const match of text.matchAll(DYNAMIC_IMPORT_RE)) specifiers.push({ spec: match[1], index: match.index || 0 });
+    for (const match of text.matchAll(DYNAMIC_IMPORT_RE)) {
+      if (!isOptionalImport(toPosix(relative(REPO_ROOT, file)), match[1], text, match.index)) {
+        specifiers.push({ spec: match[1], index: match.index });
+      }
+    }
     for (const { spec, index } of specifiers) {
       const local = spec.startsWith('node:') || spec.startsWith('.') || spec.startsWith('/') || spec.startsWith('#');
       if (local) continue;

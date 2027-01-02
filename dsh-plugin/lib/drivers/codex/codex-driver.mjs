@@ -1928,12 +1928,14 @@ export class CodexDriver {
         }
         break;
       }
-      const produced = last.state.text.trim().length > 0;
-      classified = last.spawnError
-        ? ''
-        : classifyCodexUpstreamError([last.stderr, last.rawStdout, last.state.text].filter(Boolean).join('\n'));
       const succeeded = !last.spawnError && !last.timedOut && !last.cancelled && last.exitCode === 0;
+      // Successful app-server turns also emit account/rateLimits/updated.
+      // Neither quota telemetry nor the assistant's answer is an error.
       if (succeeded || last.timedOut) break;
+      const produced = last.state.text.trim().length > 0;
+      const diagnostic = last.errorMessage || last.state.lastError || last.spawnError?.message;
+      classified = classifyCodexUpstreamError(diagnostic || last.stderr || last.rawStdout);
+      if (last.spawnError) break;
       const retry = shouldRetryCodexTurn({ errorCode: classified, hasOutput: produced, attempt });
       if (!retry) break;
     }
@@ -2001,14 +2003,12 @@ export class CodexDriver {
     let code = 'OK';
     if (!succeeded) {
       if (cancelled) code = 'CANCELLED';
-      else if (last.spawnError) code = 'EXEC_FAILED';
       else if (last.timedOut) code = 'TIMEOUT';
       else if (classified === RATE_LIMITED) code = RATE_LIMITED;
+      else if (last.spawnError) code = 'EXEC_FAILED';
       else if (outputText.length > 0) code = 'STREAM_INTERRUPTED';
       else if (classified === UPSTREAM_ERROR) code = UPSTREAM_ERROR;
       else code = 'EXEC_FAILED';
-    } else if (classified === RATE_LIMITED) {
-      code = RATE_LIMITED;
     }
 
     const threadId = String(state.threadId || last.threadId || prevThreadId || turnOpts.threadId || '');

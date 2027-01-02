@@ -1687,6 +1687,47 @@ test('workspace offers bind the client, directory, registry and expiry across Co
   assert.equal((await adapter.ensureWorkspace(root, { awaitRegistry: true })).source, 'host');
 });
 
+test('DSH 0.4 cold start reports ambiguous or unreadable workspaces without adopting or creating them', async t => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'tri-ambiguous-')));
+  const project = path.join(root, 'project');
+  fs.mkdirSync(project);
+  const rows = [{ id: 'one', defaultEnvironmentId: 'a' }, { id: 'two', defaultEnvironmentId: 'b' }];
+  let writes = 0;
+  const registry = {
+    list: () => rows,
+    async findByMainDirectory() { return rows; },
+    async resolveByPath() { return rows[0]; },
+    environments: { mainDirectory() { throw Error('environment unavailable'); } },
+    create() { writes++; },
+  };
+  const store = new BridgeStore();
+  const adapter = createHostAdapter({ workspaceRegistry: registry, sessionController: { create() { writes++; } } }, store);
+  const discoveryDir = path.join(root, 'discovery');
+  const server = await startUnifiedBridgeServer({
+    pluginRoot: PLUGIN_ROOT, port: 0, discoveryDir, jobsRoot: path.join(root, 'jobs'), store, hostAdapter: adapter,
+  });
+  t.after(async () => {
+    await server.close();
+    adapter.dispose();
+    store.dispose();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const discovery = readJson(path.join(discoveryDir, 'dsh-agy-client.json'));
+  for (const code of ['WORKSPACE_AMBIGUOUS', 'WORKSPACE_LOOKUP_FAILED']) {
+    for (const route of ['exec', 'session/create']) {
+      const body = route === 'exec' ? { cwd: project, command: process.execPath, args: ['--version'] } : { cwd: project };
+      const reply = await requestJson(server.url + '/bridge/' + route, {
+        method: 'POST', headers: auth(discovery.execSecret), body,
+      });
+      assert.equal(reply.status, 403);
+      assert.equal(reply.json.code, code);
+      assert.equal(store.hasWorkspace(project), false);
+      assert.equal(writes, 0);
+    }
+    rows.pop();
+  }
+});
+
 test('handleExec adopts a host workspaceRegistry workspace not yet loaded in bridge memory', async () => {
   const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-agy-codex-p1d-hostws-'));
   const hostProject = path.join(sandbox, 'host-project');

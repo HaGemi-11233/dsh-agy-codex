@@ -5,6 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { registerUnifiedDshTools } from '../dsh-plugin/lib/tools/dsh-tools.mjs';
 import { DshSessionManager } from '../dsh-plugin/lib/core/dsh-session-management.mjs';
+import { createBridgePanel } from '../dsh-plugin/lib/bridge-panel.mjs';
 import { addReceipt, matchAgentSession, normalizeSessionSnapshot } from '../dsh-plugin/lib/core/agent-history.mjs';
 import { startUnifiedBridgeServer } from '../dsh-plugin/lib/core/bridge-server.mjs';
 import { createHostAdapter } from '../dsh-plugin/lib/core/dsh-host-adapter.mjs';
@@ -124,6 +125,117 @@ test('desktop session headers and injected context do not prevent verified clean
   f.now.time += DAY + 1;
   assert.equal((await f.manager.tidyAgents(['native'])).archived, 1);
   assert.equal((await f.manager.agentHistory())[0].canRestore, true);
+});
+
+test('sidebar verifies at most three sessions simultaneously and preserves order', async t => {
+  const f = fixture(t);
+  const ids = ['one', 'two', 'three', 'four'];
+  ids.forEach(id => f.add(id));
+  const first = Promise.withResolvers();
+  let reading = 0, peak = 0;
+  f.services.sessionQuery.readSession = async id => {
+    reading++;
+    peak = Math.max(peak, reading);
+    if (id === 'one') await first.promise;
+    if (id === 'four') first.resolve();
+    reading--;
+    return f.history.get(id);
+  };
+  const panel = createBridgePanel({ sessions: () => f.manager });
+  const result = await panel.handle('history', { action: 'sidebar' });
+  assert.deepEqual(result.value.ids, ids);
+  assert.equal(peak <= 3 && peak > 1, true);
+  assert.deepEqual(f.operations, []);
+});
+
+test('a cold 500-row history renders before all proofs finish and shares batches with the sidebar', async t => {
+  const f = fixture(t);
+  f.manager.persist = () => true;
+  const ids = Array.from({ length: 500 }, (_, n) => 'session-' + n);
+  for (const id of ids) f.add(id);
+  const reads = new Set();
+  let duplicate = false;
+  f.services.sessionQuery.readSession = async id => {
+    if (reads.has(id)) duplicate = true;
+    reads.add(id);
+    return f.history.get(id);
+  };
+  const panel = createBridgePanel({ sessions: () => f.manager });
+  const read = action => panel.handle('history', { action });
+  let rounds = 0;
+  do {
+    const before = reads.size;
+    const [list, sidebar] = await Promise.all([read('list'), read('sidebar')]);
+    assert.equal(list.value.rows.length, 500);
+    assert.equal(list.value.ids, undefined);
+    assert.equal(sidebar.value.rows, undefined);
+    assert.deepEqual(sidebar.value.ids, ids.slice(0, reads.size));
+    assert.deepEqual(list.value.rows.filter(row => row.agentArchive).map(row => row.id), sidebar.value.ids);
+    assert.equal(sidebar.value.pending || 0, ids.length - reads.size);
+    assert.equal(list.value.pending, sidebar.value.pending);
+    assert.ok(reads.size > before && reads.size - before <= 32);
+    assert.ok(++rounds <= 500);
+  } while (reads.size < ids.length);
+  assert.equal(duplicate, false);
+  assert.deepEqual(f.operations, []);
+});
+
+test('display checks follow native revisions and events and cannot authorize a mutation', async t => {
+  const f = fixture(t);
+  const item = f.add('updated');
+  f.add('manual');
+  f.add('unknown').updatedAt = undefined;
+  const panel = createBridgePanel({ sessions: () => f.manager });
+  const sidebar = async () => (await panel.handle('history', { action: 'sidebar' })).value.ids;
+  assert.deepEqual(await sidebar(), ['updated', 'manual']);
+  assert.equal(f.manager.archiveProof.size, 0);
+  f.history.delete('updated');
+  assert.equal((await f.manager.agentHistory()).find(row => row.id === 'updated').agentArchive, false);
+  item.updatedAt++;
+  assert.deepEqual(await sidebar(), ['manual']);
+  f.manager.onEvent('manual', { type: 'user/message', data: { source: { kind: 'user' } } });
+  assert.deepEqual(await sidebar(), []);
+  assert.deepEqual(f.operations, []);
+});
+
+test('history and sidebar release slow host reads and stop scheduling after the deadline', async t => {
+  const f = fixture(t);
+  for (let n = 0; n < 10; n++) f.add('row' + n);
+  const blocked = Promise.withResolvers();
+  let reads = 0;
+  f.services.sessionQuery.readSession = () => { reads++; return blocked.promise; };
+  const panel = createBridgePanel({ sessions: () => f.manager });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const action of ['sidebar', 'list']) {
+    const pending = panel.handle('history', { action });
+    await new Promise(resolve => setImmediate(resolve));
+    t.mock.timers.tick(6000);
+    const reply = await pending;
+    assert.equal(reply.ok, false);
+    assert.match(reply.error.message, /超时/);
+  }
+  blocked.resolve(null);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(reads, 6);
+  assert.deepEqual(f.operations, []);
+  assert.equal((await panel.handle('history', { action: 'sidebar' })).ok, true);
+});
+
+test('the history read deadline never reports an unfinished archive as complete', async t => {
+  const done = Promise.withResolvers();
+  const manager = { tidyAgents: () => done.promise, agentHistory: async () => [] };
+  const panel = createBridgePanel({ sessions: () => manager });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let returned = false;
+  const pending = panel.handle('history', { action: 'archive', ids: ['one'] }).then(value => {
+    returned = true;
+    return value;
+  });
+  t.mock.timers.tick(11000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(returned, false);
+  done.resolve({ ok: true, archived: 1 });
+  assert.equal((await pending).value.archived, 1);
 });
 
 test('Agent archive is separate from manual archives and keeps human or uncertain sessions visible', async t => {

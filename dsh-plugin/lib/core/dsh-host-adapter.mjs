@@ -462,8 +462,27 @@ function workspaceIdOf(record) {
   return '';
 }
 
-function workspacePathOf(record) {
+function workspaceLookupFailed() {
+  return { ok: false, code: 'WORKSPACE_LOOKUP_FAILED', error: '无法核对 DSH 工作区目录，请检查默认环境。' };
+}
+
+function ambiguousWorkspace() {
+  return { ok: false, code: 'WORKSPACE_AMBIGUOUS', error: '多个 DSH 工作区共用该主目录，请为目标工作区指定唯一的主目录。' };
+}
+
+function workspacePathOf(record, registry) {
   if (!record || typeof record === 'string') return '';
+  // DSH 0.4 moved Workspace.path to the default environment. An unreadable
+  // environment must not be treated as a legacy, id-only exact match.
+  const environmentId = record.defaultEnvironmentId ?? record.workspace?.defaultEnvironmentId;
+  if (environmentId !== undefined) {
+    try {
+      const directory = registry.environments.mainDirectory(environmentId);
+      return typeof directory === 'string' && path.isAbsolute(directory) ? directory : null;
+    } catch {
+      return null;
+    }
+  }
   const candidates = [
     record.path,
     record.root,
@@ -663,6 +682,18 @@ export class DshHostAdapter {
     const registry = this.getService('workspaceRegistry');
 
     const finish = (hit) => this.#workspaceResult({ registry, workspaceRoot, canonicalTarget, autoRegister, hit });
+    // In 0.4 resolveByPath picks the first of potentially several workspaces.
+    // Only an unambiguous match may select the destination of a new session.
+    if (typeof registry?.findByMainDirectory === 'function') {
+      if (!awaitRegistry) return finish(null);
+      return callWithTimeout(() => registry.findByMainDirectory(canonicalTarget), [], CREATE_TIMEOUT_MS)
+        .then(({ ok, value }) => {
+          if (!ok || !Array.isArray(value)) return workspaceLookupFailed();
+          if (value.length > 1) return ambiguousWorkspace();
+          if (value.length && !workspaceIdOf(value[0])) return workspaceLookupFailed();
+          return finish(value[0]);
+        });
+    }
     let hit;
     try {
       if (typeof registry?.resolveByPath === 'function') {
@@ -675,7 +706,7 @@ export class DshHostAdapter {
     if (typeof hit?.then === 'function') {
       if (awaitRegistry) {
         return callWithTimeout(() => hit, [], CREATE_TIMEOUT_MS).then((outcome) =>
-          outcome.ok ? finish(outcome.value) : { ok: false, code: 'WORKSPACE_LOOKUP_FAILED' },
+          outcome.ok ? finish(outcome.value) : workspaceLookupFailed(),
         );
       }
       void Promise.resolve(hit).catch(() => {});
@@ -690,7 +721,9 @@ export class DshHostAdapter {
     let matchedBy = '';
     if (registry) {
       if (hit) {
-        const hitPath = workspacePathOf(hit);
+        const hitPath = workspacePathOf(hit, registry);
+        const byDirectory = typeof registry.findByMainDirectory === 'function';
+        if (hitPath === null || (byDirectory && !hitPath)) return workspaceLookupFailed();
         if (hitPath === '') {
           workspaceId = workspaceIdOf(hit);
           matchedBy = 'exact';
@@ -698,6 +731,7 @@ export class DshHostAdapter {
           const hitInfo = resolveCanonicalPath(hitPath);
           const hitCanonical = hitInfo.ok ? hitInfo.canonicalPath : resolveRoot(hitPath);
           const exact = pathComparisonKey(hitCanonical) === pathComparisonKey(canonicalTarget);
+          if (!exact && byDirectory) return workspaceLookupFailed();
           if (exact || isPathWithinRoot(canonicalTarget, hitCanonical)) {
             workspaceId = workspaceIdOf(hit);
             hostRoot = hitPath;
@@ -710,7 +744,8 @@ export class DshHostAdapter {
           const listed = asArray(registry.list());
           let best = null;
           for (const record of listed) {
-            const candidate = workspacePathOf(record);
+            const candidate = workspacePathOf(record, registry);
+            if (candidate === null) return workspaceLookupFailed();
             if (candidate === '') continue;
             const candidateInfo = resolveCanonicalPath(candidate);
             const candidateCanonical = candidateInfo.ok ? candidateInfo.canonicalPath : resolveRoot(candidate);
@@ -722,16 +757,20 @@ export class DshHostAdapter {
               (exact && !best.exact) ||
               (exact === best.exact && depth > best.depth)
             ) {
-              best = { record, candidate, exact, depth };
+              best = { record, candidate, exact, depth, ambiguous: false };
+            } else if (exact === best.exact && depth === best.depth && workspaceIdOf(record) !== workspaceIdOf(best.record)) {
+              best.ambiguous = true;
             }
           }
+          if (best?.ambiguous) return ambiguousWorkspace();
           if (best) {
             workspaceId = workspaceIdOf(best.record);
             hostRoot = best.candidate;
             matchedBy = best.exact ? 'exact' : 'ancestor';
           }
         } catch {
-          /* ignore a broken list() */
+          if (typeof registry.findByMainDirectory === 'function') return workspaceLookupFailed();
+          /* Legacy hosts may not have a working list(). */
         }
       }
     }
@@ -778,7 +817,8 @@ export class DshHostAdapter {
       return { ...base, notes: outcome.notes, needsHostCreate: false };
     }
     const createdId = workspaceIdOf(outcome.value);
-    const createdRoot = workspacePathOf(outcome.value);
+    const createdRoot = workspacePathOf(outcome.value, registry);
+    if (createdRoot === null) return workspaceLookupFailed();
     return {
       ...base,
       workspaceId: createdId,

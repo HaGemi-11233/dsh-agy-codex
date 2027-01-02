@@ -620,6 +620,80 @@ test('explicit host reuse checks ownership before applying policy and sending to
   assert.equal(ctx.calls.at(-1)[1].sessionId, sessionId);
 });
 
+// DSH 0.4 stores the directory on the default environment. resolveByPath
+// returns only the first workspace, even if several start in the same place.
+function environmentHost(t, roots) {
+  const store = freshStore(t);
+  const ctx = createMockCordis();
+  const rows = roots.map((_, i) => ({ id: 'ws-' + i, defaultEnvironmentId: 'env-' + i }));
+  const directories = new Map(rows.map((row, i) => [row.defaultEnvironmentId, roots[i]]));
+  const registry = ctx.services.workspaceRegistry = {
+    environments: { mainDirectory(id) { return directories.get(id); } },
+    list: () => rows,
+    async findByMainDirectory(dir) {
+      const key = store.normalizeWorkspaceKey(dir);
+      return rows.filter(row => store.normalizeWorkspaceKey(directories.get(row.defaultEnvironmentId)) === key);
+    },
+    async resolveByPath(dir) { return (await this.findByMainDirectory(dir))[0]; },
+    async create() { ctx.calls.push(['workspace-create']); },
+  };
+  const adapter = createHostAdapter(ctx, store);
+  t.after(() => adapter.dispose());
+  return { store, ctx, adapter, registry, rows };
+}
+
+test('DSH 0.4 resolves the nearest environment for a subdirectory and creates by workspaceId', async t => {
+  const { adapter, store, ctx } = environmentHost(t, [sandbox, wsA, wsB]);
+  const child = path.join(wsA, 'src');
+  const match = adapter.ensureWorkspace(child);
+  assert.equal(match.matchedBy, 'ancestor');
+  assert.equal(match.workspaceId, 'ws-1');
+  assert.equal(match.workspaceRoot, wsA);
+  assert.equal(store.hasWorkspace(wsA), false);
+  store.registerWorkspace(wsA, { source: 'host' });
+  const created = await adapter.createSession({ cwd: child, clientId: 'codex' });
+  assert.equal(created.ok, true);
+  const request = ctx.calls.find(([name]) => name === 'create')[1];
+  assert.equal(request.workspaceId, 'ws-1');
+  assert.equal('cwd' in request, false);
+});
+
+test('DSH 0.4 resolves a unique exact match even when two parent workspaces share a directory', async t => {
+  const { adapter, rows } = environmentHost(t, [sandbox, sandbox, wsA]);
+  rows[2].path = wsB; // A stale legacy field cannot override the live environment.
+  for (const awaitRegistry of [false, true]) {
+    const hit = await adapter.ensureWorkspace(wsA, { awaitRegistry });
+    assert.equal(hit.workspaceId, 'ws-2');
+    assert.equal(hit.workspaceRoot, wsA);
+    assert.equal(hit.matchedBy, 'exact');
+  }
+});
+
+test('DSH 0.4 refuses ambiguous exact and ancestor matches before registering or dispatching', async t => {
+  const { adapter, store, ctx } = environmentHost(t, [wsA, wsA]);
+  for (const cwd of [wsA, path.join(wsA, 'src')]) {
+    assert.equal(adapter.ensureWorkspace(cwd).code, 'WORKSPACE_AMBIGUOUS');
+    const result = await adapter.createSession({ cwd, autoRegister: true, prompt: 'do not send' });
+    assert.equal(result.ok, false);
+    assert.equal(result.code, 'WORKSPACE_AMBIGUOUS');
+    assert.equal(store.hasWorkspace(cwd), false);
+  }
+  assert.deepEqual(ctx.calls, []);
+});
+
+test('DSH 0.4 rejects unavailable or inconsistent environments without trusting an id or stale path', async t => {
+  const { adapter, registry, rows, store, ctx } = environmentHost(t, [wsA]);
+  rows[0].path = wsA;
+  for (const read of [() => undefined, () => { throw Error('missing environment'); }, () => wsB]) {
+    registry.environments.mainDirectory = read;
+    const result = await adapter.createSession({ cwd: wsA, autoRegister: true });
+    assert.equal(result.ok, false);
+    assert.equal(result.code, 'WORKSPACE_LOOKUP_FAILED');
+  }
+  assert.equal(store.hasWorkspace(wsA), false);
+  assert.deepEqual(ctx.calls, []);
+});
+
 test('createHostAdapter drives the Cordis services and never calls agent.inject', async (t) => {
   const store = freshStore(t);
   const ctx = createMockCordis();

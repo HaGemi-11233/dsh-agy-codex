@@ -5,6 +5,8 @@ import { mkdtempSync, readFileSync, mkdirSync, writeFileSync, rmSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createBridgePanel, mountBridgePanel } from '../dsh-plugin/lib/bridge-panel.mjs';
+import bridgePlugin from '../dsh-plugin/index.js';
+import { withIsolatedHome } from './helpers/isolated-home.mjs';
 import { ignoresQuota, patchSharedSettings, readSharedSettings, resolveSettingsView } from '../dsh-plugin/lib/core/plugin-settings.mjs';
 import { usageChanges } from '../dsh-plugin/lib/core/usage-policy.mjs';
 import { quickHandoff, capsuleScript, createHandoffMonitor } from '../clients/agy-plugin/bin/lib/quick-handoff.mjs';
@@ -19,6 +21,51 @@ function temp(t) {
   t.after(() => rmSync(path, { force: true, recursive: true }));
   return path;
 }
+
+test('Cordis default entry resolves to void, retains the list route and releases the bridge on unload', async () => {
+  await withIsolatedHome(async ({ dshHome }) => {
+    const routes = new Map();
+    const disposers = [];
+    let service;
+    const ctx = {
+      provide(name, value) { if (name === 'dshAgyCodexBridge') service = value; },
+      inject(deps, setup) { if (deps.includes('connection')) setup(ctx); },
+      connection: { fetch: { register(route) { routes.set(route.path, route); } } },
+      effect(setup, label) {
+        const dispose = setup();
+        if (label === 'dsh-agy-codex:lifecycle') disposers.push(dispose);
+        return dispose;
+      },
+    };
+    let status;
+    try {
+      const result = await bridgePlugin.apply(ctx, {
+        port: 0, discoveryDir: dshHome, peerTools: false, injectPromptContext: false, progressRules: false,
+      });
+      // Cordis 4.3 rejects a service object as an invalid teardown effect.
+      assert.equal(result, undefined);
+      assert.equal(typeof service?.dispose, 'function');
+      assert.equal(disposers.length, 1);
+      const discovery = JSON.parse(readFileSync(join(dshHome, 'dsh-codex-client.json'), 'utf8'));
+      status = () => fetch('http://127.0.0.1:' + discovery.port + '/bridge/status', {
+        headers: { authorization: 'Bearer ' + discovery.readSecret, connection: 'close' },
+        signal: AbortSignal.timeout(2500),
+      });
+      assert.equal((await (await status()).json()).ok, true);
+      const route = routes.get('/api/bridge-panel/list');
+      const res = await route.fetch(new Request('http://localhost' + route.path, {
+        method: 'POST',
+        body: JSON.stringify({ type: 'client-request', method: 'bridge-panel/list', rpcId: 'probe', payload: {} }),
+      }));
+      assert.equal(res.status, 200);
+      assert.equal((await res.json()).result.ok, true);
+    } finally {
+      for (const dispose of disposers) await dispose();
+      if (!disposers.length) await service?.dispose();
+    }
+    await assert.rejects(status, /fetch failed/);
+  });
+});
 
 test('DSH owner routes use the shared API, apply only to the selected session and clear on auto', async () => {
   const panel = createBridgePanel({ providers, runtime: () => null });
@@ -96,6 +143,46 @@ test('DSH shows active jobs and synchronous runs, and opens results only by a kn
   assert.equal(sync.status, 'failed');
   assert.equal(sync.model, 'local-model');
   assert.equal((await panel.handle('detail', { id: sync.id })).value.text, 'failed');
+});
+
+test('history distinguishes failed loads from empty results and stops scheduling when closed', async t => {
+  const source = readFileSync(new URL('../dsh-plugin/lib/bridge-client.mjs', import.meta.url), 'utf8');
+  const logic = source.slice(source.indexOf('function grouped('), source.indexOf('function Panel('));
+  const state = [], effects = [];
+  let cursor, calls = 0;
+  const useState = initial => {
+    const i = cursor++;
+    if (!(i in state)) state[i] = initial;
+    return [state[i], value => { state[i] = value; }];
+  };
+  const History = new Function('h', 'useState', 'useEffect', logic + '\nreturn History')(
+    (type, props, ...children) => ({ type, props, children }), useState, fn => effects.push(fn));
+  const rpc = async () => {
+    if (++calls === 1) throw new Error('读取会话历史超时，请稍后刷新。');
+    return { rows: [], pending: calls === 2 ? 10 : 0 };
+  };
+  const render = () => {
+    cursor = effects.length = 0;
+    return History({ rpc }).children[0];
+  };
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  render();
+  effects[0]();
+  await new Promise(resolve => setImmediate(resolve));
+  const failed = render();
+  assert.match(JSON.stringify(failed), /读取会话历史超时/);
+  assert.doesNotMatch(JSON.stringify(failed), /暂无记录/);
+  const refresh = failed.children[0].children[1].props.onClick;
+  await refresh();
+  assert.match(JSON.stringify(render()), /剩余 10 条/);
+  const cleanup = effects[1]();
+  cleanup();
+  t.mock.timers.tick(1000);
+  assert.equal(calls, 2);
+  effects[1]();
+  t.mock.timers.tick(1000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(JSON.stringify(render()), /暂无记录/);
 });
 
 test('the Agent switch survives each personal filter and a round trip through Agent only', () => {

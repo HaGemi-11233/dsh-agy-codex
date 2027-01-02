@@ -6,7 +6,7 @@
  * 并跳过本测试文件自身——它必须把被禁特征写成拼接后的正则字面量才能断言它们不出现。
  *
  * 断言范围：
- *   1. 零本机绝对路径（例如盘符 Users 路径、AGY_Box / DSH_Box 工作区硬编码、本机账号路径）；
+ *   1. 零本机绝对路径（例如盘符 Users 路径、工作区硬编码、本机账号路径）；
  *   2. 零明文密钥 / token 泄露（常见供应商 key、GitHub token、私钥块等）；
  *   3. 仓库内不存在 package-lock.json；
  *   4. LICENSE 存在且为 MIT 协议；
@@ -17,6 +17,7 @@ import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { basename, join, relative, resolve, sep } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { isOptionalImport } from '../scripts/gate-and-sync.mjs';
 
 const REPO = fileURLToPath(new URL('..', import.meta.url));
 const SELF = fileURLToPath(import.meta.url);
@@ -188,9 +189,22 @@ test('t24-1 仓库源码与配置 0 处隐私 / 明文密钥命中', () => {
   assert.deepEqual(hits, [], `发现 ${hits.length} 处隐私或密钥命中：\n${hits.join('\n')}`);
 });
 
+test('only the guarded host import at its intended entry is optional', () => {
+  const file = 'dsh-plugin/index.js';
+  const spec = '@deepseek-ai/schemastery';
+  const guarded = "try { const schema = await import('" + spec + "'); } catch {}";
+  const index = guarded.indexOf('import');
+  assert.equal(isOptionalImport(file, spec, guarded, index), true);
+  assert.equal(isOptionalImport('dsh-plugin/lib/other.mjs', spec, guarded, index), false);
+  assert.equal(isOptionalImport(file, 'other', guarded, index), false);
+  assert.equal(isOptionalImport(file, spec, guarded.slice(index), 0), false);
+  assert.equal(isOptionalImport(file, spec, guarded.slice(0, -8), index), false);
+});
+
 test('t24-2 门禁自身有效：正样本必须命中，通用占位路径与公开账号不得误伤', () => {
+  const windowsUsers = ['C:', 'Users'].join('/');
   const probe = [
-    'C:/Users/' + 'alice' + '/.ssh/id_rsa',
+    windowsUsers + '/alice/.ssh/id_rsa',
     'E:/AGY' + '_Box/dsh-agy-codex',
     'D:/DSH' + '_Box/project',
     '/home/' + '11' + '233' + '/.ssh',
@@ -212,7 +226,7 @@ test('t24-2 门禁自身有效：正样本必须命中，通用占位路径与�
   const safe = [
     'D:/workspace/demo',
     '/Users/alice/project',
-    'C:/Users/<username>/.ssh',
+    windowsUsers + '/<username>/.ssh',
     '~/.dsh/dsh-agy-client.json',
     'AGY_HOME',
     'HaGemi-' + '11' + '233',

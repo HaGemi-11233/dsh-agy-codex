@@ -13,7 +13,7 @@
  *      overwritten;
  *   4. `--rollback-legacy`: profile bytes, legacy links and the old AGY tree
  *      restored exactly, unified link removed;
- *   5. the five `version` fields all read `0.101.1`.
+ *   5. the five `version` fields all read `0.101.2`.
  */
 
 import assert from 'node:assert/strict';
@@ -25,6 +25,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { after } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { cleanupInstallerFixture } from './helpers/cleanup-installer-fixture.mjs';
 
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
 const INSTALL_SCRIPT = path.join(REPO_ROOT, 'scripts', 'install.mjs');
@@ -92,6 +93,10 @@ function cleanEnv(extra = {}) {
   const env = { ...process.env };
   delete env.DSH_BRIDGE_DSH_HOME;
   delete env.DSH_BRIDGE_AGY_HOME;
+  delete env.DSH_BRIDGE_CODEX_HOME;
+  delete env.DSH_BRIDGE_CODEX_CLIENT_DIR;
+  delete env.DSH_BRIDGE_CODEX_ECONOMY_CLIENT_DIR;
+  env.CODEX_HOME = path.join(extra.DSH_BRIDGE_DSH_HOME, '.codex');
   return { ...env, ...extra };
 }
 
@@ -193,7 +198,25 @@ const snapshotPackage = path.join(snapshotDir, 'profile-package.json');
 const snapshotManifest = path.join(snapshotDir, 'manifest.json');
 
 after(() => {
-  fs.rmSync(fixture.root, { recursive: true, force: true });
+  cleanupInstallerFixture(fixture.root);
+});
+
+test('installer cleanup only unlinks the mounted plugin and rejects unrelated directories', () => {
+  const source = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-source-'));
+  const dest = fs.mkdtempSync(path.join(os.tmpdir(), 'tri-cutover-p2d-'));
+  const marker = path.join(source, 'index.js');
+  try {
+    fs.writeFileSync(marker, 'untouched');
+    makeDirLink(source, path.join(dest, 'node_modules', '@local', 'dsh-agy-codex'));
+    assert.throws(() => cleanupInstallerFixture(source), /Unexpected/);
+    cleanupInstallerFixture(dest);
+    assert.equal(fs.existsSync(dest), false);
+    assert.equal(fs.readFileSync(marker, 'utf8'), 'untouched');
+  } finally {
+    cleanupInstallerFixture(dest);
+    fs.unlinkSync(marker);
+    fs.rmdirSync(source);
+  }
 });
 
 /* ------------------------------------------------------------------ *
@@ -256,7 +279,7 @@ test('--switch removes both legacy bridges, mounts the unified plugin and syncs 
 
   // AGY client tree now mirrors clients/agy-plugin byte-for-byte.
   assertTreeEqual(fixture.agyDest, readTree(AGY_SOURCE), 'AGY plugin tree must equal clients/agy-plugin');
-  assert.equal(JSON.parse(fs.readFileSync(path.join(fixture.agyDest, 'plugin.json'), 'utf8')).version, '0.101.1');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(fixture.agyDest, 'plugin.json'), 'utf8')).version, '0.101.2');
   assert.equal(fs.existsSync(path.join(fixture.agyDest, 'rules', 'legacy-only.md')), false, 'stale 0.1.0 files must be pruned');
 
   // Snapshot: profile bytes + manifest + legacy AGY tree + legacy link targets.
@@ -359,7 +382,7 @@ test('Doctor reports the version it actually checked', async () => {
   assert.ok((await check()).detail.endsWith(` at ${version}`));
 });
 
-test('root, plugin, AGY client and Codex client all declare 0.101.1', () => {
+test('root, plugin, AGY client and Codex client all declare 0.101.2', () => {
   const read = (file) => JSON.parse(fs.readFileSync(path.join(REPO_ROOT, file), 'utf8'));
   const manifests = {
     root: read('package.json'),
@@ -368,7 +391,7 @@ test('root, plugin, AGY client and Codex client all declare 0.101.1', () => {
     codexClient: read(path.join('clients', 'codex-plugin', '.codex-plugin', 'plugin.json')),
   };
   for (const [label, pkg] of Object.entries(manifests)) {
-    assert.equal(pkg.version, '0.101.1', `${label} version must be 0.101.1`);
+    assert.equal(pkg.version, '0.101.2', `${label} version must be 0.101.2`);
   }
   assert.equal(new Set(Object.values(manifests).map((pkg) => pkg.version)).size, 1, 'all four manifests must agree');
 
@@ -383,7 +406,7 @@ test('root, plugin, AGY client and Codex client all declare 0.101.1', () => {
 test('upgrade preview and apply reject the same mixed profile or occupied target before writing', (t) => {
   for (const kind of ['mixed', 'occupied']) {
     const f = buildLegacyFixture();
-    t.after(() => fs.rmSync(f.root, { recursive: true, force: true }));
+    t.after(() => cleanupInstallerFixture(f.root));
     const codex = path.join(f.root, 'codex');
     const env = cleanEnv({ DSH_BRIDGE_DSH_HOME: f.dsh, DSH_BRIDGE_AGY_HOME: f.agy, CODEX_HOME: codex });
     const target = path.join(f.profileDir, 'node_modules', '@local', 'dsh-agy-codex');
@@ -414,9 +437,9 @@ test('upgrade preview and apply reject the same mixed profile or occupied target
 
 test('upgrade selects the only bridge profile, refreshes independently and restores physical legacy directories', t => {
   const f = buildLegacyFixture();
-  t.after(() => fs.rmSync(f.root,{recursive:true,force:true}));
+  t.after(() => cleanupInstallerFixture(f.root));
   const codex = path.join(f.root,'codex');
-  const cache = path.join(codex,'plugins','cache','dsh-agy-codex-local','dsh-agy-codex','0.101.1');
+  const cache = path.join(codex,'plugins','cache','dsh-agy-codex-local','dsh-agy-codex','0.101.2');
   fs.cpSync(path.join(REPO_ROOT,'clients','codex-plugin'),cache,{recursive:true});
   const home = {DSH_BRIDGE_DSH_HOME:f.dsh,DSH_BRIDGE_AGY_HOME:f.agy,CODEX_HOME:codex};
   const upgrade = (...args) => {
@@ -450,7 +473,7 @@ test('upgrade selects the only bridge profile, refreshes independently and resto
 
 test('failed first switch restores legacy links and removes the new mount',t=>{
   const f = buildLegacyFixture();
-  t.after(()=>fs.rmSync(f.root,{recursive:true,force:true}));
+  t.after(() => cleanupInstallerFixture(f.root));
   fs.renameSync(f.agyDest,f.agyDest+'-old');
   writeFile(f.agyDest,'occupied');
   const r = runCli(['--switch','--json','--profile=desktop'],{

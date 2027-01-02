@@ -82,6 +82,7 @@ export class DshSessionManager {
     this.previews = new Map();
     this.changing = new Set();
     this.archiveProof = new Map();
+    this.displayProof = new Map();
     this.sending = new Map();
     this.disposers = [];
     this.stopped = false;
@@ -154,6 +155,7 @@ export class DshSessionManager {
     const record = this.records.get(sessionId);
     if (!record || this.stopped || injectedContext(event)) return;
     this.archiveProof.delete(sessionId);
+    this.displayProof.delete(sessionId);
     if (event?.type === 'turn/start') record.end = 'running';
     else if (event?.type === 'turn/end') record.end = event.data?.reason?.kind || 'unknown';
     else if (event?.type === 'user/message' || event?.type === 'command/run') {
@@ -201,10 +203,11 @@ export class DshSessionManager {
     }
   }
 
-  async hostItems() {
+  async hostItems(signal = AbortSignal.timeout(8000)) {
     const controller = this.service('sessionController');
     if (typeof controller?.list !== 'function') throw new Error('session list unavailable');
-    const result = await controller.list({}, AbortSignal.timeout(8000));
+    const result = await controller.list({}, signal);
+    signal.throwIfAborted();
     if (!Array.isArray(result?.items)) throw new Error('session list unavailable');
     return result.items.filter(item => text(item?.sessionId) && item.origin !== 'subagent' && !item.parentSessionId);
   }
@@ -245,10 +248,10 @@ export class DshSessionManager {
     };
   }
 
-  async list(allowed, current = '', items = null, local = false) {
+  async list(allowed, current = '', items = null, local = false, signal) {
     const native = archiveState(this.service('workspaceRegistry'));
     const rows = [];
-    for (const item of items || await this.hostItems()) {
+    for (const item of items || await this.hostItems(signal)) {
       const record = this.records.get(item.sessionId);
       if ((!local && !record?.createdByBridge && !record?.managedLegacy) || !allowed(item.cwd, record)) continue;
       const row = this.row(item, native, current);
@@ -296,41 +299,91 @@ export class DshSessionManager {
   }
 
   // A separate view of Agent calls. Native manual archives always win.
-  async agentArchiveIds(rows) {
+  async agentArchiveIds(rows, signal, view) {
     if (this.unreadable) return [];
-    const ids = [];
-    for (const row of rows || await this.list(() => true, '', null, true)) {
-      const r = this.records.get(row.sessionId);
-      if (!r || row.keep || row.pinned || this.preference?.(row.sessionId)?.manualTakeover) continue;
-      if (row.archived) {
-        if (r.archivedByBridge && row.canRestore) ids.push(row.sessionId);
-        continue;
+    rows ||= await this.list(() => true, '', null, true, signal);
+    const verified = [];
+    // Keep mutation prechecks serial. For display, overlap at most three
+    // independent reads and preserve the original row order in the response.
+    const queue = rows.entries();
+    const check = async () => {
+      for (const [index, row] of queue) {
+        signal?.throwIfAborted();
+        if (await this.isAgentArchiveRow(row, signal, view)) verified[index] = row.sessionId;
       }
-      if (!row.canArchive || !['completed', 'failed'].includes(row.status) ||
-          (!r.createdByBridge && !(r.agentInvoked && r.fingerprint))) continue;
-      // A human can take over while the plugin is unloaded. Check the host
-      // once per revision. A changed or unreadable session stays visible.
-      const revision = this.store?.getSessionActivity?.(row.sessionId)?.lastEventAt;
-      const key = revision ? revision + '/' + row.updatedAt : '';
-      if (!key || this.archiveProof.get(row.sessionId) !== key) {
-        try {
-          const snapshot = normalizeSessionSnapshot(await this.service('sessionQuery').readSession(row.sessionId));
-          if (!snapshot || snapshot.header.id !== row.sessionId ||
-              rootKey(snapshot.header.cwd) !== rootKey(row.workspaceRoot)) continue;
-          const info = inspectHistory(snapshot);
-          if (!info.prompts || info.lastTurn !== r.end ||
-              (r.agentInvoked ? verifiedInputs(snapshot) !== r.fingerprint : info.manual)) continue;
-          if (key) this.archiveProof.set(row.sessionId, key);
-        } catch { continue; }
-      }
-      ids.push(row.sessionId);
-    }
-    return ids;
+    };
+    await Promise.all(Array.from({ length: signal ? Math.min(3, rows.length) : 1 }, check));
+    signal?.throwIfAborted();
+    return verified.filter(Boolean);
   }
 
-  async agentHistory() {
-    const rows = await this.list(() => true, '', null, true);
-    const agents = new Set(await this.agentArchiveIds(rows));
+  async isAgentArchiveRow(row, signal, view) {
+    const r = this.records.get(row.sessionId);
+    if (!r || row.keep || row.pinned || this.preference?.(row.sessionId)?.manualTakeover) return false;
+    if (row.archived) return r.archivedByBridge && row.canRestore;
+    if (!row.canArchive || !['completed', 'failed'].includes(row.status) ||
+        (!r.createdByBridge && !(r.agentInvoked && r.fingerprint))) return false;
+    // A human can take over while the plugin is unloaded. Check the host
+    // once per revision. A changed or unreadable session stays visible.
+    const revision = this.store?.getSessionActivity?.(row.sessionId)?.lastEventAt;
+    const key = revision ? revision + '/' + row.updatedAt : '';
+    if (view || !key || this.archiveProof.get(row.sessionId) !== key) {
+      // Cold sessions have no in-memory event revision after restart. Only
+      // the panel may reuse a check against an unchanged native revision.
+      // Never use this short-lived cache to authorize an archive or restore.
+      const native = view?.revisions.get(row.sessionId);
+      if (view && !native) return false;
+      const version = native && [native, row.updatedAt, revision, r.end].join('/');
+      if (version) {
+        const cached = this.displayProof.get(row.sessionId);
+        if (cached?.version === version && cached.until > this.now()) return cached.verified;
+        if (view.reads >= 32 || performance.now() >= view.deadline) {
+          view.pending++;
+          return false;
+        }
+        view.reads++;
+      }
+      const entry = version && { version, verified: false, until: this.now() + 60_000 };
+      if (entry) this.displayProof.set(row.sessionId, entry);
+      try {
+        const snapshot = normalizeSessionSnapshot(await this.service('sessionQuery').readSession(row.sessionId));
+        if (signal?.aborted || this.stopped || (entry && this.displayProof.get(row.sessionId) !== entry) ||
+            !snapshot || snapshot.header.id !== row.sessionId ||
+            rootKey(snapshot.header.cwd) !== rootKey(row.workspaceRoot)) return false;
+        const info = inspectHistory(snapshot);
+        if (!info.prompts || info.lastTurn !== r.end ||
+            (r.agentInvoked ? verifiedInputs(snapshot) !== r.fingerprint : info.manual)) return false;
+        if (!view && key) this.archiveProof.set(row.sessionId, key);
+        if (entry) entry.verified = true;
+      } catch { return false; }
+      finally {
+        if (entry && signal.aborted && this.displayProof.get(row.sessionId) === entry) {
+          this.displayProof.delete(row.sessionId);
+        }
+      }
+    }
+    return true;
+  }
+
+  async agentHistory(signal) {
+    const rows = await this.list(() => true, '', null, true, signal);
+    const agents = new Set(await this.agentArchiveIds(rows, signal));
+    return this.historyRows(rows, agents);
+  }
+
+  async readAgentView(signal) {
+    const items = await this.hostItems(signal);
+    const rows = await this.list((_, record) => !!record, '', items, true, signal);
+    const view = {
+      revisions: new Map(items.map(item => [item.sessionId,
+        typeof item.updatedAt === 'string' ? stamp(Date.parse(item.updatedAt)) : stamp(item.updatedAt)])),
+      reads: 0, pending: 0, deadline: performance.now() + 900,
+    };
+    const ids = await this.agentArchiveIds(rows, signal, view);
+    return { ids, rows: this.historyRows(rows, new Set(ids)), pending: view.pending };
+  }
+
+  historyRows(rows, agents) {
     return rows.flatMap(row => {
       const r = this.records.get(row.sessionId);
       if (!r?.agentInvoked && !r?.createdByBridge && !r?.managedLegacy) return [];
@@ -598,6 +651,7 @@ export class DshSessionManager {
 
   dispose() {
     this.stopped = true;
+    this.displayProof.clear();
     this.previews.clear();
     clearTimeout(this.timer);
     clearTimeout(this.cleanupTimer);

@@ -857,7 +857,7 @@ async function bootPlugin(ctx, config) {
 }
 
 /**
- * Cordis plugin entry.
+ * Programmatic entry for callers that need the bridge service handle.
  *
  * @param {object} ctx Cordis context
  * @param {object} [rawConfig]
@@ -904,4 +904,11 @@ export function apply(ctx, rawConfig = {}) {
   return bootPromise;
 }
 
-export default { name, inject, apply };
+// Cordis treats the fulfilled value of apply() as a teardown effect.
+// Keep the service available to direct callers and through ctx.provide,
+// but leave cleanup to the single lifecycle effect registered above.
+async function applyCordis(ctx, config) {
+  await apply(ctx, config);
+}
+
+export default { name, inject, apply: applyCordis };
